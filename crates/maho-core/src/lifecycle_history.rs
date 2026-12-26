@@ -16,6 +16,7 @@ use indexmap::IndexMap;
 use serde_json::Value;
 
 use crate::entry_id_set::EntryIdSet;
+use crate::host_restart_continuation::{NewInput, new_input, starts_engine_run};
 use crate::lifecycle_children::{read_child_report, replace_child_report};
 use crate::lifecycle_record::read_lifecycle_record;
 use crate::session_history_reduce::HistoryReducer;
@@ -158,6 +159,96 @@ impl LifecycleFold {
         if replace_child_report(children.get(&key).map(|(_, held)| held), &report) {
             children.insert(key, (entry.clone(), report));
         }
+    }
+}
+
+/// How the latest run a lifecycle record opened ended, as the transcript holds it (senpi#7016, senpi#9537).
+///
+/// `person`: the run answers a person, as `restart_verdict` reads it. A retry, a compaction's resume and a restart's
+/// continuation go on with the same run. `overflowed`: the newest response of any run failed because its context did
+/// not fit.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LatestRunEnd {
+    pub run_id: Option<String>,
+    pub end: Option<TranscriptRunEnd>,
+    pub person: bool,
+    pub overflowed: bool,
+}
+
+/// - `answered`: final, whatever a lifecycle record says.
+/// - `truncated`: the output limit cut the answer; final unless the engine was compacting to ask again.
+/// - `overflowed`: the context did not fit; the engine compacts and asks again.
+/// - `failed`: any other provider failure.
+/// - `aborted`: ends the run unless a record says the engine cut it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TranscriptRunEnd {
+    Answered,
+    Truncated,
+    Overflowed,
+    Failed,
+    Aborted,
+}
+
+/// The `lastRunEnd` reducer: the newest run a lifecycle record opened and how the transcript ends it.
+pub static LAST_RUN_END: HistoryReducer<LatestRunEnd> = HistoryReducer {
+    initial: LatestRunEnd::default,
+    add: |state, entry| {
+        let entry_type = entry.get("type").and_then(Value::as_str);
+        if entry_type == Some("custom")
+            && entry.get("customType").and_then(Value::as_str) == Some("session-lifecycle")
+        {
+            let data = &entry["data"];
+            if is_record(data)
+                && data.get("runActive") == Some(&Value::Bool(true))
+                && let Some(run_id) = data.get("runId").and_then(Value::as_str)
+                && state.run_id.as_deref() != Some(run_id)
+            {
+                state.run_id = Some(run_id.to_owned());
+                if state.end == Some(TranscriptRunEnd::Answered) {
+                    state.person = false;
+                }
+                state.end = None;
+            }
+        } else if entry_type == Some("message") {
+            let message = &entry["message"];
+            if message.get("role").and_then(Value::as_str) == Some("assistant") {
+                state.end = end_of(message);
+                state.overflowed = state.end == Some(TranscriptRunEnd::Overflowed);
+            } else {
+                state.end = None;
+            }
+        } else if entry_type == Some("custom_message") {
+            state.end = None;
+        }
+        if starts_engine_run(entry) {
+            state.person = false;
+        } else if new_input(entry) == Some(NewInput::Person) {
+            state.person = true;
+        }
+    },
+};
+
+fn end_of(message: &Value) -> Option<TranscriptRunEnd> {
+    match message.get("stopReason").and_then(Value::as_str) {
+        Some("aborted") => Some(TranscriptRunEnd::Aborted),
+        Some("toolUse") => None,
+        Some("length") => Some(TranscriptRunEnd::Truncated),
+        Some("error") => {
+            let Ok(parsed) =
+                serde_json::from_value::<maho_ai::types::AssistantMessage>(message.clone())
+            else {
+                return Some(TranscriptRunEnd::Failed);
+            };
+            let probe = maho_ai::utils::overflow::CursorExhaustionProbe::from_message(&parsed);
+            if maho_ai::utils::overflow::is_context_overflow(&parsed, None)
+                || maho_ai::utils::overflow::is_cursor_payload_resource_exhausted(&probe, 0)
+            {
+                Some(TranscriptRunEnd::Overflowed)
+            } else {
+                Some(TranscriptRunEnd::Failed)
+            }
+        }
+        _ => Some(TranscriptRunEnd::Answered),
     }
 }
 
@@ -325,5 +416,117 @@ mod tests {
         assert_eq!(kept[0]["data"]["runEpoch"], 2);
         assert_eq!(kept[0]["data"]["generation"], 1);
         assert_eq!(kept[0]["data"]["terminal"], "completed");
+    }
+}
+
+#[cfg(test)]
+mod last_run_end_tests {
+    use super::*;
+
+    fn assistant(stop_reason: &str, error_message: Option<&str>) -> Value {
+        let mut message = serde_json::json!({
+            "role": "assistant", "content": [], "api": "faux", "provider": "faux", "model": "faux-1",
+            "usage": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0,
+                "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0 } },
+            "stopReason": stop_reason, "timestamp": 1
+        });
+        if let Some(error_message) = error_message {
+            message["errorMessage"] = serde_json::json!(error_message);
+        }
+        serde_json::json!({"type": "message", "message": message})
+    }
+
+    fn fold(entries: &[Value]) -> LatestRunEnd {
+        let mut state = (LAST_RUN_END.initial)();
+        for entry in entries {
+            (LAST_RUN_END.add)(&mut state, entry);
+        }
+        state
+    }
+
+    fn opened(run_id: &str) -> Value {
+        serde_json::json!({
+            "type": "custom", "customType": "session-lifecycle",
+            "data": {"runActive": true, "runId": run_id}
+        })
+    }
+
+    fn user() -> Value {
+        serde_json::json!({"type": "message", "message": {"role": "user", "content": "go", "timestamp": 0}})
+    }
+
+    /// senpi#9537: the newest run and its transcript end are folded together, and an overflowed response is
+    /// distinguished from any other provider failure.
+    #[test]
+    fn folds_the_newest_run_end_and_its_overflow() {
+        let state = fold(&[opened("r1"), user(), assistant("toolUse", None)]);
+        assert_eq!(state.run_id.as_deref(), Some("r1"));
+        assert_eq!(state.end, None);
+        assert!(state.person);
+        assert!(!state.overflowed);
+
+        let overflow = fold(&[
+            opened("r2"),
+            user(),
+            assistant(
+                "error",
+                Some("400 prompt too long; exceeded max context length"),
+            ),
+        ]);
+        assert_eq!(overflow.run_id.as_deref(), Some("r2"));
+        assert_eq!(overflow.end, Some(TranscriptRunEnd::Overflowed));
+        assert!(overflow.overflowed);
+
+        let failed = fold(&[
+            opened("r2"),
+            assistant("error", Some("provider unavailable")),
+        ]);
+        assert_eq!(failed.end, Some(TranscriptRunEnd::Failed));
+        assert!(!failed.overflowed);
+
+        let answered = fold(&[opened("r3"), user(), assistant("stop", None)]);
+        assert_eq!(answered.end, Some(TranscriptRunEnd::Answered));
+        assert!(answered.person);
+
+        // senpi#7016: a new run gives up the answered person's origin, and only that one: an answer that was cut,
+        // overflowed, failed or aborted keeps the run the person's.
+        let next = fold(&[opened("r1"), user(), assistant("stop", None), opened("r2")]);
+        assert_eq!(next.run_id.as_deref(), Some("r2"));
+        assert_eq!(next.end, None);
+        assert!(
+            !next.person,
+            "a new run resets the answered person's origin"
+        );
+        for ended in [
+            assistant("length", None),
+            assistant("aborted", None),
+            assistant("error", Some("provider unavailable")),
+            assistant(
+                "error",
+                Some("400 prompt too long; exceeded max context length"),
+            ),
+        ] {
+            let state = fold(&[opened("r1"), user(), ended, opened("r2")]);
+            assert_eq!(state.run_id.as_deref(), Some("r2"));
+            assert_eq!(state.end, None);
+            assert!(
+                state.person,
+                "an unanswered run keeps the next run the person's"
+            );
+        }
+    }
+
+    #[test]
+    fn an_engine_turn_marks_the_run_engine_owned() {
+        let state = fold(&[
+            opened("r1"),
+            user(),
+            serde_json::json!({
+                "type": "custom",
+                "customType": crate::engine_turn_limit::ENGINE_TURN_START_ENTRY_TYPE,
+                "data": {"customType": "normal"}
+            }),
+        ]);
+        assert!(!state.person);
     }
 }

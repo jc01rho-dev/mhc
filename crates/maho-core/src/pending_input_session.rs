@@ -25,15 +25,25 @@ use crate::pending_input_store::{
     PendingInputRead, PendingInputStore, PendingInputStoreOptions, SubmitRequest,
 };
 use crate::pending_input_types::{
-    CancelCause, MutationTarget, OperationOutcome, PendingInputEvent, PendingInputMode,
-    PendingInputOperationResult, PendingInputPhase,
+    CancelCause, MutationTarget, OperationOutcome, PendingInput, PendingInputEvent,
+    PendingInputMode, PendingInputOperationResult, PendingInputPhase,
 };
 
 /// The client message id namespace of input a session move put back (`requeue_input`, senpi#6481). No client's
 /// admission ledger holds these ids, so the session itself restores them to its queue when its journal opens.
 pub const MOVE_REQUEUE_ID_PREFIX: &str = "move:";
 
-/// A still-queued input a move put back, as the session's queue takes it.
+/// The client message id namespace of input typed into the TUI (senpi#3549). Like a moved input it is in no
+/// client's admission ledger, so the session restores it itself; and no sender waits on it, the person sees its
+/// state instead.
+pub const TUI_INPUT_ID_PREFIX: &str = "tui:";
+
+/// Names the session the input was typed into: a fork copies the journal, and the input stays with the original.
+pub fn tui_input_id(session_id: &str) -> String {
+    format!("{TUI_INPUT_ID_PREFIX}{session_id}:{}", uuid::Uuid::new_v4())
+}
+
+/// A still-queued input no client's ledger holds, as the session's queue takes it when its journal opens.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequeuedInput {
     pub client_message_id: String,
@@ -660,6 +670,16 @@ impl SessionPendingInputs {
         Ok(())
     }
 
+    /// The same pending inputs as `snapshot`, read without waiting for a change still being recorded.
+    pub fn current(&self) -> Vec<PendingInputProjection> {
+        let store = self
+            .opened_store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        unresolved_inputs(store.as_deref())
+    }
+
     /// Pending inputs (queued, sending, failed) and the outcome of each known id, consistent through
     /// `through_cursor`. Absence from `inputs` is never an outcome.
     pub async fn snapshot(
@@ -670,18 +690,7 @@ impl SessionPendingInputs {
             Some(opening) => Some(opening.await?),
             None => None,
         };
-        let inputs = store
-            .as_ref()
-            .map(|store| store.snapshot())
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|input| {
-                !matches!(
-                    input.state,
-                    PendingInputState::Delivered | PendingInputState::Removed
-                )
-            })
-            .collect();
+        let inputs = unresolved_inputs(store.as_deref());
         let outcomes = known_client_message_ids
             .iter()
             .map(|client_message_id| {
@@ -780,10 +789,13 @@ impl SessionPendingInputs {
         let clears = self.clears.clone();
         let clears_gate = self.clears_gate.clone();
         let lifetime_id = self.lifetime_id.clone();
+        let session_id = self.options.session_manager.session_id().to_owned();
         let opened_store = self.opened_store.clone();
         let clears_at_open = self.clears.load(Ordering::SeqCst);
         let opening = async move {
             let store = PendingInputStore::open(options).await?;
+            remove_inputs_of_original(&store, &session_id).await?;
+            fail_unrestorable_inputs(&store).await?;
             let requeued = requeued_inputs(&store);
             // A clear acknowledged while the journal was opening covers these too: they are retired, never queued.
             // The decision and the restore are one step under the same gate `note_cleared` takes, so a clear
@@ -867,7 +879,22 @@ struct SessionPort {
     inputs: Arc<SessionPendingInputs>,
 }
 
-fn requeued_inputs(store: &PendingInputStore) -> Vec<RequeuedInput> {
+fn unresolved_inputs(store: Option<&PendingInputStore>) -> Vec<PendingInputProjection> {
+    store
+        .map(PendingInputStore::snapshot)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|input| {
+            !matches!(
+                input.state,
+                PendingInputState::Delivered | PendingInputState::Removed
+            )
+        })
+        .collect()
+}
+
+/// The still-queued inputs only this journal knows: no client replays them.
+fn session_owned_inputs(store: &PendingInputStore) -> Vec<PendingInput> {
     store
         .snapshot()
         .iter()
@@ -875,18 +902,76 @@ fn requeued_inputs(store: &PendingInputStore) -> Vec<RequeuedInput> {
             projection
                 .client_message_id
                 .starts_with(MOVE_REQUEUE_ID_PREFIX)
+                || projection
+                    .client_message_id
+                    .starts_with(TUI_INPUT_ID_PREFIX)
         })
         .filter_map(|projection| {
             let input = store.current(&projection.client_message_id)?;
-            if input.phase != PendingInputPhase::Queued {
-                return None;
-            }
-            Some(RequeuedInput {
-                client_message_id: input.client_message_id,
-                text: input.text,
-                mode: input.requested_mode,
-                queued_id: input.handle.queued_id,
-            })
+            (input.phase == PendingInputPhase::Queued).then_some(input)
+        })
+        .collect()
+}
+
+/// A fork's journal starts as a copy: what was typed into the original waits, or failed, there and not here too.
+async fn remove_inputs_of_original(
+    store: &PendingInputStore,
+    session_id: &str,
+) -> Result<(), PendingInputError> {
+    let own_prefix = format!("{TUI_INPUT_ID_PREFIX}{session_id}:");
+    for projection in unresolved_inputs(Some(store)) {
+        let client_message_id = projection.client_message_id;
+        if !client_message_id.starts_with(TUI_INPUT_ID_PREFIX)
+            || client_message_id.starts_with(&own_prefix)
+        {
+            continue;
+        }
+        let Some(input) = store.current(&client_message_id) else {
+            continue;
+        };
+        store
+            .apply(
+                &client_message_id,
+                PendingInputEvent::Remove {
+                    target: MutationTarget {
+                        effect_id: uuid::Uuid::new_v4().to_string(),
+                        handle: input.handle,
+                        expected_revision: input.revision,
+                    },
+                },
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+/// The journal keeps only fingerprints of attachments: such an input fails visibly instead of being sent without them.
+async fn fail_unrestorable_inputs(store: &PendingInputStore) -> Result<(), PendingInputError> {
+    for input in session_owned_inputs(store) {
+        if input.attachments.is_empty() {
+            continue;
+        }
+        store
+            .apply(
+                &input.client_message_id,
+                PendingInputEvent::RejectBeforeDispatch {
+                    reason: "its attachments were not kept when the session closed".to_owned(),
+                    code: None,
+                },
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+fn requeued_inputs(store: &PendingInputStore) -> Vec<RequeuedInput> {
+    session_owned_inputs(store)
+        .into_iter()
+        .map(|input| RequeuedInput {
+            client_message_id: input.client_message_id,
+            text: input.text,
+            mode: input.requested_mode,
+            queued_id: input.handle.queued_id,
         })
         .collect()
 }
@@ -1007,6 +1092,9 @@ mod tests {
                 .lock()
                 .map(|entries| entries.clone())
                 .unwrap_or_default()
+        }
+        fn session_id(&self) -> String {
+            "s".into()
         }
         fn session_file(&self) -> Option<String> {
             None
@@ -1787,6 +1875,168 @@ mod tests {
         assert!(
             restored.lock().map(|slot| slot.is_empty()).unwrap_or(false),
             "the cleared moved input is never restored"
+        );
+    }
+
+    /// senpi#3549: a TUI submission has an id naming its session, and reopening removes another session's
+    /// queued TUI inputs while failing the ones whose attachments the journal only fingerprinted.
+    #[tokio::test]
+    async fn reopening_keeps_only_this_sessions_tui_inputs_without_attachments() {
+        let first = tui_input_id("s");
+        assert!(first.starts_with("tui:s:"));
+        assert_ne!(first, tui_input_id("s"));
+
+        let journal = Arc::new(MemoryJournal::default());
+        let before = inputs_over(Arc::default(), Some(journal.clone()));
+        let own = "tui:s:own".to_owned();
+        let attached = "tui:s:attached".to_owned();
+        let foreign = "tui:other:foreign".to_owned();
+        assert!(
+            before
+                .admit(identified(&own, "own input"), |_| {})
+                .await
+                .is_ok()
+        );
+        let mut with_attachment = identified(&attached, "attached input");
+        with_attachment.images = vec![maho_ai::types::ImageContent {
+            data: "aGVsbG8=".into(),
+            mime_type: "image/png".into(),
+        }];
+        assert!(before.admit(with_attachment, |_| {}).await.is_ok());
+        assert!(
+            before
+                .admit(identified(&foreign, "foreign input"), |_| {})
+                .await
+                .is_ok()
+        );
+
+        // The reopened transcript names the inputs; without that no journal is opened.
+        let reopened_session = Arc::new(MemorySession::default());
+        for record in journal.records() {
+            reopened_session.append_custom_entry(
+                PENDING_INPUT_TRANSITION,
+                serde_json::to_value(&record).unwrap_or_default(),
+            );
+        }
+        let restored = Arc::new(Mutex::new(Vec::new()));
+        let after = inputs_with_restore(reopened_session, Some(journal.clone()), restored.clone());
+        let snapshot = after.snapshot(&[]).await.expect("snapshot");
+        let ids: Vec<&str> = snapshot
+            .inputs
+            .iter()
+            .map(|input| input.client_message_id.as_str())
+            .collect();
+        assert_eq!(ids, vec![own.as_str(), attached.as_str()]);
+        let queued = snapshot
+            .inputs
+            .iter()
+            .find(|input| input.client_message_id == own)
+            .expect("own input");
+        assert_eq!(queued.state, PendingInputState::Queued);
+        let failed = snapshot
+            .inputs
+            .iter()
+            .find(|input| input.client_message_id == attached)
+            .expect("attached input");
+        assert_eq!(failed.state, PendingInputState::Failed);
+        assert!(
+            failed
+                .failure
+                .as_ref()
+                .is_some_and(|failure| failure.reason.contains("attachments")),
+            "the attachment input explains why it cannot be sent: {:?}",
+            failed.failure
+        );
+        assert_eq!(
+            journal.phases(&foreign).last(),
+            Some(&PendingInputPhase::Removed),
+            "another session's queued TUI input is removed"
+        );
+        assert_eq!(
+            journal.phases(&attached).last(),
+            Some(&PendingInputPhase::Failed)
+        );
+        let current = after.current();
+        assert!(
+            current
+                .iter()
+                .all(|input| input.client_message_id != foreign),
+            "the foreign input is not current after reopening"
+        );
+        let restored_now = restored.lock().map(|slot| slot.clone()).unwrap_or_default();
+        assert_eq!(
+            restored_now
+                .iter()
+                .map(|input| input.client_message_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![own.as_str()],
+            "only this session's attachment-free TUI input is requeued"
+        );
+    }
+
+    /// A fork's journal starts as a copy: another session's typed input is removed on reopen when it failed before it was
+    /// sent, as one still queued is.
+    #[tokio::test]
+    async fn reopening_removes_another_sessions_failed_tui_input() {
+        let journal = Arc::new(MemoryJournal::default());
+        let before = inputs_over(Arc::default(), Some(journal.clone()));
+        let own = "tui:s:own".to_owned();
+        let foreign = "tui:other:failed".to_owned();
+        assert!(
+            before
+                .admit(identified(&own, "own input"), |_| {})
+                .await
+                .is_ok()
+        );
+        assert!(
+            before
+                .admit(identified(&foreign, "failed input"), |_| {})
+                .await
+                .is_ok()
+        );
+        before
+            .reject_before_dispatch(
+                std::slice::from_ref(&foreign),
+                "refused before dispatch",
+                None,
+                || {},
+            )
+            .await
+            .expect("the refusal is recorded");
+        assert_eq!(
+            journal.phases(&foreign).last(),
+            Some(&PendingInputPhase::Failed)
+        );
+
+        let reopened_session = Arc::new(MemorySession::default());
+        for record in journal.records() {
+            reopened_session.append_custom_entry(
+                PENDING_INPUT_TRANSITION,
+                serde_json::to_value(&record).unwrap_or_default(),
+            );
+        }
+        let restored = Arc::new(Mutex::new(Vec::new()));
+        let after = inputs_with_restore(reopened_session, Some(journal.clone()), restored);
+        let snapshot = after.snapshot(&[]).await.expect("snapshot");
+        assert_eq!(
+            snapshot
+                .inputs
+                .iter()
+                .map(|input| input.client_message_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![own.as_str()]
+        );
+        assert_eq!(
+            journal.phases(&foreign).last(),
+            Some(&PendingInputPhase::Removed),
+            "another session's failed TUI input is removed"
+        );
+        assert!(
+            after
+                .current()
+                .iter()
+                .all(|input| input.client_message_id != foreign),
+            "the foreign failed input is not current after reopening"
         );
     }
 }

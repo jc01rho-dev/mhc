@@ -74,6 +74,9 @@ pub fn read_lifecycle_record(v: &Value) -> Option<Value> {
     for k in ["persisted", "epochSealed", "runActive", "interrupted"] {
         r[k] = json!(v[k] == true);
     }
+    if v["compacting"] == true {
+        r["compacting"] = json!(true);
+    }
     for k in [
         "completedGoalId",
         "completedRunId",

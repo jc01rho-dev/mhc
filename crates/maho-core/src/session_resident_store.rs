@@ -18,6 +18,8 @@ use sha2::{Digest, Sha256};
 use crate::session_resident_store_size::{ResidentStoreSize, string_representation_bytes};
 
 const RESIDENT_STRING_MIN_BYTES: usize = 32 * 1024;
+/// No owner tokenizes a shorter string, so `restore` does not hash it (senpi#1631).
+const RESTORABLE_STRING_MIN_LENGTH: usize = 1024;
 const DEFAULT_RESIDENT_STRING_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 /// Starts a token that carries a packed JSON value itself instead of a content hash. Its random part
 /// is new in every process and is never written out, so a text from a session file, a person or a
@@ -399,11 +401,97 @@ impl ResidentStringStore {
     }
 
     pub fn materialize_in_place(&self, value: &mut Value) {
+        let _ = self.materialize_in_place_missing(value);
+    }
+
+    /// Hydrates resident tokens reachable from `value` in place. Returns the ids whose string is neither in memory
+    /// nor in the blob directory: their tokens stay in `value`, which must then not reach a consumer. Another process
+    /// that opens the session removes the directory under a live one (senpi#1631).
+    pub fn materialize_in_place_missing(&self, value: &mut Value) -> HashSet<String> {
+        let missing = std::cell::RefCell::new(HashSet::new());
         mutate_strings_in_place(value, &|text| {
-            if text.starts_with(RESIDENT_STRING_PREFIX) {
-                *text = self.materialize_string(text, None);
+            if !text.starts_with(RESIDENT_STRING_PREFIX) {
+                return;
+            }
+            let replacement = self.materialize_string(
+                text,
+                Some(&|id| {
+                    missing.borrow_mut().insert(id.to_owned());
+                    None
+                }),
+            );
+            *text = replacement;
+        });
+        missing.into_inner()
+    }
+
+    /// `materialize_in_place` for strings that are back in memory: it reads no blob. Returns the ids still missing.
+    pub fn hydrate_from_memory(&self, value: &mut Value) -> HashSet<String> {
+        let missing = std::cell::RefCell::new(HashSet::new());
+        mutate_strings_in_place(value, &|text| {
+            let Some(id) = text.strip_prefix(RESIDENT_STRING_PREFIX) else {
+                return;
+            };
+            let resident = self
+                .inner
+                .lock()
+                .expect("resident store lock")
+                .strings
+                .get(id)
+                .cloned();
+            match resident {
+                Some(resident) => *text = resident.as_ref().clone(),
+                None => {
+                    missing.borrow_mut().insert(id.to_owned());
+                }
             }
         });
+        missing.into_inner()
+    }
+
+    /// A copy of `value` with `replacement` in place of every resident token.
+    pub fn replace_tokens(&self, value: &mut Value, replacement: &str) {
+        mutate_strings_in_place(value, &|text| {
+            if text.starts_with(RESIDENT_STRING_PREFIX) {
+                *text = replacement.to_owned();
+            }
+        });
+    }
+
+    /// Holds every string of `value` that `wanted` names in memory again, and takes its id out of `wanted`.
+    pub fn restore(&self, value: &Value, wanted: &mut HashSet<String>) {
+        let mut pending = vec![value];
+        while let Some(value) = pending.pop() {
+            if wanted.is_empty() {
+                return;
+            }
+            match value {
+                Value::String(text) => {
+                    if text.len() < RESTORABLE_STRING_MIN_LENGTH
+                        || text.starts_with(RESIDENT_STRING_PREFIX)
+                    {
+                        continue;
+                    }
+                    let id = content_hash(text);
+                    if wanted.remove(&id) {
+                        self.restore_string(id, text);
+                    }
+                }
+                Value::Array(items) => pending.extend(items.iter().rev()),
+                Value::Object(object) => pending.extend(object.values().rev()),
+                _ => {}
+            }
+        }
+    }
+
+    fn restore_string(&self, id: String, text: &str) {
+        let mut inner = self.inner.lock().expect("resident store lock");
+        if inner.strings.contains_key(&id) {
+            return;
+        }
+        inner.bytes += string_representation_bytes(text);
+        inner.utf8_bytes += text.len();
+        inner.strings.insert(id, Arc::new(text.to_owned()));
     }
 
     fn externalize_string_owned_in_place(&self, text: &mut String, min_bytes: usize) {
@@ -564,7 +652,15 @@ fn write_blob_file(dir: &str, id: &str, text: &str) -> bool {
     true
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many strings `content_hash` hashed on this thread.
+    static CONTENT_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn content_hash(text: &str) -> String {
+    #[cfg(test)]
+    CONTENT_HASHES.with(|count| count.set(count.get() + 1));
     let mut hasher = Sha256::new();
     hasher.update(text.as_bytes());
     hex::encode(hasher.finalize())
@@ -1530,5 +1626,91 @@ mod tests {
         dismantle(copy);
         dismantle(restored);
         dismantle(details);
+    }
+
+    /// senpi#1631: a token whose string is gone stays in place and is reported; one whose string is back in
+    /// memory, or found again in the session file, hydrates again without a blob read.
+    #[test]
+    fn reports_missing_tokens_and_restores_from_memory_or_the_file() {
+        let store = ResidentStringStore::new(ResidentStringStoreOptions {
+            max_bytes: Some(usize::MAX),
+            ..Default::default()
+        });
+        let text = "m".repeat(2 * KB);
+        let mut value = serde_json::json!({"content": [{"type": "text", "text": text}]});
+        store.externalize_in_place_with_min(&mut value, 1024);
+        let token = value["content"][0]["text"]
+            .as_str()
+            .expect("token")
+            .to_owned();
+        assert!(token.starts_with(RESIDENT_STRING_PREFIX));
+        let id = token
+            .strip_prefix(RESIDENT_STRING_PREFIX)
+            .expect("id")
+            .to_owned();
+
+        let empty = ResidentStringStore::new(ResidentStringStoreOptions {
+            max_bytes: Some(usize::MAX),
+            ..Default::default()
+        });
+        let mut missing_value = value.clone();
+        let missing = empty.materialize_in_place_missing(&mut missing_value);
+        assert_eq!(missing, HashSet::from([id.clone()]));
+        assert_eq!(
+            missing_value["content"][0]["text"].as_str(),
+            Some(token.as_str()),
+            "a missing string leaves its token in the value"
+        );
+
+        let mut resident_value = value.clone();
+        assert!(store.hydrate_from_memory(&mut resident_value).is_empty());
+        assert_eq!(
+            resident_value["content"][0]["text"].as_str(),
+            Some(text.as_str())
+        );
+
+        let mut gone_value = value.clone();
+        assert_eq!(
+            empty.hydrate_from_memory(&mut gone_value),
+            HashSet::from([id.clone()])
+        );
+        assert_eq!(
+            gone_value["content"][0]["text"].as_str(),
+            Some(token.as_str())
+        );
+
+        let mut wanted = HashSet::from([id.clone(), "never-seen".to_owned()]);
+        empty.restore(
+            &serde_json::json!({"nested": [{"text": text}]}),
+            &mut wanted,
+        );
+        assert_eq!(wanted, HashSet::from(["never-seen".to_owned()]));
+        let mut hydrated = serde_json::json!({"text": token});
+        assert!(empty.hydrate_from_memory(&mut hydrated).is_empty());
+        assert_eq!(hydrated["text"].as_str(), Some(text.as_str()));
+
+        let mut replaced = serde_json::json!({"a": token, "b": "kept", "c": [token]});
+        empty.replace_tokens(&mut replaced, "[lost]");
+        assert_eq!(
+            replaced,
+            serde_json::json!({"a": "[lost]", "b": "kept", "c": ["[lost]"]})
+        );
+    }
+
+    /// senpi#1631: a session file holds every picture of the conversation, so a restore hashes a string once and
+    /// none after the last one it looked for.
+    #[test]
+    fn a_restore_hashes_the_string_it_finds_once_and_no_later_one() {
+        let store = ResidentStringStore::default();
+        let lost = "l".repeat(2 * KB);
+        let id = content_hash(&lost);
+        let mut wanted = HashSet::from([id.clone()]);
+        let hashed = CONTENT_HASHES.with(std::cell::Cell::get);
+        store.restore(&serde_json::json!([lost, "z".repeat(2 * KB)]), &mut wanted);
+        assert_eq!(CONTENT_HASHES.with(std::cell::Cell::get) - hashed, 1);
+        assert!(wanted.is_empty());
+        let mut hydrated = serde_json::json!(format!("{RESIDENT_STRING_PREFIX}{id}"));
+        assert!(store.hydrate_from_memory(&mut hydrated).is_empty());
+        assert_eq!(hydrated.as_str(), Some(lost.as_str()));
     }
 }

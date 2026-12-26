@@ -402,14 +402,20 @@ impl SessionWorkObligations {
         }
         self.store.changed();
     }
-    pub fn settle_ended_runs(&mut self, current_run_id: Option<&str>) {
+    /// Settles the custody of runs that ended. The current run's own consumed custody stays unsettled while the
+    /// restored transcript does not show that run over (`current_run_ended`, senpi#9537); one it shows answered or
+    /// idle is settled so a crash-recovery restore reads it as over rather than interrupted.
+    pub fn settle_ended_runs(&mut self, current_run_id: Option<&str>, current_run_ended: bool) {
         let Some(current_run_id) = current_run_id else {
             return;
         };
         let ended: Vec<_> = self
             .active()
             .into_iter()
-            .filter(|r| r.state == State::Consumed && r.run_id.as_deref() != Some(current_run_id))
+            .filter(|r| {
+                r.state == State::Consumed
+                    && (r.run_id.as_deref() != Some(current_run_id) || current_run_ended)
+            })
             .cloned()
             .collect();
         if ended.is_empty() {
@@ -912,9 +918,12 @@ mod tests {
         r.consumed(&cur_ticket, "run-2", "entry-2").unwrap();
         r.end_delivery(&cur_ticket);
 
-        r.settle_ended_runs(Some("run-2"));
+        r.settle_ended_runs(Some("run-2"), false);
         let active = r.active();
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].run_id.as_deref(), Some("run-2"));
+
+        r.settle_ended_runs(Some("run-2"), true);
+        assert!(r.active().is_empty());
     }
 }

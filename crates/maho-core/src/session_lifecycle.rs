@@ -1,7 +1,7 @@
 //! Durable session lifecycle controller, shared by session front ends.
 use crate::lifecycle_children::LifecycleChildren;
 use crate::lifecycle_json_int::safe_non_negative_integer;
-use crate::lifecycle_ledger::{LedgerUpdate, LifecycleLedger};
+use crate::lifecycle_ledger::{CompactingKind, LedgerUpdate, LifecycleLedger};
 use crate::lifecycle_stop::{DeadlineStopCapture, RunStopFacts, same_stop, stop_detail};
 use crate::lifecycle_wait_items::{WaitSourceItems, project_wait_items};
 use crate::session_activity::SessionActivitySnapshot;
@@ -213,6 +213,12 @@ pub struct SessionLifecycleController {
 }
 impl SessionLifecycleController {
     pub fn new(options: SessionLifecycleOptions) -> Self {
+        Self::new_with_run_end(options, None)
+    }
+    pub fn new_with_run_end(
+        options: SessionLifecycleOptions,
+        run_end: Option<&crate::lifecycle_history::LatestRunEnd>,
+    ) -> Self {
         let spawned = options
             .spawned_by
             .as_ref()
@@ -221,7 +227,12 @@ impl SessionLifecycleController {
         // here so a caller never has to fold them separately, and `entries` can close more than any passed set.
         let closed_tickets =
             crate::lifecycle_history::closed_tickets_of(&options.entries, &options.session_id);
-        let ledger = LifecycleLedger::new(&options.session_id, spawned.as_ref(), &options.entries);
+        let ledger = LifecycleLedger::new_with_run_end(
+            &options.session_id,
+            spawned.as_ref(),
+            &options.entries,
+            run_end,
+        );
         let children = LifecycleChildren::new(&options.entries);
         let liveness = ledger.last_turn_end.clone();
         let restored_run_id = ledger.run_id.clone();
@@ -237,7 +248,7 @@ impl SessionLifecycleController {
         } = options;
         let mut obligations =
             crate::work_obligations::SessionWorkObligations::restored(custody, closed_tickets);
-        obligations.settle_ended_runs(ledger.run_id.as_deref());
+        obligations.settle_ended_runs(ledger.run_id.as_deref(), ledger.restored_run_over);
         Self {
             goal_service: maho_ext_api::goal_lifecycle::goal_lifecycle_service(&session_id),
             options: ControllerOptions {
@@ -288,8 +299,26 @@ impl SessionLifecycleController {
     }
 
     pub fn cut_by_host_shutdown(&mut self) {
-        self.ledger.interrupted = true;
-        self.checkpoint();
+        let append = self.options.append.clone();
+        self.ledger.cut_run(|r| append(r));
+    }
+    pub fn end_by_person(&mut self) -> bool {
+        let append = self.options.append.clone();
+        let ended = self
+            .ledger
+            .end_run_by_person(self.restart_continues, |r| append(r));
+        self.restart_continues = false;
+        ended
+    }
+    /// The continuation of a compacted run neither started nor waits under a hold: the run ends here, as a stall.
+    pub fn compaction_continuation_missing(&mut self) {
+        if !self.ledger.is_compacting(CompactingKind::Paused) {
+            return;
+        }
+        let append = self.options.append.clone();
+        self.ledger
+            .drop_compacting(CompactingKind::Paused, |r| append(r));
+        self.recompute();
     }
 
     pub fn continue_after_restart(&mut self) {
@@ -311,7 +340,7 @@ impl SessionLifecycleController {
             })
         });
         if consumed {
-            self.ledger.interrupted = true;
+            self.ledger.mark_interrupted();
         }
     }
     pub fn next_run_origin(&self) -> EpochOrigin {
@@ -388,6 +417,10 @@ impl SessionLifecycleController {
         self.activity.clear();
         self.run_admitted = false;
         self.ledger.run_active = false;
+        // The run settled without the retry its compaction was for.
+        let append = self.options.append.clone();
+        self.ledger
+            .drop_compacting(CompactingKind::Retry, |r| append(r));
         self.idle_boundary_passed = true;
         if let Some(id) = self.ledger.run_id.clone() {
             self.obligations.settle_run(&id);
@@ -1267,5 +1300,133 @@ mod tests {
         // A second run starting without idle() still settles what first_run consumed (senpi#4435).
         c.start_run(Some(EpochOrigin::Automatic));
         assert!(c.obligations.active().is_empty());
+    }
+
+    fn restored_controller(
+        entries: Vec<Value>,
+        records: Arc<std::sync::Mutex<Vec<Value>>>,
+        facts: Arc<std::sync::Mutex<LifecycleRuntimeFacts>>,
+        run_end: Option<&crate::lifecycle_history::LatestRunEnd>,
+    ) -> SessionLifecycleController {
+        SessionLifecycleController::new_with_run_end(
+            SessionLifecycleOptions {
+                session_id: "s".into(),
+                spawned_by: None,
+                read_runtime: Arc::new(move || facts.lock().expect("facts").clone()),
+                append_child: None,
+                entries,
+                append: Arc::new(move |r| {
+                    records.lock().expect("records").push(r.clone());
+                    Ok(())
+                }),
+                custody: Box::new(Store),
+            },
+            run_end,
+        )
+    }
+
+    fn active_run_entry() -> Value {
+        json!({
+            "type": "custom",
+            "customType": "session-lifecycle",
+            "data": {
+                "sessionId": "s", "seq": 1, "state": "running", "epoch": 1,
+                "epochOrigin": "human", "humanInputRevision": 0, "selfSettleEligible": false,
+                "runPaused": false, "since": "2026-12-23T00:00:00.000Z", "role": "root",
+                "rootSessionId": "s", "runId": "r", "runActive": true, "interrupted": false
+            }
+        })
+    }
+
+    /// senpi#9537: the restored transcript decides whether the last run waits for a person, and a person's end takes back
+    /// a run that was on its way to its continuation.
+    #[test]
+    fn a_restored_run_end_and_a_person_end_decide_the_waiting_run() {
+        let records = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let facts = Arc::new(std::sync::Mutex::new(LifecycleRuntimeFacts::default()));
+        let answered = crate::lifecycle_history::LatestRunEnd {
+            run_id: Some("r".into()),
+            end: Some(crate::lifecycle_history::TranscriptRunEnd::Answered),
+            person: true,
+            overflowed: false,
+        };
+        let mut over = restored_controller(
+            vec![active_run_entry()],
+            records.clone(),
+            facts.clone(),
+            Some(&answered),
+        );
+        over.restore_complete();
+        assert!(!over.ledger.interrupted);
+        assert!(over.ledger.restored_run_over);
+        assert_eq!(over.opening_hold_key(), None);
+        assert!(!over.end_by_person(), "an answered run has nothing to end");
+
+        let overflowed = crate::lifecycle_history::LatestRunEnd {
+            run_id: Some("r".into()),
+            end: Some(crate::lifecycle_history::TranscriptRunEnd::Overflowed),
+            person: true,
+            overflowed: true,
+        };
+        let mut waiting = restored_controller(
+            vec![active_run_entry()],
+            records.clone(),
+            facts,
+            Some(&overflowed),
+        );
+        waiting.restore_complete();
+        assert!(waiting.ledger.interrupted);
+        assert_eq!(waiting.opening_hold_key(), Some(INTERRUPTED_RUN_HOLD_KEY));
+        waiting.continue_after_restart();
+        assert!(
+            !waiting.requires_human_continuation(),
+            "a run on its way to its continuation is no person's wait"
+        );
+        assert!(waiting.end_by_person());
+        assert!(!waiting.ledger.run_active);
+        assert!(!waiting.ledger.interrupted);
+        assert!(!waiting.requires_human_continuation());
+        assert!(!waiting.end_by_person(), "a person ends a run once");
+        let latest = records
+            .lock()
+            .expect("records")
+            .last()
+            .cloned()
+            .expect("record");
+        assert_eq!(latest["runActive"], false);
+        assert_eq!(latest["interrupted"], false);
+    }
+
+    /// senpi#9537: a compacted run whose continuation never started ends there: its marker is dropped and the state is
+    /// computed again.
+    #[test]
+    fn a_compaction_that_never_continues_drops_its_paused_marker_and_recomputes() {
+        let records = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let facts = Arc::new(std::sync::Mutex::new(LifecycleRuntimeFacts::default()));
+        let mut c = restored_controller(vec![], records.clone(), facts.clone(), None);
+        c.restore_complete();
+        c.start_run(Some(EpochOrigin::Human));
+        let append = c.options.append.clone();
+        c.ledger
+            .begin_compacting(CompactingKind::Paused, |r| append(r));
+        assert!(c.ledger.is_compacting(CompactingKind::Paused));
+        assert_eq!(c.ledger.snapshot()["state"], "running");
+        facts.lock().expect("facts").holds.push(LifecycleHold {
+            kind: LifecycleHoldKind::SessionHold,
+            since: "now".into(),
+        });
+        c.compaction_continuation_missing();
+        assert!(!c.ledger.is_compacting(CompactingKind::Paused));
+        let latest = records
+            .lock()
+            .expect("records")
+            .last()
+            .cloned()
+            .expect("record");
+        assert!(latest.get("compacting").is_none(), "{latest}");
+        assert_eq!(
+            latest["state"], "paused",
+            "the controller's state is recomputed"
+        );
     }
 }
