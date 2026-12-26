@@ -99,6 +99,7 @@ fn native_turn(
                 client_message_id: None,
                 client_turn_id: None,
                 details: None,
+                prompt_cache_breakpoint: None,
             })],
             ..Default::default()
         },
@@ -196,6 +197,7 @@ async fn a_transcript_system_message_exposes_its_tools_to_claude_code() {
                 client_message_id: None,
                 client_turn_id: None,
                 details: None,
+                prompt_cache_breakpoint: None,
             }),
         ],
         ..Default::default()
@@ -368,6 +370,7 @@ async fn managed_native_failure_rotates_only_before_visible_delta() {
                     client_message_id: None,
                     client_turn_id: None,
                     details: None,
+                    prompt_cache_breakpoint: None,
                 })],
                 ..Default::default()
             },
@@ -477,6 +480,7 @@ async fn rotation_consent_gates_anthropic_subscription_stream() {
                         client_message_id: None,
                         client_turn_id: None,
                         details: None,
+                        prompt_cache_breakpoint: None,
                     })],
                     ..Default::default()
                 },
@@ -649,6 +653,7 @@ for line in sys.stdin: pass
                 client_message_id: None,
                 client_turn_id: None,
                 details: None,
+                prompt_cache_breakpoint: None,
             })],
             ..Default::default()
         };
@@ -862,6 +867,7 @@ async fn managed_turn(
                     client_message_id: None,
                     client_turn_id: None,
                     details: None,
+                    prompt_cache_breakpoint: None,
                 }),
                 Message::User(UserMessage {
                     content: UserContent::Text("hello".into()),
@@ -869,6 +875,7 @@ async fn managed_turn(
                     client_message_id: None,
                     client_turn_id: None,
                     details: None,
+                    prompt_cache_breakpoint: None,
                 }),
             ],
             ..Default::default()
@@ -1009,6 +1016,7 @@ async fn turning_resume_mode_off_closes_the_resident_process() {
             client_message_id: None,
             client_turn_id: None,
             details: None,
+            prompt_cache_breakpoint: None,
         })],
         ..Default::default()
     };

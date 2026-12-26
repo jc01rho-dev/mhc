@@ -80,6 +80,7 @@ fn user_entry(id: &str, content: &str) -> NewEntry {
                 client_message_id: None,
                 client_turn_id: None,
                 details: None,
+                prompt_cache_breakpoint: None,
             },
         )),
     )

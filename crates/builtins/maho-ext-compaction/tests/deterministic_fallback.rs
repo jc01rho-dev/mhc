@@ -78,6 +78,42 @@ fn checkpoint_retains_prepared_safe_suffix_through_real_session_reconstruction()
 }
 
 #[test]
+fn append_only_fallback_appends_a_plain_chunk_and_leaves_earlier_chunks_untouched() {
+    use maho_core::compaction::{
+        chunks::{ChunkKind, adopt_legacy_summary, read_chunk_log},
+        compaction::prepare_compaction,
+        settings::{CompactionStrategy, default_compaction_settings},
+    };
+    use serde_json::json;
+    let entries = [
+        json!({"type":"message","id":"old","parentId":null,"timestamp":"1970-01-01T00:00:00.000Z","message":{"role":"user","content":"old ".repeat(500),"timestamp":0}}),
+        json!({"type":"message","id":"keep","parentId":"old","timestamp":"1970-01-01T00:00:00.000Z","message":{"role":"user","content":"continue task","timestamp":0}}),
+    ];
+    let mut settings = default_compaction_settings();
+    settings.keep_recent_tokens = 10;
+    settings.strategy = Some(CompactionStrategy::AppendOnly);
+    let mut preparation = prepare_compaction(&entries, &settings, true, false).unwrap();
+    preparation.first_kept_entry_id = "keep".into();
+    preparation.previous_summary = Some("earlier chunk".into());
+    preparation.previous_chunk_log = Some(adopt_legacy_summary("earlier chunk"));
+    let result = create_required_compaction_fallback(
+        &preparation,
+        100000,
+        RequiredCompactionFallbackFailure::SummarizationTimeout,
+        RecoveryMetadata::default(),
+        &entries,
+        &mut DeterministicFallbackDiagnostic::default(),
+    )
+    .unwrap();
+    assert!(result.summary.starts_with("earlier chunk\n\n## Opaque\n"));
+    assert!(!result.summary.contains("Previous checkpoint:"));
+    let details = result.details.unwrap();
+    let log = read_chunk_log(details.get("chunkLog"), &result.summary).expect("valid chunk log");
+    assert_eq!(log.chunks.len(), 2);
+    assert_eq!(log.chunks[1].chunk.kind, ChunkKind::Plain);
+}
+
+#[test]
 fn missing_boundary_rejects_without_touching_transcript() {
     use maho_core::compaction::{
         compaction::prepare_compaction, settings::default_compaction_settings,

@@ -5,6 +5,9 @@
 //! store; applying it here would refuse the pooled shape a newer sign-in writes (an OAuth entry whose
 //! tokens live only in `accounts[]`) and with it every other credential in the file.
 
+use std::borrow::Cow;
+use std::fmt;
+
 use crate::auth_storage::AuthStorageData;
 use crate::text::strip_bom;
 
@@ -12,6 +15,7 @@ use crate::text::strip_bom;
 pub enum AuthStoreLoadErrorKind {
     MalformedJson,
     InvalidFormat,
+    Unreadable,
 }
 
 /// Why an existing auth.json could not be loaded (senpi#4413). `reason` never carries the file's path
@@ -19,10 +23,18 @@ pub enum AuthStoreLoadErrorKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthStoreLoadError {
     pub kind: AuthStoreLoadErrorKind,
-    pub reason: &'static str,
+    pub reason: Cow<'static, str>,
 }
 
 impl AuthStoreLoadError {
+    /// `cause` must not carry the file's path or contents.
+    pub fn unreadable(cause: impl fmt::Display) -> Self {
+        Self {
+            kind: AuthStoreLoadErrorKind::Unreadable,
+            reason: Cow::Owned(format!("the file could not be read ({cause})")),
+        }
+    }
+
     /// senpi `AuthStoreUnreadableError` message.
     pub fn message(&self) -> String {
         format!(
@@ -37,13 +49,13 @@ pub fn parse_auth_document(content: &str) -> Result<AuthStorageData, AuthStoreLo
     let parsed: serde_json::Value =
         serde_json::from_str(strip_bom(content)).map_err(|_| AuthStoreLoadError {
             kind: AuthStoreLoadErrorKind::MalformedJson,
-            reason: "it is not valid JSON",
+            reason: Cow::Borrowed("it is not valid JSON"),
         })?;
     match parsed {
         serde_json::Value::Object(object) => Ok(object),
         _ => Err(AuthStoreLoadError {
             kind: AuthStoreLoadErrorKind::InvalidFormat,
-            reason: "it does not hold a JSON object",
+            reason: Cow::Borrowed("it does not hold a JSON object"),
         }),
     }
 }

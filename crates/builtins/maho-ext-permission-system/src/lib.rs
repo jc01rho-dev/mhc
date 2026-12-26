@@ -53,10 +53,11 @@ struct SessionPolicy {
 }
 type PolicyState = Arc<Mutex<Option<SessionPolicy>>>;
 type PresetRetirement = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+/// The home that the file tools expand `~` to, so the path that is checked is the one that is opened.
 fn home_dir() -> Result<String, ExtensionFailure> {
-    std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .map_err(|error| ExtensionFailure::new(error.to_string()))
+    maho_core::config::home_dir_in(&maho_core::config::current_env())
+        .map(|home| home.to_string_lossy().into_owned())
+        .ok_or_else(|| ExtensionFailure::new("cannot find the home directory"))
 }
 /// The kind of shell the terminal tools start for `shell_path`, by the lookup they use themselves.
 fn session_shell_kind(shell_path: Option<&str>) -> parsers::ShellKind {

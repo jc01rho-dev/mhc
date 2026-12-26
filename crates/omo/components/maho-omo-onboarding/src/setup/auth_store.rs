@@ -53,7 +53,8 @@ pub fn literal_config_value(value: &str) -> String {
     out
 }
 
-/// `readAuthStore`: the parsed entries and the bytes they came from, or `malformed`.
+/// `readAuthStore`: the parsed entries and the text they came from, or `malformed`. A file that cannot be
+/// read is `malformed` without text: taken for a missing one, the next write would replace it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AuthStore {
     pub entries: Map<String, Value>,
@@ -62,8 +63,14 @@ pub struct AuthStore {
 }
 
 pub fn read_auth_store(path: &Path) -> AuthStore {
-    let Ok(bytes) = std::fs::read_to_string(path) else {
-        return AuthStore::default();
+    let bytes = match maho_support::read_text(path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return AuthStore {
+                malformed: error.kind() != std::io::ErrorKind::NotFound,
+                ..AuthStore::default()
+            };
+        }
     };
     match serde_json::from_str::<Value>(&bytes) {
         Ok(Value::Object(entries)) => AuthStore {
@@ -104,7 +111,8 @@ fn backup(path: &Path) -> std::io::Result<()> {
 /// Backs up `path` (when it existed) and writes `current` plus `additions` with mode 0600.
 ///
 /// # Errors
-/// The path is the real account's agent state in a test run, an addition is a test fixture's
+/// The path is the real account's agent state in a test run or a link to another agent dir's store
+/// (senpi#7815), an addition is a test fixture's
 /// placeholder, or a filesystem step failed.
 pub fn write_auth_store(
     path: &Path,
@@ -137,6 +145,11 @@ fn write_auth_store_with_env(
             provider: fixture.provider.clone(),
         }));
     }
+    if maho_core::linked_sign_in::is_linked_sign_in_store(path) {
+        return Err(std::io::Error::other(
+            maho_core::linked_sign_in::LinkedSignInError::new(path.to_string_lossy()),
+        ));
+    }
     if let Some(parent) = path.parent() {
         super::create_private_dir(parent)?;
     }
@@ -151,8 +164,7 @@ fn write_auth_store_with_env(
         );
     }
     let text = serde_json::to_string_pretty(&Value::Object(next)).map_err(std::io::Error::other)?;
-    super::write_private(path, text.as_bytes())?;
-    super::set_private(path)
+    super::write_private(path, text.as_bytes())
 }
 
 #[cfg(test)]
@@ -248,6 +260,43 @@ mod tests {
         assert_eq!(backups, 1);
         std::fs::write(&path, "[1]").expect("write");
         assert!(read_auth_store(&path).malformed);
+    }
+
+    #[test]
+    fn a_store_that_cannot_be_read_is_not_taken_for_a_missing_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("auth.json");
+        std::fs::write(&path, b"{\"openai\":\"\xff\"}").expect("write");
+        assert!(read_auth_store(&path).malformed);
+        let utf16: Vec<u8> = "\u{feff}{\"openai\":{\"type\":\"oauth\"}}"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        std::fs::write(&path, utf16).expect("write");
+        let store = read_auth_store(&path);
+        assert!(!store.malformed);
+        assert_eq!(store.entries["openai"], json!({"type": "oauth"}));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_store_linked_from_another_agent_dir_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let owner = dir.path().join("owner.json");
+        let path = dir.path().join("auth.json");
+        std::fs::write(&owner, "{}").expect("write");
+        std::os::unix::fs::symlink(&owner, &path).expect("symlink");
+        let addition = KeyAddition {
+            provider: "openai".into(),
+            key: "k".into(),
+        };
+        let error =
+            write_auth_store(&path, &read_auth_store(&path), &[addition]).expect_err("refused");
+        assert!(maho_core::linked_sign_in::is_linked_sign_in_refusal(
+            &error.to_string()
+        ));
+        assert_eq!(std::fs::read_to_string(&owner).expect("read"), "{}");
+        assert_eq!(std::fs::read_link(&path).expect("still a link"), owner);
     }
 
     /// A guarded test run refuses the real account's `auth.json` before touching it: the existing

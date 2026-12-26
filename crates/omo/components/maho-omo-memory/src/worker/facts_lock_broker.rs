@@ -367,54 +367,50 @@ struct BrokerWrite {
     write: String,
 }
 
+/// Replaces the file behind `path`: auth.json always becomes owner-only, settings keep their mode and
+/// their link.
 #[cfg(unix)]
 fn write_atomic(path: &Path, content: &str, auth: bool) -> Result<(), String> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let parent = path.parent().ok_or("broker target has no parent")?;
-    let file = path
-        .file_name()
-        .ok_or("broker target has no filename")?
-        .to_string_lossy();
-    let temporary = parent.join(format!(
-        ".{file}.{}-{}-broker.tmp",
-        std::process::id(),
-        memory_core::support::random::random_uuid()
-    ));
-    let mode = if auth {
-        0o600
-    } else {
-        std::fs::metadata(path)
-            .map(|metadata| {
-                use std::os::unix::fs::PermissionsExt;
-                metadata.permissions().mode() & 0o777
-            })
-            .unwrap_or(0o600)
-    };
-    let mut created = false;
-    let result = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
-            .open(&temporary)
-            .map_err(|error| error.to_string())?;
-        created = true;
-        file.write_all(content.as_bytes())
-            .map_err(|error| error.to_string())?;
-        file.sync_all().map_err(|error| error.to_string())?;
-        std::fs::rename(&temporary, path).map_err(|error| error.to_string())
-    })();
-    if let Err(reason) = result {
-        if !created {
-            return Err(reason);
-        }
-        match std::fs::remove_file(&temporary) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(format!("{reason}; temporary cleanup failed: {error}")),
-        }
-        return Err(reason);
+    if !auth {
+        return maho_support::replace_private_file(path, content.as_bytes())
+            .map_err(|error| error.to_string());
     }
-    result
+    // A linked store belongs to another agent dir (senpi#7815).
+    if maho_core::linked_sign_in::is_linked_sign_in_store(path) {
+        return Err(
+            maho_core::linked_sign_in::LinkedSignInError::new(path.to_string_lossy()).to_string(),
+        );
+    }
+    maho_support::replace_file(path, content.as_bytes(), Some(0o600))
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(all(test, unix))]
+mod write_tests {
+    use super::write_atomic;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn settings_keep_their_link_and_mode_and_a_linked_auth_store_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("target.json");
+        let link = dir.path().join("link.json");
+        std::fs::write(&target, "old").expect("write");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).expect("mode");
+        symlink(&target, &link).expect("symlink");
+
+        write_atomic(&link, "new", false).expect("settings");
+        assert_eq!(std::fs::read_link(&link).expect("still a link"), target);
+        assert_eq!(std::fs::read_to_string(&target).expect("read"), "new");
+        let mode = || {
+            let metadata = std::fs::metadata(&target).expect("metadata");
+            metadata.permissions().mode() & 0o777
+        };
+        assert_eq!(mode(), 0o640);
+
+        write_atomic(&link, "stolen", true).expect_err("another agent dir's store");
+        assert_eq!(std::fs::read_to_string(&target).expect("read"), "new");
+        write_atomic(&target, "auth", true).expect("auth");
+        assert_eq!(mode(), 0o600);
+    }
 }

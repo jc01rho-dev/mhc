@@ -55,6 +55,9 @@ pub mod r#yield;
 
 const EMERGENCY_COMPACTION_INSTRUCTIONS: &str = "EMERGENCY: hard context limit reached. Produce an aggressive recovery summary that preserves current goal, constraints, files touched, tool outcomes, and exact next steps. Prefer concise factual state over transcript detail.";
 
+/// maho-ext-cache-keepalive's `CACHE_WARM_PING_EVENT`.
+const CACHE_WARM_PING_EVENT: &str = "cache_warm_ping";
+
 #[derive(Default)]
 pub struct CompactionExtension;
 
@@ -78,7 +81,7 @@ impl maho_ext_api::Extension for CompactionExtension {
             None::<speculative_job::LiveSpeculativeJob>,
         ));
         let generation = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let idle_since_end = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let idle_since_end = std::sync::Arc::new(tokio::sync::watch::Sender::new(false));
         let reminder = std::sync::Arc::new(std::sync::Mutex::new(
             token_budget_reminder::create_initial_reminder_state(),
         ));
@@ -109,6 +112,12 @@ impl maho_ext_api::Extension for CompactionExtension {
                         let maho_ext_api::ExtensionEvent::MessageEnd { message } = event else {
                             return Ok(maho_ext_api::EventResult::None);
                         };
+                        if message.as_assistant().is_some() {
+                            compaction_state
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .last_cache_touch = Some(tokio::time::Instant::now());
+                        }
                         if message.as_assistant().is_some_and(|assistant| {
                             assistant.stop_reason == maho_ai::types::StopReason::Aborted
                         }) {
@@ -276,7 +285,7 @@ impl maho_ext_api::Extension for CompactionExtension {
             api.on(
                 kind,
                 std::sync::Arc::new(move |_, _| {
-                    idle.store(false, std::sync::atomic::Ordering::SeqCst);
+                    idle.send_replace(false);
                     *reminder
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) =
@@ -401,16 +410,32 @@ impl maho_ext_api::Extension for CompactionExtension {
             let live_api = std::sync::Arc::clone(&live_api);
             let idle_since_end = std::sync::Arc::clone(&idle_since_end);
             let idle_lane = std::sync::Arc::clone(&lane);
+            let ping_state = std::sync::Arc::clone(&state);
+            let cache_pings = api.events.on(
+                CACHE_WARM_PING_EVENT,
+                std::sync::Arc::new(move |_| {
+                    ping_state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .last_cache_touch = Some(tokio::time::Instant::now());
+                }),
+            );
             api.on(maho_ext_api::EventKind::AgentEnd,std::sync::Arc::new(move |event,context| {
+                // The subscription lives as long as the handler that reads the touches it records.
+                let _cache_pings=&cache_pings;
                 let warm=std::sync::Arc::clone(&warm);let generation=std::sync::Arc::clone(&generation);let idle_state=std::sync::Arc::clone(&idle_state);let live_api=std::sync::Arc::clone(&live_api);let idle_since_end=std::sync::Arc::clone(&idle_since_end);let idle_lane=std::sync::Arc::clone(&idle_lane);
                 Box::pin(async move {
                     let maho_ext_api::ExtensionEvent::AgentEnd {aborted,will_retry,..} = event else {return Ok(maho_ext_api::EventResult::None);};
                     if lane_policy::live_disables_senpi_compaction(&idle_lane,context)? || !matches!(context.mode,maho_ext_api::ExtensionMode::Tui | maho_ext_api::ExtensionMode::Rpc) {return Ok(maho_ext_api::EventResult::None);}
                     let settings = extension_wiring::live_settings(context)?;
                     let usage = context.get_context_usage()?;
-                    let (last_yield,tripped) = {let state=idle_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);(state.last_yield,circuit_breaker::is_tripped(&state,chrono::Utc::now().timestamp_millis() as f64))};
-                    let decision = idle::IdleCompactionDecision {will_retry:will_retry.unwrap_or(false),aborted:aborted.unwrap_or(false),settings:&settings,tokens:usage.as_ref().and_then(|usage|usage.tokens).map(|tokens|tokens as f64),context_window:usage.as_ref().map_or_else(||context.model.as_ref().map_or(200000,|model|model.context_window),|usage|usage.context_window) as f64,breaker_tripped:tripped,last_yield,mode:context.mode};
+                    let now_ms = chrono::Utc::now().timestamp_millis() as f64;
+                    let (last_yield,tripped,last_touch) = {let state=idle_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);(state.last_yield,circuit_breaker::is_tripped(&state,now_ms),state.last_cache_touch)};
+                    let cache_ttl_ms = context.model.as_ref().and_then(|model|maho_ai::utils::prompt_cache_ttl::resolve_prompt_cache_ttl_seconds(model,None)).map(|seconds|seconds as f64*1000.);
+                    let decision = idle::IdleCompactionDecision {will_retry:will_retry.unwrap_or(false),aborted:aborted.unwrap_or(false),settings:&settings,tokens:usage.as_ref().and_then(|usage|usage.tokens).map(|tokens|tokens as f64),context_window:usage.as_ref().map_or_else(||context.model.as_ref().map_or(200000,|model|model.context_window),|usage|usage.context_window) as f64,breaker_tripped:tripped,last_yield,mode:context.mode,last_cache_touch_ms:last_touch.map(|touch|now_ms-touch.elapsed().as_secs_f64()*1000.),now_ms:Some(now_ms),cache_ttl_ms};
                     let above_threshold = idle::should_run_idle_compaction(&decision);
+                    let deferred = !above_threshold && idle::waits_for_cold_cache(&decision);
+                    let idle_after = idle::append_only_idle_after(&settings,cache_ttl_ms);
                     if !above_threshold && openai_remote_model::is_openai_remote_compaction_model(context.model.as_ref()) {return Ok(maho_ext_api::EventResult::None);}
                     let (retired,action,epoch) = {
                         let mut job = warm.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -431,29 +456,46 @@ impl maho_ext_api::Extension for CompactionExtension {
                     }
                     job.as_ref().cloned()
                     };
-                    if let Some(mut watching) = watching {
-                        idle_since_end.store(true,std::sync::atomic::Ordering::SeqCst);
+                    if watching.is_some() || deferred {
+                        idle_since_end.send_replace(true);
                         let context=context.clone();let warm=std::sync::Arc::clone(&warm);let generation=std::sync::Arc::clone(&generation);let idle=std::sync::Arc::clone(&idle_since_end);let state=std::sync::Arc::clone(&idle_state);let api=std::sync::Arc::clone(&live_api);
                         tokio::spawn(async move {
+                            let still_idle=||*idle.borrow();
+                            let last_touch=||state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).last_cache_touch;
+                            let mut idle_period=idle.subscribe();
+                            let mut watching=match watching {
+                                Some(watching)=>watching,
+                                None=>{
+                                    let Some(idle_after)=idle_after else {return;};
+                                    if !idle::wait_for_cold_cache(last_touch,idle_after,&mut idle_period).await {return;}
+                                    if !context.is_idle() || generation.load(std::sync::atomic::Ordering::SeqCst)!=epoch {return;}
+                                    let mut current=warm.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    if current.is_some() {return;}
+                                    let next=generation.fetch_add(1,std::sync::atomic::Ordering::SeqCst)+1;
+                                    let Ok(Some(job))=speculative_job::start_live_speculative_job(&api,&context,next,idle::IDLE_COMPACTION_INSTRUCTIONS.into()) else {return;};
+                                    *current=Some(job.clone());
+                                    job
+                                }
+                            };
                             let mut attempt=0;
                             let settled=loop {
                                 let settled=watching.settled().await;
                                 watching.cancel().await;
                                 if settled.error.is_none() {break settled;}
-                                if !idle.load(std::sync::atomic::Ordering::SeqCst) || generation.load(std::sync::atomic::Ordering::SeqCst)!=watching.generation {return;}
+                                if !still_idle() || generation.load(std::sync::atomic::Ordering::SeqCst)!=watching.generation {return;}
                                 let Ok(Some(usage))=context.get_context_usage() else {return;};
                                 let (last_yield,tripped)={let state=state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);(state.last_yield,circuit_breaker::is_tripped(&state,chrono::Utc::now().timestamp_millis() as f64))};
-                                let decision=idle::IdleCompactionDecision {will_retry:false,aborted:false,settings:&watching.snapshot.preparation.settings,tokens:usage.tokens.map(|tokens|tokens as f64),context_window:usage.context_window as f64,breaker_tripped:tripped,last_yield,mode:context.mode};
+                                let decision=idle::IdleCompactionDecision {will_retry:false,aborted:false,settings:&watching.snapshot.preparation.settings,tokens:usage.tokens.map(|tokens|tokens as f64),context_window:usage.context_window as f64,breaker_tripped:tripped,last_yield,mode:context.mode,last_cache_touch_ms:None,now_ms:None,cache_ttl_ms:None};
                                 if !idle_retry::should_retry_idle_warmup(&idle_retry::IdleWarmupRetryDecision {attempt,transient:settled.error.as_ref().is_some_and(|error|transient_failure::is_transient_summarization_failure(error.classification,&error.message)),is_idle:context.is_idle(),breaker_tripped:tripped,still_warm_eligible:idle::should_warm_at_idle(&decision)}) {return;}
                                 tokio::time::sleep(std::time::Duration::from_millis(idle_retry::IDLE_WARMUP_RETRY_DELAY_MS)).await;
-                                if !idle.load(std::sync::atomic::Ordering::SeqCst) || !context.is_idle() || generation.load(std::sync::atomic::Ordering::SeqCst)!=watching.generation {return;}
+                                if !still_idle() || !context.is_idle() || generation.load(std::sync::atomic::Ordering::SeqCst)!=watching.generation {return;}
                                 let retired = {
                                     let mut current=warm.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                                     if current.as_ref().is_none_or(|job|job.generation!=watching.generation) {return;}
                                     current.take()
                                 };
                                 if let Some(job) = retired {job.cancel().await;}
-                                if !idle.load(std::sync::atomic::Ordering::SeqCst) || !context.is_idle() || generation.load(std::sync::atomic::Ordering::SeqCst)!=watching.generation {return;}
+                                if !still_idle() || !context.is_idle() || generation.load(std::sync::atomic::Ordering::SeqCst)!=watching.generation {return;}
                                 let mut current=warm.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                                 if current.is_some() {return;}
                                 let next=generation.fetch_add(1,std::sync::atomic::Ordering::SeqCst)+1;
@@ -461,11 +503,12 @@ impl maho_ext_api::Extension for CompactionExtension {
                                 watching=replacement.clone();*current=Some(replacement);attempt+=1;
                             };
                             let Some(compaction)=settled.result else {return;};
-                            if !idle.load(std::sync::atomic::Ordering::SeqCst) || !context.is_idle() || generation.load(std::sync::atomic::Ordering::SeqCst)!=watching.generation {return;}
+                            if let Some(idle_after)=idle_after && !idle::wait_for_cold_cache(last_touch,idle_after,&mut idle_period).await {return;}
+                            if !still_idle() || !context.is_idle() || generation.load(std::sync::atomic::Ordering::SeqCst)!=watching.generation {return;}
                             if warm.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().is_none_or(|job|job.generation!=watching.generation) {return;}
                             let (last_yield,tripped)={let state=state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);(state.last_yield,circuit_breaker::is_tripped(&state,chrono::Utc::now().timestamp_millis() as f64))};
                             let Ok(Some(usage))=context.get_context_usage() else {return;};
-                            if tripped || !policy::should_trigger_compaction(usage.tokens.map(|tokens|tokens as f64),usage.context_window as f64,&watching.snapshot.preparation.settings,last_yield) {return;}
+                            if tripped || !idle::may_apply_idle_summary(usage.tokens.map(|tokens|tokens as f64),usage.context_window as f64,&watching.snapshot.preparation.settings,last_yield) {return;}
                             // senpi#5510: two watchers of one job (a second agent_end) offer it once.
                             let Some(_claim)=watching.try_claim_idle_apply() else {return;};
                             if matches!(speculative::apply_generated_compaction(&context,Some(&watching.snapshot),generation.load(std::sync::atomic::Ordering::SeqCst),Some(compaction),None).await,Ok(speculative::SpeculativeCompactionResult::Applied)) {
@@ -829,7 +872,7 @@ impl maho_ext_api::Extension for CompactionExtension {
                 if matches!(event, maho_ext_api::ExtensionEvent::BeforeAgentStart(event) if event.preview) {
                     return Box::pin(async { Ok(maho_ext_api::EventResult::None) });
                 }
-                idle_since_end.store(false,std::sync::atomic::Ordering::SeqCst);
+                idle_since_end.send_replace(false);
                 // PERF-DIVERGENCE(senpi compaction): upstream hands every session entry to the checkpoint lookup; we ask the host for the newest checkpoint entry whose data parses (the one `get_latest_checkpoint` picks), which it reads from its resident entries newest-first instead of re-reading the session file once a compaction trimmed them. The chosen checkpoint is identical.
                 let mut pick = checkpoint_state::parse_checkpoint;
                 let checkpoint = context.session_manager.find_latest_custom_data(
@@ -861,7 +904,23 @@ impl maho_ext_api::Extension for CompactionExtension {
                     let (last_yield,tripped) = {let state=state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);(state.last_yield,circuit_breaker::is_tripped(&state,chrono::Utc::now().timestamp_millis() as f64))};
                     let geometry = orchestration::resolve_compaction_geometry(window,&settings,last_yield);
                     let hard = policy::is_at_hard_limit(tokens,window,geometry.reserve_tokens,additional);
-                    let threshold = !tripped && policy::should_trigger_compaction(tokens.map(|tokens|tokens+additional),window,&settings,last_yield);
+                    let threshold = !tripped && if settings.strategy == Some(maho_core::compaction::settings::CompactionStrategy::AppendOnly) {
+                        policy::should_trigger_append_only(&policy::AppendOnlyTriggerInput {
+                            tokens,
+                            pending_input_tokens: Some(additional),
+                            context_window: window,
+                            reserve_tokens: geometry.reserve_tokens,
+                            cache_ttl_ms: 0.0,
+                            last_cache_touch_ms: None,
+                            now_ms: chrono::Utc::now().timestamp_millis() as f64,
+                            idle_after_ms: settings.idle_compaction_after_ms,
+                            idle_min_tokens: settings.idle_compaction_min_tokens,
+                            active_turn: false,
+                            manual: false,
+                        }) == Some(policy::AppendOnlyTrigger::Ceiling)
+                    } else {
+                        policy::should_trigger_compaction(tokens.map(|tokens|tokens+additional),window,&settings,last_yield)
+                    };
                     let in_flight = warm.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().is_some_and(|job|!job.completed());
                     // senpi: the hard-limit valve runs even with compaction disabled; `enabled` gates only the threshold.
                     if hard || (settings.enabled && threshold && !orchestration::should_defer_grace_band(tokens.unwrap_or(0.)+additional,geometry,window,in_flight,settings.ideal.grace_band_enabled)) {

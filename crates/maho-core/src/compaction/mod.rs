@@ -1,6 +1,7 @@
 //! Port of senpi packages/coding-agent/src/core/compaction/index.ts.
 
 pub mod branch_summarization;
+pub mod chunks;
 #[allow(clippy::module_inception)] // mirrors senpi's compaction/compaction.ts
 pub mod compaction;
 pub mod estimate_cache_key;
@@ -17,6 +18,13 @@ pub use branch_summarization::{
     BRANCH_SUMMARY_PREAMBLE, BRANCH_SUMMARY_PROMPT, BranchPreparation, BranchSummaryDetails,
     BranchSummaryResult, CollectEntriesResult, collect_entries_for_branch_summary,
     create_branch_compaction_preparation, get_message_from_entry, prepare_branch_entries,
+};
+pub use chunks::{
+    BudgetConfig, CHUNK_LOG_SCHEMA, Chunk, ChunkKind, ChunkLog, ChunkRecord, Decision,
+    FileOpsLists, SlotDecision, Slots, Tagged, ValidationResult, WorkInput, WorkItem,
+    adopt_legacy_summary, append_chunk_log, build_chunk, create_chunk_log, decision_for, enforce,
+    hash_text, parse_chunk_answer, read_chunk_log, render_chunk, render_log, resolve_work, rollup,
+    truncate_utf8,
 };
 pub use compaction::{
     BASE64_RUN_RE, CJK_CHAR_WEIGHT, CacheFriendlySummaryOptions, CompactionDetails,
@@ -44,7 +52,7 @@ pub use lifecycle::{
     CompactionOperation, CompactionStage, FinishCompactionOperation, begin_compaction_operation,
     finish_compaction_operation, initial_compaction_lifecycle_state, promote_compaction_operation,
 };
-pub use settings::{CompactionSettings, default_compaction_settings};
+pub use settings::{CompactionSettings, CompactionStrategy, default_compaction_settings};
 pub use stream_watchdog::{
     DEFAULT_SUMMARIZATION_IDLE_TIMEOUT_MS, DEFAULT_SUMMARIZATION_MAX_DURATION_MS,
     SUMMARIZATION_MAX_DURATION_CAP_MS, SUMMARIZATION_MAX_DURATION_PER_TOKEN_MS,

@@ -120,6 +120,7 @@ fn case_context(spec: &Value) -> Context {
                 client_message_id: None,
                 client_turn_id: None,
                 details: None,
+                prompt_cache_breakpoint: None,
             })
         })
         .collect();
@@ -256,6 +257,7 @@ async fn a_529_overloaded_response_is_retried_as_a_transient_http_failure() {
             client_message_id: None,
             client_turn_id: None,
             details: None,
+            prompt_cache_breakpoint: None,
         })],
         tools: None,
     };
@@ -333,6 +335,7 @@ fn first_class_video_reaches_anthropic_user_and_tool_blocks() {
         client_message_id: None,
         client_turn_id: None,
         details: None,
+        prompt_cache_breakpoint: None,
     });
     let user_params = anthropic_messages::to_anthropic_message_params(
         &[user],

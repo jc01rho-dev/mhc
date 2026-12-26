@@ -265,6 +265,7 @@ fn hello_context() -> Context {
             client_message_id: None,
             client_turn_id: None,
             details: None,
+            prompt_cache_breakpoint: None,
         })],
         tools: None,
     }
@@ -1271,6 +1272,7 @@ async fn refreshes_the_map_and_mcp_catalog_without_losing_a_native_todo_when_dis
         client_message_id: None,
         client_turn_id: None,
         details: None,
+        prompt_cache_breakpoint: None,
     }));
     let next = run_tool_map_turn(
         session_id,

@@ -134,6 +134,15 @@ fn text_block(text: String) -> Value {
     json!({ "type": "text", "text": text })
 }
 
+/// senpi `isAppendOnlyChunkLog`: a sealed chunk-log summary keeps the cache boundary stable.
+fn is_append_only_chunk_log(details: Option<&Value>) -> bool {
+    details
+        .and_then(|details| details.get("chunkLog"))
+        .and_then(|chunk_log| chunk_log.get("schema"))
+        .and_then(Value::as_str)
+        == Some(crate::compaction::chunks::CHUNK_LOG_SCHEMA)
+}
+
 fn user_message(content: Vec<Value>, timestamp: Option<i64>) -> Value {
     let mut message = Map::new();
     message.insert("role".to_owned(), Value::from("user"));
@@ -300,10 +309,11 @@ pub fn convert_to_llm(messages: Vec<Value>) -> Vec<Value> {
                         )
                     ));
                 }
-                converted.push(with_context_provenance(
-                    &message,
-                    user_message(vec![text_block(text)], timestamp),
-                ));
+                let mut converted_message = user_message(vec![text_block(text)], timestamp);
+                if is_append_only_chunk_log(message.get("details")) {
+                    converted_message["promptCacheBreakpoint"] = Value::Bool(true);
+                }
+                converted.push(with_context_provenance(&message, converted_message));
             }
             "assistant" => converted.push(describe_replay_history_value(message)),
             "toolResult" => {
@@ -1091,6 +1101,17 @@ mod tests {
             converted[4]["content"][0]["text"],
             format!("{COMPACTION_SUMMARY_PREFIX}c{COMPACTION_SUMMARY_SUFFIX}")
         );
+    }
+
+    #[test]
+    fn convert_to_llm_marks_append_only_chunk_log_summaries_for_prompt_cache() {
+        let base = json!({ "role": "compactionSummary", "summary": "digest", "tokensBefore": 5, "timestamp": 6 });
+        let legacy = convert_to_llm(vec![base.clone()]);
+        assert!(legacy[0].get("promptCacheBreakpoint").is_none());
+        let mut chunked = base;
+        chunked["details"] = json!({ "chunkLog": { "schema": "senpi.compaction.chunk-log.v1" } });
+        let marked = convert_to_llm(vec![chunked]);
+        assert_eq!(marked[0]["promptCacheBreakpoint"], Value::Bool(true));
     }
 
     #[test]

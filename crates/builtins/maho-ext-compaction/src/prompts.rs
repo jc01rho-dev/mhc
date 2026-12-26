@@ -210,12 +210,15 @@ The structured output portion MUST be wrapped as `<summary>...</summary>` XML.
 
 IMPORTANT: Respond with ONLY the <summary>...</summary> block as your text output."###;
 
+pub use maho_core::compaction::chunks::APPEND_ONLY_COMPACTION_PROMPT;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PromptVariant {
     Default,
     Update,
     Branch,
     TurnPrefix,
+    AppendOnly,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PromptFamily {
@@ -274,6 +277,7 @@ pub fn build_prompt(options: &PromptOptions<'_>) -> CompactionPrompt {
                 .replacen("{{previousSummary}}", &previous, 1)
         }
         PromptVariant::Branch => MERGED_COMPACTION_PROMPT_BRANCH.to_owned(),
+        PromptVariant::AppendOnly => APPEND_ONLY_COMPACTION_PROMPT.to_owned(),
         PromptVariant::TurnPrefix => {
             if options.task_intent.is_some_and(|text| !text.is_empty()) {
                 MERGED_COMPACTION_PROMPT_TURN_PREFIX.to_owned()

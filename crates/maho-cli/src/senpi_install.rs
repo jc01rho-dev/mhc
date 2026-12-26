@@ -201,8 +201,8 @@ pub fn uninstall_with_platform(
 }
 
 fn read_settings(path: &Path) -> Result<Map<String, Value>, String> {
-    match fs::read(path) {
-        Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
+    match maho_support::read_text(path) {
+        Ok(text) => serde_json::from_str::<Value>(&text)
             .map_err(|e| format!("{}: {e}", path.display()))?
             .as_object()
             .cloned()
@@ -234,7 +234,6 @@ fn write_settings(path: &Path, settings: &Map<String, Value>) -> Result<PathBuf,
     let target = write_target(path)?;
     let parent = target.parent().ok_or("settings path has no parent")?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    let permissions = fs::metadata(&target).ok().map(|meta| meta.permissions());
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|e| e.to_string())?
@@ -253,41 +252,9 @@ fn write_settings(path: &Path, settings: &Map<String, Value>) -> Result<PathBuf,
     } else {
         fs::write(&backup, "{}\n").map_err(|e| e.to_string())?;
     }
-    let temp = parent.join(format!(
-        "{}.{}.tmp",
-        target
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("settings.json"),
-        std::process::id()
-    ));
-    fs::write(
-        &temp,
-        format!(
-            "{}\n",
-            serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?
-        ),
-    )
-    .map_err(|e| e.to_string())?;
-    let mut replaced: Result<(), String> = Ok(());
-    if let Some(permissions) = permissions {
-        replaced = fs::set_permissions(&temp, permissions)
-            .map_err(|e| format!("cannot keep the mode of {}: {e}", target.display()));
-    }
-    if replaced.is_ok() {
-        replaced = fs::rename(&temp, &target)
-            .map_err(|e| format!("cannot replace {}: {e}", target.display()));
-    }
-    if let Err(error) = replaced {
-        // Leave no orphan beside the target (a symlinked settings file may live in a dotfiles repo).
-        if let Err(cleanup) = fs::remove_file(&temp) {
-            return Err(format!(
-                "{error}; and cannot remove {}: {cleanup}",
-                temp.display()
-            ));
-        }
-        return Err(error);
-    }
+    let text = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
+    maho_support::replace_file(&target, format!("{text}\n").as_bytes(), None)
+        .map_err(|e| format!("cannot replace {}: {e}", target.display()))?;
     Ok(backup)
 }
 

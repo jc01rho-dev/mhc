@@ -40,6 +40,7 @@ fn user_message(text: &str) -> AgentMessage {
         client_message_id: None,
         client_turn_id: None,
         details: None,
+        prompt_cache_breakpoint: None,
     }))
 }
 
@@ -362,6 +363,7 @@ fn serializes_a_conversation_for_summarization() {
             client_message_id: None,
             client_turn_id: None,
             details: None,
+            prompt_cache_breakpoint: None,
         }),
         Message::Assistant(std::sync::Arc::new(
             match assistant_message("world", usage(1, 1, 0, 0)) {

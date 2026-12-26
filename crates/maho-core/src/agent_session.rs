@@ -3691,6 +3691,10 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
             restoration_max_total_tokens: resolved.restoration_max_total_tokens,
             restoration_context_ratio: resolved.restoration_context_ratio,
             idle_compaction_enabled: resolved.idle_compaction_enabled,
+            strategy: resolved.strategy,
+            summary_cap_ratio: resolved.summary_cap_ratio,
+            idle_compaction_after_ms: resolved.idle_compaction_after_ms,
+            idle_compaction_min_tokens: resolved.idle_compaction_min_tokens,
             grace_band_enabled: resolved.grace_band_enabled,
             tool_admission_enabled: resolved.tool_admission_enabled,
             reminder_enabled: resolved.reminder_enabled,
@@ -5812,6 +5816,7 @@ fn with_user_text(message: &AgentMessage, text: &str) -> AgentMessage {
         client_message_id: user.client_message_id.clone(),
         client_turn_id: user.client_turn_id.clone(),
         details: user.details.clone(),
+        prompt_cache_breakpoint: None,
     })
     .into()
 }
@@ -13809,6 +13814,10 @@ impl AgentSession {
                 reserve_tokens: resolved.reserve_tokens,
                 keep_recent_tokens: resolved.keep_recent_tokens,
                 restoration_enabled: Some(resolved.restoration_enabled),
+                strategy: Some(resolved.strategy),
+                summary_cap_ratio: Some(resolved.summary_cap_ratio),
+                idle_compaction_after_ms: Some(resolved.idle_compaction_after_ms),
+                idle_compaction_min_tokens: Some(resolved.idle_compaction_min_tokens),
                 summarization_max_duration_ms: resolved.summarization_max_duration_ms,
                 ..crate::compaction::settings::default_compaction_settings()
             },
@@ -13886,6 +13895,8 @@ impl AgentSession {
                 is_split_turn: false,
                 tokens_before: 0,
                 previous_summary: None,
+                previous_chunk_log: None,
+                anchor: None,
                 file_ops: Default::default(),
                 settings,
             }),
@@ -14035,6 +14046,13 @@ impl AgentSession {
                             tokens_before: preparation.tokens_before as u64,
                             first_kept_entry_id: preparation.first_kept_entry_id.clone(),
                             previous_summary: preparation.previous_summary.clone(),
+                            previous_chunk_log: preparation
+                                .previous_chunk_log
+                                .as_ref()
+                                .map(serde_json::to_value)
+                                .transpose()
+                                .map_err(|error| error.to_string())?,
+                            anchor: preparation.anchor.clone(),
                         },
                         branch_entries: entries
                             .iter()
@@ -15532,6 +15550,10 @@ impl AgentSession {
             enabled: resolved.enabled,
             reserve_tokens: resolved.reserve_tokens,
             keep_recent_tokens: resolved.keep_recent_tokens,
+            strategy: Some(resolved.strategy),
+            summary_cap_ratio: Some(resolved.summary_cap_ratio),
+            idle_compaction_after_ms: Some(resolved.idle_compaction_after_ms),
+            idle_compaction_min_tokens: Some(resolved.idle_compaction_min_tokens),
             ideal: crate::compaction::ideal_settings::IdealCompactionSettings {
                 reserve_scaling_enabled: Some(resolved.reserve_scaling_enabled),
                 ..crate::compaction::ideal_settings::default_ideal_compaction_settings()
@@ -16897,6 +16919,10 @@ impl AgentSession {
                 enabled: resolved.enabled,
                 reserve_tokens: resolved.reserve_tokens,
                 keep_recent_tokens: resolved.keep_recent_tokens,
+                strategy: Some(resolved.strategy),
+                summary_cap_ratio: Some(resolved.summary_cap_ratio),
+                idle_compaction_after_ms: Some(resolved.idle_compaction_after_ms),
+                idle_compaction_min_tokens: Some(resolved.idle_compaction_min_tokens),
                 ideal: crate::compaction::ideal_settings::IdealCompactionSettings {
                     reserve_scaling_enabled: Some(resolved.reserve_scaling_enabled),
                     ..crate::compaction::ideal_settings::default_ideal_compaction_settings()
@@ -17134,6 +17160,7 @@ impl AgentSession {
                         client_message_id: None,
                         client_turn_id: None,
                         details: None,
+                        prompt_cache_breakpoint: None,
                     })],
                     tools: None,
                 };
@@ -19643,6 +19670,13 @@ impl AgentSession {
                             tokens_before: compaction.tokens_before as u64,
                             first_kept_entry_id: compaction.first_kept_entry_id,
                             previous_summary: compaction.previous_summary,
+                            previous_chunk_log: compaction
+                                .previous_chunk_log
+                                .as_ref()
+                                .map(serde_json::to_value)
+                                .transpose()
+                                .map_err(|error| error.to_string())?,
+                            anchor: compaction.anchor,
                         },
                         branch_entries: entries
                             .iter()
@@ -31818,6 +31852,7 @@ fn make_user_message_with_media(
         client_message_id,
         client_turn_id,
         details,
+        prompt_cache_breakpoint: None,
     })
     .into()
 }

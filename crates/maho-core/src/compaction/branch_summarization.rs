@@ -320,6 +320,8 @@ pub fn create_branch_compaction_preparation(
         is_split_turn: false,
         tokens_before: preparation.total_tokens,
         previous_summary: None,
+        previous_chunk_log: None,
+        anchor: None,
         file_ops: preparation.file_ops.clone(),
         settings,
     }

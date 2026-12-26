@@ -484,6 +484,7 @@ mod execution_assistant_tests {
             client_message_id: None,
             client_turn_id: None,
             details: None,
+            prompt_cache_breakpoint: None,
         }))
     }
 

@@ -213,6 +213,7 @@ pub fn user_message(text: &str) -> Message {
         client_message_id: None,
         client_turn_id: None,
         details: None,
+        prompt_cache_breakpoint: None,
     })
 }
 
@@ -223,6 +224,7 @@ pub fn user_blocks(blocks: Vec<ContentBlock>) -> Message {
         client_message_id: None,
         client_turn_id: None,
         details: None,
+        prompt_cache_breakpoint: None,
     })
 }
 

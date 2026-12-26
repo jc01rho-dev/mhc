@@ -679,6 +679,7 @@ async fn options_constructor_installs_custom_provider_messages_and_projectors() 
             client_message_id: None,
             client_turn_id: None,
             details: None,
+            prompt_cache_breakpoint: None,
         }),
     )];
     assert!(
@@ -1441,6 +1442,7 @@ async fn compact_composes_admission_with_drive() {
                 client_message_id: None,
                 client_turn_id: None,
                 details: None,
+                prompt_cache_breakpoint: None,
             },
         )),
         &BACKGROUND_CONTEXT,

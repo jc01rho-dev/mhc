@@ -1,6 +1,6 @@
 [package]
 name = "maho-support"
-description = "Small shared helpers (JSONC, atomic writes, path containment, logging hook, PATH lookup, directory links) and, behind the http feature, HTTPS clients that trust the system certificates."
+description = "Small shared helpers (JSONC, atomic writes, path containment, logging hook, PATH lookup, home directory, text decoding, directory links) and, behind the http feature, HTTPS clients that trust the system certificates."
 version.workspace = true
 edition.workspace = true
 publish = false
@@ -22,6 +22,10 @@ webpki-roots = { version = "=1.0.5", optional = true }
 [target.'cfg(windows)'.dependencies]
 # dir_link.rs: junctions (FSCTL_SET_REPARSE_POINT).
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl"] }
+
+[target.'cfg(unix)'.dependencies]
+# home.rs: the account's home from the password database.
+nix = { version = "=0.28.0", features = ["user"] }
 
 [dev-dependencies]
 h2 = "=0.4.19"

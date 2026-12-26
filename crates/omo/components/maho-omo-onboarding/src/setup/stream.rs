@@ -252,7 +252,12 @@ fn resolve(path: &Path) -> String {
 // Every plan holds the bytes its target had when it was read. A target whose content no longer
 // matches counts as stale; an absent file is its own expected state.
 fn stale_target(path: &Path, expected: Option<&str>) -> bool {
-    std::fs::read_to_string(path).ok().as_deref() != expected
+    match maho_support::read_text(path) {
+        Ok(text) => expected != Some(text.as_str()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => expected.is_some(),
+        // A file that cannot be read is not the absent one the plan saw.
+        Err(_) => true,
+    }
 }
 
 impl CollectedPlans {
@@ -888,6 +893,42 @@ mod tests {
         let stored = read(&auth);
         assert_eq!(stored["anthropic"]["refresh"], json!("r2"));
         assert!(stored.get("openai").is_none());
+    }
+
+    #[test]
+    fn an_unreadable_target_is_not_the_absent_file_the_plan_saw() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("auth.json");
+        assert!(!stale_target(&path, None));
+        assert!(stale_target(&path, Some("{}")));
+        std::fs::write(&path, "{}").expect("write");
+        assert!(!stale_target(&path, Some("{}")));
+        assert!(stale_target(&path, None));
+        std::fs::write(&path, b"{\"a\":\"\xff\"}").expect("write");
+        assert!(stale_target(&path, None));
+        assert!(stale_target(&path, Some("{}")));
+        std::fs::remove_file(&path).expect("remove");
+        std::fs::create_dir(&path).expect("a directory cannot be read as a file");
+        assert!(stale_target(&path, None));
+    }
+
+    #[test]
+    fn a_damaged_store_that_appears_after_planning_is_not_replaced() {
+        let f = fixture();
+        let (_, mut plans) = scan_setup(&f.runtime, &f.agent_dir, true, &mut |_| {});
+        let auth = f.agent_dir.join("auth.json");
+        let damaged = b"{\"anthropic\":\"\xff\"}";
+        std::fs::create_dir_all(&f.agent_dir).expect("mkdir");
+        std::fs::write(&auth, damaged).expect("write");
+        let error = plans
+            .apply_stages(&|_| true, &mut |_| {}, None, true)
+            .expect_err("stale");
+        let SetupApplyError::Stale(stale) = error else {
+            panic!("expected stale")
+        };
+        assert_eq!(stale.paths, vec![auth.to_string_lossy().into_owned()]);
+        assert!(stale.applied.is_empty());
+        assert_eq!(std::fs::read(&auth).expect("read"), damaged);
     }
 
     #[test]

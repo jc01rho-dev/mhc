@@ -504,6 +504,7 @@ pub(crate) mod test_support {
             client_message_id: None,
             client_turn_id: None,
             details: None,
+            prompt_cache_breakpoint: None,
         }))
     }
 
@@ -516,6 +517,7 @@ pub(crate) mod test_support {
             client_message_id: Some(client_message_id.to_owned()),
             client_turn_id: None,
             details: None,
+            prompt_cache_breakpoint: None,
         }))
     }
 

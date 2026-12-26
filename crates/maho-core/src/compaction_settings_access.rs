@@ -42,6 +42,10 @@ pub struct CompactionSettings {
     pub restoration_max_total_tokens: Option<f64>,
     pub restoration_context_ratio: Option<f64>,
     pub idle_compaction_enabled: Option<bool>,
+    pub strategy: Option<String>,
+    pub summary_cap_ratio: Option<f64>,
+    pub idle_compaction_after_ms: Option<f64>,
+    pub idle_compaction_min_tokens: Option<f64>,
     pub summarization_max_duration_ms: Option<f64>,
     pub model_overrides: Option<BTreeMap<String, CompactionModelOverride>>,
 }
@@ -136,6 +140,13 @@ impl<'de> Deserialize<'de> for CompactionSettings {
             restoration_max_total_tokens: number("restorationMaxTotalTokens"),
             restoration_context_ratio: number("restorationContextRatio"),
             idle_compaction_enabled: flag("idleCompactionEnabled"),
+            strategy: object
+                .get("strategy")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            summary_cap_ratio: number("summaryCapRatio"),
+            idle_compaction_after_ms: number("idleCompactionAfterMs"),
+            idle_compaction_min_tokens: number("idleCompactionMinTokens"),
             summarization_max_duration_ms: number("summarizationMaxDurationMs"),
             model_overrides,
         })

@@ -1586,6 +1586,7 @@ fn context_entry_ids_realign_the_same_before_and_after_the_first_read() {
             client_message_id: None,
             client_turn_id: None,
             details: None,
+            prompt_cache_breakpoint: None,
         }))
     };
     let original = vec![user("a"), user("b"), user("c")];
