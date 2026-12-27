@@ -17,6 +17,12 @@ fn rejects_gateway_control_observation_member_and_delegated_turns() {
         "[LEAD] 이번 턴이 상태 선언 없이 끝나서 지금 선언하세요.".to_string(),
         "subtask (요청 장비: firebat) mhc 이식 조각".to_string(),
         "You are one slice of a larger task split across machines. Do not touch other files.".to_string(),
+        "[다른 작업에서 전달됨: 장비 teamcity의 bridge:abc. 답장은 `bun src/worker-control.ts prompt bridge:abc 내용`으로 보내세요]\n\n비공개 설정 원문은 출력하지 마세요.".to_string(),
+        "[Answer to question toolu_1|fc_1]\nThe user did not answer within 10 minutes.\nContinue the work to completion on your best judgment; do not ask this question again this turn.".to_string(),
+        "[Answer to question call]\nThe user did not answer the question.\nUnanswered: 범위".to_string(),
+        "[Answer to question call]\nThe user dismissed the question.".to_string(),
+        "[Answer to question call]\nThe pending question could not be resumed after a restart; continue on best judgment.".to_string(),
+        "[Answer to question call]\nThis session has no user attached (subagent or headless).\nNo answer: do not take the action it gates.".to_string(),
     ];
     for text in ineligible {
         assert!(
@@ -33,6 +39,11 @@ fn accepts_direct_human_and_owner_envelope_turns() {
         json!({"source":"slack-owner","content":"같은 알림을 반복하지 마세요"}).to_string(),
         json!({"source":"discord-owner","content":"plan only, do not edit files"}).to_string(),
         json!({"note":"plain json without gateway source"}).to_string(),
+        "[Answer to question call]\n쿨다운 대기: 10회 재시도 이후 안풀리면 주인에게 모델 수동변경요청".to_string(),
+        "[Answer to question call]\nThe user responded: 다시는 묻지 마".to_string(),
+        "[Answer to question call]\nThe user did not answer within 10 minutes.\nBefore going idle the user had selected: 알림: 변할 때만\nContinue the work to completion on your best judgment; do not ask this question again this turn.".to_string(),
+        "[Answer to question call]\nThe user did not answer within 10 minutes.\nThe user responded: 재시작은 하지 마\nNo answer: do not take the action it gates.".to_string(),
+        "The user did not answer 알림을 이제 보내지 마".to_string(),
     ];
     for text in eligible {
         assert!(
