@@ -14,18 +14,50 @@ const GATEWAY_PLATFORMS: [&str; 5] = ["slack", "discord", "mattermost", "telegra
 
 const GATEWAY_ROLES: [&str; 3] = ["owner", "member", "observation"];
 
-const INELIGIBLE_PREFIXES: [&str; 4] = [
+const INELIGIBLE_PREFIXES: [&str; 5] = [
     "[LEAD]",
+    "[다른 작업에서 전달됨:",
     "subtask (",
     "불편 백로그에서 시작:",
     "You are one slice of a larger task",
 ];
 
-fn has_ineligible_prefix(text: &str) -> bool {
+/// First lines the ask-user extension writes when a question closes without the person answering it.
+const NO_ANSWER_REASONS: [&str; 4] = [
+    "The user did not answer",
+    "The user dismissed the question.",
+    "The pending question could not be resumed after a restart",
+    "This session has no user attached",
+];
+
+/// Lines of such a frame that still carry the person's own comment or picks.
+const PERSON_REPLY_LINES: [&str; 2] = [
+    "The user responded: ",
+    "Before going idle the user had selected",
+];
+
+fn starts_with_any(text: &str, prefixes: &[&str]) -> bool {
+    prefixes.iter().any(|prefix| text.starts_with(prefix))
+}
+
+/// An `[Answer to question ID]` frame is delivered as a user turn even when nobody answered.
+fn is_unanswered_question_frame(text: &str) -> bool {
+    let Some((_, body)) = text
+        .strip_prefix("[Answer to question ")
+        .and_then(|rest| rest.split_once(']'))
+    else {
+        return false;
+    };
+    let body = body.trim_start();
+    starts_with_any(body, &NO_ANSWER_REASONS)
+        && !body
+            .lines()
+            .any(|line| starts_with_any(line, &PERSON_REPLY_LINES))
+}
+
+fn is_harness_text(text: &str) -> bool {
     let trimmed = text.trim_start();
-    INELIGIBLE_PREFIXES
-        .iter()
-        .any(|prefix| trimmed.starts_with(prefix))
+    starts_with_any(trimmed, &INELIGIBLE_PREFIXES) || is_unanswered_question_frame(trimmed)
 }
 
 fn is_gateway_source(source: &str) -> bool {
@@ -72,13 +104,13 @@ pub fn is_agreement_eligible_user_text(text: &str) -> bool {
         if map
             .get("content")
             .and_then(Value::as_str)
-            .is_some_and(has_ineligible_prefix)
+            .is_some_and(is_harness_text)
         {
             return false;
         }
         return true;
     }
-    !has_ineligible_prefix(trimmed)
+    !is_harness_text(trimmed)
 }
 
 pub fn strip_gateway_envelope_boilerplate(text: &str) -> Cow<'_, str> {
