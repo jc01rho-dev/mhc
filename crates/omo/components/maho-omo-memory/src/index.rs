@@ -403,7 +403,7 @@ mod tests {
                     .iter()
                     .map(|(key, value)| ((*key).into(), (*value).into()))
                     .collect(),
-                cwd: "/project".into(),
+                cwd: std::env::temp_dir().join("project"),
                 now: Arc::new(|| 0.0),
                 disabled: Arc::new(|| false),
                 sync_runner: None,
@@ -422,12 +422,17 @@ mod tests {
                 .contains_key(&maho_ext_api::EventKind::ToolCall)
         };
         let root = crate::reflection_fork_guard::REFLECTION_FORK_ROOT_ENV;
+        let absolute_root = std::env::temp_dir()
+            .join("work")
+            .join("memory")
+            .join("run-1");
+        let absolute_root = absolute_root.to_string_lossy().into_owned();
         assert!(fenced(&[
             ("SENPI_MEMORY_REFLECTION", "1"),
-            (root, "/work/memory/run-1")
+            (root, absolute_root.as_str())
         ]));
         assert!(!fenced(&[("SENPI_MEMORY_REFLECTION", "1")]));
-        assert!(!fenced(&[(root, "/work/memory/run-1")]));
+        assert!(!fenced(&[(root, absolute_root.as_str())]));
         assert!(!fenced(&[]));
     }
     #[test]

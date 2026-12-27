@@ -457,7 +457,7 @@ pub async fn run_supervisor(
         None
     };
     #[cfg(not(unix))]
-    let mut witness: Option<()> = None;
+    let witness: Option<()> = None;
 
     let mut command = tokio::process::Command::new(executable);
     command

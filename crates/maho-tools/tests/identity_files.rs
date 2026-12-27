@@ -10,7 +10,9 @@ use maho_tools::edit::{EditToolOptions, create_edit_tool_definition};
 use maho_tools::edit_diff::{self, Edit};
 use maho_tools::find::{FindOperations, FindToolOptions, create_find_tool_definition};
 use maho_tools::grep::engine::{GrepEngineRequest, GrepMode};
-use maho_tools::grep::{GrepToolOptions, create_grep_tool_definition, native_engine, rg_engine};
+#[cfg(unix)]
+use maho_tools::grep::rg_engine;
+use maho_tools::grep::{GrepToolOptions, create_grep_tool_definition, native_engine};
 use maho_tools::ls::{LsToolOptions, create_ls_tool_definition};
 use maho_tools::read::{ReadToolOptions, create_read_tool_definition};
 use maho_tools::write::{WriteToolOptions, create_write_tool_definition};
@@ -208,14 +210,26 @@ async fn grep_refuses_an_identity_root_and_its_directory() {
     })
     .await;
 
+    // `identity_root` canonicalises, which on Windows yields a `\\?\` verbatim path; the refusal
+    // reports the path the tool resolved, without that prefix.
+    let plain = |path: &Path| {
+        let text = path.display().to_string();
+        text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned()
+    };
+    let reported = |error: &dyn std::fmt::Display| {
+        let text = error.to_string();
+        match text.strip_prefix(r"IDENTITY_FILE_REFUSED \\?\") {
+            Some(rest) => format!("IDENTITY_FILE_REFUSED {rest}"),
+            None => text,
+        }
+    };
     assert_eq!(
-        file.expect_err("an identity alias is refused").to_string(),
-        format!("IDENTITY_FILE_REFUSED {}", identity.display())
+        reported(&file.expect_err("an identity alias is refused")),
+        format!("IDENTITY_FILE_REFUSED {}", plain(&identity))
     );
     assert_eq!(
-        dir.expect_err("an identity directory is refused")
-            .to_string(),
-        format!("IDENTITY_FILE_REFUSED {}", service.display())
+        reported(&dir.expect_err("an identity directory is refused")),
+        format!("IDENTITY_FILE_REFUSED {}", plain(&service))
     );
 }
 
@@ -308,7 +322,7 @@ async fn grep_over_a_parent_skips_the_identity_directory_and_its_aliases() {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn native_grep_skips_a_hard_link_to_a_non_utf8_identity_rotation() {
     use std::os::unix::ffi::OsStringExt;

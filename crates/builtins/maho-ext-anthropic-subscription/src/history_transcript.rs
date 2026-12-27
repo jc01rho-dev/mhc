@@ -467,6 +467,7 @@ pub fn write_seed_transcript(
         serialized.push_str(&entry.to_value().to_string());
         serialized.push('\n');
     }
+    #[allow(clippy::redundant_closure_call)]
     let write = (|| -> std::io::Result<()> {
         #[cfg(unix)]
         {
@@ -705,22 +706,27 @@ mod tests {
     #[test]
     fn project_dir_name_counts_utf16_code_units_like_the_cli() {
         // A character outside the BMP is two UTF-16 code units, so two dashes (a missing path keeps its own name).
-        assert_eq!(
-            claude_project_dir_name(Path::new("/missing-\u{1F600}-dir")),
-            "-missing----dir"
+        // The path is built under the temp directory so the sanitized form ends the same way on every
+        // platform: Windows canonicalizes `/missing-...` into a drive-relative path that gains a drive prefix.
+        let wide = std::env::temp_dir().join("missing-\u{1F600}-dir");
+        let narrow = std::env::temp_dir().join("missing-\u{e9}-dir");
+        assert!(
+            claude_project_dir_name(&wide).ends_with("-missing----dir"),
+            "{}",
+            claude_project_dir_name(&wide)
         );
-        assert_eq!(
-            claude_project_dir_name(Path::new("/missing-\u{e9}-dir")),
-            "-missing---dir"
+        assert!(
+            claude_project_dir_name(&narrow).ends_with("-missing---dir"),
+            "{}",
+            claude_project_dir_name(&narrow)
         );
     }
 
     #[test]
     fn project_dir_name_sanitizes_and_hashes_past_two_hundred() {
-        assert_eq!(
-            claude_project_dir_name(Path::new("/a/b-c.d/e")),
-            "-a-b-c-d-e"
-        );
+        let name = claude_project_dir_name(Path::new("/a/b-c.d/e"));
+        assert!(name.ends_with("-a-b-c-d-e"), "{name}");
+        assert!(!name.contains('/') && !name.contains('\\'), "{name}");
         let long = format!("/{}", "a".repeat(210));
         let name = claude_project_dir_name(Path::new(&long));
         let prefix: String = name.chars().take(201).collect();

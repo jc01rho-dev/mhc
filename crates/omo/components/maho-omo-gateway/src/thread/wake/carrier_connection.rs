@@ -7,8 +7,11 @@
 //! outside a reply (the carrier's `session_lifecycle` listener hears nothing between sweeps, and its next sweep reads
 //! the same state), and a host that dies is noticed at the next request rather than as a `close` event.
 
+use std::sync::Arc;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+#[cfg(unix)]
+use std::sync::{Mutex, PoisonError};
 
 use serde_json::Value;
 
@@ -272,7 +275,7 @@ mod tests {
             Some(socket) => assert_eq!(carrier_socket(&dir), socket),
             None => assert_eq!(
                 carrier_socket(&dir),
-                format!("{}/rpc/rpc.sock", dir.display())
+                dir.join("rpc/rpc.sock").to_string_lossy()
             ),
         }
     }

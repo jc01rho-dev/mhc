@@ -446,43 +446,57 @@ mod tests {
         }
     }
 
+    /// An absolute folder name on the platform under test: `/work/app` is not absolute on Windows.
+    fn folder(name: &str) -> String {
+        std::env::temp_dir()
+            .join(name)
+            .to_string_lossy()
+            .into_owned()
+    }
+
     #[test]
     fn a_place_without_a_folder_hint_does_not_block_a_later_place_with_one() {
+        let (app, here, none) = (folder("work/app"), folder("work/here"), folder("work/none"));
         let far = far_places(
             Some("dev-here"),
             &[
                 place(Some("dev-b"), None),
-                place(Some("dev-b"), Some("/work/app")),
-                place(Some("dev-here"), Some("/work/here")),
-                place(None, Some("/work/none")),
+                place(Some("dev-b"), Some(&app)),
+                place(Some("dev-here"), Some(&here)),
+                place(None, Some(&none)),
             ],
         );
         assert_eq!(
             far.get("dev-b").cloned().flatten().as_deref(),
-            Some("/work/app")
+            Some(app.as_str())
         );
         assert!(!far.contains_key("dev-here"));
     }
 
     #[test]
     fn the_first_folder_hint_still_wins_and_relative_paths_never_qualify() {
+        let (app, first, second) = (
+            folder("work/app"),
+            folder("work/first"),
+            folder("work/second"),
+        );
         let far = far_places(
             None,
             &[
                 place(Some("dev-b"), Some("relative/path")),
-                place(Some("dev-b"), Some("/work/app")),
-                place(Some("dev-c"), Some("/work/first")),
-                place(Some("dev-c"), Some("/work/second")),
+                place(Some("dev-b"), Some(&app)),
+                place(Some("dev-c"), Some(&first)),
+                place(Some("dev-c"), Some(&second)),
                 place(Some("dev-d"), None),
             ],
         );
         assert_eq!(
             far.get("dev-b").cloned().flatten().as_deref(),
-            Some("/work/app")
+            Some(app.as_str())
         );
         assert_eq!(
             far.get("dev-c").cloned().flatten().as_deref(),
-            Some("/work/first")
+            Some(first.as_str())
         );
         assert_eq!(far.get("dev-d"), Some(&None));
     }

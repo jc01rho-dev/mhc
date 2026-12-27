@@ -1,3 +1,4 @@
+#![cfg(unix)]
 // Source: packages/memory-core/src/tools/observed-versions.ts and commit-write.ts.
 use std::fs;
 

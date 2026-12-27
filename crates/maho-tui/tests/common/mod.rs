@@ -93,14 +93,14 @@ pub fn global_keybindings_lock() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Records every write and counts scrollback clears (`ESC[3J`), shared by the
-/// scrollback-hold and regression-3669 test modules.
+/// Records every write, shared by the scrollback-hold and regression-3669 test modules.
+/// Scrollback replays are read from `TuiBase::scrollback_replays`, which is the same on every
+/// platform (win32 intentionally never emits `ESC[3J`).
 #[derive(Default)]
 pub struct CountingTerminal {
     pub columns: u16,
     pub rows: u16,
     pub out: String,
-    pub scrollback_clears: usize,
 }
 
 impl CountingTerminal {
@@ -109,7 +109,6 @@ impl CountingTerminal {
             columns,
             rows,
             out: String::new(),
-            scrollback_clears: 0,
         }
     }
 }
@@ -126,7 +125,6 @@ impl maho_tui::terminal::Terminal for CountingTerminal {
     }
     fn drain_input(&mut self, _max_ms: u64, _idle_ms: u64) {}
     fn write(&mut self, data: &str) {
-        self.scrollback_clears += data.matches("\x1b[3J").count();
         self.out.push_str(data);
     }
     fn columns(&self) -> u16 {

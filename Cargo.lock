@@ -5966,6 +5966,7 @@ dependencies = [
  "maho-device-service-core",
  "maho-ext-api",
  "maho-ext-host",
+ "maho-machine-ops",
  "maho-omo-agent-home",
  "maho-omo-call-budget",
  "maho-omo-config-core",

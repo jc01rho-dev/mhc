@@ -1204,7 +1204,6 @@ fn a_key_typed_while_an_answer_streams_does_not_replay_the_scrollback() {
     use maho_tui::tui::{Component, ScrollbackReplayHold, TuiBase};
     use serde_json::json;
     use std::{cell::RefCell, rc::Rc};
-    const REPLAY: &str = "\x1b[3J";
     fn assistant(text: &str) -> maho_agent::types::AgentMessage {
         serde_json::from_value(json!({"role":"assistant", "content":[{"type":"text", "text":text}], "api":"faux", "provider":"faux", "model":"faux-1", "usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0.0,"output":0.0,"cacheRead":0.0,"cacheWrite":0.0,"total":0.0}},"stopReason":"stop","timestamp":0})).expect("message")
     }
@@ -1267,14 +1266,16 @@ fn a_key_typed_while_an_answer_streams_does_not_replay_the_scrollback() {
     base.set_scrollback_replay_hold(ScrollbackReplayHold::On);
 
     terminal.writes.clear();
+    let replays = base.scrollback_replays();
     for streamed in 31..=33 {
         stream(streamed);
         base.do_render(&mut terminal);
         base.handle_terminal_input("x", false);
         base.do_render(&mut terminal);
     }
-    assert!(
-        !terminal.writes.contains(REPLAY),
+    assert_eq!(
+        base.scrollback_replays(),
+        replays,
         "a key typed mid-stream replayed the scrollback"
     );
 
@@ -1285,7 +1286,7 @@ fn a_key_typed_while_an_answer_streams_does_not_replay_the_scrollback() {
     base.handle_terminal_input("x", false);
     base.do_render(&mut terminal);
     assert!(
-        terminal.writes.contains(REPLAY),
+        base.scrollback_replays() > replays,
         "the first key after the turn catches the stale rows up"
     );
 }

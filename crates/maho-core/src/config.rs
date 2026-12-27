@@ -694,36 +694,59 @@ mod tests {
     #[test]
     fn omo_home_relocates_the_omo_home_and_the_default_agent_dir() {
         // Given OMO_HOME naming an omo home of the app's own, beside the user's HOME.
+        // The paths are absolute on the platform under test: `/app/omo` is relative on Windows.
+        let (home, omo_home, explicit) = (
+            std::env::temp_dir()
+                .join("omo-home-test")
+                .join("home-u")
+                .to_string_lossy()
+                .into_owned(),
+            std::env::temp_dir()
+                .join("omo-home-test")
+                .join("app-omo")
+                .to_string_lossy()
+                .into_owned(),
+            std::env::temp_dir()
+                .join("omo-home-test")
+                .join("explicit")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let work = std::env::temp_dir()
+            .join("omo-home-test")
+            .join("work")
+            .to_string_lossy()
+            .into_owned();
         let env = HashMap::from([
-            ("HOME".to_owned(), "/home/u".to_owned()),
-            (OMO_HOME_ENV.to_owned(), "/app/omo".to_owned()),
+            ("HOME".to_owned(), home.clone()),
+            (OMO_HOME_ENV.to_owned(), omo_home.clone()),
         ]);
         // When resolving the omo home and the default agent dir.
-        assert_eq!(omo_home_dir_in("/home/u", &env), "/app/omo");
+        assert_eq!(omo_home_dir_in(&home, &env), omo_home);
         assert_eq!(
-            resolve_agent_dir_in("/work", "/home/u", None, &env),
-            Path::new("/app/omo").join("agent").to_string_lossy()
+            resolve_agent_dir_in(&work, &home, None, &env),
+            Path::new(&omo_home).join("agent").to_string_lossy()
         );
         // Then an explicit agent-dir override still wins.
         assert_eq!(
-            resolve_agent_dir_in("/work", "/home/u", Some("/explicit"), &env),
-            "/explicit"
+            resolve_agent_dir_in(&work, &home, Some(&explicit), &env),
+            explicit
         );
         // And a blank or absent OMO_HOME keeps the home's `.omo`.
         let blank = HashMap::from([(OMO_HOME_ENV.to_owned(), "  ".to_owned())]);
         assert_eq!(
-            omo_home_dir_in("/home/u", &blank),
-            Path::new("/home/u").join(".omo").to_string_lossy()
+            omo_home_dir_in(&home, &blank),
+            Path::new(&home).join(".omo").to_string_lossy()
         );
         assert_eq!(
-            omo_home_dir_in("/home/u", &HashMap::new()),
-            Path::new("/home/u").join(".omo").to_string_lossy()
+            omo_home_dir_in(&home, &HashMap::new()),
+            Path::new(&home).join(".omo").to_string_lossy()
         );
         // A relative OMO_HOME resolves against the process cwd, like `path.resolve`.
         let cwd = std::env::current_dir().expect("cwd");
         assert_eq!(
             omo_home_dir_in(
-                "/home/u",
+                &home,
                 &HashMap::from([(OMO_HOME_ENV.to_owned(), "app-omo".to_owned())])
             ),
             cwd.join("app-omo").to_string_lossy()
@@ -732,25 +755,31 @@ mod tests {
 
     #[test]
     fn apply_omo_home_flag_strips_flag_resolves_last_and_stops_at_double_dash() {
-        let mut argv: Vec<String> = [
-            "status",
-            "--foo",
-            "--omo-home",
-            "/first/omo",
-            "--omo-home=/second/omo",
-            "--",
-            "--omo-home",
-            "/after-dash",
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
+        let first = std::env::temp_dir()
+            .join("omo-flag/first/omo")
+            .to_string_lossy()
+            .into_owned();
+        let second = std::env::temp_dir()
+            .join("omo-flag/second/omo")
+            .to_string_lossy()
+            .into_owned();
+        let mut argv: Vec<String> = vec![
+            "status".to_owned(),
+            "--foo".to_owned(),
+            "--omo-home".to_owned(),
+            first.clone(),
+            format!("--omo-home={second}"),
+            "--".to_owned(),
+            "--omo-home".to_owned(),
+            "/after-dash".to_owned(),
+        ];
         let mut env = HashMap::new();
         let applied = apply_omo_home_flag(&mut argv, &mut env).expect("apply");
-        assert_eq!(applied.directory.as_deref(), Some("/second/omo"));
+        let resolved = resolve_omo_home_path(&second);
+        assert_eq!(applied.directory.as_deref(), Some(resolved.as_str()));
         assert_eq!(
             env.get(OMO_HOME_ENV).map(String::as_str),
-            Some("/second/omo")
+            Some(resolved.as_str())
         );
         assert_eq!(
             argv,

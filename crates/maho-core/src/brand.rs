@@ -380,14 +380,17 @@ mod tests {
 
     #[test]
     fn brand_extensions_keep_absolute_paths_and_drop_anything_else() {
-        let profile = parse_brand_profile(Some(
-            r#"{"name":"omo","extensions":["/opt/omo/plugin","relative/plugin",7,"/bad\u0000path"]}"#,
-        ))
-        .expect("profile");
-        assert_eq!(
-            profile.extensions.as_deref(),
-            Some(["/opt/omo/plugin".to_owned()].as_slice())
-        );
+        let plugin = std::env::temp_dir()
+            .join("omo-plugin")
+            .to_string_lossy()
+            .into_owned();
+        let raw = serde_json::json!({
+            "name": "omo",
+            "extensions": [plugin, "relative/plugin", 7, "/bad\u{0}path"],
+        })
+        .to_string();
+        let profile = parse_brand_profile(Some(&raw)).expect("profile");
+        assert_eq!(profile.extensions.as_deref(), Some([plugin].as_slice()));
         assert!(
             parse_brand_profile(Some(r#"{"name":"omo"}"#))
                 .expect("profile")

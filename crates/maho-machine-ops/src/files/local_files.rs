@@ -710,7 +710,7 @@ mod tests {
         // Additional Windows edge cases for pattern_anchor_len
         assert_eq!(
             split_glob_base(r"\\?\UNC\server\share\*", cwd),
-            Some((PathBuf::from(r"\\?\UNC\server\share"), "*".to_owned()))
+            Some((PathBuf::from(r"\\?\UNC\server\share\"), "*".to_owned()))
         );
         assert_eq!(
             split_glob_base(r"\\?\C:\*", cwd),

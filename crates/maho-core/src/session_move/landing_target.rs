@@ -135,6 +135,7 @@ mod tests {
         let folder = root.path().join("Notes");
         std::fs::create_dir(&folder).expect("folder");
         let recorded = folder.join("session.jsonl");
+        #[cfg(unix)]
         let link = root.path().join("link");
         #[cfg(unix)]
         std::os::unix::fs::symlink(&folder, &link).expect("link");

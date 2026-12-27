@@ -1250,7 +1250,10 @@ mod tests {
             include_defaults: false,
         });
         assert_eq!(result.skills.len(), 1);
-        assert!(result.skills[0].file_path.ends_with("a/same/SKILL.md"));
+        assert!(
+            std::path::Path::new(&result.skills[0].file_path)
+                .ends_with(std::path::Path::new("a").join("same").join("SKILL.md"))
+        );
         assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
     }
 

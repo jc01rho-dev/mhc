@@ -599,6 +599,7 @@ pub async fn remove_account_dir(
     finish_account_dir_removal(account_dir, before, signed_out, options.signal)
 }
 
+#[cfg_attr(not(unix), allow(unused_variables))]
 fn finish_account_dir_removal(
     account_dir: PathBuf,
     before: std::fs::Metadata,

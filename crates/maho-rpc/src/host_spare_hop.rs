@@ -285,6 +285,7 @@ mod tests {
     /// names the connection it came on (`"connection": 1` for the first one accepted), so a test can tell which
     /// engine connection a client's hop is. `accepted` counts the connections it took; `answered` counts the
     /// probes it answered.
+    #[cfg(unix)]
     fn stepped_engine(
         listener: tokio::net::UnixListener,
     ) -> (

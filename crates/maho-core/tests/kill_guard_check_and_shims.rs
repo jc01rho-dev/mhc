@@ -3,18 +3,25 @@
 //! No fixed sleeps or polling loops: child processes are waited on synchronously.
 
 use maho_core::kill_guard::{
-    KILL_GUARD_COMMAND, KILL_GUARD_SHIM_MARKER, KILL_GUARD_TAG, KillGuardCheckOptions,
-    KillGuardContext, KillGuardRuntime, KillGuardShell, KillGuardVantage, ProcessRow, ProcessView,
-    SelectResult, install_kill_guard_shims, kill_guard_environment, kill_guard_prompt_command,
-    render_kill_guard_shims, run_kill_guard_check,
+    KILL_GUARD_COMMAND, KILL_GUARD_TAG, KillGuardCheckOptions, KillGuardContext, KillGuardShell,
+    KillGuardVantage, ProcessRow, ProcessView, SelectResult, run_kill_guard_check,
+};
+#[cfg(unix)]
+use maho_core::kill_guard::{
+    KILL_GUARD_SHIM_MARKER, KillGuardRuntime, install_kill_guard_shims, kill_guard_environment,
+    kill_guard_prompt_command, render_kill_guard_shims,
 };
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 
 const AGENT: i64 = 500;
+#[cfg(unix)]
 const PROTECTED: i64 = 4747;
+#[cfg(unix)]
 const SYSTEM_PATH: &str = "/usr/bin:/bin";
 
 fn synthetic_context(selected: Option<Vec<i64>>) -> KillGuardContext {

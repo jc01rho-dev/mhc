@@ -40,7 +40,23 @@ pub(crate) fn watermark_remove_failure_armed() -> bool {
 
 /// The deterministic cleanup failure: EACCES, matching upstream's injected `code`.
 pub(crate) fn watermark_cleanup_error() -> std::io::Error {
-    std::io::Error::from_raw_os_error(libc::EACCES)
+    #[cfg(unix)]
+    {
+        std::io::Error::from_raw_os_error(libc::EACCES)
+    }
+    // Windows has no POSIX errno value; a permission failure is the closest equivalent.
+    #[cfg(not(unix))]
+    {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "injected cleanup failure",
+        )
+    }
+}
+
+/// The `error.code` the injected cleanup failure reports on this platform.
+pub(crate) fn watermark_cleanup_failure_code() -> String {
+    crate::support::errno::io_error_code(&watermark_cleanup_error())
 }
 
 #[cfg(test)]

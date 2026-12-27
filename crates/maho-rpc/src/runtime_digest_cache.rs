@@ -277,6 +277,7 @@ mod tests {
     }
 
     /// A host start at the epoch: no file has settled by then, so every file stands inside the racy window.
+    #[cfg(unix)]
     fn inside_the_racy_window() -> std::time::SystemTime {
         std::time::UNIX_EPOCH
     }
