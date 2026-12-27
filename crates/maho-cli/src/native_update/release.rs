@@ -326,9 +326,21 @@ fn validate_release_asset_url(
     Ok(())
 }
 
-pub async fn latest() -> Result<Release, String> {
+/// What the release server offers this target.
+#[derive(Debug, Clone)]
+pub enum LatestRelease {
+    Available(Release),
+    /// The release is out but its Windows package is not: that one is published after the other platforms.
+    /// The others are published together, so a missing one is a broken release and stays an error.
+    NotBuilt {
+        version: String,
+        target: String,
+    },
+}
+
+pub async fn latest() -> Result<LatestRelease, String> {
     let endpoint_override = std::env::var("MHC_UPDATE_RELEASE_URL").ok();
-    latest_from_endpoint(endpoint_override.as_deref(), None).await
+    lookup_latest(endpoint_override.as_deref(), None, None).await
 }
 
 pub async fn latest_from_endpoint(
@@ -353,6 +365,21 @@ pub async fn latest_from_endpoint_with_token(
     target_override: Option<&str>,
     token_override: Option<&str>,
 ) -> Result<Release, String> {
+    match lookup_latest(endpoint_override, target_override, token_override).await? {
+        LatestRelease::Available(release) => Ok(release),
+        LatestRelease::NotBuilt { version, target } => Err(format!(
+            "release '{version}' is missing asset for target '{target}'"
+        )),
+    }
+}
+
+/// The newest release and whether it has a package for this target; see
+/// [`latest_from_endpoint_with_token`] for the overrides.
+pub async fn lookup_latest(
+    endpoint_override: Option<&str>,
+    target_override: Option<&str>,
+    token_override: Option<&str>,
+) -> Result<LatestRelease, String> {
     let (endpoint, is_custom, is_loopback) = match endpoint_override
         .filter(|s| !s.trim().is_empty())
     {
@@ -473,11 +500,20 @@ pub async fn latest_from_endpoint_with_token(
         }
     }
 
-    let asset = found_asset.ok_or_else(|| {
-        format!(
-            "release '{tag}' is missing asset for target '{current_target}': {expected_asset_name}"
-        )
-    })?;
+    let asset = match found_asset {
+        Some(asset) => asset,
+        None if current_target == "windows-x86_64" => {
+            return Ok(LatestRelease::NotBuilt {
+                version: clean_version,
+                target: current_target.to_owned(),
+            });
+        }
+        None => {
+            return Err(format!(
+                "release '{tag}' is missing asset for target '{current_target}': {expected_asset_name}"
+            ));
+        }
+    };
     let checksum = found_checksum.ok_or_else(|| {
         format!("release '{tag}' is missing checksum asset for target '{current_target}': {expected_checksum_name}")
     })?;
@@ -513,14 +549,14 @@ pub async fn latest_from_endpoint_with_token(
         None => None,
     };
 
-    Ok(Release {
+    Ok(LatestRelease::Available(Release {
         version: clean_version,
         tag: tag.to_string(),
         asset_url: asset_url.to_string(),
         checksum_url: checksum_url.to_string(),
         signature_url,
         asset_name: expected_asset_name,
-    })
+    }))
 }
 
 pub fn version_cache_path() -> PathBuf {

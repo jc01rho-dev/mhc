@@ -33,11 +33,24 @@ pub async fn auto_update(release: &release::Release) -> Result<AutoUpdate, Strin
 
 pub async fn update(allow_unsigned: bool) -> Result<(), String> {
     let current = release::installed_version()?;
-    let latest = release::latest().await?;
-    if release::compare_versions(&latest.version, &current)? != std::cmp::Ordering::Greater {
+    let found = release::latest().await?;
+    let version = match &found {
+        release::LatestRelease::Available(latest) => &latest.version,
+        release::LatestRelease::NotBuilt { version, .. } => version,
+    };
+    if release::compare_versions(version, &current)? != std::cmp::Ordering::Greater {
         maho_core::output_guard::maho_write_stdout(&format!("mhc {current} is up to date.\n"));
         return Ok(());
     }
+    let latest = match found {
+        release::LatestRelease::Available(latest) => latest,
+        release::LatestRelease::NotBuilt { version, target } => {
+            maho_core::output_guard::maho_write_stdout(&format!(
+                "No update yet: mhc {version} has no {target} package so far. Keeping mhc {current}.\n"
+            ));
+            return Ok(());
+        }
+    };
     let installed = install::install(&latest, allow_unsigned).await?;
     for warning in &installed.warnings {
         maho_core::output_guard::maho_write_stderr(&format!("warning: {warning}\n"));

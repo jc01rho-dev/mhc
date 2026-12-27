@@ -216,7 +216,24 @@ try {
         Copy-Item -LiteralPath $localPackage -Destination $staged -Recurse
     } else {
         Write-Host "Downloading $asset ($version)..."
-        $response = Invoke-WebRequest -UseBasicParsing -Uri "$base/$asset" -OutFile (Join-Path $work $asset) -PassThru
+        try {
+            $response = Invoke-WebRequest -UseBasicParsing -Uri "$base/$asset" -OutFile (Join-Path $work $asset) -PassThru
+        } catch {
+            if ($version -ne 'latest' -or $env:MHC_INSTALL_BASE_URL -or [int]$_.Exception.Response.StatusCode -ne 404) { throw }
+            # The Windows archive is published after the other platforms, so the newest release may not carry it yet.
+            $releases = Invoke-RestMethod -UseBasicParsing -Uri "https://api.github.com/repos/$repo/releases?per_page=30"
+            foreach ($release in $releases) {
+                $names = @($release.assets | ForEach-Object { $_.name })
+                if (-not $release.draft -and -not $release.prerelease -and $names -contains $asset -and $names -contains "$asset.sha256" -and $names -contains "$asset.minisig") {
+                    $version = $release.tag_name
+                    break
+                }
+            }
+            if ($version -eq 'latest') { throw "mhc install: no recent release carries $asset" }
+            $base = "https://github.com/$repo/releases/download/$version"
+            Write-Host "The latest release has no $asset yet; downloading $version..."
+            $response = Invoke-WebRequest -UseBasicParsing -Uri "$base/$asset" -OutFile (Join-Path $work $asset) -PassThru
+        }
         Invoke-WebRequest -UseBasicParsing -Uri "$base/$asset.sha256" -OutFile (Join-Path $work "$asset.sha256")
         $expected = ((Get-Content (Join-Path $work "$asset.sha256") -Raw).Trim() -split '\s+')[0].ToLower()
         $actual = (Get-FileHash -Algorithm SHA256 (Join-Path $work $asset)).Hash.ToLower()
