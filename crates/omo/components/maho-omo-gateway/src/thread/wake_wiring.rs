@@ -176,8 +176,16 @@ mod tests {
         let dir = std::env::temp_dir().join("wake-wiring-socket");
         let options = wired_wake_options(&dir, Default::default());
         let connect = options.connect.clone();
-        let connection = connect().expect("a connection object opens without a host");
-        connection.close();
+        #[cfg(unix)]
+        {
+            let connection = connect().expect("a connection object opens without a host");
+            connection.close();
+        }
+        #[cfg(not(unix))]
+        assert!(
+            connect().is_err(),
+            "the non-unix stub reports the host unavailable"
+        );
         assert!(options.ensure_host.is_some());
     }
 

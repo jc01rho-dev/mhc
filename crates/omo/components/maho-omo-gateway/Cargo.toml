@@ -28,6 +28,9 @@ thiserror = "=2.0.20"
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 uuid = { workspace = true, features = ["v4"] }
 
+[target.'cfg(windows)'.dependencies]
+maho-machine-ops = { path = "../../../maho-machine-ops" }
+
 [dev-dependencies]
 maho-ext-host = { path = "../../../maho-ext-host" }
 maho-omo-sdk-contract = { path = "../../omo-sdk-contract" }

@@ -1,6 +1,8 @@
 //! `--mcp-config` with the working directory gone. Its own test binary: the test changes the
 //! process cwd, which would race the relative paths of tests sharing a process.
+#[cfg(unix)]
 use maho_ext_api::FlagValue;
+#[cfg(unix)]
 use maho_ext_mcp::config::mcp_config_file;
 
 /// A relative value cannot be resolved without a cwd; it may be a pasted token, so it is not echoed.

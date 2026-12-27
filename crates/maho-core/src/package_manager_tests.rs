@@ -269,7 +269,7 @@ async fn each_selected_skill_root_is_reported_once_however_many_skills_it_holds(
     // re-walks a root it already walked.
     let dir = tempfile::tempdir().expect("tempdir");
     let mut settings = settings(false);
-    let skills_root = dir.path().join("agent/skills");
+    let skills_root = dir.path().join("agent").join("skills");
     for name in ["alpha", "beta", "gamma"] {
         skill_file(&skills_root, name, "", &[]);
     }
@@ -309,8 +309,8 @@ async fn skills_from_a_second_root_keep_their_own_provenance_and_first_seen_orde
     // two skills of the same selected root share one entry even when their own provenance differs.
     let dir = tempfile::tempdir().expect("tempdir");
     let mut settings = settings(false);
-    let selected_root = dir.path().join("agent/skills");
-    let auto_root = dir.path().join(".agents/skills");
+    let selected_root = dir.path().join("agent").join("skills");
+    let auto_root = dir.path().join(".agents").join("skills");
     for name in ["alpha", "beta"] {
         skill_file(&selected_root, name, "", &[]);
     }

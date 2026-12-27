@@ -11,6 +11,7 @@ fn secret_path(dir: &Path) -> PathBuf {
     dir.join("rpc").join("rpc.sock.secret")
 }
 
+#[cfg(unix)]
 fn staging_leftovers(secret: &Path) -> Vec<String> {
     let parent = secret.parent().expect("parent");
     std::fs::read_dir(parent)

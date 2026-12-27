@@ -2,23 +2,38 @@
 //! Covers holder reference stack, Windows no-op, user vs project settings, `!cmd` user bash vs agent
 //! bash tool environment, and `maho-tools` overlay registration.
 
+#[cfg(unix)]
 use maho_core::kill_guard::{
-    ActivateKillGuardRuntimeOptions, KillGuardHolder, KillGuardSetting,
-    activate_kill_guard_runtime, active_kill_guard_environment, active_kill_guard_environment_for,
-    kill_guard_protected_pids, kill_guard_session_environment_for, read_kill_guard_setting,
+    ActivateKillGuardRuntimeOptions, KillGuardHolder, activate_kill_guard_runtime,
+    active_kill_guard_environment, active_kill_guard_environment_for, kill_guard_protected_pids,
     release_kill_guard_runtime,
 };
+use maho_core::kill_guard::{
+    KillGuardSetting, kill_guard_session_environment_for, read_kill_guard_setting,
+};
+#[cfg(unix)]
 use maho_core::sdk::{CreateAgentSessionOptions, create_agent_session};
+#[cfg(unix)]
 use maho_core::session_manager::SessionManager;
+#[cfg(unix)]
 use maho_core::utils::shell::{get_shell_env, get_user_shell_env};
+#[cfg(unix)]
 use maho_tools::bash::{
     BashExecOptions, BashExit, BashOperations, BashToolOptions, create_bash_tool_definition,
 };
+#[cfg(unix)]
 use maho_tools::definition::{AbortSignal, ToolCall, ToolFuture};
+#[cfg(unix)]
 use serde_json::json;
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+#[cfg(unix)]
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
+#[cfg(unix)]
+use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::Mutex;
 
 /// The runtime registry is process-wide: tests that hold runtimes take turns.
 static REGISTRY_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -27,8 +42,10 @@ fn registry_turn() -> tokio::sync::MutexGuard<'static, ()> {
     REGISTRY_TURN.blocking_lock()
 }
 
+#[cfg(unix)]
 struct HolderGuard(KillGuardHolder);
 
+#[cfg(unix)]
 impl HolderGuard {
     fn new(agent_dir: &Path) -> Self {
         let holder = KillGuardHolder::new();
@@ -43,26 +60,31 @@ impl HolderGuard {
     }
 }
 
+#[cfg(unix)]
 impl Drop for HolderGuard {
     fn drop(&mut self) {
         release_kill_guard_runtime(self.0);
     }
 }
 
+#[cfg(unix)]
 fn shim_root(agent_dir: &Path) -> String {
     agent_dir.join("kill-guard").to_string_lossy().into_owned()
 }
 
+#[cfg(unix)]
 fn first_path_entry(env: &BTreeMap<String, String>) -> &str {
     env.get("PATH")
         .and_then(|value| value.split(if cfg!(windows) { ';' } else { ':' }).next())
         .unwrap_or("")
 }
 
+#[cfg(unix)]
 struct RecordingOps {
     seen_envs: Mutex<Vec<Option<BTreeMap<String, String>>>>,
 }
 
+#[cfg(unix)]
 impl RecordingOps {
     fn new() -> Self {
         Self {
@@ -71,6 +93,7 @@ impl RecordingOps {
     }
 }
 
+#[cfg(unix)]
 impl BashOperations for RecordingOps {
     fn exec<'a>(
         &'a self,
@@ -414,6 +437,7 @@ async fn a_deleted_shim_directory_is_restored_for_the_session_dir_layer_too() {
     restored(&version_dir, settled).await;
 }
 
+#[cfg(unix)]
 #[test]
 fn kernel_layer_resolves_through_the_owning_agent_dir() {
     let _turn = registry_turn();
@@ -455,6 +479,7 @@ fn session_environment_keeps_the_base_when_no_layer_is_active() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn session_environment_layers_the_guard_over_the_base() {
     let _turn = registry_turn();
@@ -474,6 +499,7 @@ fn session_environment_layers_the_guard_over_the_base() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn unknown_agent_dir_fails_closed_instead_of_another_sessions_layer() {
     let _turn = registry_turn();

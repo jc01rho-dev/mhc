@@ -3047,22 +3047,34 @@ mod tests {
 
     impl PlatformFacts for AccountFacts {
         fn platform(&self) -> maho_omo_agent_home::Platform {
-            maho_omo_agent_home::Platform::Linux
+            if cfg!(windows) {
+                maho_omo_agent_home::Platform::Windows
+            } else {
+                maho_omo_agent_home::Platform::Linux
+            }
         }
         fn uid(&self) -> Option<u32> {
             Some(1000)
         }
-        fn env(&self, _name: &str) -> Option<String> {
-            None
+        fn env(&self, name: &str) -> Option<String> {
+            (cfg!(windows) && name == "SystemRoot").then(|| r"C:\Windows".to_owned())
         }
         fn read_file(&self, _path: &str) -> Option<String> {
             Some(format!("me:x:1000:1000::{}:/bin/sh\n", self.home))
         }
-        fn is_file(&self, _path: &str) -> bool {
-            false
+        fn is_file(&self, path: &str) -> bool {
+            cfg!(windows)
+                && (path.ends_with(r"\System32\whoami.exe") || path.ends_with(r"\System32\reg.exe"))
         }
-        fn run(&self, _command: &str, _args: &[&str]) -> Option<String> {
-            None
+        fn run(&self, command: &str, _args: &[&str]) -> Option<String> {
+            if !cfg!(windows) {
+                return None;
+            }
+            if command.ends_with(r"\whoami.exe") {
+                Some("\"USER\",\"S-1-5-21-1\"\n".to_owned())
+            } else {
+                Some(format!("    ProfileImagePath    REG_SZ    {}\n", self.home))
+            }
         }
     }
 

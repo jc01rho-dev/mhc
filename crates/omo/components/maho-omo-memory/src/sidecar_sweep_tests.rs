@@ -10,7 +10,7 @@ const NOW: i64 = 1_800_000_000_000;
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
 struct Fixture {
-    root: tempfile::TempDir,
+    _root: tempfile::TempDir,
     recall: PathBuf,
     locks: PathBuf,
     warnings: Arc<Mutex<Vec<String>>>,
@@ -24,7 +24,7 @@ impl Fixture {
         std::fs::create_dir_all(sidecars_dir(&recall)).unwrap();
         std::fs::create_dir_all(&locks).unwrap();
         Self {
-            root,
+            _root: root,
             recall,
             locks,
             warnings: Arc::new(Mutex::new(Vec::new())),
@@ -184,7 +184,7 @@ fn a_name_outside_the_encoded_alphabet_is_kept_in_neither_list() {
 #[cfg(unix)]
 fn a_symlink_entry_is_kept() {
     let fixture = Fixture::new();
-    let target = fixture.root.path().join("outside-target");
+    let target = fixture._root.path().join("outside-target");
     std::fs::create_dir_all(&target).unwrap();
     set_age(&target, 30 * DAY_MS);
     let link = sidecars_dir(&fixture.recall).join(encode_session("s-link"));
@@ -366,13 +366,11 @@ fn a_live_owner_lock_makes_the_claim_silent_and_keeps_the_dir() {
 fn a_failed_claim_warns_and_leaves_the_dir_in_place() {
     let fixture = Fixture::new();
     let dir = fixture.sidecar("s-stuck", 30 * DAY_MS);
-    let encoded = encode_session("s-stuck");
-    // A rename onto an existing non-directory fails with ENOTDIR: neither a lost race nor a success,
-    // so the claim must warn and change nothing.
-    let tombstone = sidecars_dir(&fixture.recall).join(format!(".prune-{encoded}-fixed"));
-    std::fs::write(&tombstone, b"occupied").unwrap();
+    // A rename that fails for a reason other than a lost race (NotFound): the claim must warn and
+    // change nothing. The failure is injected so the test does not depend on platform rename rules.
     let warn = fixture.warn_fn();
     let fixed_uuid = || "fixed".to_string();
+    let occupied = |_from: &Path, _to: &Path| Err(std::io::Error::other("occupied path"));
 
     let mut options = SweepOptions::new(
         &fixture.recall,
@@ -382,6 +380,7 @@ fn a_failed_claim_warns_and_leaves_the_dir_in_place() {
         warn.as_ref(),
     );
     options.uuid = &fixed_uuid;
+    options.rename = &occupied;
     let report = sweep_recall_sidecars(options);
 
     assert!(

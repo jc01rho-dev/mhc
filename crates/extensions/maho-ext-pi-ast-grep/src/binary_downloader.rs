@@ -146,6 +146,7 @@ fn extract_entries(
         let directory = entry_mode & 0o170000 == 0o040000
             || name.ends_with('/')
             || (made_by_dos && external_attributes == 16);
+        #[cfg(unix)]
         let mode = if entry_mode == 0 {
             if directory { 0o755 } else { 0o644 }
         } else {

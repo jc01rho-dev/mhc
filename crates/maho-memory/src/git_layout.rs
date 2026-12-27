@@ -257,7 +257,9 @@ mod tests {
     const ROOT: &str = "/repo";
 
     fn under(relative: &str) -> String {
-        format!("{ROOT}/{relative}")
+        normalize(&Path::new(ROOT).join(relative))
+            .to_string_lossy()
+            .into_owned()
     }
 
     fn linked() -> String {

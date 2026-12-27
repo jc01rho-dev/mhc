@@ -1,32 +1,46 @@
+#[cfg(unix)]
 use std::collections::HashMap;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io;
+#[cfg(unix)]
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(unix)]
+use std::sync::Weak;
+#[cfg(unix)]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(unix)]
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, PoisonError};
+#[cfg(unix)]
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+#[cfg(unix)]
+use serde_json::Map;
+use serde_json::{Value, json};
 
 use crate::host::HostError;
 use crate::manager::child_handle::Unsubscribe;
 use crate::manager::types::{
     ManagedRunner, ManagedRunnerError, ManagedRunnerResult, ManagedStartSpec,
 };
+#[cfg(unix)]
 use crate::runners::rpc::errors::RpcCommandError;
 use crate::runners::rpc::exit_mapping::ChildExitInput;
 use crate::runners::rpc::handle::{Clock, RpcChildHandle, RpcChildHandleOptions};
 use crate::runners::rpc::protocol_client::{
     RpcClientError, RpcClientPort, RpcEventListener, RpcExitListener,
 };
+#[cfg(unix)]
 use crate::runners::rpc::ui_auto_answer::build_auto_ui_response;
 use crate::runners::types::TerminateOptions;
 use crate::runners::{RunnerFailure, RunnerFailureKind, RunnerOutcome};
 
 const DEFAULT_HEARTBEAT_INTERVAL_MS: u64 = 10_000;
+#[cfg(unix)]
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const AVAILABILITY_CACHE_TTL: Duration = Duration::from_secs(30);
 
@@ -359,16 +373,20 @@ impl CloudPoolBackend for FerryxCliCloudBackend {
     }
 }
 
+#[cfg(unix)]
 type PendingSender = Sender<Result<Value, RpcClientError>>;
 
 #[derive(Default)]
 struct SocketClientState {
+    #[cfg(unix)]
     session_id: Option<String>,
+    #[cfg(unix)]
     pending: HashMap<String, PendingSender>,
     next_listener_id: u64,
     event_listeners: Vec<(u64, RpcEventListener)>,
     exit_listeners: Vec<(u64, RpcExitListener)>,
     exited: Option<ChildExitInput>,
+    #[cfg(unix)]
     closed: bool,
 }
 
@@ -382,7 +400,6 @@ pub struct RemoteSocketRpcClient {
 #[cfg(not(unix))]
 pub struct RemoteSocketRpcClient {
     state: Arc<Mutex<SocketClientState>>,
-    next_request_id: AtomicU64,
 }
 
 #[cfg(unix)]

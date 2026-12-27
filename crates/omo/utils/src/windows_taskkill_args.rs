@@ -473,7 +473,9 @@ mod refusal_tests {
         let parsed = parse_rows(&rows);
         assert!(!parsed.is_empty(), "real listing must yield rows");
         assert!(
-            parsed.iter().all(|row| row.pid > 0),
+            parsed
+                .iter()
+                .all(|row| row.pid > 0 || row.name == "System Idle Process"),
             "every parsed row must carry a pid: {parsed:?}"
         );
     }

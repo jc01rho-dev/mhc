@@ -1204,10 +1204,15 @@ mod tests {
             Style::Lime,
             Some(IntentTag::Creative),
         );
-        assert!(candidates[0].ends_with("claude/sonnet-4.creative.md"));
+        assert!(
+            Path::new(&candidates[0]).ends_with(Path::new("claude").join("sonnet-4.creative.md"))
+        );
         let found = match_spell_file(&paths, "anthropic/claude-sonnet-4", Some(Style::Lime), None)
             .expect("match");
-        assert!(found.ends_with("claude/sonnet.lime.md"), "{found:?}");
+        assert!(
+            Path::new(&found).ends_with(Path::new("claude").join("sonnet.lime.md")),
+            "{found:?}"
+        );
         let plain = match_spell_file(
             &paths,
             "anthropic/claude-sonnet-4",
@@ -1215,7 +1220,10 @@ mod tests {
             None,
         )
         .expect("plain");
-        assert!(plain.ends_with("claude/sonnet.md"), "{plain:?}");
+        assert!(
+            Path::new(&plain).ends_with(Path::new("claude").join("sonnet.md")),
+            "{plain:?}"
+        );
         assert!(intent_available(
             &paths,
             "anthropic/claude-sonnet-4",

@@ -10,6 +10,12 @@ final-status-level = "slow"
 filter = "package(maho-memory-core) & test(three_device_seeded_capture_model_converges_without_spliced_values)"
 slow-timeout = { period = "60s", terminate-after = 10 }
 
+# 200 seeded interleavings, each driven to quiescence: 171 s, 278 s and over 300 s on three Windows
+# runs, so the default 300 s kill sits inside its normal spread there too.
+[[profile.default.overrides]]
+filter = "package(maho-senpi-task) & test(given_200_randomized_event_interleavings_when_each_is_driven_to_quiescence)"
+slow-timeout = { period = "60s", terminate-after = 10 }
+
 # These drive the real `mhc` binary end to end (a host with session workers, or a print run whose
 # kibitzer child turn must deliver a nudge) against fixed per-event bounds. Beside a full shard on
 # a 4-core Windows runner the process startups alone outran those bounds, while the same tests

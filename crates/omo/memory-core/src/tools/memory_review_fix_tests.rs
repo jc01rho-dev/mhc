@@ -1,4 +1,5 @@
 // Source: packages/memory-core/src/tools/memory.ts, observed-versions.ts and commit-write.ts.
+#[cfg(unix)]
 use std::fs;
 
 use crate::tools::memory::{

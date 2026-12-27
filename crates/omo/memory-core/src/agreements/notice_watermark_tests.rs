@@ -232,7 +232,7 @@ fn cleanup_failure_is_reported_and_original_error_surfaces() {
         warnings.into_inner(),
         vec![(
             "[memory] Agreements watermark temporary-file cleanup failed:".to_string(),
-            Some("EACCES".to_string())
+            Some(crate::support::test_hooks::watermark_cleanup_failure_code())
         )]
     );
 }

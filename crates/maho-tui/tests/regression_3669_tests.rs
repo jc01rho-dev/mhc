@@ -270,7 +270,8 @@ fn keeps_old_top_row_when_table_relayouts_above_viewport() {
         }
     }
     assert_eq!(
-        terminal.scrollback_clears, 0,
+        base.scrollback_replays(),
+        0,
         "held: no replay during the turn"
     );
     let rows = buffer_rows(&terminal);

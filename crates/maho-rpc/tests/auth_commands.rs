@@ -516,6 +516,7 @@ async fn login_start_supplies_this_installations_device_id() {
 
 /// senpi#7407 + senpi#7815 (review HIGH): `expectedLoginId` must not delete a linked store's credential — the
 /// same refusal `logout` gives, with the `linked_signin` code.
+#[cfg(unix)]
 #[tokio::test]
 async fn logout_with_expected_login_id_refuses_a_linked_store() {
     let temp = tempfile::tempdir().expect("root");

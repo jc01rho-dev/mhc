@@ -991,13 +991,18 @@ mod tests {
                 .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
                 .collect()
         };
+        let absolute = std::env::temp_dir()
+            .join("work")
+            .join("memory")
+            .join("run-1");
+        let absolute = absolute.to_string_lossy().into_owned();
         let armed = env(&[
             ("SENPI_MEMORY_REFLECTION", "1"),
-            (REFLECTION_FORK_ROOT_ENV, "/work/memory/run-1"),
+            (REFLECTION_FORK_ROOT_ENV, absolute.as_str()),
         ]);
-        assert_eq!(fork_root(&armed), Some(PathBuf::from("/work/memory/run-1")));
+        assert_eq!(fork_root(&armed), Some(PathBuf::from(&absolute)));
         assert_eq!(
-            fork_root(&env(&[(REFLECTION_FORK_ROOT_ENV, "/work/memory/run-1")])),
+            fork_root(&env(&[(REFLECTION_FORK_ROOT_ENV, absolute.as_str())])),
             None
         );
         assert_eq!(fork_root(&env(&[("SENPI_MEMORY_REFLECTION", "1")])), None);
@@ -1050,6 +1055,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn reflection_work_inside_the_worktree_is_allowed() {
         let fence = fence();

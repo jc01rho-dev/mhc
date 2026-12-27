@@ -283,22 +283,18 @@ async fn a_walk_from_home_never_enters_a_macos_privacy_protected_folder() {
     )
     .await
     .unwrap();
-    let mut globbed: Vec<String> = globbed
+    let mut globbed: Vec<std::path::PathBuf> = globbed
         .entries
         .iter()
-        .map(|entry| {
-            entry
-                .path
-                .strip_prefix(&f.root)
-                .unwrap()
-                .to_string_lossy()
-                .into_owned()
-        })
+        .map(|entry| entry.path.strip_prefix(&f.root).unwrap().to_path_buf())
         .collect();
     globbed.sort();
     assert_eq!(
         globbed,
-        ["dir/a.ts".to_owned(), "projects/match.ts".to_owned()]
+        [
+            std::path::PathBuf::from("dir").join("a.ts"),
+            std::path::PathBuf::from("projects").join("match.ts"),
+        ]
     );
 
     let grepped = maho_machine_ops::files::grep::local_grep_guarded(
