@@ -1,16 +1,7 @@
 //! Port of senpi packages/coding-agent/src/core/session-record.ts.
 
+use maho_agent::agent_loop::ToolCallStage;
 use serde_json::Value;
-
-/// Where a nested call's time goes after it passed preflight (senpi `NestedCallRecorder.enter`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum NestedStage {
-    Execute,
-    After,
-}
-
-/// Reports a nested call's stage boundaries to its recorder.
-pub(crate) type NestedStageSink = std::sync::Arc<dyn Fn(NestedStage) + Send + Sync>;
 
 /// Stage boundaries of one nested call, aligned with `NestedCallRecorder::calls`.
 struct StageClock {
@@ -34,6 +25,21 @@ impl StageClock {
         let preflight = at(self.execute);
         let before_after = at(self.after).max(preflight);
         (preflight, before_after - preflight, total_ms - before_after)
+    }
+
+    /// Writes the call's duration and its stage times as of `now` into `record`.
+    fn write_times(
+        &self,
+        record: &mut maho_ai::types::NestedToolCallRecord,
+        now: std::time::Instant,
+        total: std::time::Duration,
+    ) {
+        let total_ms = u64::try_from(total.as_millis()).unwrap_or(u64::MAX);
+        let (preflight, execute, after) = self.split(now, total_ms);
+        record.duration_ms = Some(total_ms);
+        record.preflight_ms = Some(preflight);
+        record.execute_ms = Some(execute);
+        record.after_ms = Some(after);
     }
 }
 
@@ -82,13 +88,13 @@ impl NestedCallRecorder {
     }
 
     /// Marks the moment the call enters `stage`.
-    pub(crate) fn enter(&mut self, index: usize, stage: NestedStage) {
+    pub(crate) fn enter(&mut self, index: usize, stage: ToolCallStage) {
         let Some(clock) = self.clocks.get_mut(index) else {
             return;
         };
         let slot = match stage {
-            NestedStage::Execute => &mut clock.execute,
-            NestedStage::After => &mut clock.after,
+            ToolCallStage::Execute => &mut clock.execute,
+            ToolCallStage::After => &mut clock.after,
         };
         *slot = Some(std::time::Instant::now());
     }
@@ -142,14 +148,7 @@ impl NestedCallRecorder {
             } else {
                 maho_ai::types::NestedToolCallStatus::Ok
             };
-            let total = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
-            record.duration_ms = Some(total);
-            if let Some(clock) = self.clocks.get(index) {
-                let (preflight, execute, after) = clock.split(std::time::Instant::now(), total);
-                record.preflight_ms = Some(preflight);
-                record.execute_ms = Some(execute);
-                record.after_ms = Some(after);
-            }
+            self.clocks[index].write_times(record, std::time::Instant::now(), elapsed);
             if failed {
                 let text = maho_ai::utils::text::content_text(&result.content, "\n");
                 if !text.is_empty() {
@@ -159,12 +158,20 @@ impl NestedCallRecorder {
         }
     }
 
+    /// Copy of the record so far; a call still running carries the times it has spent up to now.
     pub(crate) fn snapshot(&self) -> Option<maho_ai::types::NestedToolCalls> {
         if self.calls.is_empty() && !self.incomplete {
             return None;
         }
+        let now = std::time::Instant::now();
+        let mut calls = self.calls.clone();
+        for (call, clock) in calls.iter_mut().zip(&self.clocks) {
+            if call.status == maho_ai::types::NestedToolCallStatus::Unfinished {
+                clock.write_times(call, now, now.saturating_duration_since(clock.started));
+            }
+        }
         Some(maho_ai::types::NestedToolCalls {
-            calls: self.calls.clone(),
+            calls,
             complete: !self.incomplete
                 && self
                     .calls
@@ -310,8 +317,8 @@ mod tests {
         let result = maho_agent::types::AgentToolResult::text("ok");
         let record = recorder.start("root/1", "read", &json!({}));
         let index = record.expect("recorded");
-        recorder.enter(index, NestedStage::Execute);
-        recorder.enter(index, NestedStage::After);
+        recorder.enter(index, ToolCallStage::Execute);
+        recorder.enter(index, ToolCallStage::After);
         // When
         recorder.finish(record, std::time::Duration::from_millis(40), &result);
         // Then
@@ -322,6 +329,28 @@ mod tests {
         assert!(stages.iter().all(Option::is_some));
         assert_eq!(stages.iter().flatten().sum::<u64>(), 40);
         assert_eq!(call.slowest_handlers, Some(Vec::new()));
+    }
+
+    #[test]
+    fn a_snapshot_times_the_calls_that_are_still_running() {
+        // Given: one call still in preflight and one whose tool is running.
+        let mut recorder = NestedCallRecorder::default();
+        recorder.start("root/1", "read", &json!({}));
+        let running = recorder.start("root/2", "bash", &json!({}));
+        recorder.enter(running.expect("recorded"), ToolCallStage::Execute);
+        // When
+        let snapshot = recorder.snapshot().expect("nested calls");
+        // Then: time lands in the stage each call is in, and no later stage has any.
+        assert!(!snapshot.complete);
+        let [waiting, running] = snapshot.calls.as_slice() else {
+            panic!("two calls");
+        };
+        assert!(waiting.duration_ms.is_some());
+        assert_eq!(waiting.preflight_ms, waiting.duration_ms);
+        assert_eq!((waiting.execute_ms, waiting.after_ms), (Some(0), Some(0)));
+        let spent = running.preflight_ms.expect("preflight") + running.execute_ms.expect("execute");
+        assert_eq!(running.duration_ms, Some(spent));
+        assert_eq!(running.after_ms, Some(0));
     }
 
     #[test]
