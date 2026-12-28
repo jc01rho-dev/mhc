@@ -201,7 +201,9 @@ pub fn code_piece(params: &Value, request: &Value) -> Option<Value> {
     {
         return None;
     }
-    let mut piece = json!({ "prompt": request["prompt"], "project": project });
+    let prompt = request.get("prompt").and_then(Value::as_str)?;
+    let title: String = prompt.lines().next()?.chars().take(100).collect();
+    let mut piece = json!({ "prompt": prompt, "project": project, "title": title });
     if let Some(minutes) = request.get("timeoutMinutes") {
         piece["timeout_minutes"] = minutes.clone();
     }
@@ -353,6 +355,7 @@ pub fn register_fleet_tool(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dots_tool::PieceReply;
     use std::sync::Mutex;
 
     fn record(id: &str, state: &str, machine: Option<&str>) -> String {
@@ -403,16 +406,46 @@ mod tests {
             piece(
                 json!({"prompt": "p", "needs": "code", "project": "/p", "model": "", "timeout_minutes": 5})
             ),
-            Some(json!({"prompt": "p", "project": "/p", "timeout_minutes": 5}))
+            Some(json!({"prompt": "p", "project": "/p", "title": "p", "timeout_minutes": 5}))
         );
         for fleet in [
             json!({"prompt": "p", "needs": "network", "project": "/p"}),
             json!({"prompt": "p", "needs": "code"}),
             json!({"prompt": "p", "needs": "code", "project": "/p", "machine": "linux8"}),
             json!({"prompt": "p", "needs": "code", "project": "/p", "model": "m"}),
+            json!({"prompt": "p", "needs": "code", "project": "/p", "thinking": "high"}),
+            json!({"prompt": "p", "needs": "code", "project": "p"}),
         ] {
             assert_eq!(piece(fleet.clone()), None, "{fleet}");
         }
+    }
+
+    #[tokio::test]
+    async fn code_goes_to_the_dots_with_every_field_their_tool_requires_and_never_to_the_fleet() {
+        let fleet_calls = Arc::new(Mutex::new(Vec::new()));
+        let call = scripted(vec![], Arc::clone(&fleet_calls));
+        let pieces = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&pieces);
+        let piece: PieceCall = Arc::new(move |input, _| {
+            sink.lock().unwrap().push(input);
+            Box::pin(async {
+                Ok(PieceReply {
+                    text: "failed there".into(),
+                    error: true,
+                })
+            })
+        });
+        let params = json!({"prompt": "fix it\ndetails", "needs": "code", "project": "/p"});
+        let result = execute(call, piece, params, None, None).await.unwrap();
+        assert_eq!(result.is_error, Some(true));
+        assert!(fleet_calls.lock().unwrap().is_empty());
+        let pieces = pieces.lock().unwrap();
+        assert_eq!(pieces.len(), 1);
+        let required = crate::dots_tool::definition().parameters["required"].clone();
+        for key in required.as_array().unwrap() {
+            assert!(pieces[0].get(key.as_str().unwrap()).is_some(), "{key}");
+        }
+        assert_eq!(pieces[0]["title"], "fix it");
     }
 
     #[tokio::test]
