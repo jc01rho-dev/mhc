@@ -693,7 +693,7 @@ async fn stop_active(
             && frame["type"] == "result"
             && runs
                 .active()
-                .is_some_and(|run| frame["cellId"] == run.input.cell_id)
+                .is_some_and(|run| frame["cellId"].as_str() == Some(run.input.cell_id.as_str()))
         {
             break;
         }
