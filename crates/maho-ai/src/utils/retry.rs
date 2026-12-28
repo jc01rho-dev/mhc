@@ -1,6 +1,8 @@
 //! Port of senpi packages/ai/src/utils/retry.ts.
 
-use crate::types::{AbortSource, AssistantMessage, AssistantStopDetails, StopReason};
+use crate::types::{
+    AbortSource, AssistantMessage, AssistantStopDetails, StopReason, UsageLimitScope,
+};
 use crate::utils::abort::AbortSignal;
 use crate::utils::empty_response_errors::{
     FORWARDED_EMPTY_RESPONSE_ERROR, FORWARDED_EMPTY_TOOL_USE_ERROR,
@@ -557,6 +559,10 @@ pub struct ProviderStallDescriptionOptions {
     pub attempts: Option<u32>,
     pub model: Option<String>,
     pub recovery: Option<StallRecovery>,
+    /// The usage-limit scope `describeProviderFailureForUser` words, when the failure is a limit.
+    pub usage_limit: Option<UsageLimitScope>,
+    /// The account limit's reset as the caller knows it, used when the provider text names none.
+    pub resets_at: Option<String>,
 }
 
 /// JS number-to-string for the rounded one-decimal values produced here.
@@ -2140,6 +2146,7 @@ mod tests {
             attempts: Some(2),
             model: Some("m1".into()),
             recovery: Some(StallRecovery::NoFallbackConfigured),
+            ..Default::default()
         };
         assert_eq!(
             describe_provider_stall_for_user(

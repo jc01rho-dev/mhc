@@ -1,6 +1,7 @@
 use super::assistant_thinking_run::read_thinking_run;
 use super::handoff_fold::{AssistantTextSegment, HandoffSegment, split_handoff_blocks};
 use crate::theme::{Theme, ThemeColor};
+use maho_ai::types::UsageLimitScope;
 use maho_ai::utils::{
     provider_failure_description::{
         describe_provider_failure_for_user, strip_turn_retry_suppression_prefix,
@@ -43,6 +44,28 @@ pub struct AssistantRenderDescriptorOptions<'a> {
     /// Shows the turn-ending error or abort notice even though the row holds tool calls (a replayed turn).
     pub owns_turn_notice: bool,
 }
+fn described_provider_error(message: &Value, error: Option<&str>) -> Option<String> {
+    let cause = &message["errorCause"];
+    let usage_limit = match (cause["type"].as_str(), cause["scope"].as_str()) {
+        // Account advice is published as written; model refusals retain their raw diagnostic.
+        (Some("usage_limit"), Some("account")) => {
+            return error.map(strip_turn_retry_suppression_prefix);
+        }
+        (Some("usage_limit"), Some("model")) => Some(UsageLimitScope::Model),
+        (None, _) => maho_core::retry_fallback::usage_limit::credit_refusal_scope(error),
+        _ => None,
+    };
+    let model = usage_limit.and_then(|_| message["provider"].as_str().map(str::to_owned));
+    describe_provider_failure_for_user(
+        error,
+        &ProviderStallDescriptionOptions {
+            model,
+            usage_limit,
+            ..Default::default()
+        },
+    )
+}
+
 fn visible(content: &Value, provider_native: bool) -> bool {
     match content["type"].as_str() {
         Some("text") => content["text"]
@@ -368,7 +391,7 @@ pub fn create_assistant_render_descriptors(
         Some("length") if !options.provider_error_owned => Some("Error: Model stopped because it reached the maximum output token limit. The response may be incomplete.".into()),
         Some("aborted") if (!options.has_tool_calls || options.owns_turn_notice) && !options.provider_error_owned => Some(error_message.filter(|message| !message.is_empty() && *message != "Request was aborted").map_or_else(|| "Operation aborted".into(), strip_turn_retry_suppression_prefix)),
         Some("error") if (!options.has_tool_calls || options.owns_turn_notice) && !options.provider_error_owned && !message["diagnostics"].as_array().is_some_and(|ds| ds.iter().any(|d| d["type"] == "server_fallback_aborted")) => {
-            Some(describe_provider_failure_for_user(error_message, &ProviderStallDescriptionOptions::default()).unwrap_or_else(|| {
+            Some(described_provider_error(message, error_message).unwrap_or_else(|| {
                 let stripped = strip_turn_retry_suppression_prefix(error_message.unwrap_or_default());
                 format!("Error: {}", if stripped.is_empty() { "Unknown error" } else { &stripped })
             }))

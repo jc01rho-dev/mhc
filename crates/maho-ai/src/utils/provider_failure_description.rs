@@ -1,5 +1,6 @@
 //! Port of senpi packages/ai/src/utils/provider-failure-description.ts.
 
+use crate::types::UsageLimitScope;
 use crate::utils::retry::{
     ProviderStallDescriptionOptions, StallRecovery, describe_provider_stall_for_user,
     format_stall_duration, is_anthropic_third_party_billing_message, retried_sentence,
@@ -8,6 +9,45 @@ use regex::{Regex, RegexBuilder};
 use std::sync::LazyLock;
 
 const CLAUDE_EXTRA_USAGE_URL: &str = "https://claude.ai/settings/usage";
+
+/// Opens the sentence an adapter adds when its own account-limit text already names the next step
+/// (senpi#3615). Such text is shown as written instead of the generic switch-provider advice.
+const ACCOUNT_LIMIT_NEXT_STEP_LEAD: &str = "To keep going now, ";
+static RETRY_AFTER_MARKER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\s*\(retry-after-ms: \d+\)$").unwrap_or_else(|e| panic!("{e}")));
+static OUT_OF_CREDIT_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    ci(
+        r"credit[- ]balance|insufficient[_ -]quota|purchase credits|credits[-_ ]required|credits are required|out of credits?\b",
+    )
+});
+static RESET_PATTERN: LazyLock<Regex> = LazyLock::new(|| ci(r#"\bresets?\s+([^"}\n]+)"#));
+
+/// Whether a provider refusal is about an empty credit balance rather than a usage limit.
+pub fn is_out_of_credit_message(message: &str) -> bool {
+    OUT_OF_CREDIT_PATTERN.is_match(message)
+}
+
+/// Advice that takes precedence over a generic limit or reset time (senpi#3615, senpi#5518).
+pub fn specific_limit_advice(
+    message: &str,
+    provider: &str,
+    scope: UsageLimitScope,
+) -> Option<String> {
+    if scope == UsageLimitScope::Account && message.contains(ACCOUNT_LIMIT_NEXT_STEP_LEAD) {
+        return Some(RETRY_AFTER_MARKER.replace(message, "").into_owned());
+    }
+    if !is_out_of_credit_message(message) {
+        return None;
+    }
+    let scope = match scope {
+        UsageLimitScope::Account => "",
+        UsageLimitScope::Model => " for this model",
+    };
+    let space = if provider.is_empty() { "" } else { " " };
+    Some(format!(
+        "The {provider}{space}account is out of credit{scope}. Add credit to it, or choose another configured provider."
+    ))
+}
 
 /// senpi#4329: `PROVIDER_NOT_CONFIGURED_PREFIX` from `../auth/resolve.rs`, repeated here because
 /// importing the auth module would pull it into this entry's dependency graph. The description test
@@ -119,6 +159,29 @@ pub fn describe_provider_failure_for_user(
         return Some(format!(
             "{provider} is not connected: no API key or sign-in is saved for it. Connect the provider, or choose another model."
         ));
+    }
+    if let Some(usage_limit) = options.usage_limit {
+        let provider = options
+            .model
+            .as_deref()
+            .and_then(|model| model.split('/').next())
+            .unwrap_or_default();
+        if let Some(advice) = specific_limit_advice(message, provider, usage_limit) {
+            return Some(advice);
+        }
+        if usage_limit == UsageLimitScope::Account {
+            let reset = RESET_PATTERN
+                .captures(message)
+                .and_then(|captures| captures.get(1))
+                .map(|reset| reset.as_str().trim().trim_end_matches(['.', ';']))
+                .or(options.resets_at.as_deref())
+                .filter(|reset| !reset.is_empty())
+                .map_or_else(String::new, |reset| format!(" (resets {reset})"));
+            let space = if provider.is_empty() { "" } else { " " };
+            return Some(format!(
+                "The {provider}{space}account usage limit has been reached{reset}. Switch to another provider, or configure another provider in retry.fallbackChains."
+            ));
+        }
     }
     if let Some(stall) = describe_provider_stall_for_user(Some(message), options) {
         return Some(stall);
@@ -335,6 +398,7 @@ mod tests {
             attempts: Some(1),
             model: None,
             recovery: Some(StallRecovery::ChainExhausted),
+            ..Default::default()
         };
         assert_eq!(
             describe_provider_failure_for_user(
@@ -373,5 +437,97 @@ mod tests {
             )
             .is_some()
         );
+    }
+
+    const CREDIT_BALANCE: &str = r#"400 {"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits."}}"#;
+
+    /// "an out-of-credit refusal is not worded as a usage limit (senpi#5518)": "names the empty
+    /// credit balance and its remedy"
+    #[test]
+    fn names_the_empty_credit_balance_and_its_remedy() {
+        let text = describe_provider_failure_for_user(
+            Some(CREDIT_BALANCE),
+            &ProviderStallDescriptionOptions {
+                model: Some("anthropic/claude-opus-5".into()),
+                usage_limit: Some(UsageLimitScope::Account),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            text.as_deref(),
+            Some(
+                "The anthropic account is out of credit. Add credit to it, or choose another configured provider."
+            )
+        );
+    }
+
+    /// "words other credit exhaustion the same way"
+    #[test]
+    fn words_other_credit_exhaustion_the_same_way() {
+        for raw in [
+            "insufficient_quota: You exceeded your current quota, please check your plan and billing details.",
+            "402 Payment Required: credits are required to use this model",
+            "CREDITS_REQUIRED",
+            "Out of credits.",
+        ] {
+            let text = describe_provider_failure_for_user(
+                Some(raw),
+                &ProviderStallDescriptionOptions {
+                    model: Some("openai/gpt-6".into()),
+                    usage_limit: Some(UsageLimitScope::Account),
+                    ..Default::default()
+                },
+            )
+            .expect("credit description");
+            assert!(text.contains("account is out of credit"), "{raw}: {text}");
+        }
+    }
+
+    /// "keeps the usage-limit wording for a real usage limit (control)"
+    #[test]
+    fn keeps_the_usage_limit_wording_for_a_real_usage_limit() {
+        let options = ProviderStallDescriptionOptions {
+            model: Some("anthropic-subscription/claude-opus-5".into()),
+            usage_limit: Some(UsageLimitScope::Account),
+            resets_at: Some("Tue 2pm".into()),
+            ..Default::default()
+        };
+        for (raw, reset) in [
+            ("You've hit your weekly limit · resets Mon 9am", "Mon 9am"),
+            ("You've hit your weekly limit", "Tue 2pm"),
+        ] {
+            let text = describe_provider_failure_for_user(Some(raw), &options)
+                .expect("usage limit description");
+            assert!(text.contains(&format!(
+                "account usage limit has been reached (resets {reset})"
+            )));
+        }
+    }
+
+    #[test]
+    fn a_model_limit_without_credit_exhaustion_is_not_an_account_limit() {
+        let options = ProviderStallDescriptionOptions {
+            usage_limit: Some(UsageLimitScope::Model),
+            ..Default::default()
+        };
+        assert_eq!(
+            describe_provider_failure_for_user(Some("Model usage limit reached"), &options),
+            None
+        );
+    }
+
+    /// A caller whose account-limit text already names the next step keeps it as written, with the
+    /// retry marker removed (senpi#3615).
+    #[test]
+    fn keeps_account_limit_next_step_text_without_the_retry_marker() {
+        let text = describe_provider_failure_for_user(
+            Some("To keep going now, purchase credits (retry-after-ms: 45000)"),
+            &ProviderStallDescriptionOptions {
+                model: Some("anthropic/claude-opus-5".into()),
+                usage_limit: Some(UsageLimitScope::Account),
+                ..Default::default()
+            },
+        );
+        assert_eq!(text.as_deref(), Some("To keep going now, purchase credits"));
     }
 }

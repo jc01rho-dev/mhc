@@ -9,12 +9,6 @@ static NON_NETWORK: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
     )
     .ok()
 });
-static OUT_OF_CREDIT: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(
-        r"(?i)credit[- ]balance|insufficient[_ -]quota|purchase credits|credits[-_ ]required|credits are required|out of credits?\b",
-    )
-    .unwrap_or_else(|error| panic!("invalid out-of-credit pattern: {error}"))
-});
 static NETWORK: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
     regex::Regex::new(
         r"(?i)network error|service unavailable|connection (?:error|lost|reset)|fetch failed|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|socket hang up|overloaded",
@@ -189,7 +183,7 @@ pub(crate) fn is_retryable_provider_message(
     message: &maho_ai::types::AssistantMessage,
     context_window: u64,
 ) -> bool {
-    use maho_ai::types::{StopReason, UsageLimitScope};
+    use maho_ai::types::StopReason;
     use maho_ai::utils::retry::{
         OAUTH_REFRESH_UNAVAILABLE_DIAGNOSTIC, is_provider_timeout_error,
         is_retryable_assistant_error,
@@ -249,19 +243,11 @@ pub(crate) fn is_retryable_provider_message(
                 message.error_message.as_deref(),
             )
         });
-    if usage_limit == Some(UsageLimitScope::Account)
-        || (usage_limit == Some(UsageLimitScope::Model)
-            && message
-                .error_message
-                .as_deref()
-                .is_some_and(|error| OUT_OF_CREDIT.is_match(error)))
-    {
-        return false;
-    }
     maho_ai::utils::provider_failure_description::describe_provider_failure_for_user(
         message.error_message.as_deref(),
         &maho_ai::utils::retry::ProviderStallDescriptionOptions {
             model: Some(format!("{}/{}", message.provider, message.model)),
+            usage_limit,
             ..Default::default()
         },
     )

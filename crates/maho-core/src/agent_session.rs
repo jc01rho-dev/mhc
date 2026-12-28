@@ -15437,6 +15437,7 @@ impl AgentSession {
                 } else {
                     maho_ai::utils::retry::StallRecovery::NoFallbackConfigured
                 }),
+                ..Default::default()
             },
         )
         .or_else(|| {
