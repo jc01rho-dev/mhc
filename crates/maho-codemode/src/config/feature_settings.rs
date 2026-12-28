@@ -16,6 +16,17 @@ pub struct IsolationSettings {
     pub js: JsIsolation,
 }
 
+/// `jsCells` (senpi#7381). Both are off by default, so the kernel, its globals and the default eval prompt stay as
+/// they were.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct JsCellsSettings {
+    /// Run JS cells written in TypeScript with their types erased; the prompt says so.
+    pub typescript: bool,
+    /// Install the `scope()` helper for `await using` cleanup; the prompt documents it.
+    pub scope: bool,
+}
+
 /// The environment wins over the file, the file over the host default; an unknown value is ignored.
 ///
 /// senpi#7901: an engine that withholds engine-only names always runs the kernel in its own process. A

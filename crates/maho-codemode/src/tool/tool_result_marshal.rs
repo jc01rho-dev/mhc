@@ -2,7 +2,8 @@ use maho_ext_api::{AgentToolResult, ContentBlock};
 use serde_json::{Value, json};
 
 pub fn tool_result_is_error(result: &AgentToolResult) -> bool {
-    result.details.get("isError").and_then(Value::as_bool) == Some(true)
+    result.is_error == Some(true)
+        || result.details.get("isError").and_then(Value::as_bool) == Some(true)
 }
 
 pub fn marshal_tool_result(result: &AgentToolResult) -> Value {

@@ -57,6 +57,8 @@ mod eval_request;
 mod eval_result_details;
 #[path = "eval_schema.rs"]
 mod eval_schema;
+#[path = "eval_scoped_watches.rs"]
+mod eval_scoped_watches;
 #[path = "eval_status.rs"]
 mod eval_status;
 #[path = "eval_status_ticker.rs"]
@@ -93,10 +95,16 @@ mod js_kernel;
 mod js_kernel_contract;
 #[path = "js_kernel_globals_ledger.rs"]
 mod js_kernel_globals_ledger;
+#[path = "js_kernel_scope.rs"]
+mod js_kernel_scope;
+#[path = "js_last_expression.rs"]
+mod js_last_expression;
 #[path = "js_rewrite_imports.rs"]
 mod js_rewrite_imports;
 #[path = "js_run_queue.rs"]
 mod js_run_queue;
+#[path = "js_typescript_cells.rs"]
+mod js_typescript_cells;
 #[path = "js_value_repr_and_parallel.rs"]
 mod js_value_repr_and_parallel;
 #[path = "json_tree.rs"]

@@ -49,6 +49,7 @@ impl StartingActor {
                 ceiling_bytes: 2_147_483_648,
             },
             env_passthrough: None,
+            scope_helper: false,
             worker_entry: Some(
                 Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/startup-worker.js"),
             ),

@@ -1,4 +1,4 @@
-use super::rewrite_imports::rewrite_imports;
+use super::{rewrite_imports::rewrite_imports, typescript_cell::typescript_cell_source};
 use crate::bridge::{protocol::BridgeConnectionConfig, reserved::*};
 use crate::kernels::shared::kernel_prelude_plan::{KernelPreludePlan, KernelPreludeTracker};
 use maho_tools::definition::KernelPrelude;
@@ -11,6 +11,8 @@ pub struct LocalModuleLoaderOptions {
     pub cwd: PathBuf,
     pub local_roots: Option<crate::bridge::protocol::LocalRoots>,
     pub artifacts_dir: Option<PathBuf>,
+    /// `jsCells.typescript`: run cells written in TypeScript with their types erased.
+    pub typescript_cells: bool,
 }
 
 pub fn local_bridge_connection(options: &LocalModuleLoaderOptions) -> BridgeConnectionConfig {
@@ -104,6 +106,7 @@ pub fn contribution_prelude(plan: &KernelPreludePlan) -> String {
 
 pub struct LocalModuleLoader {
     prelude: String,
+    typescript_cells: bool,
     tracker: std::sync::Mutex<KernelPreludeTracker>,
 }
 
@@ -123,6 +126,7 @@ impl LocalModuleLoader {
         );
         Ok(Self {
             prelude,
+            typescript_cells: options.typescript_cells,
             tracker: std::sync::Mutex::new(KernelPreludeTracker::default()),
         })
     }
@@ -191,6 +195,12 @@ impl LocalModuleLoader {
             None => full_prelude,
         };
         let mut prepared = json!({"prelude":full_prelude,"code":rewrite_imports(code)});
+        if self.typescript_cells
+            && let Some(source) = typescript_cell_source(code)
+            && prepared["code"] != source.as_str()
+        {
+            prepared["typescriptCode"] = json!(source);
+        }
         if let Some(file) = source_file {
             prepared["sourceFile"] = json!(file);
         }
@@ -209,6 +219,7 @@ mod tests {
             cwd: PathBuf::from("/tmp/session"),
             local_roots: None,
             artifacts_dir: None,
+            typescript_cells: false,
         })
         .expect("loader");
         let code = loader

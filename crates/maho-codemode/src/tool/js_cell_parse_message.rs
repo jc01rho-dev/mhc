@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 
 const BUN_PARSE_LOCATOR: &str = r#"import { readFileSync } from "node:fs";
 const code = readFileSync(0, "utf8");
-const transpiler = new Bun.Transpiler({ loader: "js" });
+const transpiler = new Bun.Transpiler({ loader: process.env.SENPI_CELL_LOADER });
 const pick = (error) => {
 	const list = Array.isArray(error?.errors) ? error.errors : [error];
 	for (const item of list) {
@@ -35,9 +35,10 @@ if (loc) process.stdout.write(`${loc.line}:${loc.column}`);
 
 static QUOTED_HEREDOC_RE: OnceLock<regex::Regex> = OnceLock::new();
 
-fn locate_js_parse_error(code: &str) -> Option<(usize, usize)> {
+fn locate_js_parse_error(code: &str, typescript: bool) -> Option<(usize, usize)> {
     let mut child = Command::new("bun")
         .args(["-e", BUN_PARSE_LOCATOR])
+        .env("SENPI_CELL_LOADER", if typescript { "ts" } else { "js" })
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -55,7 +56,7 @@ fn locate_js_parse_error(code: &str) -> Option<(usize, usize)> {
     Some((line.parse().ok()?, column.parse().ok()?))
 }
 
-fn split_js_lines(code: &str) -> Vec<&str> {
+pub(crate) fn split_js_lines(code: &str) -> Vec<&str> {
     let mut lines = Vec::new();
     let mut start = 0;
     let mut chars = code.char_indices().peekable();
@@ -79,8 +80,10 @@ fn split_js_lines(code: &str) -> Vec<&str> {
     lines
 }
 
-pub fn js_cell_parse_message(code: &str, message: &str) -> String {
-    let Some((line_number, column)) = locate_js_parse_error(code) else {
+/// Locates a compile error in the submitted cell. A TypeScript cell keeps every token's position when its types are
+/// erased, so a TypeScript parse locates its real error.
+pub fn js_cell_parse_message(code: &str, message: &str, typescript: bool) -> String {
+    let Some((line_number, column)) = locate_js_parse_error(code, typescript) else {
         return message.to_owned();
     };
     let lines = split_js_lines(code);

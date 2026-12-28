@@ -341,7 +341,14 @@ pub async fn run_eval_cell(
             return Err(error);
         }
     };
+    let watches = options
+        .settings
+        .js_cells
+        .scope
+        .then(|| handler.scoped_watches.clone());
+    let watch_cell = invocation.cell_id.clone();
     let run_input = EvalKernelRunInput {
+        scoped_watches: watches.clone(),
         // senpi#8614: the model may have switched since the kernel started, so each cell carries the
         // requesting model's environment from this call's context.
         model_env: invocation.context.as_ref().map(|context| {
@@ -367,6 +374,22 @@ pub async fn run_eval_cell(
             let _ = started_tx.send(serde_json::json!({"type":"host-started"}));
         })),
         on_message: Some(Arc::new(move |message| {
+            // Transfer synchronously: the kernel can start the next cell before this one drains its frames.
+            if let Some(watches) = &watches {
+                if watches.observe(message) {
+                    return;
+                }
+                if message["type"] == "result"
+                    && message["ok"] == true
+                    && message["cellId"] == watch_cell
+                {
+                    watches.commit_moves();
+                }
+            } else if message["type"] == "status"
+                && message["event"]["op"] == crate::bridge::reserved::SCOPE_MONITOR_OP
+            {
+                return;
+            }
             let _ = messages_tx.send(message.clone());
         })),
         resolve_at_start: load_at_start(&invocation, &options),
@@ -417,6 +440,7 @@ pub async fn run_eval_cell(
     let failed_options = options.clone();
     let failed_cell_id = invocation.cell_id.clone();
     let failed_language = invocation.input.language;
+    let failed_watches = handler.scoped_watches.clone();
     let run_bound = async move {
         let _context_guard = context_guard;
         let operation = kernel.run(run_input);
@@ -575,6 +599,20 @@ pub async fn run_eval_cell(
                 cell.source.interrupt_note = note;
             }
         }
+        for failure in handler.scoped_watches.stop_held().await {
+            match &mut result {
+                Err(error) => error.push_str(&format!("\n{failure}")),
+                Ok(frame) if frame["ok"] == true => {
+                    frame["ok"] = serde_json::json!(false);
+                    frame["error"] = serde_json::json!({"message":failure});
+                }
+                Ok(_) => {
+                    if let Err(error) = handler.builder.push(&format!("{failure}\n")).await {
+                        result = Err(format!("{error}\n{failure}"));
+                    }
+                }
+            }
+        }
         let settles_as_result = capacity_cancelled.load(std::sync::atomic::Ordering::SeqCst)
             || session_disposed.load(std::sync::atomic::Ordering::SeqCst);
         let final_result = match result {
@@ -590,6 +628,7 @@ pub async fn run_eval_cell(
                     let message = super::js_cell_parse_message::js_cell_parse_message(
                         &handler.builder.state.input.code,
                         result["error"]["message"].as_str().unwrap_or(""),
+                        work_options.settings.js_cells.typescript,
                     );
                     result["error"]["message"] = serde_json::Value::String(message);
                 }
@@ -682,8 +721,11 @@ pub async fn run_eval_cell(
         let result = match worker.await {
             Ok(result) => result,
             Err(error) => {
-                let error = format!("Eval execution task failed: {error}");
+                let mut error = format!("Eval execution task failed: {error}");
                 failed_execution.cancel(AbortReason::new("Error", &error));
+                for failure in failed_watches.stop_held().await {
+                    error.push_str(&format!("\n{failure}"));
+                }
                 let pending = async {
                     let handle = failed_execution.wait_interrupt_handle().await?;
                     let retained = handle.state_retained.await.ok()?;

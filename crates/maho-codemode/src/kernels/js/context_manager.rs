@@ -61,6 +61,7 @@ pub(super) struct WorkerOptions {
     pub(super) names: KernelToolNames,
     memory: crate::bridge::protocol::KernelMemoryThresholds,
     env_passthrough: Option<Vec<String>>,
+    scope_helper: bool,
     #[cfg(test)]
     worker_entry: Option<PathBuf>,
 }
@@ -92,6 +93,7 @@ impl WorkerOptions {
             },
             memory: Some(&self.memory),
             env_passthrough: self.env_passthrough.as_deref(),
+            scope_helper: self.scope_helper,
         }
     }
 }
@@ -107,9 +109,12 @@ pub struct JavaScriptKernelStart {
     pub memory: crate::bridge::protocol::KernelMemoryThresholds,
     /// `Some` scrubs secret-looking variables from the kernel child env, keeping these names.
     pub env_passthrough: Option<Vec<String>>,
+    /// `jsCells`: run TypeScript cells with their types erased, and install the `scope()` helper.
+    pub js_cells: crate::config::feature_settings::JsCellsSettings,
 }
 
 pub struct JavaScriptKernel {
+    watches: Arc<Mutex<crate::tool::scoped_watches::WorkerWatches>>,
     memory_measure: crate::extension::kernel_registry::KernelMeasure,
     cached_memory: Arc<Mutex<Option<u64>>>,
     commands: mpsc::UnboundedSender<Command>,
@@ -208,6 +213,7 @@ impl JavaScriptKernel {
                     ceiling_bytes: 2_147_483_648,
                 },
                 env_passthrough: None,
+                js_cells: Default::default(),
             },
         )
         .await
@@ -226,6 +232,7 @@ impl JavaScriptKernel {
             shutdown,
             memory,
             env_passthrough,
+            js_cells,
         } = start;
         let owner_signal = shutdown.signal();
         let startup_owner = owner_signal.clone();
@@ -234,6 +241,7 @@ impl JavaScriptKernel {
             cwd: cwd.into(),
             local_roots: connection.local_roots.clone(),
             artifacts_dir: connection.artifacts_dir.as_ref().map(PathBuf::from),
+            typescript_cells: js_cells.typescript,
         })?;
         let options = WorkerOptions {
             isolation,
@@ -246,6 +254,7 @@ impl JavaScriptKernel {
             names,
             memory,
             env_passthrough,
+            scope_helper: js_cells.scope,
             #[cfg(test)]
             worker_entry: None,
         };
@@ -299,6 +308,7 @@ impl JavaScriptKernel {
             }),
             Arc::new(move || worker_pid.lock().expect("JS pid lock").is_some()),
         ));
+        let watches = slot.watches.clone();
         let actor = tokio::spawn(run_actor(
             options,
             slot,
@@ -315,6 +325,7 @@ impl JavaScriptKernel {
             shutdown.abort(owner_signal.reason());
         }
         Ok(Self {
+            watches,
             memory_measure,
             cached_memory,
             commands,
@@ -393,7 +404,11 @@ impl JavaScriptKernel {
         let loaded_path = input.loaded_path.take();
         let model_env = input.model_env.take();
         let loader = self.loader.clone();
+        let watches = self.watches.clone();
         let prepare = Box::new(move || {
+            if let Some(cell) = input.scoped_watches.take() {
+                cell.bind(watches);
+            }
             let (code, source) =
                 crate::kernels::shared::cell_source_at_start::input_at_start(&input)?;
             if code.starts_with(PREPARED_CELL_PREFIX) {
@@ -672,12 +687,22 @@ async fn stop_active(
                     tokio::time::Instant::now() + Duration::from_millis(JS_INTERRUPT_GRACE_MS);
             }
         }
+        // A result can race the interrupt, and even a settled JS cell can still have
+        // native awaits in flight. Retire before settling a stopped scoped run.
+        if slot.has_scope()
+            && frame["type"] == "result"
+            && runs
+                .active()
+                .is_some_and(|run| frame["cellId"].as_str() == Some(run.input.cell_id.as_str()))
+        {
+            break;
+        }
         if route(frame, runs, calls) {
             calls.clear_tool_calls();
             return Ok((true, None));
         }
     }
-    // senpi#8106 `onForcedRestart`: the worker could not settle cooperatively and takes its globals.
+    // senpi#8106: scoped stops and unresponsive workers both lose their globals.
     runs.globals.on_worker_lost(reason, false);
     let retirement = slot.retire().await?;
     if let Some(mut run) = runs.release_active() {

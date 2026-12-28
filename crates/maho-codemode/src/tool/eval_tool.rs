@@ -68,6 +68,7 @@ pub fn create_eval_tool(options: Arc<CreateEvalToolOptions>) -> Result<ToolDefin
     let prompt_options = crate::prompt::eval_prompt::EvalPromptOptions {
         run_budget_seconds: Some(deadlines.run_budget_seconds),
         max_detached_cells: Some(max_detached_cells),
+        js_cells: settings.js_cells,
         ..options.prompt.clone()
     };
     let prompt =

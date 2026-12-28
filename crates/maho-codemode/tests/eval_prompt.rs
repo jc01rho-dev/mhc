@@ -26,7 +26,17 @@ fn model_dialect_selection_preserves_family_boundaries() {
 
 #[test]
 fn disabled_languages_are_rejected() {
-    assert!(build_eval_prompt(&Languages { js: false }, &EvalPromptOptions::default()).is_err());
+    let disabled = Languages { js: false };
+    assert!(build_eval_prompt(&disabled, &EvalPromptOptions::default()).is_err());
+    let options = EvalPromptOptions {
+        js_runtime: js_runtime("bun", "1.4.5"),
+        js_cells: maho_codemode::config::feature_settings::JsCellsSettings {
+            typescript: true,
+            scope: true,
+        },
+        ..Default::default()
+    };
+    assert!(build_eval_prompt(&disabled, &options).is_err());
 }
 
 #[test]
@@ -172,4 +182,34 @@ fn bun_skill_pointer_appears_only_for_bun_with_an_active_skill() {
     assert!(bun_with_skill.contains(bun_skill_path));
     assert!(!bun_without_skill.contains(bun_skill_path));
     assert!(!node.contains(bun_skill_path));
+}
+
+/// senpi#7381 prompt.test.ts: TypeScript cells and `scope()` are documented only under `jsCells`, `scope()` only on a
+/// Bun kernel, and an unset profile leaves no trace.
+#[test]
+fn js_cells_are_documented_only_when_enabled() {
+    let render = |runtime: &str, typescript: bool, scope: bool| {
+        let options = EvalPromptOptions {
+            js_runtime: js_runtime(runtime, "1.4.5"),
+            js_cells: maho_codemode::config::feature_settings::JsCellsSettings {
+                typescript,
+                scope,
+            },
+            ..Default::default()
+        };
+        build_eval_prompt(&all_languages(), &options)
+            .unwrap()
+            .description
+    };
+    let off = render("bun", false, false);
+    assert!(
+        !off.contains("TypeScript") && !off.contains("scope()"),
+        "{off}"
+    );
+    let typescript = render("bun", true, false);
+    assert!(typescript.contains("TypeScript") && !typescript.contains("scope()"));
+    let scope = render("bun", false, true);
+    assert!(!scope.contains("TypeScript") && scope.contains("scope() → AsyncDisposableStack"));
+    let node = render("node", true, true);
+    assert!(node.contains("TypeScript") && !node.contains("scope()"));
 }

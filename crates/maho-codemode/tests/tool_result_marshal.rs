@@ -57,7 +57,7 @@ fn null_and_array_details_are_not_empty_objects() {
 #[test]
 fn error_flag_requires_boolean_true_in_details() {
     let mut result = AgentToolResult::text("error");
-    result.is_error = Some(true);
+    result.is_error = Some(false);
     assert!(!tool_result_is_error(&result));
     result.details = json!({"isError":"true"});
     assert!(!tool_result_is_error(&result));
@@ -65,6 +65,15 @@ fn error_flag_requires_boolean_true_in_details() {
     assert!(tool_result_is_error(&result));
     assert_eq!(marshal_tool_result(&result)["hasError"], true);
 }
+
+#[test]
+fn a_top_level_tool_failure_reaches_the_worker_without_details() {
+    let mut result = AgentToolResult::text("kill not confirmed");
+    result.is_error = Some(true);
+    assert!(tool_result_is_error(&result));
+    assert_eq!(marshal_tool_result(&result)["hasError"], true);
+}
+
 /// senpi#7209: a bash run with no output marshals to empty `.text` for a programmatic caller, while the
 /// model-only placeholder still reaches the model through the tool message.
 #[test]

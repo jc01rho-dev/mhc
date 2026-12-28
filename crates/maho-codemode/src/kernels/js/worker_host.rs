@@ -15,6 +15,7 @@ pub enum JavaScriptKernelMode {
 pub struct WorkerHost {
     pub mode: JavaScriptKernelMode,
     process: SubprocessProcess,
+    pub(super) scope_root: Option<tempfile::TempDir>,
 }
 
 /// SAFETY-DIVERGENCE(senpi tools/bash.ts): drop secret-looking variables from the env the eval kernel
@@ -115,6 +116,7 @@ impl WorkerHost {
         Self {
             mode: JavaScriptKernelMode::Process,
             process,
+            scope_root: None,
         }
     }
     pub fn spawn(
@@ -154,7 +156,11 @@ impl WorkerHost {
         // senpi#7901: an eval kernel and its children never inherit a name the launch declared engine-only.
         withhold_engine_only_env(&mut env, &maho_process_env::env_scrub::engine_only_names());
         let process = SubprocessProcess::spawn("bun", &args, cwd, &env)?;
-        Ok(Self { mode, process })
+        Ok(Self {
+            mode,
+            process,
+            scope_root: None,
+        })
     }
 
     pub fn pid(&self) -> Option<u32> {
@@ -191,6 +197,14 @@ impl WorkerHost {
         }
         if let Some(memory) = options.memory {
             frame["memory"] = serde_json::to_value(memory)?;
+        }
+        if options.scope_helper {
+            // The host owns this worker's root even when the VM cannot run release hooks.
+            let root =
+                tempfile::tempdir().map_err(|error| ProcessError::Startup(error.to_string()))?;
+            frame["scopeRoot"] = json!(root.path());
+            self.scope_root = Some(root);
+            frame["scopeHelper"] = json!(true);
         }
         self.post_message(&frame).await?;
         loop {

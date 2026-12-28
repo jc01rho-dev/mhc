@@ -33,13 +33,13 @@ http-body-util = "=0.1.3"
 tree-sitter = "=0.25.10"
 tree-sitter-typescript = "=0.23.2"
 url = "=2.5.9"
+tempfile = "=3.27.0"
 
 # `kill(pid, 0)` liveness probe without spawning `kill -0`.
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "=1.1.6", features = ["process"] }
 
 [dev-dependencies]
-tempfile = "=3.27.0"
 # senpi#7986 review (PR #391): the real-session interrupt test drives `maho_rpc::interrupt_running_turn`
 # against a session built from `maho_core`/`maho_agent` and a real detached codemode cell.
 maho-core = { path = "../maho-core" }

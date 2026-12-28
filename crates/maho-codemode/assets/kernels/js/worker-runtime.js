@@ -7,7 +7,10 @@ import { redactImageValue } from "./image-payload-guard.js";
 import { terminateProcessGroups, terminateProcessTrees } from "./process-tree.js";
 import { createHeapProbe } from "./worker-heap.js";
 import { createWorkerMemory } from "./worker-memory.js";
+import { compilesAsJavaScript } from "./cell-compiles.js";
+import { assertCellLive, currentCell, releasedCellError, runOutsideCell } from "./cell-run-context.js";
 import { awaitMaybePromise, indirectEval, wrapUserCode } from "./worker-indirect-eval.js";
+import { installScopeHelper, scopedChild } from "./worker-scope.js";
 import { installShellCapture } from "./worker-shell-capture.js";
 import { createWorkpool } from "./workpool.js";
 import { bindKernelBun } from "./worker-webview.js";
@@ -43,9 +46,11 @@ export class JsWorkerRuntime {
 	#env = new Map();
 	#hooks = null;
 	#pendingDisplays = [];
-	#children = new Set();
+	#children = new Map();
+	#movedChildren = new WeakSet();
 	#ownedGroups = new Map();
 	#shellWaits = new Set();
+	#interruptCleanup = null;
 	#onChildEvent;
 	#onShellWaitChange;
 	#tools;
@@ -71,7 +76,14 @@ export class JsWorkerRuntime {
 			hostToolNames: options.hostToolNames ?? [],
 			foreignLanguageNames: options.foreignLanguageNames ?? [],
 		});
-		this.#installGlobals();
+		this.#installGlobals(options.scopeHelper === true);
+		if (options.scopeHelper === true) installScopeHelper({
+			callTool: (name, args) => this.#callTool(name, args, true),
+			emitStatus: (event) => this.#emitStatus(event),
+			moveChild: (child) => this.#movedChildren.add(child),
+			releaseGroup: (pid, scopeId) => this.#onChildEvent?.({ pid, scopeId, state: "group-released" }),
+			scopeRoot: options.scopeRoot,
+		});
 	}
 
 	get kernelTools() {
@@ -97,6 +109,9 @@ export class JsWorkerRuntime {
 				const prepared = JSON.parse(code.slice(PREPARED_CELL_PREFIX.length));
 				if (!isPlainObject(prepared) || typeof prepared.prelude !== "string" || typeof prepared.code !== "string") throw new Error("Invalid prepared JavaScript cell payload");
 				({ prelude, code: cellCode } = prepared);
+				// `jsCells.typescript`: only a cell the engine rejects as JavaScript runs as TypeScript with its types erased,
+				// so valid JavaScript is never reinterpreted (`a < b > (c)` stays a comparison).
+				if (typeof prepared.typescriptCode === "string" && !compilesAsJavaScript(cellCode)) cellCode = prepared.typescriptCode;
 			}
 			if (prelude) {
 				const before = new Set(Object.getOwnPropertyNames(globalThis));
@@ -109,7 +124,8 @@ export class JsWorkerRuntime {
 			this.#promiseTracker = promiseTracker;
 			const wrapped = wrapUserCode(cellCode);
 			try {
-				pending = indirectEval(bindKernelBun(wrapped.source), cellId);
+				const source = bindKernelBun(wrapped.source);
+				pending = indirectEval(source, cellId)(wrapped.markAutoDisplay);
 			} catch (error) {
 				// User code runs inside an async function: its exceptions reject the promise instead.
 				if (error instanceof SyntaxError) error.code = "js_cell_parse_error";
@@ -117,23 +133,30 @@ export class JsWorkerRuntime {
 			}
 			const value = await awaitMaybePromise(pending);
 			await this.#drainPendingDisplays();
+			assertCellLive();
 			markValuePromisesNoticed(value);
 			const unawaitedNotice = promiseTracker.finishCellNotice();
 			if (unawaitedNotice !== undefined) this.#emitText("stderr", unawaitedNotice);
 			this.#lastMemoryReport = { memory: this.#memory?.afterCell() };
+			// Only a successful handoff escapes cell teardown. The host still owns the scoped group.
+			for (const child of this.#children.keys()) {
+				if (!this.#movedChildren.has(child)) continue;
+				this.#children.delete(child);
+				this.#ownedGroups.delete(child.pid);
+			}
 			return { value, autoDisplay: wrapped.autoDisplay };
 		} catch (error) {
 			this.#lastMemoryReport = { memory: this.#memory?.afterCell() };
 			throw error;
 		} finally {
-			// A released run finishing late must not clear the state of the cell running now.
-			if (this.#hooks === hooks) this.#promiseTracker = null;
+			this.#promiseTracker = null;
 			this.#pendingDisplays = [];
 			// A child still running here has lost its only owner: the cell that
 			// spawned it is over, nothing will await it again, and it would be
 			// reparented to init. Retire it the way timeout and abort cleanup
 			// already do, unless the cell asked for a detached process.
-			await this.#terminateChildren();
+			await Promise.all([this.#interruptCleanup, runOutsideCell(() => this.#terminateChildren())]);
+			this.#interruptCleanup = null;
 			this.#shellWaits.clear();
 			this.#hooks = null;
 		}
@@ -142,36 +165,44 @@ export class JsWorkerRuntime {
 	interrupt() {
 		// The tree snapshot, SIGTERM, and SIGKILL escalation run on their own so
 		// the caller's interrupt latency stays that of the acknowledgement.
-		void this.#terminateChildren();
+		this.#interruptCleanup ??= this.#terminateChildren();
 	}
 
 	#trackChild(child, spawnOptions) {
 		if (child === null || typeof child !== "object" || typeof child.kill !== "function") return;
-		// `detached: true` is the cell saying it wants the process to outlive it.
-		if (isPlainObject(spawnOptions) && spawnOptions.detached === true) return;
-		this.#children.add(child);
+		// Only an ordinary detached spawn opts out. A scope owns the group beyond the leader's exit.
+		const { stop, scopeId } = spawnOptions?.[scopedChild] ?? {};
+		if (!stop && spawnOptions?.detached === true) return;
+		this.#children.set(child, stop);
 		const pid = Number.isInteger(child.pid) && child.pid > 0 ? child.pid : null;
-		if (pid !== null && process.platform !== "win32" && !(isPlainObject(spawnOptions) && spawnOptions.detached === false)) this.#ownedGroups.set(pid, child);
-		// The host keeps its own copy of live pids: if this worker is terminated
-		// while blocked, only the host can still retire them.
-		if (pid !== null) this.#onChildEvent?.({ pid, state: "spawned" });
+		if (!stop && pid !== null && process.platform !== "win32" && spawnOptions?.detached !== false) this.#ownedGroups.set(pid, child);
+		// A scoped POSIX leader belongs exclusively to the lease, not the ordinary PID sweep.
+		if (pid !== null) this.#onChildEvent?.({ pid, state: "spawned", ...(scopeId && { scopedGroup: true, scopeId }) });
 		const forget = () => {
-			this.#children.delete(child);
+			if (!stop) this.#children.delete(child);
 			if (pid !== null && this.#ownedGroups.get(pid) === child) this.#ownedGroups.delete(pid);
-			if (pid !== null) this.#onChildEvent?.({ pid, state: "exited" });
+			if (pid !== null && !scopeId) this.#onChildEvent?.({ pid, state: "exited" });
 		};
 		if (child.exited instanceof Promise) child.exited.then(forget, forget);
 	}
 
 	#terminateChildren() {
-		const children = [...this.#children].filter(child => child.exitCode === null && child.signalCode === null);
+		const children = [];
+		const closing = [];
+		for (const [child, stop] of this.#children) {
+			if (stop) closing.push(stop());
+			else if (child.exitCode === null && child.signalCode === null) children.push(child);
+		}
 		this.#children.clear();
 		const groups = [...this.#ownedGroups].map(([pgid, child]) => ({ pgid, leaderExited: child.exitCode !== null || child.signalCode !== null }));
 		this.#ownedGroups.clear();
-		if (children.length === 0 && groups.length === 0) return undefined;
 		const roots = children.map(child => child.pid).filter(pid => Number.isInteger(pid) && pid > 0);
-		const settled = Promise.allSettled(children.map(child => (child.exited instanceof Promise ? child.exited : Promise.resolve())));
-		return Promise.all([roots.length ? terminateProcessTrees(roots, { graceMs: CHILD_TERMINATION_GRACE_MS, settled }) : Promise.resolve(), terminateProcessGroups(groups, { graceMs: CHILD_TERMINATION_GRACE_MS })]);
+		if (roots.length) {
+			const settled = Promise.allSettled(children.map(child => child.exited));
+			closing.push(terminateProcessTrees(roots, { graceMs: CHILD_TERMINATION_GRACE_MS, settled }));
+		}
+		if (groups.length) closing.push(terminateProcessGroups(groups, { graceMs: CHILD_TERMINATION_GRACE_MS }));
+		return Promise.all(closing);
 	}
 
 	async #drainPendingDisplays() {
@@ -182,9 +213,10 @@ export class JsWorkerRuntime {
 		}
 	}
 
-	#installGlobals() {
+	#installGlobals(scoped) {
 		installProcessExitGuard();
 		const logStream = (stream, values) => {
+			if (releasedCellError()) return;
 			this.#emitText(stream, `${values.map(formatValue).join(" ")}\n`);
 			const notice = this.#promiseTracker?.formatLoggedNotice(values);
 			if (notice !== undefined) this.#emitText("stderr", notice);
@@ -234,7 +266,11 @@ export class JsWorkerRuntime {
 		console.log = (...values) => logStream("stdout", values);
 		console.error = (...values) => logStream("stderr", values);
 		const restoreShellCapture = installShellCapture({
-			isActive: () => this.#hooks !== null,
+			isActive: () => {
+				assertCellLive();
+				// Disposal runs outside the cell. Its process-table probes are not user children.
+				return this.#hooks !== null && (!scoped || currentCell() !== undefined);
+			},
 			emitText: (stream, data) => this.#emitText(stream, data),
 			onChild: (child, spawnOptions) => this.#trackChild(child, spawnOptions),
 			onShellWait: (promise, waiting) => {
@@ -261,6 +297,8 @@ export class JsWorkerRuntime {
 	}
 
 	#trackAsyncHelper(helperName, run) {
+		const error = releasedCellError();
+		if (error) return Promise.reject(error);
 		if (this.#promiseTracker !== null) return this.#promiseTracker.track(helperName, run);
 		try {
 			return Promise.resolve(run());
@@ -270,6 +308,7 @@ export class JsWorkerRuntime {
 	}
 
 	#display(value) {
+		if (releasedCellError()) return;
 		if (isPromiseLike(value)) {
 			const notice = this.#promiseTracker
 				? this.#promiseTracker.formatDisplayNotice(value)
@@ -451,7 +490,8 @@ export class JsWorkerRuntime {
 		return await this.#callTool(reservedTool("__senpi_reserved_schema_tool__", "tool_schema"), args);
 	}
 
-	async #callTool(toolName, args) {
+	async #callTool(toolName, args, scoped = false) {
+		assertCellLive();
 		const hooks = this.#hooks;
 		if (!hooks) throw new Error("tool call outside active JS cell");
 		if (
@@ -462,7 +502,7 @@ export class JsWorkerRuntime {
 		}
 		this.#emitStatus({ op: globalThis.__senpi_timeout_pause_op__ });
 		try {
-			return await hooks.callTool(toolName, args);
+			return await hooks.callTool(toolName, args, scoped);
 		} finally {
 			this.#emitStatus({ op: globalThis.__senpi_timeout_resume_op__ });
 		}

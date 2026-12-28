@@ -69,6 +69,7 @@ pub type HostCellExecutor = Box<
 >;
 #[derive(Default)]
 pub struct EvalKernelRunInput {
+    pub scoped_watches: Option<std::sync::Arc<super::scoped_watches::ScopedWatches>>,
     /// senpi#8614: `PI_PROVIDER`/`PI_MODEL`/`PI_REASONING_LEVEL` of the requesting model, captured at submit and
     /// applied when the cell starts; `None` leaves the kernel's environment untouched.
     pub model_env: Option<crate::kernels::session_env::SessionEnvironment>,

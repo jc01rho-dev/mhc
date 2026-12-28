@@ -3,23 +3,32 @@ use super::{
     worker_host::{JavaScriptKernelMode, WorkerHost},
     worker_startup::{WorkerStartupOptions, explicit_or_resolved_worker_entry},
 };
-use crate::kernels::shared::subprocess_process::ProcessError;
+use crate::{
+    kernels::shared::subprocess_process::ProcessError, tool::scoped_watches::WorkerWatches,
+};
 use serde_json::Value;
+use std::sync::{Arc, Mutex};
 
 pub struct WorkerSlot {
+    pub(super) watches: Arc<Mutex<WorkerWatches>>,
     worker: Option<WorkerHost>,
     mode: JavaScriptKernelMode,
     generation: u64,
     child_pids: std::collections::HashSet<u32>,
+    #[cfg(unix)]
+    scoped_groups: super::process_tree_host::ScopedGroups,
 }
 
 impl Default for WorkerSlot {
     fn default() -> Self {
         Self {
+            watches: Default::default(),
             worker: None,
             mode: JavaScriptKernelMode::Worker,
             generation: 0,
             child_pids: Default::default(),
+            #[cfg(unix)]
+            scoped_groups: Default::default(),
         }
     }
 }
@@ -30,6 +39,11 @@ impl WorkerSlot {
     }
     pub fn present(&self) -> bool {
         self.worker.is_some()
+    }
+    pub(super) fn has_scope(&self) -> bool {
+        self.worker
+            .as_ref()
+            .is_some_and(|worker| worker.scope_root.is_some())
     }
     pub fn pid(&self) -> Option<u32> {
         self.worker.as_ref().and_then(WorkerHost::pid)
@@ -129,12 +143,32 @@ impl WorkerSlot {
                 .and_then(|pid| u32::try_from(pid).ok())
                 .filter(|pid| *pid > 0)
         {
+            #[cfg(unix)]
+            let scope_id = message["event"]["scopeId"]
+                .as_str()
+                .and_then(|id| uuid::Uuid::try_parse(id).ok())
+                .filter(|id| id.get_version_num() == 4);
             match message["event"]["state"].as_str() {
+                #[cfg(unix)]
+                Some("spawned") if message["event"]["scopedGroup"] == true => {
+                    // A tree sweep would kill the anchor before it could retire its group.
+                    // Never downgrade a malformed lease to an ordinary PID target.
+                    self.child_pids.remove(&pid);
+                    if let Some(id) = scope_id {
+                        self.scoped_groups.insert(pid, id);
+                    }
+                }
                 Some("spawned") => {
                     self.child_pids.insert(pid);
+                    #[cfg(unix)]
+                    self.scoped_groups.remove(&pid);
                 }
                 Some("exited") => {
                     self.child_pids.remove(&pid);
+                }
+                #[cfg(unix)]
+                Some("group-released") if self.scoped_groups.get(&pid).copied() == scope_id => {
+                    self.scoped_groups.remove(&pid);
                 }
                 _ => {}
             }
@@ -143,6 +177,12 @@ impl WorkerSlot {
     }
     pub async fn retire(&mut self) -> Result<WorkerRetirement, ProcessError> {
         self.generation += 1;
+        let watches = self.watches.clone();
+        let (result, ()) = tokio::join!(self.retire_process(), WorkerWatches::retire(&watches));
+        result
+    }
+
+    async fn retire_process(&mut self) -> Result<WorkerRetirement, ProcessError> {
         let Some(mut worker) = self.worker.take() else {
             return Ok(WorkerRetirement::Terminated);
         };
@@ -159,7 +199,15 @@ impl WorkerSlot {
             )
             .await;
         }
+        #[cfg(unix)]
+        super::process_tree_host::retire_scoped_groups(
+            std::mem::take(&mut self.scoped_groups),
+            worker.group_pid(),
+            worker.scope_root.as_ref().map(|root| root.path()),
+        )
+        .await;
         // A worker blocked in a synchronous call is abandoned at the deadline; its termination keeps running detached.
+        let _scope_root = worker.scope_root.take();
         let termination = tokio::spawn(async move { worker.terminate().await });
         let mut outcome = None;
         let retirement = retire_worker(
