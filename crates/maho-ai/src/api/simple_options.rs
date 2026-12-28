@@ -215,6 +215,7 @@ pub fn build_base_options(
             .and_then(|stream| stream.cache_retention)
             .or(model.cache_retention),
         session_id: stream.and_then(|stream| stream.session_id.clone()),
+        session_affinity_key: stream.and_then(|stream| stream.session_affinity_key.clone()),
         extra_body: stream.and_then(|stream| stream.extra_body.clone()),
         websocket_connect_timeout_ms: stream.and_then(|stream| stream.websocket_connect_timeout_ms),
         metadata: stream.and_then(|stream| stream.metadata.clone()),
@@ -348,6 +349,21 @@ mod tests {
         let options = build_base_options(&model, &Context::default(), Some(&simple), None)
             .expect("base options");
         assert_eq!(options.request.auth_slots, ["work"]);
+    }
+
+    // senpi#5086.
+    #[test]
+    fn base_options_pass_the_session_affinity_key_through() {
+        let model = crate::models_generated::get_builtin_provider_models("anthropic")
+            .expect("models")[0]
+            .clone();
+        let mut simple = SimpleStreamOptions::default();
+        simple.stream.session_id = Some("raw-session".into());
+        simple.stream.session_affinity_key = Some("hashed-key".into());
+        let options = build_base_options(&model, &Context::default(), Some(&simple), None)
+            .expect("base options");
+        assert_eq!(options.session_affinity_key.as_deref(), Some("hashed-key"));
+        assert_eq!(options.session_id.as_deref(), Some("raw-session"));
     }
 
     #[tokio::test]

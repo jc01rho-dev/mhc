@@ -547,6 +547,10 @@ pub struct StreamOptions {
     pub transport: Option<Transport>,
     pub cache_retention: Option<CacheRetention>,
     pub session_id: Option<String>,
+    /// Opaque, non-identifying routing key for the session. When set, Anthropic Messages sends it in
+    /// the session-affinity header instead of `session_id`, so a gateway keeps the session on one
+    /// upstream account without learning the session id. Other providers ignore it.
+    pub session_affinity_key: Option<String>,
     pub extra_body: Option<Map<String, Value>>,
     pub websocket_connect_timeout_ms: Option<u64>,
     pub metadata: Option<Map<String, Value>>,
@@ -564,6 +568,7 @@ impl std::fmt::Debug for StreamOptions {
             .field("transport", &self.transport)
             .field("cache_retention", &self.cache_retention)
             .field("session_id", &self.session_id)
+            .field("session_affinity_key", &self.session_affinity_key)
             .field("extra_body", &self.extra_body)
             .field(
                 "websocket_connect_timeout_ms",

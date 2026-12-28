@@ -5,6 +5,8 @@
 pub mod anthropic_replay;
 #[path = "anthropic_retry_after.rs"]
 pub mod anthropic_retry_after;
+#[path = "anthropic_session_affinity.rs"]
+pub mod anthropic_session_affinity;
 #[path = "anthropic_tool_references.rs"]
 pub mod anthropic_tool_references;
 #[path = "chatgpt_subscription_system_prompt_prefix.rs"]
