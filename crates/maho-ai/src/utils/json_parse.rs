@@ -632,8 +632,13 @@ impl StreamingJsonAccumulator {
         };
         match open_container(&mut self.value, ancestors)? {
             // With preserve_order a fresh key is always last; duplicates keep their old slot.
-            Value::Object(object) if self.displaced.is_none() => object.values_mut().next_back(),
-            Value::Object(object) => object.get_mut(&top.key),
+            Value::Object(object) => {
+                if self.displaced.is_none() {
+                    object.values_mut().next_back()
+                } else {
+                    object.get_mut(&top.key)
+                }
+            }
             Value::Array(items) => items.last_mut(),
             _ => None,
         }
