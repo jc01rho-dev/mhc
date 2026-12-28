@@ -30,7 +30,13 @@ impl EvalKernel for FakeKernel {
                     on_message(frame);
                 }
             }
-            self.reported.notify_one();
+            if !self
+                .frames
+                .iter()
+                .any(|frame| frame["toolName"] == "monitor")
+            {
+                self.reported.notify_one();
+            }
             match &self.result {
                 Some(result) => Ok(result.clone()),
                 None => std::future::pending().await,
@@ -55,8 +61,10 @@ impl EvalKernel for FakeKernel {
     fn queue_snapshot(&self) -> (Option<String>, Vec<String>) {
         (None, vec![])
     }
-    fn deliver_tool_reply(&self, _: Value) -> Result<(), String> {
-        panic!("the fixture has no host calls")
+    fn deliver_tool_reply(&self, reply: Value) -> Result<(), String> {
+        assert_eq!(reply["value"]["details"]["bash_id"], "watch");
+        self.reported.notify_one();
+        Ok(())
     }
     fn reset(&self) -> EvalKernelFuture<'_, ()> {
         Box::pin(async { Ok(()) })
@@ -73,22 +81,42 @@ impl EvalKernelManager for Manager {
     }
 }
 
-struct KillBash {
+struct WatchTools {
+    starting: tokio::sync::Notify,
     calls: Mutex<Vec<(String, Value)>>,
     text: &'static str,
     is_error: bool,
 }
-impl OutputExecuteTool for KillBash {
+impl OutputExecuteTool for WatchTools {
     fn execute_tool<'a>(
         &'a self,
         name: &'a str,
         params: Value,
-        _: ExecuteToolOptions,
+        options: ExecuteToolOptions,
     ) -> ExecuteToolFuture<'a> {
         self.calls
             .lock()
             .expect("calls")
-            .push((name.to_owned(), params));
+            .push((name.to_owned(), params.clone()));
+        if name == "panic" {
+            panic!("host tool panic fixture");
+        }
+        let signal = options.signal.expect("tool signal");
+        if name == "monitor" {
+            return Box::pin(async move {
+                if params["command"] == "during-stop" {
+                    self.starting.notify_one();
+                    signal.cancelled().await;
+                }
+                let mut result = AgentToolResult::text("started");
+                result.details = json!({"bash_id":"watch"});
+                Ok(result)
+            });
+        }
+        assert!(!signal.aborted());
+        if params["bash_id"] == "blocked" {
+            return Box::pin(std::future::pending());
+        }
         let mut result = AgentToolResult::text(self.text);
         result.is_error = self.is_error.then_some(true);
         Box::pin(async move { Ok(result) })
@@ -139,7 +167,8 @@ async fn run_with(
         result,
         reported: tokio::sync::Notify::new(),
     });
-    let executor = Arc::new(KillBash {
+    let executor = Arc::new(WatchTools {
+        starting: tokio::sync::Notify::new(),
         calls: Mutex::new(Vec::new()),
         text,
         is_error,
@@ -171,10 +200,14 @@ async fn run_with(
         mode: "print".into(),
         owner_session_id: None,
     };
+    let manager = options.cell_manager.clone();
     let run = run_eval_cell(Arc::new(options), invocation);
     let abort = async {
         if stop {
-            kernel.reported.notified().await;
+            tokio::select! {
+                () = kernel.reported.notified() => {},
+                () = executor.starting.notified() => {},
+            }
             controller.abort(None);
         }
     };
@@ -183,6 +216,14 @@ async fn run_with(
     })
     .await
     .expect("bounded cell");
+    if let Err(error) = &settled {
+        let snapshot = manager
+            .lock()
+            .expect("manager")
+            .peek("c")
+            .expect("failed snapshot");
+        assert!(text_of(&snapshot.result).contains(error), "{snapshot:?}");
+    }
     let calls = executor.calls.lock().expect("calls").clone();
     (settled, calls)
 }
@@ -238,6 +279,98 @@ async fn a_stopped_cell_has_its_held_watches_stopped() {
     .await;
     assert!(settled.is_err());
     assert_eq!(calls, [kill("bash_6")]);
+}
+
+#[tokio::test]
+async fn the_host_owns_scoped_starts_even_without_a_worker_acknowledgement() {
+    for (scoped, command) in [(true, "watch"), (true, "during-stop"), (false, "watch")] {
+        let args = json!({"command":command,"description":"watch a job"});
+        let call = json!({"type":"tool-call","callId":"start","toolName":"monitor","args":args,"scoped":scoped});
+        let (settled, calls) = run_with(vec![call], None, "killed", false, true).await;
+        assert!(settled.is_err());
+        let mut expected = vec![("monitor".to_owned(), args)];
+        if scoped {
+            expected.push(kill("watch"));
+        }
+        assert_eq!(calls, expected);
+    }
+}
+
+#[tokio::test]
+async fn the_supervisor_stops_watches_after_a_tool_panics() {
+    let panic_call = json!({"type":"tool-call","callId":"fail","toolName":"panic","args":{}});
+    let (settled, calls) = run_with(
+        vec![held("owned", true), panic_call],
+        None,
+        "denied",
+        true,
+        false,
+    )
+    .await;
+    let error = settled.expect_err("panicked task");
+    assert!(
+        error.contains("host tool panic fixture")
+            && error.contains("owned")
+            && error.contains("denied"),
+        "{error}"
+    );
+    assert_eq!(calls.last(), Some(&kill("owned")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hung_kill_times_out_without_blocking_other_watches() {
+    let (settled, calls) = run_with(
+        vec![held("blocked", true), held("later", true)],
+        failed(),
+        "killed",
+        false,
+        false,
+    )
+    .await;
+    let output = text_of(&settled.expect("cell result"));
+    assert!(
+        output.contains("blocked") && output.contains("timed out"),
+        "{output}"
+    );
+    assert_eq!(calls, [kill("blocked"), kill("later")]);
+}
+
+#[tokio::test]
+async fn failed_kills_reach_the_caller_and_snapshot_on_abort() {
+    let (settled, calls) = run_with(
+        vec![held("first", true), held("second", true)],
+        None,
+        "permission denied",
+        true,
+        true,
+    )
+    .await;
+    let error = settled.expect_err("caller abort");
+    for id in ["first", "second"] {
+        assert!(
+            error.contains(&format!("{id} did not stop: permission denied")),
+            "{error}"
+        );
+    }
+    assert_eq!(calls, [kill("first"), kill("second")]);
+}
+
+#[tokio::test]
+async fn only_confirmed_kills_remove_a_watch_from_the_host() {
+    let watches = maho_codemode::tool::scoped_watches::ScopedWatches::default();
+    watches.observe(&held("retry", true));
+    for (is_error, expected_calls) in [(true, 1), (false, 1), (false, 0)] {
+        let tools = Arc::new(WatchTools {
+            starting: tokio::sync::Notify::new(),
+            calls: Mutex::new(Vec::new()),
+            text: if is_error { "unconfirmed" } else { "killed" },
+            is_error,
+        });
+        let executor: Arc<dyn OutputExecuteTool> = tools.clone();
+        let failures = watches.stop_held(&executor).await;
+        assert_eq!(!failures.is_empty(), is_error);
+        assert_eq!(tools.calls.lock().expect("calls").len(), expected_calls);
+    }
 }
 
 #[tokio::test]

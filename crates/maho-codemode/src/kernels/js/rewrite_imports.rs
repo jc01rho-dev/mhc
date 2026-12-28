@@ -96,6 +96,15 @@ fn import_declaration(node: Node<'_>, code: &str) -> Option<String> {
     let mut attributes = Vec::new();
     let mut stack = vec![node];
     while let Some(current) = stack.pop() {
+        // Leave type syntax in the JS candidate so the engine selects the erased TS candidate.
+        // A value named `type` is an identifier, not this anonymous modifier token.
+        if matches!(current.kind(), "import_statement" | "import_specifier")
+            && current
+                .children(&mut current.walk())
+                .any(|child| !child.is_named() && child.kind() == "type")
+        {
+            return None;
+        }
         match current.kind() {
             "import_clause" => {
                 let mut cursor = current.walk();

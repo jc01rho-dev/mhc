@@ -8,6 +8,7 @@ import { terminateProcessGroups, terminateProcessTrees } from "./process-tree.js
 import { createHeapProbe } from "./worker-heap.js";
 import { createWorkerMemory } from "./worker-memory.js";
 import { compilesAsJavaScript } from "./cell-compiles.js";
+import { assertCellLive, currentCell, releasedCellError, settleWithCell } from "./cell-run-context.js";
 import { awaitMaybePromise, indirectEval, wrapUserCode } from "./worker-indirect-eval.js";
 import { installScopeHelper } from "./worker-scope.js";
 import { installShellCapture } from "./worker-shell-capture.js";
@@ -46,6 +47,7 @@ export class JsWorkerRuntime {
 	#hooks = null;
 	#pendingDisplays = [];
 	#children = new Set();
+	#movedChildren = new WeakSet();
 	#ownedGroups = new Map();
 	#shellWaits = new Set();
 	#onChildEvent;
@@ -74,7 +76,12 @@ export class JsWorkerRuntime {
 			foreignLanguageNames: options.foreignLanguageNames ?? [],
 		});
 		this.#installGlobals();
-		if (options.scopeHelper === true) installScopeHelper({ callTool: (name, args) => this.#callTool(name, args), emitStatus: (event) => this.#emitStatus(event) });
+		if (options.scopeHelper === true) installScopeHelper({
+			callTool: (name, args) => this.#callTool(name, args, true),
+			emitStatus: (event) => this.#emitStatus(event),
+			moveChild: (child) => this.#movedChildren.add(child),
+			scopeRoot: options.scopeRoot,
+		});
 	}
 
 	get kernelTools() {
@@ -121,12 +128,20 @@ export class JsWorkerRuntime {
 				if (error instanceof SyntaxError) error.code = "js_cell_parse_error";
 				throw error;
 			}
-			const value = await awaitMaybePromise(pending);
+			// Reject the wait, not the whole run: its finally still joins the children before the next cell.
+			const cell = currentCell();
+			const value = await (cell ? settleWithCell(cell, pending) : awaitMaybePromise(pending));
 			await this.#drainPendingDisplays();
 			markValuePromisesNoticed(value);
 			const unawaitedNotice = promiseTracker.finishCellNotice();
 			if (unawaitedNotice !== undefined) this.#emitText("stderr", unawaitedNotice);
 			this.#lastMemoryReport = { memory: this.#memory?.afterCell() };
+			// Only a successful handoff escapes cell teardown. Keep the host PID until the child exits.
+			for (const child of this.#children) {
+				if (!this.#movedChildren.has(child)) continue;
+				this.#children.delete(child);
+				this.#ownedGroups.delete(child.pid);
+			}
 			return { value, autoDisplay: wrapped.autoDisplay };
 		} catch (error) {
 			this.#lastMemoryReport = { memory: this.#memory?.afterCell() };
@@ -191,6 +206,7 @@ export class JsWorkerRuntime {
 	#installGlobals() {
 		installProcessExitGuard();
 		const logStream = (stream, values) => {
+			if (releasedCellError()) return;
 			this.#emitText(stream, `${values.map(formatValue).join(" ")}\n`);
 			const notice = this.#promiseTracker?.formatLoggedNotice(values);
 			if (notice !== undefined) this.#emitText("stderr", notice);
@@ -240,7 +256,10 @@ export class JsWorkerRuntime {
 		console.log = (...values) => logStream("stdout", values);
 		console.error = (...values) => logStream("stderr", values);
 		const restoreShellCapture = installShellCapture({
-			isActive: () => this.#hooks !== null,
+			isActive: () => {
+				assertCellLive();
+				return this.#hooks !== null;
+			},
 			emitText: (stream, data) => this.#emitText(stream, data),
 			onChild: (child, spawnOptions) => this.#trackChild(child, spawnOptions),
 			onShellWait: (promise, waiting) => {
@@ -267,6 +286,8 @@ export class JsWorkerRuntime {
 	}
 
 	#trackAsyncHelper(helperName, run) {
+		const error = releasedCellError();
+		if (error) return Promise.reject(error);
 		if (this.#promiseTracker !== null) return this.#promiseTracker.track(helperName, run);
 		try {
 			return Promise.resolve(run());
@@ -276,6 +297,7 @@ export class JsWorkerRuntime {
 	}
 
 	#display(value) {
+		if (releasedCellError()) return;
 		if (isPromiseLike(value)) {
 			const notice = this.#promiseTracker
 				? this.#promiseTracker.formatDisplayNotice(value)
@@ -457,7 +479,8 @@ export class JsWorkerRuntime {
 		return await this.#callTool(reservedTool("__senpi_reserved_schema_tool__", "tool_schema"), args);
 	}
 
-	async #callTool(toolName, args) {
+	async #callTool(toolName, args, scoped = false) {
+		assertCellLive();
 		const hooks = this.#hooks;
 		if (!hooks) throw new Error("tool call outside active JS cell");
 		if (
@@ -468,7 +491,7 @@ export class JsWorkerRuntime {
 		}
 		this.#emitStatus({ op: globalThis.__senpi_timeout_pause_op__ });
 		try {
-			return await hooks.callTool(toolName, args);
+			return await hooks.callTool(toolName, args, scoped);
 		} finally {
 			this.#emitStatus({ op: globalThis.__senpi_timeout_resume_op__ });
 		}

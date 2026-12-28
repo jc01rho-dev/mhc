@@ -61,6 +61,27 @@ await using asyncRes = { async [Symbol.asyncDispose]() { bareUsing.push("async")
     assert_eq!(values[2], Some(serde_json::json!(42)));
 }
 
+#[tokio::test]
+async fn a_bracket_indexes_an_object_but_starts_an_array_after_a_block() {
+    let results = values(
+        "computed-member",
+        &["{ a: 1 }['a']", "{ using x = null; } [5]"],
+    )
+    .await;
+    assert_eq!(
+        results,
+        [Some(serde_json::json!(1)), Some(serde_json::json!([5]))]
+    );
+}
+
+#[tokio::test]
+async fn a_decimal_can_start_after_a_block() {
+    assert_eq!(
+        values("decimal", &["{ using x = null; } .5"]).await,
+        [Some(serde_json::json!(0.5))]
+    );
+}
+
 /// mhc keeps showing a bare object literal, which upstream runs as a block since senpi#7489.
 #[tokio::test]
 async fn a_bare_object_literal_is_still_displayed() {

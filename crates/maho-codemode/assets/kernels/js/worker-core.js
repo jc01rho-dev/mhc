@@ -1,4 +1,4 @@
-import { releaseCell, runInCell } from "./cell-run-context.js";
+import { assertCellLive, releaseCell, releasedCellError, runInCell } from "./cell-run-context.js";
 import { kernelToolCallContext } from "./kernel-tools-context.js";
 import { kernelToolError } from "./kernel-tools-errors.js";
 import { createKernelToolPump } from "./kernel-tools-pump.js";
@@ -66,8 +66,10 @@ export function createWorkerCore(transport, options) {
 		try {
 			if (message.modelEnv) applyModelEnvironment(message.modelEnv);
 			const run = () => runtime.run(message.code, message.cellId, {
-				emit,
-				callTool: async (toolName, args) => await callTool(toolName, args),
+				emit: (event) => {
+					if (!releasedCellError()) emit(event);
+				},
+				callTool,
 			});
 			const outcome = await (releasesCells ? runInCell(cell, run) : run());
 			emit({ type: "result", cellId: message.cellId, ok: true, valueRepr: formatValueRepr(outcome.value, { autoDisplay: outcome.autoDisplay }), durationMs: durationMs(startedAtMs), ...runtime.memoryReport, ...globalsReport() });
@@ -85,7 +87,8 @@ export function createWorkerCore(transport, options) {
 		return { globalCount: names.length, globalNames: names.slice(0, REPORTED_GLOBAL_NAMES) };
 	}
 
-	async function callTool(toolName, args) {
+	async function callTool(toolName, args, scoped = false) {
+		assertCellLive();
 		const nested = kernelToolCallContext.getStore();
 		if (!nested && activeCell?.interruption) throw activeCell.interruption;
 		if (nested?.signal.aborted) throw nested.signal.reason;
@@ -98,7 +101,7 @@ export function createWorkerCore(transport, options) {
 		const bag = nested?.pendingTools ?? pendingTools;
 		const callId = `js-${crypto.randomUUID()}`;
 		const promise = new Promise((resolve, reject) => bag.set(callId, { resolve, reject }));
-		emit({ type: "tool-call", callId, toolName, args });
+		emit({ type: "tool-call", callId, toolName, args, ...(scoped ? { scoped: true } : {}) });
 		return await promise;
 	}
 
@@ -118,12 +121,12 @@ export function createWorkerCore(transport, options) {
 			pending.reject(interruption);
 		}
 		kernelTools.abortAll(kernelToolError("kernel_tool_stale", interruption.message));
-		runtime.interrupt();
 		emit({ type: "status", event: { op: INTERRUPT_ACK_OP, cellId: activeCell.cellId, shellWaitActive: runtime.shellWaitActive } });
-		if (releasesCells) {
+		if (!releasesCells || runtime.shellWaitActive) {
+			runtime.interrupt();
+		} else {
 			for (const error of releaseCell(activeCell)) emit({ type: "text", stream: "stderr", data: `[eval] a resource the stopped cell opened would not close: ${String(error)}\n` });
 		}
-		if (runtime.shellWaitActive) return;
 	}
 
 	function onMessage(message) {
@@ -153,6 +156,7 @@ export function createWorkerCore(transport, options) {
 				hostToolNames: message.hostToolNames ?? [],
 				foreignLanguageNames: message.foreignLanguageNames ?? [],
 				scopeHelper: releasesCells,
+				scopeRoot: message.scopeRoot,
 				onChildEvent: (event) => emit({ type: "status", event: { op: CHILD_LIFECYCLE_OP, ...event } }),
 				onShellWaitChange: () => {
 					if (activeCell?.interruption) emit({ type: "status", event: { op: INTERRUPT_ACK_OP, cellId: activeCell.cellId, shellWaitActive: runtime.shellWaitActive } });

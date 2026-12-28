@@ -57,7 +57,7 @@ pub fn erase_typescript(code: &str) -> TypeErasure {
     let Some(tree) = parser.parse(code, None) else {
         return TypeErasure::Invalid;
     };
-    if tree.root_node().has_error() {
+    if tree.root_node().has_error() || contains_flow_type(tree.root_node()) {
         return TypeErasure::Invalid;
     }
     let mut blanks = Vec::new();
@@ -82,6 +82,43 @@ pub fn erase_typescript(code: &str) -> TypeErasure {
         }
     }
     TypeErasure::Erased(apply_blanks(code, blanks))
+}
+
+// The grammar also accepts Flow. Inspect descendants before a whole annotation or declaration is erased.
+fn contains_flow_type(root: Node<'_>) -> bool {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if matches!(node.kind(), "existential_type" | "flow_maybe_type") {
+            return true;
+        }
+        stack.extend(node.named_children(&mut node.walk()));
+    }
+    false
+}
+
+fn only_type_specifiers(clause: Node<'_>) -> bool {
+    let mut found = false;
+    for child in clause
+        .named_children(&mut clause.walk())
+        .filter(|child| !child.is_extra())
+    {
+        if child.kind() != "named_imports" {
+            return false;
+        }
+        for item in child
+            .named_children(&mut child.walk())
+            .filter(|item| !item.is_extra())
+        {
+            if !item
+                .children(&mut item.walk())
+                .any(|token| !token.is_named() && token.kind() == "type")
+            {
+                return false;
+            }
+            found = true;
+        }
+    }
+    found
 }
 
 fn erase_node<'tree>(code: &str, node: Node<'tree>, blanks: &mut Vec<Blank>) -> Visit<'tree> {
@@ -116,7 +153,12 @@ fn erase_node<'tree>(code: &str, node: Node<'tree>, blanks: &mut Vec<Blank>) -> 
         "enum_declaration" => Visit::Unsupported("enum"),
         "internal_module" | "module" => Visit::Unsupported("namespace"),
         "import_alias" => Visit::Unsupported("import = require()"),
-        "import_statement" if token("type").is_some() => {
+        "import_statement"
+            if token("type").is_some()
+                || children.iter().any(|child| {
+                    child.kind() == "import_clause" && only_type_specifiers(*child)
+                }) =>
+        {
             blanks.push(Blank::statement(node));
             Visit::Done
         }
@@ -201,7 +243,7 @@ fn erase_node<'tree>(code: &str, node: Node<'tree>, blanks: &mut Vec<Blank>) -> 
             Visit::Children
         }
         "binary_expression" => {
-            blanks.extend(tag_type_arguments(node));
+            blanks.extend(tag_type_arguments(code, node));
             Visit::Children
         }
         _ => Visit::Children,
@@ -233,7 +275,7 @@ fn is_binary(node: Node<'_>, operators: &[&str]) -> bool {
 
 /// The type arguments of a tagged template. The grammar reads ``tag<A | B>`x` `` as comparisons, while TypeScript
 /// always reads it as a tag with type arguments; a cell that is valid JavaScript never gets here.
-fn tag_type_arguments(node: Node<'_>) -> Option<Blank> {
+fn tag_type_arguments(code: &str, node: Node<'_>) -> Option<Blank> {
     if !is_binary(node, &[">"]) || node.child_by_field_name("right")?.kind() != "template_string" {
         return None;
     }
@@ -246,7 +288,21 @@ fn tag_type_arguments(node: Node<'_>) -> Option<Blank> {
         }
         if is_binary(left, &["<"]) {
             let start = left.child_by_field_name("operator")?.start_byte();
-            return Some(Blank::range(start, end));
+            // Parse in a type position: `n < 1 + 2 > ` followed by a template is still a comparison.
+            const PREFIX: &str = "type T = Tag";
+            let probe = format!("{PREFIX}{}", &code[start..end]);
+            let mut parser = tree_sitter::Parser::new();
+            parser
+                .set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())
+                .expect("TypeScript grammar");
+            let tree = parser.parse(&probe, None)?;
+            let root = tree.root_node();
+            let args = root.named_descendant_for_byte_range(PREFIX.len(), probe.len())?;
+            return (!root.has_error()
+                && args.kind() == "type_arguments"
+                && args.byte_range() == (PREFIX.len()..probe.len())
+                && !contains_flow_type(args))
+            .then(|| Blank::range(start, end));
         }
         scope = scope
             .parent()

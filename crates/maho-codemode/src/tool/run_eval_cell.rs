@@ -417,6 +417,7 @@ pub async fn run_eval_cell(
     let failed_options = options.clone();
     let failed_cell_id = invocation.cell_id.clone();
     let failed_language = invocation.input.language;
+    let failed_watches = handler.scoped_watches.clone();
     let run_bound = async move {
         let _context_guard = context_guard;
         let operation = kernel.run(run_input);
@@ -582,10 +583,21 @@ pub async fn run_eval_cell(
                 cell.source.interrupt_note = note;
             }
         }
-        if !result.as_ref().is_ok_and(|frame| frame["ok"] == true)
-            && let Err(error) = handler.stop_scoped_watches().await
-        {
-            result = Err(error);
+        if !result.as_ref().is_ok_and(|frame| frame["ok"] == true) {
+            for failure in handler
+                .scoped_watches
+                .stop_held(&work_options.executor)
+                .await
+            {
+                match &mut result {
+                    Err(error) => error.push_str(&format!("\n{failure}")),
+                    Ok(_) => {
+                        if let Err(error) = handler.builder.push(&format!("{failure}\n")).await {
+                            result = Err(format!("{error}\n{failure}"));
+                        }
+                    }
+                }
+            }
         }
         let settles_as_result = capacity_cancelled.load(std::sync::atomic::Ordering::SeqCst)
             || session_disposed.load(std::sync::atomic::Ordering::SeqCst);
@@ -695,8 +707,11 @@ pub async fn run_eval_cell(
         let result = match worker.await {
             Ok(result) => result,
             Err(error) => {
-                let error = format!("Eval execution task failed: {error}");
+                let mut error = format!("Eval execution task failed: {error}");
                 failed_execution.cancel(AbortReason::new("Error", &error));
+                for failure in failed_watches.stop_held(&failed_options.executor).await {
+                    error.push_str(&format!("\n{failure}"));
+                }
                 let pending = async {
                     let handle = failed_execution.wait_interrupt_handle().await?;
                     let retained = handle.state_retained.await.ok()?;

@@ -55,7 +55,7 @@ pub struct CellHandler {
     agent_bridge: Arc<AgentBridge>,
     emit_status: Option<crate::bridges::agent_bridge::AgentStatusEmitter>,
     environments: Option<Arc<crate::environments::js_environments::JsEnvironments>>,
-    scoped_watches: ScopedWatches,
+    pub(super) scoped_watches: Arc<ScopedWatches>,
 }
 
 pub struct PendingCellToolResult {
@@ -77,7 +77,7 @@ impl CellHandler {
             agent_bridge,
             emit_status: None,
             environments: None,
-            scoped_watches: ScopedWatches::default(),
+            scoped_watches: Arc::default(),
         }
     }
     pub fn set_environments(
@@ -97,16 +97,6 @@ impl CellHandler {
     /// to know which watches the cell still held.
     pub fn observe_scoped_watch(&mut self, message: &Value) -> bool {
         self.scoped_watches.observe(message)
-    }
-
-    /// A cell that ends without an ok result (error, stop, timeout) cannot close its scoped watches itself, so the
-    /// host does (senpi#7381). An ok cell already closed them, or moved them on deliberately.
-    pub async fn stop_scoped_watches(&mut self) -> Result<(), String> {
-        let executor = self.runtime.executor.clone();
-        for failure in self.scoped_watches.stop_held(executor.as_ref()).await {
-            self.builder.push(&format!("{failure}\n")).await?;
-        }
-        Ok(())
     }
 
     pub async fn handle(&mut self, message: &Value) -> Result<(), String> {
@@ -185,8 +175,11 @@ impl CellHandler {
         let agent_bridge = self.agent_bridge.clone();
         let emit_status = self.emit_status.clone();
         let environments = self.environments.clone();
+        let scoped = message["scoped"] == true && matches!(name, "monitor" | "kill_bash");
+        let starts_watch = scoped && name == "monitor";
+        let watches = self.scoped_watches.clone();
         let message = message.clone();
-        Box::pin(async move {
+        let call: PendingCellToolCall = Box::pin(async move {
             let name = message["toolName"].as_str().unwrap_or("");
             let call_id = message["callId"].as_str().unwrap_or("");
             let options = ExecuteToolOptions {
@@ -320,7 +313,11 @@ impl CellHandler {
                         };
                         executor.execute_tool(name, args, options).await
                     },
-                    super::nested_tool_deadline::DEFAULT_NESTED_TOOL_TIMEOUT_MS,
+                    if scoped {
+                        super::scoped_watches::WATCH_CALL_TIMEOUT_MS
+                    } else {
+                        super::nested_tool_deadline::DEFAULT_NESTED_TOOL_TIMEOUT_MS
+                    },
                 )
                 .await
                 {
@@ -332,6 +329,12 @@ impl CellHandler {
                     Ok(outcome) => outcome
                         .map(|result| {
                             let ok = !tool_result_is_error(&result);
+                            if starts_watch
+                                && ok
+                                && let Some(id) = result.details["bash_id"].as_str()
+                            {
+                                watches.hold(id);
+                            }
                             let preview = ok.then(|| tool_call_result_preview(&result)).flatten();
                             let error = (!ok)
                                 .then(|| {
@@ -366,7 +369,13 @@ impl CellHandler {
                 error_code,
                 reply,
             }
-        })
+        });
+        if starts_watch {
+            let watches = self.scoped_watches.clone();
+            Box::pin(async move { watches.start(call).await })
+        } else {
+            call
+        }
     }
 
     pub fn finish_tool_call(&mut self, result: PendingCellToolResult) -> Result<(), String> {

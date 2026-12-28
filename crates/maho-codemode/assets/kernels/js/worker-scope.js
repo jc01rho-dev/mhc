@@ -2,7 +2,7 @@ import { rmSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { onCellRelease, runOutsideCell } from "./cell-run-context.js";
+import { assertCellLive, onCellRelease, runOutsideCell } from "./cell-run-context.js";
 import { terminateProcessTrees } from "./process-tree.js";
 
 // Mirrors SCOPE_MONITOR_OP in src/bridge/reserved.rs.
@@ -17,48 +17,90 @@ const ENDED_WATCH_RE = /^No terminal session found with id/u;
  * Teardown runs outside the cell context, so it still works after the cell was stopped; a stopped cell's children are
  * also ended by the runtime, its servers and temp dirs by the release hooks below, its watches by the host.
  */
-export function installScopeHelper({ callTool, emitStatus }) {
+export function installScopeHelper({ callTool, emitStatus, moveChild, scopeRoot = tmpdir() }) {
 	class CellScope extends AsyncDisposableStack {
+		#children = [];
+
+		#assertOpen() {
+			assertCellLive();
+			if (this.disposed) throw new ReferenceError("Scope is already disposed");
+		}
+
+		move() {
+			const stack = super.move();
+			for (const child of this.#children) moveChild(child);
+			return stack;
+		}
+
 		serve(options) {
+			this.#assertOpen();
 			const server = Bun.serve(options);
 			const stop = () => runOutsideCell(() => server.stop(true));
-			const forget = onCellRelease(stop);
-			this.defer(() => {
-				forget();
-				return stop();
-			});
+			try {
+				super.defer(() => {
+					forget();
+					return stop();
+				});
+				const forget = onCellRelease(stop);
+			} catch (error) {
+				stop();
+				throw error;
+			}
 			return server;
 		}
 
 		spawn(command, options) {
+			this.#assertOpen();
 			const child = Bun.spawn(command, options);
-			this.defer(() => runOutsideCell(() => stopChild(child)));
+			try {
+				super.defer(() => runOutsideCell(() => stopChild(child)));
+				this.#children.push(child);
+			} catch (error) {
+				child.kill();
+				throw error;
+			}
 			return child;
 		}
 
 		async tempDir(prefix = "eval-scope-") {
-			const path = await mkdtemp(join(tmpdir(), prefix));
-			const forget = onCellRelease(() => runOutsideCell(() => rmSync(path, { recursive: true, force: true })));
-			this.defer(async () => {
-				forget();
-				await runOutsideCell(() => rm(path, { recursive: true, force: true }));
-			});
+			this.#assertOpen();
+			if (!prefix || prefix === "." || prefix === ".." || /[/\\]/u.test(prefix)) throw new TypeError("Expected a directory name prefix");
+			const path = await mkdtemp(join(scopeRoot, prefix));
+			const remove = () => runOutsideCell(() => rm(path, { recursive: true, force: true }));
+			try {
+				this.#assertOpen();
+				super.defer(() => {
+					forget();
+					return remove();
+				});
+				const forget = onCellRelease(() => runOutsideCell(() => rmSync(path, { recursive: true, force: true })));
+			} catch (error) {
+				await remove();
+				throw error;
+			}
 			return path;
 		}
 
 		async monitor(args) {
+			this.#assertOpen();
 			if (args?.persistent === true) {
 				throw new TypeError("scope().monitor() ends its watch with the scope; start a standing watch with tool.monitor({ persistent: true })");
 			}
 			const result = await callTool("monitor", args ?? {});
 			const bashId = result?.details?.bash_id;
-			if (typeof bashId !== "string") throw new Error(`monitor did not start a watch: ${result?.text ?? String(result)}`);
+			if (isToolError(result) || typeof bashId !== "string") throw new Error(`monitor did not start a watch: ${result?.text ?? String(result)}`);
 			emitStatus({ op: SCOPE_MONITOR_OP, bashId, held: true });
-			this.defer(async () => {
+			const stop = async () => {
 				const stopped = await callTool("kill_bash", { bash_id: bashId });
 				if (isToolError(stopped) && !ENDED_WATCH_RE.test(stopped.text ?? "")) throw new Error(`kill_bash ${bashId}: ${stopped.text}`);
 				emitStatus({ op: SCOPE_MONITOR_OP, bashId, held: false });
-			});
+			};
+			try {
+				super.defer(stop);
+			} catch (error) {
+				await stop();
+				throw error;
+			}
 			return result;
 		}
 	}

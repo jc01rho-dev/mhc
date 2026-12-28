@@ -39,7 +39,7 @@ const CONTROL_PAREN_KEYWORDS = new Set(["catch", "for", "if", "switch", "while",
 const BLOCK_KEYWORDS = new Set(["catch", "do", "else", "finally", "try"]);
 const STATEMENT_CONTINUATION_KEYWORDS = new Set(["catch", "else", "finally"]);
 // After a `}`, one of these continues the statement: `{ a: 1 }.a` stays one expression.
-const NEVER_STARTS_STATEMENT_RE = /[;.?,=*%&|^<>]/u;
+const NEVER_STARTS_STATEMENT_RE = /[;?,=*%&|^<>]/u;
 
 /**
  * Finds where the cell's last top-level statement starts. A top-level `{` in statement position (statement start, a
@@ -95,7 +95,9 @@ function scanTopLevelStatements(code) {
 			pendingStatementEnd = false;
 			const token = isIdentifierStart(char) ? code.slice(index, readIdentifier(code, index)) : "";
 			const continues = STATEMENT_CONTINUATION_KEYWORDS.has(token) || (pendingDoWhile && token === "while");
-			if (!continues && !NEVER_STARTS_STATEMENT_RE.test(char)) start = index;
+			const member = (char === "." && !isDecimalDigit(next)) ||
+				(char === "[" && blockStarts.has(nextSignificantIndex(code, start)) && compilesAsJavaScript(`return (${code.slice(start, index)}\n);`));
+			if (!continues && !member && !NEVER_STARTS_STATEMENT_RE.test(char)) start = index;
 		}
 		if (char === "'" || char === '"' || char === "`") {
 			index = (char === "`" ? skipTemplateLiteral(code, index) : skipQuotedLiteral(code, index)) - 1;

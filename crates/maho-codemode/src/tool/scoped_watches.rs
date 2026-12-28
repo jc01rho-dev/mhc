@@ -1,59 +1,123 @@
-use super::tool_result_marshal::tool_result_is_error;
+use super::{
+    cell_handler::PendingCellToolCall, nested_tool_deadline::with_nested_tool_deadline,
+    tool_result_marshal::tool_result_is_error,
+};
 use crate::{bridge::reserved::SCOPE_MONITOR_OP, bridges::output_bridge::OutputExecuteTool};
+use maho_ai::utils::abort::AbortController;
 use maho_ext_api::{AgentToolResult, ContentBlock, ExecuteToolOptions};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Mutex},
+};
+use tokio::task::JoinHandle;
 
 const ENDED_WATCH_PREFIX: &str = "No terminal session found with id";
+pub(super) const WATCH_CALL_TIMEOUT_MS: u64 = 5_000;
 
-/// The watches a JS cell's `scope().monitor()` still holds. A stopped or timed-out cell cannot call tools any more,
-/// so its scope cannot stop them; the host does, when the cell settles without an ok result.
+/// Shared with the supervisor so a panicking cell cannot lose a watch or an in-flight registration.
 #[derive(Default)]
 pub struct ScopedWatches {
-    held: BTreeSet<String>,
+    held: Mutex<BTreeSet<String>>,
+    starts: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl ScopedWatches {
-    /// Consumes a kernel message that is a scope-monitor report; false for every other message.
-    pub fn observe(&mut self, message: &Value) -> bool {
+    /// Dropping the cell's bridge futures must not drop a monitor that is returning its ID.
+    pub(super) fn start(&self, call: PendingCellToolCall) -> PendingCellToolCall {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let task = spawn_watch_call(async move {
+            let _ = send.send(call.await);
+        });
+        self.starts.lock().expect("monitor starts").push(task);
+        Box::pin(async move { receive.await.expect("scoped monitor task failed") })
+    }
+
+    pub(super) fn hold(&self, bash_id: &str) {
+        self.held
+            .lock()
+            .expect("held watches")
+            .insert(bash_id.to_owned());
+    }
+
+    pub fn observe(&self, message: &Value) -> bool {
         let event = &message["event"];
         if message["type"] != "status" || event["op"] != SCOPE_MONITOR_OP {
             return false;
         }
         if let Some(bash_id) = event["bashId"].as_str() {
             if event["held"] == true {
-                self.held.insert(bash_id.to_owned());
-            } else {
-                self.held.remove(bash_id);
+                self.hold(bash_id);
+            } else if event["held"] == false {
+                self.held.lock().expect("held watches").remove(bash_id);
             }
         }
         true
     }
 
-    /// Stops every held watch and returns one line per watch that would not stop.
-    pub async fn stop_held(&mut self, executor: &dyn OutputExecuteTool) -> Vec<String> {
+    /// Wait for already-dispatched starts before taking the snapshot. Every kill has an independent
+    /// deadline and signal, and a failed kill leaves the ID held.
+    pub async fn stop_held(&self, executor: &Arc<dyn OutputExecuteTool>) -> Vec<String> {
         let mut failures = Vec::new();
-        for bash_id in std::mem::take(&mut self.held) {
-            let failure = match executor
-                .execute_tool(
+        let starts = std::mem::take(&mut *self.starts.lock().expect("monitor starts"));
+        for task in starts {
+            if let Err(error) = task.await {
+                failures.push(format!("scoped monitor failed: {error}"));
+            }
+        }
+        let ids = self.held.lock().expect("held watches").clone();
+        for bash_id in ids {
+            let executor = executor.clone();
+            let args = json!({"bash_id":bash_id});
+            let task = spawn_watch_call(async move {
+                with_nested_tool_deadline(
                     "kill_bash",
-                    json!({"bash_id": bash_id}),
-                    ExecuteToolOptions::default(),
+                    &Value::Null,
+                    &AbortController::new().signal(),
+                    |signal| async move {
+                        executor
+                            .execute_tool(
+                                "kill_bash",
+                                args,
+                                ExecuteToolOptions {
+                                    signal: Some(signal),
+                                    ..Default::default()
+                                },
+                            )
+                            .await
+                    },
+                    WATCH_CALL_TIMEOUT_MS,
                 )
                 .await
-            {
-                Ok(result) if result.is_error == Some(true) || tool_result_is_error(&result) => {
-                    result_text(&result)
-                }
-                Ok(_) => continue,
-                Err(error) => error.to_string(),
+            });
+            let failure = match task.await {
+                Ok(Ok(Ok(result))) if tool_result_is_error(&result) => Some(result_text(&result)),
+                Ok(Ok(Ok(_))) => None,
+                Ok(Ok(Err(error))) => Some(error.to_string()),
+                Ok(Err(error)) => Some(error.to_string()),
+                Err(error) => Some(error.to_string()),
             };
-            if !failure.starts_with(ENDED_WATCH_PREFIX) {
+            if let Some(failure) = failure.filter(|text| !text.starts_with(ENDED_WATCH_PREFIX)) {
                 failures.push(format!("scoped watch {bash_id} did not stop: {failure}"));
+            } else {
+                self.held.lock().expect("held watches").remove(&bash_id);
             }
         }
         failures
     }
+}
+
+fn spawn_watch_call<T: Send + 'static>(
+    call: impl Future<Output = T> + Send + 'static,
+) -> JoinHandle<T> {
+    let parent = maho_ext_api::current_parent_invocation();
+    let call = maho_ext_api::with_kernel_tools(maho_ext_api::current_kernel_tools(), call);
+    tokio::spawn(async move {
+        match parent {
+            Some(parent) => maho_ext_api::with_parent_invocation(parent, call).await,
+            None => call.await,
+        }
+    })
 }
 
 fn result_text(result: &AgentToolResult) -> String {

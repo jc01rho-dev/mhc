@@ -160,6 +160,7 @@ impl WorkerSlot {
             .await;
         }
         // A worker blocked in a synchronous call is abandoned at the deadline; its termination keeps running detached.
+        let _scope_root = worker.scope_root.take();
         let termination = tokio::spawn(async move { worker.terminate().await });
         let mut outcome = None;
         let retirement = retire_worker(

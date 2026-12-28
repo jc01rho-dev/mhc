@@ -111,6 +111,61 @@ async fn never_reinterprets_valid_javascript_as_typescript() {
 }
 
 #[tokio::test]
+async fn type_imports_never_load_modules_or_create_value_bindings() {
+    let kernel = typescript_kernel("ts-imports").await;
+    for (id, code) in [
+        ("whole", "import type { T } from './missing'; 42"),
+        ("named", "import { type X } from './missing'; 42"),
+        (
+            "mixed",
+            "import { type Stats, existsSync } from 'node:fs'; return typeof Stats === 'undefined' && typeof existsSync === 'function' ? 42 : 0;",
+        ),
+    ] {
+        let result = cell(&kernel, id, code).await;
+        assert_eq!(result["valueRepr"], "42", "{id}: {result}");
+    }
+    kernel.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn only_real_type_arguments_are_erased_before_a_template() {
+    let kernel = typescript_kernel("ts-tag").await;
+    let comparison = cell(
+        &kernel,
+        "compare",
+        "const n: number = 1; return n < 1 + 2 > `0`;",
+    )
+    .await;
+    let tag = cell(
+        &kernel,
+        "tag",
+        "const tagFn = (): number => 42; return tagFn<A | B>`x`;",
+    )
+    .await;
+    kernel.close().await.expect("close");
+    assert_eq!(comparison["valueRepr"], "true", "{comparison}");
+    assert_eq!(tag["valueRepr"], "42", "{tag}");
+}
+
+#[tokio::test]
+async fn flow_annotations_are_rejected_before_side_effects() {
+    let kernel = typescript_kernel("ts-flow").await;
+    for (id, code) in [
+        ("star", "const bad: * = 1; globalThis.ran = true;"),
+        (
+            "maybe",
+            "type Bad = { field: ?number }; globalThis.ran = true;",
+        ),
+    ] {
+        let result = cell(&kernel, id, code).await;
+        assert_eq!(result["error"]["code"], "js_cell_parse_error", "{result}");
+    }
+    let later = cell(&kernel, "later", "globalThis.ran === undefined").await;
+    kernel.close().await.expect("close");
+    assert_eq!(later["valueRepr"], "true", "{later}");
+}
+
+#[tokio::test]
 async fn refuses_typescript_that_generates_runtime_code() {
     let kernel = typescript_kernel("ts-enum").await;
     let run = cell(&kernel, "enum", "const ok = 1;\nenum Color { Red }").await;
