@@ -173,3 +173,33 @@ fn bun_skill_pointer_appears_only_for_bun_with_an_active_skill() {
     assert!(!bun_without_skill.contains(bun_skill_path));
     assert!(!node.contains(bun_skill_path));
 }
+
+/// senpi#7381 prompt.test.ts: TypeScript cells and `scope()` are documented only under `jsCells`, `scope()` only on a
+/// Bun kernel, and an unset profile leaves no trace.
+#[test]
+fn js_cells_are_documented_only_when_enabled() {
+    let render = |runtime: &str, typescript: bool, scope: bool| {
+        let options = EvalPromptOptions {
+            js_runtime: js_runtime(runtime, "1.4.5"),
+            js_cells: maho_codemode::config::feature_settings::JsCellsSettings {
+                typescript,
+                scope,
+            },
+            ..Default::default()
+        };
+        build_eval_prompt(&all_languages(), &options)
+            .unwrap()
+            .description
+    };
+    let off = render("bun", false, false);
+    assert!(
+        !off.contains("TypeScript") && !off.contains("scope()"),
+        "{off}"
+    );
+    let typescript = render("bun", true, false);
+    assert!(typescript.contains("TypeScript") && !typescript.contains("scope()"));
+    let scope = render("bun", false, true);
+    assert!(!scope.contains("TypeScript") && scope.contains("scope() → AsyncDisposableStack"));
+    let node = render("node", true, true);
+    assert!(node.contains("TypeScript") && !node.contains("scope()"));
+}

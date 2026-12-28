@@ -139,6 +139,23 @@ async fn unknown_nested_key_still_falls_back_to_defaults() {
     );
 }
 
+/// senpi#7381 feature-settings.test.ts: both `jsCells` switches default off, and an unknown one rejects the file.
+#[tokio::test]
+async fn js_cells_are_opt_in() {
+    use maho_codemode::config::feature_settings::JsCellsSettings;
+    let off = loaded(json!({})).await;
+    assert_eq!(off.settings.js_cells, JsCellsSettings::default());
+    assert!(!off.settings.js_cells.typescript && !off.settings.js_cells.scope);
+    let one = loaded(json!({"jsCells":{"scope":true}})).await;
+    assert!(one.warnings.is_empty(), "{:?}", one.warnings);
+    assert!(one.settings.js_cells.scope && !one.settings.js_cells.typescript);
+    let both = loaded(json!({"jsCells":{"typescript":true,"scope":true}})).await;
+    assert!(both.settings.js_cells.scope && both.settings.js_cells.typescript);
+    let unknown = loaded(json!({"jsCells":{"futureNested":true}})).await;
+    assert_eq!(unknown.settings, CodemodeSettings::default());
+    assert_eq!(unknown.warnings.len(), 1);
+}
+
 #[tokio::test]
 async fn nested_unknown_rejected() {
     assert_eq!(

@@ -117,6 +117,7 @@ async fn process_start_failure_never_downgrades_to_inline() {
                 session_env: None,
                 worker_entry: Some(Path::new("/missing/process-entry.js")),
                 env_passthrough: None,
+                scope_helper: false,
                 memory: None,
             },
             &abort.signal(),
@@ -166,6 +167,7 @@ async fn direct_process_preserves_state_and_replaces_crashed_child() {
                     ceiling_bytes: u64::MAX,
                 },
                 env_passthrough: None,
+                js_cells: Default::default(),
             },
         ),
     )
@@ -212,6 +214,7 @@ async fn process_kernel(session: &str) -> JavaScriptKernel {
                     ceiling_bytes: u64::MAX,
                 },
                 env_passthrough: None,
+                js_cells: Default::default(),
             },
         ),
     )

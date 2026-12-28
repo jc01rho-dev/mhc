@@ -1,6 +1,7 @@
 use super::{
     call_capture::*,
     cell_runtime::CellResultBuilder,
+    scoped_watches::ScopedWatches,
     status_events::upsert_status_event,
     tool_result_marshal::{marshal_tool_result, tool_result_is_error},
 };
@@ -54,6 +55,7 @@ pub struct CellHandler {
     agent_bridge: Arc<AgentBridge>,
     emit_status: Option<crate::bridges::agent_bridge::AgentStatusEmitter>,
     environments: Option<Arc<crate::environments::js_environments::JsEnvironments>>,
+    scoped_watches: ScopedWatches,
 }
 
 pub struct PendingCellToolResult {
@@ -75,6 +77,7 @@ impl CellHandler {
             agent_bridge,
             emit_status: None,
             environments: None,
+            scoped_watches: ScopedWatches::default(),
         }
     }
     pub fn set_environments(
@@ -88,6 +91,22 @@ impl CellHandler {
         emitter: crate::bridges::agent_bridge::AgentStatusEmitter,
     ) {
         self.emit_status = Some(emitter);
+    }
+
+    /// Consumes a `scope().monitor()` report. It is read even after the cell was stopped: that is when the host has
+    /// to know which watches the cell still held.
+    pub fn observe_scoped_watch(&mut self, message: &Value) -> bool {
+        self.scoped_watches.observe(message)
+    }
+
+    /// A cell that ends without an ok result (error, stop, timeout) cannot close its scoped watches itself, so the
+    /// host does (senpi#7381). An ok cell already closed them, or moved them on deliberately.
+    pub async fn stop_scoped_watches(&mut self) -> Result<(), String> {
+        let executor = self.runtime.executor.clone();
+        for failure in self.scoped_watches.stop_held(executor.as_ref()).await {
+            self.builder.push(&format!("{failure}\n")).await?;
+        }
+        Ok(())
     }
 
     pub async fn handle(&mut self, message: &Value) -> Result<(), String> {

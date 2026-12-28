@@ -68,6 +68,8 @@ pub struct EvalPromptOptions {
     pub kernel_preludes: Vec<KernelPrelude>,
     /// Tools withheld from the model's direct list and reachable only as `tool.<name>(...)` in a cell (senpi#6886).
     pub eval_only_tools: Vec<String>,
+    /// `jsCells`: document TypeScript cells and the Bun-only `scope()` helper (senpi#7381); off leaves the text as it was.
+    pub js_cells: crate::config::feature_settings::JsCellsSettings,
 }
 
 pub struct EvalPromptParts {
@@ -88,6 +90,10 @@ pub fn build_eval_prompt(
         return Err(EvalPromptError("no kernels enabled for eval prompt".into()));
     }
     let style = eval_emphasis_style(options.model_id.as_deref());
+    let js_bun = options
+        .js_runtime
+        .as_ref()
+        .is_some_and(|runtime| runtime.name == "bun");
     let mut context = HashMap::new();
     for (key, value) in [
         ("js", enabled.js),
@@ -98,13 +104,9 @@ pub fn build_eval_prompt(
         ("styleGpt", style == EvalEmphasisStyle::Gpt),
         ("styleKimi", style == EvalEmphasisStyle::Kimi),
         ("styleDefault", style == EvalEmphasisStyle::Default),
-        (
-            "jsBun",
-            options
-                .js_runtime
-                .as_ref()
-                .is_some_and(|runtime| runtime.name == "bun"),
-        ),
+        ("jsBun", js_bun),
+        ("jsTypescript", options.js_cells.typescript),
+        ("jsScope", options.js_cells.scope && js_bun),
     ] {
         context.insert(key.to_owned(), serde_json::Value::Bool(value));
     }

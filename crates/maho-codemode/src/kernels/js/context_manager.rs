@@ -61,6 +61,7 @@ pub(super) struct WorkerOptions {
     pub(super) names: KernelToolNames,
     memory: crate::bridge::protocol::KernelMemoryThresholds,
     env_passthrough: Option<Vec<String>>,
+    scope_helper: bool,
     #[cfg(test)]
     worker_entry: Option<PathBuf>,
 }
@@ -92,6 +93,7 @@ impl WorkerOptions {
             },
             memory: Some(&self.memory),
             env_passthrough: self.env_passthrough.as_deref(),
+            scope_helper: self.scope_helper,
         }
     }
 }
@@ -107,6 +109,8 @@ pub struct JavaScriptKernelStart {
     pub memory: crate::bridge::protocol::KernelMemoryThresholds,
     /// `Some` scrubs secret-looking variables from the kernel child env, keeping these names.
     pub env_passthrough: Option<Vec<String>>,
+    /// `jsCells`: run TypeScript cells with their types erased, and install the `scope()` helper.
+    pub js_cells: crate::config::feature_settings::JsCellsSettings,
 }
 
 pub struct JavaScriptKernel {
@@ -208,6 +212,7 @@ impl JavaScriptKernel {
                     ceiling_bytes: 2_147_483_648,
                 },
                 env_passthrough: None,
+                js_cells: Default::default(),
             },
         )
         .await
@@ -226,6 +231,7 @@ impl JavaScriptKernel {
             shutdown,
             memory,
             env_passthrough,
+            js_cells,
         } = start;
         let owner_signal = shutdown.signal();
         let startup_owner = owner_signal.clone();
@@ -234,6 +240,7 @@ impl JavaScriptKernel {
             cwd: cwd.into(),
             local_roots: connection.local_roots.clone(),
             artifacts_dir: connection.artifacts_dir.as_ref().map(PathBuf::from),
+            typescript_cells: js_cells.typescript,
         })?;
         let options = WorkerOptions {
             isolation,
@@ -246,6 +253,7 @@ impl JavaScriptKernel {
             names,
             memory,
             env_passthrough,
+            scope_helper: js_cells.scope,
             #[cfg(test)]
             worker_entry: None,
         };

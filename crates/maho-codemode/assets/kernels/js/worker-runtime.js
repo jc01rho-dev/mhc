@@ -7,7 +7,9 @@ import { redactImageValue } from "./image-payload-guard.js";
 import { terminateProcessGroups, terminateProcessTrees } from "./process-tree.js";
 import { createHeapProbe } from "./worker-heap.js";
 import { createWorkerMemory } from "./worker-memory.js";
+import { compilesAsJavaScript } from "./cell-compiles.js";
 import { awaitMaybePromise, indirectEval, wrapUserCode } from "./worker-indirect-eval.js";
+import { installScopeHelper } from "./worker-scope.js";
 import { installShellCapture } from "./worker-shell-capture.js";
 import { createWorkpool } from "./workpool.js";
 import { bindKernelBun } from "./worker-webview.js";
@@ -72,6 +74,7 @@ export class JsWorkerRuntime {
 			foreignLanguageNames: options.foreignLanguageNames ?? [],
 		});
 		this.#installGlobals();
+		if (options.scopeHelper === true) installScopeHelper({ callTool: (name, args) => this.#callTool(name, args), emitStatus: (event) => this.#emitStatus(event) });
 	}
 
 	get kernelTools() {
@@ -97,6 +100,9 @@ export class JsWorkerRuntime {
 				const prepared = JSON.parse(code.slice(PREPARED_CELL_PREFIX.length));
 				if (!isPlainObject(prepared) || typeof prepared.prelude !== "string" || typeof prepared.code !== "string") throw new Error("Invalid prepared JavaScript cell payload");
 				({ prelude, code: cellCode } = prepared);
+				// `jsCells.typescript`: only a cell the engine rejects as JavaScript runs as TypeScript with its types erased,
+				// so valid JavaScript is never reinterpreted (`a < b > (c)` stays a comparison).
+				if (typeof prepared.typescriptCode === "string" && !compilesAsJavaScript(cellCode)) cellCode = prepared.typescriptCode;
 			}
 			if (prelude) {
 				const before = new Set(Object.getOwnPropertyNames(globalThis));

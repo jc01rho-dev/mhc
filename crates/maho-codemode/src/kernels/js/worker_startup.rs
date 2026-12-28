@@ -43,6 +43,8 @@ pub struct WorkerStartupOptions<'a> {
     pub worker_entry: Option<&'a Path>,
     pub memory: Option<&'a KernelMemoryThresholds>,
     pub env_passthrough: Option<&'a [String]>,
+    /// `jsCells.scope`: install the `scope()` helper (init protocol).
+    pub scope_helper: bool,
 }
 
 pub async fn start_worker_with_inline_fallback(

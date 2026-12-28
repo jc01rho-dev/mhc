@@ -166,3 +166,42 @@ async fn locates_malformed_shell_interpolation_in_submitted_js_cell_without_runn
 
     kernel.close().await.expect("close kernel");
 }
+
+/// senpi js-kernel-typescript-cells.test.ts: types are erased in place, so a TypeScript cell's own line and column hold.
+#[tokio::test]
+async fn locates_a_syntax_error_in_a_typescript_cell_at_its_own_position() {
+    let js_cells = maho_codemode::config::feature_settings::JsCellsSettings {
+        typescript: true,
+        ..Default::default()
+    };
+    let kernel =
+        Arc::new(crate::js_typescript_cells::kernel_with("ts-parse-diagnostic", js_cells).await);
+    let mut options = CreateEvalToolOptions::new(
+        Arc::new(Manager(kernel.clone())),
+        Arc::new(CountingExecutor(Arc::new(AtomicUsize::new(0)))),
+        Arc::new(Mutex::new(EvalDetachedCellManager::new(Default::default()))),
+        Arc::new(Images),
+    );
+    options.settings.js_cells = js_cells;
+    let tool = create_eval_tool(Arc::new(options)).expect("eval tool");
+    let failed = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        (tool.execute)(ToolCall {
+            id: "ts",
+            params: json!({"language":"js","code":"const first: number = 1;\nconst broken = (first +;","summary":"ts diagnostic"}),
+            signal: AbortSignal::default(),
+            on_update: None,
+            context: None,
+        }),
+    )
+    .await
+    .expect("bounded eval")
+    .expect("eval result");
+    kernel.close().await.expect("close kernel");
+    assert_eq!(
+        failed.details.as_ref().expect("details")["isError"],
+        json!(true)
+    );
+    let text = first_text(&failed);
+    assert!(text.contains("JS cell line 2, column 24:"), "{text}");
+}

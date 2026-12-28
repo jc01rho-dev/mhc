@@ -38,6 +38,46 @@
       "sha256": "52fa68f7e23231ca79d85478739aef238622a8a380e3a4025dfdb977f9598c29"
     },
     {
+      "path": "kernels/js/binding-patterns.js",
+      "status": "verbatim",
+      "upstreamCommit": "b7c80002e9202f0ee478d40073c62fcc01d5908f",
+      "sha256": "1e860d91517a2b2fcc820d618f9d2179f296abfcf005d4fbb502bcab8827b637"
+    },
+    {
+      "path": "kernels/js/declaration-extent.js",
+      "status": "verbatim",
+      "upstreamCommit": "b7c80002e9202f0ee478d40073c62fcc01d5908f",
+      "sha256": "7db28fac7d83b298aa509e5067a79fafc8fc4def12f4c63b166a49eda024eb53"
+    },
+    {
+      "path": "kernels/js/last-expression.js",
+      "status": "patched",
+      "upstreamCommit": "b7c80002e9202f0ee478d40073c62fcc01d5908f",
+      "change": "a tail that is an assignment is not captured (assignment-expression.js, senpi#8077); a bare object literal cell ({ a: 1 }, { a: 1 }.a) keeps displaying its value, where upstream runs it as a block",
+      "sha256": "b2d3a3dbaf29c930855300e0951668a88409236cee539f989a60d889345d6a61"
+    },
+    {
+      "path": "kernels/js/persist-declarations.js",
+      "status": "patched",
+      "upstreamCommit": "b7c80002e9202f0ee478d40073c62fcc01d5908f",
+      "change": "every binding persists on globalThis and a top-level declaration of a kernel global is refused through isKernelGlobal; upstream's per-kernel user scope (d34a1867a3) is not ported",
+      "sha256": "acd0d6a2c28bf35e220cb0ff155780c6b9733df752f2fe84ff91da7961177d92"
+    },
+    {
+      "path": "kernels/js/worker-scope.js",
+      "status": "patched",
+      "upstreamCommit": "b7c80002e9202f0ee478d40073c62fcc01d5908f",
+      "change": "serve() also registers a release hook, because mhc has no cell-ownership.js to stop a stopped cell's servers",
+      "sha256": "1803dcf78c584b18822671ed20f97738c8eaaae15fc3ef43e200db2fa64729d9"
+    },
+    {
+      "path": "kernels/js/cell-compiles.js",
+      "status": "local",
+      "upstreamCommit": null,
+      "change": "compile-only probe shared by the TypeScript cell choice (upstream typescript-cell.ts compilesAsJavaScript) and the object literal check of last-expression.js",
+      "sha256": "f11328d27fa02863dec0585000c2c5080c233c235b2ab6de02779353fa93a1f0"
+    },
+    {
       "path": "kernels/js/inline-worker-entry.js",
       "status": "patched",
       "upstreamCommit": "30ec6461062ad86cff65e28d69dad7bc6782f26d",
@@ -107,8 +147,8 @@
       "path": "kernels/js/parallel-settle.js",
       "status": "patched",
       "upstreamCommit": "e3d341c6e0cd70f3c504c39d7ec5f9f384eefbfe",
-      "sha256": "5d840d93d0076ed61fecb6164cb62bded53b0b7d7e4734ee29544d26ca5e8e71",
-      "change": "upstream settleParallel with one change: upstream asks assertCellLive() whether the cell was released, but mhc never runs a cell inside runInCell, so a stop is recognised by the CellInterruptedError that worker-core rejects the cut-short thunks with, and that error is thrown instead of the aggregate (senpi#8037)"
+      "sha256": "884994ab714c548aff6624e9149dc815bd74a54faa4656004d9b0f8441545ca7",
+      "change": "upstream settleParallel with one change: upstream asks assertCellLive() whether the cell was released, but mhc runs a cell inside runInCell only under jsCells.scope, so a stop is recognised by the CellInterruptedError that worker-core rejects the cut-short thunks with, and that error is thrown instead of the aggregate (senpi#8037)"
     },
     {
       "path": "kernels/js/promise-tracker.js",
@@ -140,8 +180,8 @@
       "path": "kernels/js/worker-core.js",
       "status": "patched",
       "upstreamCommit": "e200aa063575c12f75feae42a0bf54f487bee0af",
-      "change": "bridge error.data, shell-wait and memory reporting; process-mode footprint reporting; webview-connect/webview-port bridge with installKernelWebView; SESSION_ENVIRONMENT_KEYS also carries OMO_BROWSER_ENGINE and SENPI_KERNEL_BASH so an unset kernel bash is deleted from the worker env instead of leaking the inherited value (senpi#3989); valueRepr is formatted by value-repr.js, which redacts image payloads (senpi#8092) and caps an auto-displayed value at 8,192 bytes with a total-bytes marker, leaving an explicit `return` unbounded (senpi#8077); results report globalNames (at most 64) and globalCount from userGlobalNames over the init baseline minus prelude exports (senpi#8106); init installs the worker-secret-fill resolver hook (senpi#7945)",
-      "sha256": "14db4a7a7fe2e440466fd9b725a30fbbab45731dc2071e4993d48c39ed49d95b",
+      "change": "bridge error.data, shell-wait and memory reporting; process-mode footprint reporting; webview-connect/webview-port bridge with installKernelWebView; SESSION_ENVIRONMENT_KEYS also carries OMO_BROWSER_ENGINE and SENPI_KERNEL_BASH so an unset kernel bash is deleted from the worker env instead of leaking the inherited value (senpi#3989); valueRepr is formatted by value-repr.js, which redacts image payloads (senpi#8092) and caps an auto-displayed value at 8,192 bytes with a total-bytes marker, leaving an explicit `return` unbounded (senpi#8077); results report globalNames (at most 64) and globalCount from userGlobalNames over the init baseline minus prelude exports (senpi#8106); init installs the worker-secret-fill resolver hook (senpi#7945); under jsCells.scope (senpi#7489) init installs scope() and each cell runs inside runInCell, and an interrupt releases it after the acknowledgement, which removes the temp dirs and servers its scope() still holds",
+      "sha256": "3e106e066cb12ce7b3ee97186f3e3bafd9ba3cfd259091babe72cb94291625c4",
       "reviewedThrough": "63bad86b4385e0938546d9d12b4ba0e7c0fb558a",
       "divergence": "port gap predating this release range (unchanged upstream between f2354d970 and 59d58cee5): upstream's cell release lifecycle (cell-ownership.js, runInCell/releaseCell: 5d68b2faf9, 14d8a35324, ae45b67537, a81a155bee), unhandled-rejection reports (rejection-reports.js, eae861282a; in mhc an unhandled rejection still ends the worker), session cwd patching (worker-cwd.js, 65b03c7410; mhc runs each kernel in its own bun relay process started in the session cwd), kernelTools.enabled=false (92eb8db6ac) is not ported; of OMO_BROWSER_ENGINE (e8136d4435) only the SESSION_ENVIRONMENT_KEYS entry is ported, the engine-switch logic is not; the package resolver is installed by the local-module-loader prelude instead (25d8d2d20e); mhc adds process-mode footprint memory and error.data bridging. Later upstream changes (42e0e2707c, b4e76ace01) are after the senpi pin 59d58cee5 (v2026.10.27-2)"
     },
@@ -157,18 +197,16 @@
     {
       "path": "kernels/js/worker-indirect-eval.js",
       "status": "patched",
-      "upstreamCommit": "0eb6a7f5ac959c510f1059ccf739060b7e6aac2b",
-      "sha256": "08e84d17cee254e811f5ddb557452e916a9d10aad169563c833b40c5cfd00f0f",
-      "change": "use shared isKernelGlobal predicate; wrapUserCode returns { source, autoDisplay } so only the last expression the kernel returned on the cell's behalf counts as auto-displayed output, and a tail that is an assignment is not captured (assignment-expression.js, senpi#8077)",
-      "reviewedThrough": "63bad86b4385e0938546d9d12b4ba0e7c0fb558a",
-      "divergence": "port gap predating this release range: upstream's per-kernel user scope for cells that shadow a kernel global (d34a1867a3) is not ported; mhc refuses such a top-level declaration instead (pairs with worker-runtime.js). The lint comments from b621a01c25 are applied"
+      "upstreamCommit": "b7c80002e9202f0ee478d40073c62fcc01d5908f",
+      "sha256": "22f81204d5d567908d99c1352fceab0643c6fd0a1f1e2124898b5ba0bb924c35",
+      "change": "wrapUserCode returns { source, autoDisplay } so only the last expression the kernel returned on the cell's behalf counts as auto-displayed output (senpi#8077); upstream's per-kernel user scope for cells that shadow a kernel global (d34a1867a3) is not ported: mhc refuses such a top-level declaration instead (persist-declarations.js)"
     },
     {
       "path": "kernels/js/worker-runtime.js",
       "status": "patched",
       "upstreamCommit": "0fade158c1adf4bc53e65ba7ccd5a9a985f7796f",
-      "change": "wait/handle globals, process-group ownership, shell-wait and memory reporting; cells bound to the kernel Bun via bindKernelBun; tool.defined()/tool.undefine() wired as upstream 4998e97f58; compile-time SyntaxError tagged js_cell_parse_error (senpi#7201); installProcessExitGuard in #installGlobals, so a cell or a module it imports calling process.exit throws ProcessExitInCell and the kernel keeps its globals (upstream 6a5b77206); display JSON/inspect fallback and print/console formatting pass through redactImageValue (senpi#8092); preludeExports records the globals an extension prelude defined so they are not reported as user globals (senpi#8106); helper Promises are tracked (promise-tracker.js) so an un-awaited read()/tool call is reported in logs, display() and returned objects and once at cell end (senpi#8077); parallel() settles every thunk through parallel-settle.js and fails with one ParallelError carrying the settled error.results (senpi#8037)",
-      "sha256": "11d118b2b66b3d47fb65238b3a2600971d167a61250a6617d52311dac278642d",
+      "change": "wait/handle globals, process-group ownership, shell-wait and memory reporting; cells bound to the kernel Bun via bindKernelBun; tool.defined()/tool.undefine() wired as upstream 4998e97f58; compile-time SyntaxError tagged js_cell_parse_error (senpi#7201); installProcessExitGuard in #installGlobals, so a cell or a module it imports calling process.exit throws ProcessExitInCell and the kernel keeps its globals (upstream 6a5b77206); display JSON/inspect fallback and print/console formatting pass through redactImageValue (senpi#8092); preludeExports records the globals an extension prelude defined so they are not reported as user globals (senpi#8106); helper Promises are tracked (promise-tracker.js) so an un-awaited read()/tool call is reported in logs, display() and returned objects and once at cell end (senpi#8077); parallel() settles every thunk through parallel-settle.js and fails with one ParallelError carrying the settled error.results (senpi#8037); senpi#7489: installs scope() when the init frame asks for it, and runs the payload's typescriptCode (types erased by the Rust host) only when the engine rejects the cell as JavaScript, which upstream decides on its host in typescript-cell.ts",
+      "sha256": "a1e2161561a03334b0277c49b671448c993e5370336413d139f614749b0f2b0c",
       "reviewedThrough": "63bad86b4385e0938546d9d12b4ba0e7c0fb558a",
       "divergence": "port gap predating this release range (unchanged upstream between f2354d970 and 59d58cee5): cell require/createRequire (worker-require.js, f61208eee8), shadowed-global user scope (d34a1867a3), stable prelude source URL (b755c442d2), release() split for stopped cells (5d68b2faf9, 14d8a35324), injected process-group marker (worker-cwd.js INJECTED_GROUP, 7bb160e2bf), %load source file names (1d37a776bd), completion handles (f56aebf74f) and kernelTools.enabled=false (92eb8db6ac) are not ported; packages.install lives in the local-module-loader prelude; mhc owns worker memory collection here and adds handles.js wait()/handle(). Later upstream change b4e76ace01 is after the senpi pin 59d58cee5 (v2026.10.27-2). The exit guard keeps upstream's code verbatim; the omo js-kernel-guard prelude stays as the guard for kernels that never load this file"
     },
@@ -257,8 +295,8 @@
       "path": "skill/bun-1-4/SKILL.md",
       "status": "patched",
       "upstreamCommit": "59d58cee59d76bbecc83be828b59ff5420eb74df",
-      "sha256": "b41c6ca115e8ad3338f52ec63decc0efd8d6c2e1778bbead731ab7c5b27e62cc",
-      "change": "clarify eval-first skill loading; add rule 6"
+      "sha256": "48cf4c1e0cc872edaf53230aa7a84ee67547e887812092d46cd6d5342caa71d8",
+      "change": "clarify eval-first skill loading; add rule 6; rule 7 is upstream's rule 10 on using / await using (senpi#7489)"
     },
     {
       "path": "kernels/js/worker-global-sizes.js",
@@ -345,8 +383,8 @@
     {
       "path": "kernels/js/cell-run-context.js",
       "status": "verbatim",
-      "upstreamCommit": "a81a155bee82848479054e827684ed51c17fded0",
-      "sha256": "62dc3a720fa1a9908e79128d093ca86e9a99c39c7c34b0134c71de46fa9fa77c"
+      "upstreamCommit": "b7c80002e9202f0ee478d40073c62fcc01d5908f",
+      "sha256": "97c7d59f44b6f6dc8d2097f23e068e4877a0c931507305d1fceb67ac680d81e1"
     },
     {
       "path": "kernels/js/webview-host.js",

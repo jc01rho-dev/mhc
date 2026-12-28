@@ -192,6 +192,9 @@ impl WorkerHost {
         if let Some(memory) = options.memory {
             frame["memory"] = serde_json::to_value(memory)?;
         }
+        if options.scope_helper {
+            frame["scopeHelper"] = json!(true);
+        }
         self.post_message(&frame).await?;
         loop {
             let message = tokio::select! {

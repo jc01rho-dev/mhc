@@ -453,6 +453,7 @@ pub async fn run_eval_cell(
                     *live.lock().expect("live result lock")=handler.builder.live_result();live_gate.rebuilt();
                 },
                 message=messages.recv()=>if let Some(message)=message {
+                    if handler.observe_scoped_watch(&message) {continue;}
                     if !active.load(std::sync::atomic::Ordering::SeqCst) {continue;}
                     if message["type"]=="host-started" {
                         handler.builder.state.run_started_at=work_cell.lock().expect("managed cell lock").source.run_started_at_ms;
@@ -485,6 +486,9 @@ pub async fn run_eval_cell(
         };
         // Kernel results can become ready together with their final output frames.
         while let Ok(message) = messages.try_recv() {
+            if handler.observe_scoped_watch(&message) {
+                continue;
+            }
             if message["type"] == "host-started" {
                 handler.builder.state.run_started_at = work_cell
                     .lock()
@@ -544,6 +548,9 @@ pub async fn run_eval_cell(
         }
         bridge_calls.clear();
         while let Ok(message) = messages.try_recv() {
+            if handler.observe_scoped_watch(&message) {
+                continue;
+            }
             if active.load(std::sync::atomic::Ordering::SeqCst)
                 && message["type"] == "status"
                 && let Err(error) = handler.handle(&message).await
@@ -575,6 +582,11 @@ pub async fn run_eval_cell(
                 cell.source.interrupt_note = note;
             }
         }
+        if !result.as_ref().is_ok_and(|frame| frame["ok"] == true)
+            && let Err(error) = handler.stop_scoped_watches().await
+        {
+            result = Err(error);
+        }
         let settles_as_result = capacity_cancelled.load(std::sync::atomic::Ordering::SeqCst)
             || session_disposed.load(std::sync::atomic::Ordering::SeqCst);
         let final_result = match result {
@@ -590,6 +602,7 @@ pub async fn run_eval_cell(
                     let message = super::js_cell_parse_message::js_cell_parse_message(
                         &handler.builder.state.input.code,
                         result["error"]["message"].as_str().unwrap_or(""),
+                        work_options.settings.js_cells.typescript,
                     );
                     result["error"]["message"] = serde_json::Value::String(message);
                 }

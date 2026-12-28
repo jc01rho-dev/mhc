@@ -103,6 +103,7 @@ pub struct CodemodeSettings {
     pub task_tools: CodemodeTaskTools,
     pub output_sink: CodemodeOutputSink,
     pub status_events: bool,
+    pub js_cells: super::feature_settings::JsCellsSettings,
     pub environments: crate::environments::js_environments::EnvironmentSettings,
     /// Host-supplied (never read from codemode.json): `Some(passthrough)` scrubs secret-looking
     /// variables from the eval kernel environment; `None` leaves it untouched.
@@ -125,6 +126,7 @@ impl Default for CodemodeSettings {
             task_tools: CodemodeTaskTools::default(),
             output_sink: CodemodeOutputSink::default(),
             status_events: true,
+            js_cells: Default::default(),
             environments: Default::default(),
             env_passthrough: None,
         }

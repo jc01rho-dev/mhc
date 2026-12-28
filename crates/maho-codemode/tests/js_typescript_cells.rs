@@ -1,0 +1,221 @@
+//! senpi js-kernel-typescript-cells.test.ts (senpi#7381): `jsCells.typescript` runs TypeScript cells with their types
+//! erased in place. The diagnostic case lives in eval_js_parse_diagnostic.rs.
+use maho_ai::utils::abort::AbortController;
+use maho_codemode::{
+    bridge::protocol::{BridgeConnectionConfig, KernelMemoryThresholds},
+    config::feature_settings::JsCellsSettings,
+    kernels::{
+        js::{
+            context_manager::{JavaScriptKernel, JavaScriptKernelStart},
+            erase_types::{TypeErasure, erase_typescript},
+            local_module_loader::{
+                LocalModuleLoader, LocalModuleLoaderOptions, PREPARED_CELL_PREFIX,
+            },
+        },
+        shared::subprocess_contract::KernelRunInput,
+    },
+};
+use serde_json::Value;
+use std::{path::Path, sync::Arc, time::Duration};
+
+pub(crate) async fn kernel_with(session: &str, js_cells: JsCellsSettings) -> JavaScriptKernel {
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        JavaScriptKernel::start_with_memory(
+            Path::new(env!("CARGO_MANIFEST_DIR")),
+            session,
+            JavaScriptKernelStart {
+                isolation: Default::default(),
+                parallel_pool_width: 2,
+                session_env: None,
+                connection: BridgeConnectionConfig {
+                    port: 1,
+                    token: "js-cells-test".into(),
+                    local_roots: None,
+                    artifacts_dir: None,
+                    parallel_pool_width: Some(2),
+                },
+                names: Arc::new(|| Ok((vec![], vec![]))),
+                shutdown: AbortController::new(),
+                memory: KernelMemoryThresholds {
+                    gc_watermark_bytes: 1_073_741_824,
+                    notice_bytes: 1_610_612_736,
+                    ceiling_bytes: 2_147_483_648,
+                },
+                env_passthrough: None,
+                js_cells,
+            },
+        ),
+    )
+    .await
+    .expect("bounded start")
+    .expect("kernel")
+}
+
+async fn typescript_kernel(session: &str) -> JavaScriptKernel {
+    let js_cells = JsCellsSettings {
+        typescript: true,
+        ..Default::default()
+    };
+    kernel_with(session, js_cells).await
+}
+
+async fn cell(kernel: &JavaScriptKernel, id: &str, code: &str) -> Value {
+    let input = KernelRunInput {
+        cell_id: id.into(),
+        code: code.into(),
+        timeout_ms: Some(10_000),
+    };
+    kernel.run(input, |_| {}).await.expect("cell result")
+}
+
+#[tokio::test]
+async fn runs_a_typescript_cell_and_keeps_its_bindings_for_later_cells() {
+    let kernel = typescript_kernel("ts-cell").await;
+    let first = cell(
+        &kernel,
+        "first",
+        &[
+            "type Row = { id: number; label?: string };",
+            "interface Named { readonly name: string }",
+            "const rows: Row[] = [{ id: 1 }, { id: 2 }] satisfies Row[];",
+            "function total<T extends Row>(items: readonly T[]): number { return items.reduce((sum, row) => sum + row.id, 0); }",
+            "class Box<T> implements Named { public readonly name: string = 'box'; private value?: T; }",
+            "total(rows) + new Box<number>().name.length",
+        ]
+        .join("\n"),
+    )
+    .await;
+    let later = cell(
+        &kernel,
+        "later",
+        "rows.map((row: { id: number }) => row.id * 10)",
+    )
+    .await;
+    kernel.close().await.expect("close");
+    assert_eq!(first["valueRepr"], "6", "{first}");
+    assert_eq!(later["valueRepr"], "[10,20]", "{later}");
+}
+
+#[tokio::test]
+async fn never_reinterprets_valid_javascript_as_typescript() {
+    let kernel = typescript_kernel("ts-comparison").await;
+    let run = cell(
+        &kernel,
+        "comparison",
+        "const a = 1, b = 2, c = 3;\na < b > (c)",
+    )
+    .await;
+    kernel.close().await.expect("close");
+    assert_eq!(run["valueRepr"], "false", "{run}");
+}
+
+#[tokio::test]
+async fn refuses_typescript_that_generates_runtime_code() {
+    let kernel = typescript_kernel("ts-enum").await;
+    let run = cell(&kernel, "enum", "const ok = 1;\nenum Color { Red }").await;
+    kernel.close().await.expect("close");
+    assert_eq!(run["ok"], false);
+    let message = run["error"]["message"].as_str().expect("message");
+    assert!(
+        message.contains("TypeScript enum at line 2, column 1"),
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn typescript_stays_a_syntax_error_when_the_setting_is_off() {
+    let kernel = kernel_with("ts-off", JsCellsSettings::default()).await;
+    let run = cell(&kernel, "typed", "const typed: number = 1;\ntyped").await;
+    kernel.close().await.expect("close");
+    assert_eq!(run["ok"], false);
+    assert_eq!(run["error"]["code"], "js_cell_parse_error");
+}
+
+#[test]
+fn only_a_typescript_loader_sends_the_erased_source() {
+    let payload = |typescript_cells: bool, code: &str| -> Value {
+        let loader = LocalModuleLoader::new(&LocalModuleLoaderOptions {
+            cwd: env!("CARGO_MANIFEST_DIR").into(),
+            local_roots: None,
+            artifacts_dir: None,
+            typescript_cells,
+        })
+        .expect("loader");
+        let prepared = loader.prepare_cell(code, &[]);
+        serde_json::from_str(prepared.strip_prefix(PREPARED_CELL_PREFIX).expect("prefix"))
+            .expect("payload")
+    };
+    let typed = "import type { T } from './t';\nlet x: T;";
+    assert_eq!(
+        payload(true, typed)["typescriptCode"],
+        ";                            \nlet x   ;"
+    );
+    assert!(payload(false, typed).get("typescriptCode").is_none());
+    assert!(payload(true, "let x = 1;").get("typescriptCode").is_none());
+}
+
+#[test]
+fn erasure_keeps_every_remaining_token_in_place() {
+    for (source, expected) in [
+        ("let d!: number;", "let d         ;"),
+        ("obj?.a!.b![0]!", "obj?.a .b [0] "),
+        ("<number>x", "        x"),
+        ("new Box<number>()", "new Box        ()"),
+        (
+            "import { type X, Y } from 'a';",
+            "import {         Y } from 'a';",
+        ),
+        ("export interface I {}", ";                    "),
+        (
+            "function f(this: Foo, a?: B) {}",
+            "function f(           a    ) {}",
+        ),
+        (
+            "abstract class K<T> implements I {}",
+            "         class K                 {}",
+        ),
+        (
+            "class A { private static x = 1 }",
+            "class A { ;       static x = 1 }",
+        ),
+        ("let s = '한글' as string;", "let s = '한글'          ;"),
+        ("sql<User>`x`", "sql      `x`"),
+        ("sql<A | B>`x`", "sql       `x`"),
+        ("x as number\n(42)", "x;         \n(42)"),
+        ("x as {\n a: 1 }", "x     \n       "),
+    ] {
+        assert_eq!(
+            erase_typescript(source),
+            TypeErasure::Erased(expected.into()),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn constructs_that_generate_code_are_named_with_their_position() {
+    for (source, construct, line, column) in [
+        ("1;\n  enum E { A }", "enum", 2, 3),
+        ("'한';namespace N { }", "namespace", 1, 5),
+        (
+            "class P { constructor(private a: number) {} }",
+            "constructor parameter property",
+            1,
+            23,
+        ),
+        ("import T = require('x');", "import = require()", 1, 1),
+        ("export = foo;", "export =", 1, 1),
+    ] {
+        assert_eq!(
+            erase_typescript(source),
+            TypeErasure::Unsupported {
+                construct,
+                line,
+                column
+            },
+            "{source}"
+        );
+    }
+    assert_eq!(erase_typescript("const x = (1 +;"), TypeErasure::Invalid);
+}

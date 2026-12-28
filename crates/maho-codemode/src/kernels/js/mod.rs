@@ -1,4 +1,5 @@
 pub mod context_manager;
+pub mod erase_types;
 pub mod host_entries;
 pub mod inline_worker;
 pub mod interrupt_bounds;
@@ -15,6 +16,7 @@ pub mod process_tree_host;
 pub mod process_worker;
 pub mod rewrite_imports;
 pub mod run_queue;
+pub mod typescript_cell;
 pub mod worker_host;
 mod worker_recovery;
 pub mod worker_slot;

@@ -25,6 +25,7 @@ fn case_fold_collision_uses_last_inserted_root() {
             cwd: "/tmp".into(),
             local_roots: Some(roots),
             artifacts_dir: None,
+            typescript_cells: false,
         };
         let expected = root_url("/tmp/last/");
         assert_eq!(
@@ -43,6 +44,7 @@ fn context_normalizes_roots_and_preserves_explicit_local_root() {
         cwd: PathBuf::from("/tmp/project/../with space"),
         local_roots: Some(LocalRoots::from([("LOCAL".into(), "/tmp/explicit".into())])),
         artifacts_dir: Some("/tmp/artifacts".into()),
+        typescript_cells: false,
     };
     let context = runtime_context(&options).unwrap();
     let expected_cwd = root_url("/tmp/with%20space/");
@@ -60,6 +62,7 @@ fn cell_payload_contains_prepared_sentinel_and_rewritten_code() {
         cwd: "/tmp/project".into(),
         local_roots: None,
         artifacts_dir: Some("/tmp/artifacts".into()),
+        typescript_cells: false,
     };
     let expected = root_url("/tmp/artifacts/local/");
     assert_eq!(
@@ -93,6 +96,7 @@ async fn prepared_imports_execute_in_external_worker() {
         cwd: cwd.into(),
         local_roots: None,
         artifacts_dir: None,
+        typescript_cells: false,
     })
     .unwrap();
     let kernel = JavaScriptKernel::start(cwd, "prepared-import", 4, None)
@@ -231,6 +235,7 @@ async fn file_url_imports_execute_in_external_worker() {
         cwd: dir.path().into(),
         local_roots: None,
         artifacts_dir: None,
+        typescript_cells: false,
     })
     .expect("loader");
     let kernel = JavaScriptKernel::start(dir.path(), "file-url-import", 4, None)

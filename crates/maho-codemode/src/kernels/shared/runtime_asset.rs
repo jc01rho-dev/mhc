@@ -68,6 +68,48 @@ const EMBEDDED_RUNTIME_ASSETS: &[(&str, &str)] = &[
         )),
     ),
     (
+        "kernels/js/binding-patterns.js",
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/kernels/js/binding-patterns.js"
+        )),
+    ),
+    (
+        "kernels/js/cell-compiles.js",
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/kernels/js/cell-compiles.js"
+        )),
+    ),
+    (
+        "kernels/js/declaration-extent.js",
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/kernels/js/declaration-extent.js"
+        )),
+    ),
+    (
+        "kernels/js/last-expression.js",
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/kernels/js/last-expression.js"
+        )),
+    ),
+    (
+        "kernels/js/persist-declarations.js",
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/kernels/js/persist-declarations.js"
+        )),
+    ),
+    (
+        "kernels/js/worker-scope.js",
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/kernels/js/worker-scope.js"
+        )),
+    ),
+    (
         "kernels/js/promise-tracker.js",
         include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),

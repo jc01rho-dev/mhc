@@ -570,6 +570,7 @@ impl JavaScriptLauncher {
                     shutdown: self.shutdown.clone(),
                     memory,
                     env_passthrough: settings.env_passthrough.clone(),
+                    js_cells: settings.js_cells,
                 },
             )
             .await

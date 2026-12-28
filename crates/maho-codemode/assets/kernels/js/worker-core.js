@@ -1,3 +1,4 @@
+import { releaseCell, runInCell } from "./cell-run-context.js";
 import { kernelToolCallContext } from "./kernel-tools-context.js";
 import { kernelToolError } from "./kernel-tools-errors.js";
 import { createKernelToolPump } from "./kernel-tools-pump.js";
@@ -34,6 +35,8 @@ export function createWorkerCore(transport, options) {
 	let globalBaseline = null;
 	let heapProbe = null;
 	let activeCell = null;
+	// `jsCells.scope`: cells run inside their record, so stopping one releases what its scope() opened.
+	let releasesCells = false;
 	const pendingTools = new Map();
 	const nestedInvokes = new Map();
 	const pendingWebViewPorts = new Map();
@@ -58,13 +61,15 @@ export function createWorkerCore(transport, options) {
 			return;
 		}
 		const startedAtMs = performance.now();
-		activeCell = { cellId: message.cellId, interruption: null };
+		const cell = { cellId: message.cellId, interruption: null };
+		activeCell = cell;
 		try {
 			if (message.modelEnv) applyModelEnvironment(message.modelEnv);
-			const outcome = await runtime.run(message.code, message.cellId, {
+			const run = () => runtime.run(message.code, message.cellId, {
 				emit,
 				callTool: async (toolName, args) => await callTool(toolName, args),
 			});
+			const outcome = await (releasesCells ? runInCell(cell, run) : run());
 			emit({ type: "result", cellId: message.cellId, ok: true, valueRepr: formatValueRepr(outcome.value, { autoDisplay: outcome.autoDisplay }), durationMs: durationMs(startedAtMs), ...runtime.memoryReport, ...globalsReport() });
 		} catch (error) {
 			emit({ type: "result", cellId: message.cellId, ok: false, error: bridgeError(error), durationMs: durationMs(startedAtMs), ...runtime.memoryReport, ...globalsReport() });
@@ -115,6 +120,9 @@ export function createWorkerCore(transport, options) {
 		kernelTools.abortAll(kernelToolError("kernel_tool_stale", interruption.message));
 		runtime.interrupt();
 		emit({ type: "status", event: { op: INTERRUPT_ACK_OP, cellId: activeCell.cellId, shellWaitActive: runtime.shellWaitActive } });
+		if (releasesCells) {
+			for (const error of releaseCell(activeCell)) emit({ type: "text", stream: "stderr", data: `[eval] a resource the stopped cell opened would not close: ${String(error)}\n` });
+		}
 		if (runtime.shellWaitActive) return;
 	}
 
@@ -135,6 +143,7 @@ export function createWorkerCore(transport, options) {
 			applySessionEnvironment(message.sessionEnv);
 			installKernelWebView(requestWebViewPort);
 			installSecretResolverHook(callTool);
+			releasesCells = message.scopeHelper === true;
 			runtime = new JsWorkerRuntime({
 				cwd: options.cwd,
 				parallelPoolWidth: options.parallelPoolWidth,
@@ -143,6 +152,7 @@ export function createWorkerCore(transport, options) {
 				kernelGeneration: message.kernelGeneration ?? 1,
 				hostToolNames: message.hostToolNames ?? [],
 				foreignLanguageNames: message.foreignLanguageNames ?? [],
+				scopeHelper: releasesCells,
 				onChildEvent: (event) => emit({ type: "status", event: { op: CHILD_LIFECYCLE_OP, ...event } }),
 				onShellWaitChange: () => {
 					if (activeCell?.interruption) emit({ type: "status", event: { op: INTERRUPT_ACK_OP, cellId: activeCell.cellId, shellWaitActive: runtime.shellWaitActive } });

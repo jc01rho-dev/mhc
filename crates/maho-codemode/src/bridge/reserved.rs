@@ -13,4 +13,6 @@ pub const RESERVED_HANDLE_CANCEL_TOOL: &str = "__handle_cancel__";
 pub const TIMEOUT_PAUSE_OP: &str = "timeout-pause";
 pub const TIMEOUT_RESUME_OP: &str = "timeout-resume";
 pub const INTERRUPT_ACK_OP: &str = "interrupt-ack";
+/// A JS cell's `scope().monitor()` holds (`held: true`) or released (`held: false`) the watch `bashId`.
+pub const SCOPE_MONITOR_OP: &str = "scope-monitor";
 pub const CHILD_LIFECYCLE_OP: &str = "child";
