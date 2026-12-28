@@ -5,9 +5,8 @@ use super::{
 
 const UNSUPPORTED_REMEDY: &str = "eval only erases types, so write it as JavaScript (a const object for an enum, assigned fields for a parameter property) or import it from a checked .ts module";
 
-/// The text a TypeScript cell runs as: its types erased in place, or a cell that throws when it uses TypeScript
-/// that generates runtime code. `None` when the cell is no TypeScript either, so the kernel reports the JavaScript
-/// syntax error.
+/// Erase types in place or throw before execution when a construct cannot be erased safely.
+/// `None` leaves the original JavaScript syntax error intact for invalid TypeScript.
 ///
 /// Upstream `javaScriptCellSource` decides here whether the cell already compiles as JavaScript. The Rust host has
 /// no JavaScript engine, so the worker, which has the real one, decides: it runs this text only when the engine
@@ -21,7 +20,7 @@ pub fn typescript_cell_source(code: &str) -> Option<String> {
             column,
         } => {
             let message = format!(
-                "TypeScript {construct} at line {line}, column {column} generates runtime code; {UNSUPPORTED_REMEDY}."
+                "TypeScript {construct} at line {line}, column {column} cannot be erased safely in a cell; {UNSUPPORTED_REMEDY}."
             );
             Some(format!(
                 "throw new SyntaxError({});",

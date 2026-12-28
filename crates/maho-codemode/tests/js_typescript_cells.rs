@@ -117,8 +117,91 @@ async fn type_imports_never_load_modules_or_create_value_bindings() {
         ("whole", "import type { T } from './missing'; 42"),
         ("named", "import { type X } from './missing'; 42"),
         (
+            "first",
+            "import { type Stats /* first */, statSync } from 'node:fs'; return typeof Stats === 'undefined' && typeof statSync === 'function' ? 42 : 0;",
+        ),
+        (
+            "middle",
+            "import { readFile, type Dirent // middle\n, readdir } from 'node:fs'; return typeof Dirent === 'undefined' && typeof readFile === 'function' && typeof readdir === 'function' ? 42 : 0;",
+        ),
+        (
+            "last",
+            "import { createReadStream, type ReadStream /* last */ } from 'node:fs'; return typeof ReadStream === 'undefined' && typeof createReadStream === 'function' ? 42 : 0;",
+        ),
+        (
             "mixed",
             "import { type Stats, existsSync } from 'node:fs'; return typeof Stats === 'undefined' && typeof existsSync === 'function' ? 42 : 0;",
+        ),
+    ] {
+        let result = cell(&kernel, id, code).await;
+        assert_eq!(result["valueRepr"], "42", "{id}: {result}");
+    }
+    kernel.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn multiline_assertions_keep_the_returned_and_thrown_values() {
+    let kernel = typescript_kernel("ts-assertion-asi").await;
+    for (id, code) in [
+        (
+            "returned",
+            "function f() { return <number>\n  42; } return f();",
+        ),
+        (
+            "thrown",
+            "try { throw<number>\n  40 + 2; } catch (e) { return e; }",
+        ),
+    ] {
+        let result = cell(&kernel, id, code).await;
+        assert_eq!(result["valueRepr"], "42", "{id}: {result}");
+    }
+    kernel.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn comments_after_types_do_not_join_calls_or_indexes_to_the_previous_statement() {
+    let kernel = typescript_kernel("ts-comment-asi").await;
+    for (id, code) in [
+        (
+            "call",
+            "let n = 0; const x = 1 as number // typed\n(() => { n = 41; })(); return x + n;",
+        ),
+        (
+            "array",
+            "let sum = 0; const y = 1 satisfies number /* typed\n */ [20, 21].forEach(v => sum += v); return y + sum;",
+        ),
+    ] {
+        let result = cell(&kernel, id, code).await;
+        assert_eq!(result["valueRepr"], "42", "{id}: {result}");
+    }
+    kernel.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn a_commented_this_parameter_does_not_consume_a_runtime_argument() {
+    let kernel = typescript_kernel("ts-comment-comma").await;
+    let result = cell(
+        &kernel,
+        "receiver",
+        "function f(this: Context /* receiver */, value: number) { return value; } return f(42);",
+    )
+    .await;
+    kernel.close().await.expect("close");
+    assert_eq!(result["valueRepr"], "42", "{result}");
+}
+
+#[tokio::test]
+async fn type_only_exports_do_not_require_a_module_or_a_runtime_binding() {
+    let kernel = typescript_kernel("ts-exports").await;
+    for (id, code) in [
+        ("local", "type T = number; export { type T };\n42"),
+        (
+            "reexport",
+            "export { type A, /* alias */ type B as C } from './missing';\n42",
+        ),
+        (
+            "default",
+            "export default interface I { value: number }\n42",
         ),
     ] {
         let result = cell(&kernel, id, code).await;
@@ -216,6 +299,7 @@ fn erasure_keeps_every_remaining_token_in_place() {
         ("let d!: number;", "let d         ;"),
         ("obj?.a!.b![0]!", "obj?.a .b [0] "),
         ("<number>x", "        x"),
+        ("return<T>\n42;", "return+0,\n42;"),
         ("new Box<number>()", "new Box        ()"),
         (
             "import { type X, Y } from 'a';",
@@ -244,6 +328,34 @@ fn erasure_keeps_every_remaining_token_in_place() {
             erase_typescript(source),
             TypeErasure::Erased(expected.into()),
             "{source}"
+        );
+    }
+}
+
+#[test]
+fn a_multiline_assertion_cannot_silently_turn_into_a_bare_yield() {
+    assert!(matches!(
+        erase_typescript("function* g() { yield <number>\n42; }"),
+        TypeErasure::Unsupported { .. }
+    ));
+}
+
+#[test]
+fn value_exports_are_not_erased_as_type_exports() {
+    for code in [
+        "export { type T, value };",
+        "export { type as value };",
+        "export default 42;",
+    ] {
+        assert!(
+            matches!(
+                erase_typescript(code),
+                TypeErasure::Unsupported {
+                    construct: "value export",
+                    ..
+                }
+            ),
+            "{code}"
         );
     }
 }

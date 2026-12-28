@@ -1,9 +1,7 @@
 use tree_sitter::Node;
 
-/// The outcome of erasing TypeScript syntax from a cell. `Erased` code has every type-only token replaced by
-/// spaces (line breaks kept), so each remaining token sits at its original line and column and diagnostics point
-/// at the submitted text. `Unsupported` names a construct that generates runtime code (enum, namespace, parameter
-/// property, `import =`, `export =`) and so cannot be erased.
+/// Erasure preserves the line and UTF-16 column of every surviving token, using spaces or ASI guards
+/// in place of type syntax. `Unsupported` names a construct the cell cannot safely erase.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TypeErasure {
     Erased(String),
@@ -15,11 +13,11 @@ pub enum TypeErasure {
     Invalid,
 }
 
-/// Source bytes to replace by spaces. A `statement` starts with `;`, so ASI cannot merge the lines around it.
+/// Source bytes to blank, optionally starting with a guard against automatic semicolon insertion.
 struct Blank {
     start: usize,
     end: usize,
-    statement: bool,
+    prefix: &'static str,
 }
 
 impl Blank {
@@ -28,7 +26,7 @@ impl Blank {
     }
     fn statement(node: Node<'_>) -> Self {
         Self {
-            statement: true,
+            prefix: ";",
             ..Self::tokens(node)
         }
     }
@@ -36,7 +34,7 @@ impl Blank {
         Self {
             start,
             end,
-            statement: false,
+            prefix: "",
         }
     }
 }
@@ -102,21 +100,17 @@ fn only_type_specifiers(clause: Node<'_>) -> bool {
         .named_children(&mut clause.walk())
         .filter(|child| !child.is_extra())
     {
-        if child.kind() != "named_imports" {
+        let type_only = match child.kind() {
+            "named_imports" => only_type_specifiers(child),
+            "import_specifier" | "export_specifier" => child
+                .children(&mut child.walk())
+                .any(|token| !token.is_named() && token.kind() == "type"),
+            _ => false,
+        };
+        if !type_only {
             return false;
         }
-        for item in child
-            .named_children(&mut child.walk())
-            .filter(|item| !item.is_extra())
-        {
-            if !item
-                .children(&mut item.walk())
-                .any(|token| !token.is_named() && token.kind() == "type")
-            {
-                return false;
-            }
-            found = true;
-        }
+        found = true;
     }
     found
 }
@@ -170,34 +164,42 @@ fn erase_node<'tree>(code: &str, node: Node<'tree>, blanks: &mut Vec<Blank>) -> 
             Visit::Unsupported("import = require()")
         }
         "import_specifier" if token("type").is_some() => {
-            blanks.push(Blank::range(
-                node.start_byte(),
-                comma_end(code, node.end_byte()),
-            ));
+            blanks.push(list_item(node));
             Visit::Done
         }
         "export_statement" if token("=").is_some() => Visit::Unsupported("export ="),
-        "export_statement" if token("type").is_some() || exports_only_types(node, &children) => {
+        "export_statement" if token("type").is_some() || exports_only_types(&children) => {
             blanks.push(Blank::statement(node));
             Visit::Done
         }
+        "export_statement" => Visit::Unsupported("value export"),
         "as_expression" | "satisfies_expression" | "non_null_expression" => {
             let Some(expression) = children.first().copied() else {
                 return Visit::Children;
             };
-            blanks.push(Blank {
-                start: expression.end_byte(),
-                end: node.end_byte(),
-                statement: node.kind() != "non_null_expression"
-                    && ends_statement(code, node.end_byte()),
-            });
+            let mut blank = Blank::range(expression.end_byte(), node.end_byte());
+            if node.kind() != "non_null_expression" && ends_statement(code, node) {
+                blank.prefix = ";";
+            }
+            blanks.push(blank);
             Visit::Only(expression)
         }
         "type_assertion" => {
             let Some(expression) = children.last().copied() else {
                 return Visit::Children;
             };
-            blanks.push(Blank::range(node.start_byte(), expression.start_byte()));
+            let mut blank = Blank::range(node.start_byte(), expression.start_byte());
+            if code[blank.start..blank.end].contains(is_line_terminator) {
+                match assertion_predecessor(node) {
+                    // Both take a full Expression. A discarded +0 keeps it on the keyword's line
+                    // even in `return<T>`, without moving the operand or adding a closing token.
+                    Some("return" | "throw") => blank.prefix = "+0,",
+                    // A comma would be outside the yielded AssignmentExpression.
+                    Some("yield") => return Visit::Unsupported("multiline assertion after yield"),
+                    _ => {}
+                }
+            }
+            blanks.push(blank);
             Visit::Only(expression)
         }
         "required_parameter" | "optional_parameter" => {
@@ -208,10 +210,7 @@ fn erase_node<'tree>(code: &str, node: Node<'tree>, blanks: &mut Vec<Blank>) -> 
                 .child_by_field_name("pattern")
                 .is_some_and(|pattern| pattern.kind() == "this")
             {
-                blanks.push(Blank::range(
-                    node.start_byte(),
-                    comma_end(code, node.end_byte()),
-                ));
+                blanks.push(list_item(node));
                 return Visit::Done;
             }
             blanks.extend(token("?").map(Blank::tokens));
@@ -234,9 +233,10 @@ fn erase_node<'tree>(code: &str, node: Node<'tree>, blanks: &mut Vec<Blank>) -> 
                 let marker = !child.is_named() && matches!(child.kind(), "?" | "!" | "readonly");
                 if marker || is_modifier(*child) {
                     // `;` in front of a member keeps `private [key]` from joining the field above it.
-                    blanks.push(Blank {
-                        statement: child.start_byte() == node.start_byte(),
-                        ..Blank::tokens(*child)
+                    blanks.push(if child.start_byte() == node.start_byte() {
+                        Blank::statement(*child)
+                    } else {
+                        Blank::tokens(*child)
                     });
                 }
             }
@@ -254,16 +254,15 @@ fn is_modifier(node: Node<'_>) -> bool {
     matches!(node.kind(), "accessibility_modifier" | "override_modifier")
 }
 
-fn exports_only_types(node: Node<'_>, children: &[Node<'_>]) -> bool {
-    !children.iter().any(|child| child.kind() == "default")
-        && node
-            .child_by_field_name("declaration")
-            .is_some_and(|declaration| {
-                matches!(
-                    declaration.kind(),
-                    "type_alias_declaration" | "interface_declaration" | "ambient_declaration"
-                )
-            })
+fn exports_only_types(children: &[Node<'_>]) -> bool {
+    children.iter().any(|child| match child.kind() {
+        "export_clause" => only_type_specifiers(*child),
+        "type_alias_declaration"
+        | "interface_declaration"
+        | "ambient_declaration"
+        | "function_signature" => true,
+        _ => false,
+    })
 }
 
 fn is_binary(node: Node<'_>, operators: &[&str]) -> bool {
@@ -310,21 +309,40 @@ fn tag_type_arguments(code: &str, node: Node<'_>) -> Option<Blank> {
     }
 }
 
-/// True when a type that ends at `end` also ends its statement, although the erased text would go on: TypeScript
-/// starts a new statement at `(` or `[` on the next line, JavaScript would call or index the expression.
-fn ends_statement(code: &str, end: usize) -> bool {
-    let rest = &code[end..];
-    let next = rest.trim_start();
-    next.starts_with(['(', '[']) && rest[..rest.len() - next.len()].contains(is_line_terminator)
+// An assertion can start a larger expression, e.g. `throw <T>\n x + y`.
+fn assertion_predecessor(mut node: Node<'_>) -> Option<&'static str> {
+    loop {
+        let parent = node.parent()?;
+        if parent.kind() != "type_assertion"
+            && let Some(previous) = std::iter::successors(node.prev_sibling(), |s| s.prev_sibling())
+                .find(|s| !s.is_extra())
+        {
+            return Some(previous.kind());
+        }
+        node = parent;
+    }
 }
 
-fn comma_end(code: &str, end: usize) -> usize {
-    let next = code[end..].trim_start();
-    if next.starts_with(',') {
-        code.len() - next.len() + 1
-    } else {
-        end
-    }
+fn next_syntax_sibling(node: Node<'_>) -> Option<Node<'_>> {
+    std::iter::successors(node.next_sibling(), |s| s.next_sibling()).find(|s| !s.is_extra())
+}
+
+// Find the next token even when the grammar attaches a call to the assertion. Include line
+// terminators inside intervening comments when deciding whether TypeScript starts a new statement.
+fn ends_statement(code: &str, node: Node<'_>) -> bool {
+    std::iter::successors(Some(node), |n| n.parent())
+        .find_map(next_syntax_sibling)
+        .is_some_and(|next| {
+            code[next.byte_range()].starts_with(['(', '['])
+                && code[node.end_byte()..next.start_byte()].contains(is_line_terminator)
+        })
+}
+
+fn list_item(node: Node<'_>) -> Blank {
+    let end = next_syntax_sibling(node)
+        .filter(|next| next.kind() == ",")
+        .map_or(node.end_byte(), |comma| comma.end_byte());
+    Blank::range(node.start_byte(), end)
 }
 
 fn is_line_terminator(character: char) -> bool {
@@ -342,15 +360,14 @@ fn apply_blanks(code: &str, mut blanks: Vec<Blank>) -> String {
         }
         let start = blank.start.max(position);
         output.push_str(&code[position..start]);
-        let mut fill = if blank.statement { ';' } else { ' ' };
+        let mut prefix = blank.prefix.chars();
         for character in code[start..blank.end].chars() {
             if is_line_terminator(character) {
                 output.push(character);
                 continue;
             }
             for _ in 0..character.len_utf16() {
-                output.push(fill);
-                fill = ' ';
+                output.push(prefix.next().unwrap_or(' '));
             }
         }
         position = blank.end;
