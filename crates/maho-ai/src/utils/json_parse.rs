@@ -94,23 +94,25 @@ pub fn should_reparse_streaming_json(total_len: usize, last_parsed_len: usize) -
 /// strings. No complete JSON text does either, and `repair_json` rewrites only string contents
 /// while keeping the same string boundaries, so `serde_json` fails for the text and for its repair
 /// alike.
-fn ends_incomplete(json: &str) -> bool {
+fn ends_incomplete(json: &str) -> Result<bool, PartialJsonError> {
     let bytes = json.as_bytes();
-    let mut depth = 0_i64;
+    let mut depth = 0_usize;
     let mut index = 0;
     while index < bytes.len() {
         match bytes[index] {
             b'"' => match closing_quote(bytes, index) {
                 Some(end) => index = end,
-                None => return true,
+                None => return Ok(true),
             },
+            b'{' | b'[' if depth == MAX_DEPTH => return Err(PartialJsonError::DepthExceeded),
             b'{' | b'[' => depth += 1,
-            b'}' | b']' => depth -= 1,
+            // Stray closers in a malformed prefix cannot buy extra nesting later.
+            b'}' | b']' => depth = depth.saturating_sub(1),
             _ => {}
         }
         index += 1;
     }
-    depth > 0
+    Ok(depth > 0)
 }
 
 /// The quote that closes the string opened at `open`, if any. A quote after an odd run of
@@ -132,35 +134,49 @@ fn closing_quote(bytes: &[u8], open: usize) -> Option<usize> {
     None
 }
 
-/// The `partial-json` attempts: the text as is, then its repair; anything unparseable yields `{}`.
-fn parse_partial_json(partial_json: &str) -> Value {
-    let or_empty = |value: Value| {
-        if value.is_null() {
-            Value::Object(Map::new())
-        } else {
-            value
+fn parse_streaming_checked(raw: &str) -> Result<Value, PartialJsonError> {
+    if crate::utils::js::trim(raw).is_empty() {
+        return Ok(Value::Object(Map::new()));
+    }
+    if !ends_incomplete(raw)?
+        && let Ok(value) = parse_json_with_repair(raw)
+    {
+        return Ok(value);
+    }
+    // Repair changes string contents, not structural depth.
+    let partial = match partial_parse_scanned(raw) {
+        Err(PartialJsonError::Partial(_) | PartialJsonError::Malformed(_)) => {
+            partial_parse_scanned(&repair_json(raw))
         }
+        result => result,
     };
-    partial_parse(partial_json)
-        .ok()
-        .map(or_empty)
-        .or_else(|| partial_parse(&repair_json(partial_json)).ok().map(or_empty))
-        .unwrap_or_else(|| Value::Object(Map::new()))
+    match partial {
+        Ok(Value::Null) => Ok(Value::Object(Map::new())),
+        result => result,
+    }
 }
 
 /// Parses possibly incomplete streamed tool-call JSON; anything unparseable yields `{}`.
 pub fn parse_streaming_json(partial_json: Option<&str>) -> Value {
-    let Some(partial_json) = partial_json.filter(|json| !crate::utils::js::trim(json).is_empty())
-    else {
-        return Value::Object(Map::new());
-    };
-    // Almost every streamed prefix is incomplete: skip the parse and repair attempts that could
-    // only fail.
-    if ends_incomplete(partial_json) {
-        return parse_partial_json(partial_json);
+    parse_streaming_checked(partial_json.unwrap_or_default())
+        .unwrap_or_else(|_| Value::Object(Map::new()))
+}
+
+/// Finalize only the selected raw stream, never a discarded prefix of a structured result.
+pub fn finalize_tool_arguments(call: &mut crate::types::ToolCall, raw: &str) {
+    match parse_streaming_checked(raw) {
+        Ok(Value::Object(arguments)) => call.arguments = arguments,
+        Err(PartialJsonError::DepthExceeded) => {
+            call.arguments.clear();
+            call.incomplete = Some(true);
+            call.error_message.get_or_insert_with(|| {
+                format!("Tool arguments exceed JSON nesting limit of {MAX_DEPTH}")
+            });
+        }
+        Ok(_) | Err(PartialJsonError::Partial(_) | PartialJsonError::Malformed(_)) => {
+            call.arguments.clear()
+        }
     }
-    parse_json_with_repair::<Value>(partial_json)
-        .unwrap_or_else(|_| parse_partial_json(partial_json))
 }
 
 /// What the innermost open container accepts next.
@@ -240,43 +256,87 @@ impl StringToken {
 #[derive(Debug, Clone)]
 enum ActiveToken {
     String(StringToken),
-    /// The text of a number, `true`, `false` or `null`.
-    Primitive(String),
+    Primitive(PrimitiveToken),
 }
 
 /// Work done by a [`StreamingJsonAccumulator`], counted in UTF-8 bytes like `raw().len()`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StreamingJsonStats {
     pub scanned_chars: usize,
+    /// Additional bytes decoded by serde for primitive previews and completed tokens.
+    pub primitive_chars: usize,
+    /// Object key bytes copied into the result tree.
+    pub key_chars: usize,
     pub fallback_calls: usize,
     pub fallback_chars: usize,
 }
 
-/// The value of an unfinished primitive: a literal prefix counts as the literal, and a dangling
-/// exponent is ignored.
-fn decode_partial_primitive(raw: &str) -> Option<Value> {
-    let literals = [
-        ("true", Value::Bool(true)),
-        ("false", Value::Bool(false)),
-        ("null", Value::Null),
-    ];
-    if let Some((_, value)) = literals
-        .into_iter()
-        .find(|(literal, _)| literal.starts_with(raw))
-    {
-        return Some(value);
+// Keep small previews exact; beyond this fixed window, double the work threshold.
+fn next_preview(len: usize) -> usize {
+    if len < 64 {
+        len + 1
+    } else {
+        len.saturating_mul(2)
     }
-    if let Ok(value) = serde_json::from_str(raw) {
-        return Some(value);
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+enum PrimitivePhase {
+    #[default]
+    Start,
+    Literal(&'static str),
+    Minus,
+    Zero,
+    Integer,
+    Point,
+    Fraction,
+    Exponent,
+    ExponentSign,
+    ExponentDigits,
+}
+
+#[derive(Debug, Clone, Default)]
+struct PrimitiveToken {
+    raw: String,
+    phase: PrimitivePhase,
+    preview_at: usize,
+}
+
+impl PrimitiveToken {
+    fn push(&mut self, byte: u8) -> Option<()> {
+        use PrimitivePhase::*;
+        self.phase = match (self.phase, byte) {
+            (Start, b't') => Literal("true"),
+            (Start, b'f') => Literal("false"),
+            (Start, b'n') => Literal("null"),
+            (Literal(word), b) if word.as_bytes().get(self.raw.len()) == Some(&b) => Literal(word),
+            (Start, b'-') => Minus,
+            (Start | Minus, b'0') => Zero,
+            (Start | Minus, b'1'..=b'9') | (Integer, b'0'..=b'9') => Integer,
+            (Zero | Integer, b'.') => Point,
+            (Point | Fraction, b'0'..=b'9') => Fraction,
+            (Zero | Integer | Fraction, b'e' | b'E') => Exponent,
+            (Exponent, b'+' | b'-') => ExponentSign,
+            (Exponent | ExponentSign | ExponentDigits, b'0'..=b'9') => ExponentDigits,
+            _ => return None,
+        };
+        self.raw.push(char::from(byte));
+        Some(())
     }
-    let mantissa = raw
-        .strip_suffix(['+', '-'])
-        .unwrap_or(raw)
-        .strip_suffix(['e', 'E'])?;
-    if mantissa.contains(|c: char| c.is_ascii_alphabetic()) {
-        return None;
+
+    fn preview(&mut self, stats: &mut StreamingJsonStats) -> Option<Value> {
+        use PrimitivePhase::*;
+        self.preview_at = next_preview(self.raw.len());
+        let text = match self.phase {
+            Start | Minus | Point => return None,
+            Literal(word) => word,
+            Exponent => &self.raw[..self.raw.len() - 1],
+            ExponentSign => &self.raw[..self.raw.len() - 2],
+            Zero | Integer | Fraction | ExponentDigits => self.raw.as_str(),
+        };
+        stats.primitive_chars += text.len();
+        serde_json::from_str(text).ok()
     }
-    serde_json::from_str(mantissa).ok()
 }
 
 /// The container of the innermost frame, reached through the open child of each of its
@@ -313,7 +373,7 @@ pub struct StreamingJsonAccumulator {
     /// The earlier value of a duplicate key that the last placed member replaced.
     displaced: Option<Value>,
     done: bool,
-    fallback: bool,
+    fallback_at: Option<usize>,
     stats: StreamingJsonStats,
 }
 
@@ -333,7 +393,7 @@ impl StreamingJsonAccumulator {
             leaf_shown: false,
             displaced: None,
             done: false,
-            fallback: false,
+            fallback_at: None,
             stats: StreamingJsonStats::default(),
         }
     }
@@ -343,7 +403,7 @@ impl StreamingJsonAccumulator {
         &self.raw
     }
 
-    /// The value parsed so far; `{}` before any input.
+    /// The latest preview from [`Self::append`]; `{}` before any input.
     pub fn value(&self) -> &Value {
         &self.value
     }
@@ -352,12 +412,16 @@ impl StreamingJsonAccumulator {
         self.stats
     }
 
-    /// Adds the next streamed fragment and returns the value parsed so far.
+    /// Returns a preview. Long unfinished numbers and malformed streams refresh geometrically;
+    /// finalize tool arguments from `raw()` rather than from this snapshot.
     pub fn append(&mut self, delta: &str) -> &Value {
         if !delta.is_empty() {
             self.raw.push_str(delta);
-            if self.fallback || self.consume(delta).is_none() {
-                self.fallback = true;
+            let reparse = match self.fallback_at {
+                Some(at) => self.raw.len() >= at,
+                None => self.consume(delta).is_none(),
+            };
+            if reparse {
                 self.run_fallback();
             }
         }
@@ -371,6 +435,7 @@ impl StreamingJsonAccumulator {
     }
 
     fn run_fallback(&mut self) {
+        self.fallback_at = Some(next_preview(self.raw.len()));
         self.stats.fallback_calls += 1;
         self.stats.fallback_chars += self.raw.len();
         self.stats.scanned_chars += self.raw.len();
@@ -379,7 +444,14 @@ impl StreamingJsonAccumulator {
 
     /// `None`, here and in the methods below, means the input needs the fallback parser.
     fn consume(&mut self, delta: &str) -> Option<()> {
-        self.retract_leaf()?;
+        if self.leaf_shown && matches!(self.token, Some(ActiveToken::String(_))) {
+            let Value::String(text) = self.shown_leaf()?.take() else {
+                return None;
+            };
+            if let Some(ActiveToken::String(token)) = &mut self.token {
+                token.value = text;
+            }
+        }
         let mut rest = delta;
         while !rest.is_empty() {
             let used = self.step(rest)?;
@@ -393,7 +465,7 @@ impl StreamingJsonAccumulator {
     fn step(&mut self, rest: &str) -> Option<usize> {
         match self.token.take() {
             Some(ActiveToken::String(token)) => self.step_string(token, rest),
-            Some(ActiveToken::Primitive(raw)) => self.step_primitive(raw, rest),
+            Some(ActiveToken::Primitive(token)) => self.step_primitive(token, rest),
             None => self.step_structure(*rest.as_bytes().first()?),
         }
     }
@@ -465,19 +537,17 @@ impl StreamingJsonAccumulator {
         self.attach_completed(Value::String(token.value))
     }
 
-    fn step_primitive(&mut self, mut raw: String, rest: &str) -> Option<usize> {
-        let run = rest
-            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
-            .unwrap_or(rest.len());
-        raw.push_str(&rest[..run]);
-        match rest.as_bytes().get(run) {
-            None => self.token = Some(ActiveToken::Primitive(raw)),
-            Some(b' ' | b'\t' | b'\n' | b'\r' | b',' | b'}' | b']') => {
-                self.attach_completed(serde_json::from_str(&raw).ok()?)?;
+    fn step_primitive(&mut self, mut token: PrimitiveToken, rest: &str) -> Option<usize> {
+        for (index, byte) in rest.bytes().enumerate() {
+            if matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | b',' | b'}' | b']') {
+                self.stats.primitive_chars += token.raw.len();
+                self.attach_completed(serde_json::from_str(&token.raw).ok()?)?;
+                return Some(index);
             }
-            Some(_) => return None,
+            token.push(byte)?;
         }
-        Some(run)
+        self.token = Some(ActiveToken::Primitive(token));
+        Some(rest.len())
     }
 
     fn step_structure(&mut self, byte: u8) -> Option<usize> {
@@ -516,7 +586,7 @@ impl StreamingJsonAccumulator {
             b'{' => self.open(Value::Object(Map::new()), Phase::KeyOrClose)?,
             b'[' => self.open(Value::Array(Vec::new()), Phase::ItemOrClose)?,
             b't' | b'f' | b'n' | b'-' | b'0'..=b'9' => {
-                self.token = Some(ActiveToken::Primitive(String::new()));
+                self.token = Some(ActiveToken::Primitive(PrimitiveToken::default()));
                 return Some(0);
             }
             _ => return None,
@@ -544,6 +614,8 @@ impl StreamingJsonAccumulator {
 
     fn attach(&mut self, value: Value) -> Option<()> {
         self.place(value)?;
+        self.leaf_shown = false;
+        self.displaced = None;
         if let Some(top) = self.stack.last_mut() {
             top.phase = if top.phase == Phase::MemberValue {
                 Phase::AfterMember
@@ -554,14 +626,34 @@ impl StreamingJsonAccumulator {
         Some(())
     }
 
+    fn shown_leaf(&mut self) -> Option<&mut Value> {
+        let Some((top, ancestors)) = self.stack.split_last() else {
+            return Some(&mut self.value);
+        };
+        match open_container(&mut self.value, ancestors)? {
+            // With preserve_order a fresh key is always last; duplicates keep their old slot.
+            Value::Object(object) if self.displaced.is_none() => object.values_mut().next_back(),
+            Value::Object(object) => object.get_mut(&top.key),
+            Value::Array(items) => items.last_mut(),
+            _ => None,
+        }
+    }
+
     /// Writes `value` where the innermost container expects its next value.
     fn place(&mut self, value: Value) -> Option<()> {
+        if self.leaf_shown {
+            *self.shown_leaf()? = value;
+            return Some(());
+        }
         let Some((top, ancestors)) = self.stack.split_last() else {
             self.value = value;
             return Some(());
         };
         match open_container(&mut self.value, ancestors)? {
-            Value::Object(object) => self.displaced = object.insert(top.key.clone(), value),
+            Value::Object(object) => {
+                self.stats.key_chars += top.key.len();
+                self.displaced = object.insert(top.key.clone(), value);
+            }
             Value::Array(items) => items.push(value),
             _ => return None,
         }
@@ -575,35 +667,36 @@ impl StreamingJsonAccumulator {
             Some(ActiveToken::String(token)) if !token.for_key => {
                 Some(Value::String(mem::take(&mut token.value)))
             }
-            Some(ActiveToken::Primitive(raw)) => decode_partial_primitive(raw),
+            Some(ActiveToken::Primitive(token)) => {
+                if token.raw.len() < token.preview_at {
+                    return Some(());
+                }
+                token.preview(&mut self.stats)
+            }
             _ => None,
         };
         if let Some(leaf) = leaf {
             self.place(leaf)?;
             self.leaf_shown = true;
-        }
-        Some(())
-    }
-
-    /// Undoes [`publish_leaf`](Self::publish_leaf).
-    fn retract_leaf(&mut self) -> Option<()> {
-        if !mem::take(&mut self.leaf_shown) {
-            return Some(());
-        }
-        let leaf = match self.stack.split_last() {
-            None => mem::replace(&mut self.value, Value::Object(Map::new())),
-            Some((top, ancestors)) => match open_container(&mut self.value, ancestors)? {
-                Value::Object(object) => match self.displaced.take() {
-                    Some(earlier) => object.insert(top.key.clone(), earlier)?,
-                    // A key that displaced nothing is the last one, so key order is unaffected.
-                    None => object.remove(&top.key)?,
-                },
-                Value::Array(items) => items.pop()?,
-                _ => return None,
-            },
-        };
-        if let (Some(ActiveToken::String(token)), Value::String(text)) = (&mut self.token, leaf) {
-            token.value = text;
+        } else if self.leaf_shown {
+            // A dangling decimal point hides the current number, restoring any duplicate.
+            if let Some(earlier) = self.displaced.take() {
+                let (top, ancestors) = self.stack.split_last()?;
+                *open_container(&mut self.value, ancestors)?.get_mut(top.key.as_str())? = earlier;
+            } else if let Some((top, ancestors)) = self.stack.split_last() {
+                match open_container(&mut self.value, ancestors)? {
+                    Value::Object(object) => {
+                        object.remove(&top.key)?;
+                    }
+                    Value::Array(items) => {
+                        items.pop()?;
+                    }
+                    _ => return None,
+                }
+            } else {
+                self.value = Value::Object(Map::new());
+            }
+            self.leaf_shown = false;
         }
         Some(())
     }
@@ -613,11 +706,17 @@ impl StreamingJsonAccumulator {
 pub enum PartialJsonError {
     Partial(String),
     Malformed(String),
+    DepthExceeded,
 }
 
 /// `partial-json` `parse(text)` with `Allow.ALL`. JS-only values (`NaN`, `Infinity`) become
 /// `null`, which is what they serialize to.
 pub fn partial_parse(json: &str) -> Result<Value, PartialJsonError> {
+    ends_incomplete(json)?;
+    partial_parse_scanned(json)
+}
+
+fn partial_parse_scanned(json: &str) -> Result<Value, PartialJsonError> {
     let trimmed = crate::utils::js::trim(json);
     if trimmed.is_empty() {
         return Err(PartialJsonError::Malformed(format!("{json} is empty")));
@@ -700,11 +799,7 @@ impl PartialParser {
         match self.at(self.index) {
             None => Err(self.partial("Unexpected end of input")),
             Some('"') => self.parse_str(),
-            Some('{' | '[') if self.depth >= MAX_DEPTH => {
-                // Nothing past this point is read, so every open container ends with what it has.
-                self.index = self.len();
-                Err(self.partial("Nesting too deep"))
-            }
+            Some('{' | '[') if self.depth >= MAX_DEPTH => Err(PartialJsonError::DepthExceeded),
             Some(open @ ('{' | '[')) => {
                 self.depth += 1;
                 let container = if open == '{' {
@@ -785,6 +880,9 @@ impl PartialParser {
                 Ok(value) => {
                     object.insert(key, value);
                 }
+                Err(PartialJsonError::DepthExceeded) => {
+                    return Err(PartialJsonError::DepthExceeded);
+                }
                 Err(_) => return Ok(Value::Object(object)),
             }
             self.skip_blank();
@@ -802,6 +900,9 @@ impl PartialParser {
         while self.at(self.index) != Some(']') {
             match self.parse_any() {
                 Ok(value) => array.push(value),
+                Err(PartialJsonError::DepthExceeded) => {
+                    return Err(PartialJsonError::DepthExceeded);
+                }
                 Err(_) => return Ok(Value::Array(array)),
             }
             self.skip_blank();
@@ -871,10 +972,118 @@ mod tests {
             }
             depth
         }
-        let open = "[".repeat(200_000);
+        let open = "[".repeat(MAX_DEPTH);
         assert_eq!(depth(&parse_streaming_json(Some(&open))), MAX_DEPTH);
         let mut accumulator = StreamingJsonAccumulator::new();
         assert_eq!(depth(accumulator.append(&open)), MAX_DEPTH);
+
+        let excess = "[".repeat(200_000);
+        assert_eq!(partial_parse(&excess), Err(PartialJsonError::DepthExceeded));
+        assert_eq!(parse_streaming_json(Some(&excess)), json!({}));
+        assert_eq!(*accumulator.replace(&excess), json!({}));
+    }
+
+    #[test]
+    fn depth_errors_survive_malformed_prefixes_and_nested_partial_recovery() {
+        let raw = format!(
+            r#"{{"items":{}0{},"dryRun":true}}"#,
+            "[".repeat(160),
+            "]".repeat(160)
+        );
+        assert_eq!(
+            partial_parse_scanned(&raw),
+            Err(PartialJsonError::DepthExceeded)
+        );
+        for prefix in [
+            String::new(),
+            "]}".repeat(160),
+            r#"{"broken":?,"next":"#.to_owned(),
+        ] {
+            let mut call = crate::types::ToolCall::default();
+            call.arguments.insert("stale".into(), json!(true));
+            finalize_tool_arguments(&mut call, &format!("{prefix}{raw}"));
+            assert!(call.arguments.is_empty());
+            assert_eq!(call.incomplete, Some(true));
+            assert!(call.error_message.is_some());
+        }
+    }
+
+    #[test]
+    fn finalization_ignores_quoted_brackets_and_preserves_unrelated_flags() {
+        let expected = json!({"text": format!("\\\"{}\\", "[{".repeat(160)), "dryRun": true});
+        let mut call = crate::types::ToolCall::default();
+        finalize_tool_arguments(&mut call, &expected.to_string());
+        assert_eq!(Value::Object(call.arguments.clone()), expected);
+        assert_eq!(
+            (call.incomplete, call.error_message.as_deref()),
+            (None, None)
+        );
+        call.incomplete = Some(true);
+        call.error_message = Some("provider".into());
+        finalize_tool_arguments(&mut call, r#"{"u":"cut\u12"#);
+        assert_eq!(call.arguments.get("u"), Some(&json!("cut")));
+        assert_eq!(
+            (call.incomplete, call.error_message.as_deref()),
+            (Some(true), Some("provider"))
+        );
+        finalize_tool_arguments(&mut call, "[1]");
+        assert!(call.arguments.is_empty());
+    }
+
+    #[test]
+    fn responses_rejects_excessive_stream_depth_unless_final_arguments_supersede_it() {
+        use crate::api::openai_responses_shared::process_responses_events;
+        use crate::types::{AssistantMessage, AssistantMessageEvent, Model, Usage};
+        use crate::utils::event_stream::AssistantMessageEventStream;
+
+        let model: Model = serde_json::from_value(json!({
+            "id":"test", "name":"test", "api":"openai-responses", "provider":"custom",
+            "baseUrl":"", "reasoning":true, "input":["text"],
+            "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},
+            "contextWindow":1000, "maxTokens":100
+        }))
+        .expect("model");
+        let raw = format!(
+            r#"{{"items":{}0{},"dryRun":true}}"#,
+            "[".repeat(160),
+            "]".repeat(160)
+        );
+        for final_args in ["", r#"{"dryRun":true}"#] {
+            let mut output: AssistantMessage = serde_json::from_value(json!({
+                "content":[],"api":model.api,"provider":model.provider,"model":model.id,
+                "usage":Usage::default(),"stopReason":"pending","timestamp":0
+            }))
+            .expect("output");
+            let stream = AssistantMessageEventStream::assistant();
+            let mut item = json!({"type":"function_call","id":"fc_1","call_id":"call_1","name":"edit","arguments":""});
+            let added = json!({"type":"response.output_item.added","output_index":0,"item":item});
+            item["arguments"] = json!(final_args);
+            let events = [
+                added,
+                json!({"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_1","delta":raw}),
+                json!({"type":"response.output_item.done","output_index":0,"item":item}),
+                json!({"type":"response.completed","response":{"id":"resp_1","status":"completed"}}),
+            ];
+            process_responses_events(events, &mut output, &stream, &model, &Default::default())
+                .expect("stream");
+            let call = stream
+                .queue()
+                .into_iter()
+                .find_map(|event| match event {
+                    AssistantMessageEvent::ToolcallEnd { tool_call, .. } => Some(tool_call),
+                    _ => None,
+                })
+                .expect("tool call end");
+            if final_args.is_empty() {
+                assert!(call.arguments.is_empty());
+                assert_eq!(call.incomplete, Some(true));
+                assert!(call.error_message.is_some());
+            } else {
+                assert_eq!(Value::Object(call.arguments), json!({"dryRun": true}));
+                assert_ne!(call.incomplete, Some(true));
+                assert!(call.error_message.is_none());
+            }
+        }
     }
 
     #[test]
@@ -1010,12 +1219,10 @@ mod tests {
     }
 
     fn scanned_once(accumulator: &StreamingJsonAccumulator) -> bool {
-        accumulator.stats()
-            == StreamingJsonStats {
-                scanned_chars: accumulator.raw().len(),
-                fallback_calls: 0,
-                fallback_chars: 0,
-            }
+        let stats = accumulator.stats();
+        stats.scanned_chars == accumulator.raw().len()
+            && stats.fallback_calls == 0
+            && stats.fallback_chars == 0
     }
 
     #[test]
@@ -1180,8 +1387,106 @@ mod tests {
     }
 
     #[test]
+    fn malformed_streams_bound_full_reparses_and_replace_refreshes_immediately() {
+        let mut accumulator = StreamingJsonAccumulator::new();
+        accumulator.append(r#"{"bad":NaN,"s":""#);
+        for _ in 0..16_384 {
+            accumulator.append("x");
+        }
+        let stats = accumulator.stats();
+        assert!((2..=80).contains(&stats.fallback_calls), "{stats:?}");
+        assert!(
+            stats.fallback_chars <= 3 * accumulator.raw().len(),
+            "{stats:?}"
+        );
+        let raw = format!(r#"{{"bad":NaN,"s":"{}"}}"#, "x".repeat(16_384));
+        assert_eq!(
+            *accumulator.replace(&raw),
+            json!({"bad":null,"s":"x".repeat(16_384)})
+        );
+        assert_eq!(accumulator.stats().fallback_chars, raw.len());
+    }
+
+    #[test]
+    fn split_long_decimals_and_exponents_have_linear_conversion_work() {
+        for number in [
+            format!("0.{}1", "0".repeat(16_384)),
+            format!("1e-{}2", "0".repeat(16_384)),
+        ] {
+            let raw = format!(r#"{{"n":{number}}}"#);
+            let mut accumulator = StreamingJsonAccumulator::new();
+            for delta in deltas(&raw, 1) {
+                accumulator.append(&delta);
+            }
+            assert_eq!(
+                *accumulator.value(),
+                serde_json::from_str::<Value>(&raw).expect("number")
+            );
+            let stats = accumulator.stats();
+            assert!(scanned_once(&accumulator), "{stats:?}");
+            assert!(
+                (number.len()..=4 * number.len()).contains(&stats.primitive_chars),
+                "{stats:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn split_string_copies_its_long_object_key_only_once() {
+        let mut accumulator = StreamingJsonAccumulator::new();
+        let key = "key".repeat(8192);
+        accumulator.append(&format!(r#"{{"{key}":""#));
+        for _ in 0..8192 {
+            accumulator.append("x");
+        }
+        accumulator.append("\"}");
+        assert_eq!(
+            accumulator.value().get(key.as_str()),
+            Some(&json!("x".repeat(8192)))
+        );
+        assert_eq!(accumulator.stats().key_chars, key.len());
+        assert!(scanned_once(&accumulator));
+    }
+
+    #[test]
+    fn accumulator_matches_independent_parser_at_each_partial_object_prefix() {
+        for raw in [
+            r#"{"n":-12.5e-3,"u":"abc\u0061","tags":[true,{"open":[1,2"#,
+            r#"{"x":5,"b":2,"x":1.5,"x":"overwritten"}"#,
+            r#"{"a":[{"s":"a\"b\\c","n":-4.3e+"#,
+        ] {
+            let mut accumulator = StreamingJsonAccumulator::new();
+            for prefix in prefixes(raw) {
+                let delta = &prefix[accumulator.raw().len()..];
+                assert_eq!(
+                    accumulator.append(delta).to_string(),
+                    parse_streaming_json(Some(prefix)).to_string(),
+                    "{prefix}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn previews_can_retain_more_than_partial_json_but_finalization_uses_raw() {
+        for (raw, preview, final_value) in [
+            (r#"{"n":1E+"#, json!({"n":1}), json!({})),
+            (r#"{"u":"x\ud83d\ude"#, json!({"u":"x"}), json!({})),
+            ("{\"s\":\"raw\nline", json!({"s":"raw\nline"}), json!({})),
+        ] {
+            let mut accumulator = StreamingJsonAccumulator::new();
+            assert_eq!(*accumulator.append(raw), preview);
+            assert_eq!(parse_streaming_json(Some(raw)), final_value);
+            let mut call = crate::types::ToolCall::default();
+            finalize_tool_arguments(&mut call, accumulator.raw());
+            assert_eq!(Value::Object(call.arguments), final_value);
+        }
+    }
+
+    #[test]
     fn accumulator_answers_the_same_for_any_split_and_ends_like_parse_streaming_json() {
         for (label, json) in streams() {
+            let valid = serde_json::from_str::<Value>(&json).is_ok();
             let mut incremental = StreamingJsonAccumulator::new();
             let mut whole = StreamingJsonAccumulator::new();
             for prefix in prefixes(&json) {
@@ -1191,6 +1496,34 @@ mod tests {
                     whole.replace(prefix).to_string(),
                     "{label}: {prefix}"
                 );
+                let parsed = parse_streaming_json(Some(prefix));
+                if valid {
+                    // Preview-only differences: partial null, uppercase exponent and the pending
+                    // second half of a surrogate pair. Finalization must still use the parser.
+                    let expected = match prefix {
+                        "n" | "nu" | "nul" => Value::Null,
+                        r#"{"neg":-0,"exp":1E"# | r#"{"neg":-0,"exp":1E+"# => {
+                            json!({"neg":-0.0,"exp":1})
+                        }
+                        p if p.starts_with(r#"{"u":"\u00e9\ud83d\"#) && !p.contains(r"\ude00") => {
+                            json!({"u":"é"})
+                        }
+                        _ => parsed,
+                    };
+                    assert_eq!(
+                        incremental.value().to_string(),
+                        expected.to_string(),
+                        "{label}: {prefix}"
+                    );
+                } else {
+                    let mut call = crate::types::ToolCall::default();
+                    finalize_tool_arguments(&mut call, incremental.raw());
+                    assert_eq!(
+                        call.arguments,
+                        parsed.as_object().cloned().unwrap_or_default(),
+                        "{label}: {prefix}"
+                    );
+                }
             }
             assert_eq!(
                 incremental.value().to_string(),
