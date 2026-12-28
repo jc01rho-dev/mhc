@@ -7030,12 +7030,7 @@ mod tests {
         assert_eq!(
             Value::Object(call.arguments.clone()),
             parse_streaming_json(Some(first.as_str())),
-            "the first 1024-byte threshold publishes the incrementally accumulated nested prefix"
-        );
-        assert_eq!(
-            Value::Object(call.arguments.clone()),
-            parse_streaming_json(Some(first.as_str())),
-            "later deltas stay throttled until the call completes"
+            "the first 1024-byte threshold publishes the nested prefix and later deltas stay throttled"
         );
 
         drive(
