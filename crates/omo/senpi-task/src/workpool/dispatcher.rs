@@ -40,6 +40,7 @@ pub fn order_idle_workers(workers: &[WorkpoolWorker]) -> Vec<WorkpoolWorker> {
 
 struct PendingRequest {
     pool_id: PoolId,
+    parent_session_id: String,
     worker_id: Option<String>,
     cancel: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -411,6 +412,35 @@ fn pump(
         {
             break;
         }
+        // At the parent's local child limit the rest of the queue waits for this pool's own running
+        // work, whose completion schedules the pool again. With nothing of its own in flight there
+        // is no such wake, so the request goes on and is refused with the reason.
+        if recovery.is_none() {
+            let (own_pending, siblings) = {
+                let state = state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (
+                    state.pending.values().any(|p| p.pool_id == pool_id),
+                    state
+                        .pending
+                        .values()
+                        .filter(|p| p.parent_session_id == pool.parent_session_id)
+                        .map(|p| p.worker_id.clone())
+                        .collect::<Vec<_>>(),
+                )
+            };
+            let own_in_flight = own_pending
+                || fresh
+                    .workers
+                    .iter()
+                    .any(|worker| worker.status == WorkpoolWorkerStatus::Busy);
+            if own_in_flight
+                && admission.local_child_slots(&pool.parent_session_id, &siblings) == Some(0)
+            {
+                break;
+            }
+        }
         if let Some(worker) = idle.as_ref() {
             reserved_workers.insert(worker.task_id.clone());
         }
@@ -461,6 +491,7 @@ fn pump(
                 item.item_id.clone(),
                 PendingRequest {
                     pool_id: pool_id.to_owned(),
+                    parent_session_id: pool.parent_session_id.clone(),
                     worker_id: idle.map(|worker| worker.task_id),
                     cancel: None,
                 },
@@ -760,6 +791,9 @@ impl WorkpoolRequest for DispatcherRequest {
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(pending) = state.pending.get_mut(&self.item.item_id) {
+                    pending.worker_id = Some(task_id.to_owned());
+                }
                 ids.into_iter()
                     .filter_map(|id| state.pending.remove(&id))
                     .collect()
@@ -1137,6 +1171,7 @@ mod tests {
     struct FakeAdmission {
         tasks: TaskRecordStore,
         task: TaskRecord,
+        local_child_slots: Option<usize>,
     }
     impl FakeAdmission {
         fn new() -> Self {
@@ -1162,7 +1197,11 @@ mod tests {
                 liveness_notified_epoch: None,
             };
             tasks.save(&task).expect("persist task");
-            Self { tasks, task }
+            Self {
+                tasks,
+                task,
+                local_child_slots: None,
+            }
         }
     }
     impl WorkpoolAdmission for FakeAdmission {
@@ -1196,6 +1235,10 @@ mod tests {
         }
         fn has_free_slot(&self, _: &str) -> bool {
             true
+        }
+        fn local_child_slots(&self, _: &str, pending: &[Option<String>]) -> Option<usize> {
+            self.local_child_slots
+                .map(|slots| slots.saturating_sub(pending.len()))
         }
         fn request(
             &self,
@@ -1244,6 +1287,100 @@ mod tests {
                     Ok(task)
                 }
             })
+        }
+    }
+
+    /// Completion observers only run once this test yields, so one `pump` is seen on its own.
+    #[tokio::test]
+    async fn a_full_parent_leaves_the_rest_of_the_queue_waiting_instead_of_failing_it() {
+        for (slots, parent, waiting) in [
+            (None, "parent", 0),
+            (Some(0), "other", 2),
+            (Some(1), "other", 0),
+            (Some(1), "parent", 2),
+            (Some(2), "parent", 0),
+        ] {
+            let root = tempfile::tempdir().expect("pool state dir");
+            let mut fake = FakeAdmission::new();
+            fake.local_child_slots = slots;
+            let admission: Arc<dyn WorkpoolAdmission + Send + Sync> = Arc::new(fake);
+            let store = WorkpoolStore::new(root.path());
+            let pool = store
+                .create(
+                    &WorkpoolCaller {
+                        session_id: "parent".into(),
+                        root_session_id: "root".into(),
+                        depth: 0,
+                        cwd: "/tmp".into(),
+                    },
+                    &WorkpoolCreate {
+                        name: "full-parent".into(),
+                        agent: WorkpoolAgent::Category {
+                            prompt: "run".into(),
+                            model: None,
+                            category: "quick".into(),
+                        },
+                        mode: Some(WorkpoolMode::Fresh),
+                        tools: None,
+                    },
+                    WorkpoolMode::Fresh,
+                    super::super::types::WorkpoolSpec {
+                        start: Default::default(),
+                        plan: Default::default(),
+                    },
+                )
+                .expect("pool");
+            store
+                .mutate(&pool.pool_id, |record| {
+                    let mut next = record.clone();
+                    next.items.extend(["a", "b", "c"].map(|id| WorkpoolItem {
+                        key: id.into(),
+                        input: serde_json::Value::Null,
+                        item_id: id.into(),
+                        status: WorkpoolItemStatus::Queued,
+                        binding: None,
+                        delivery: None,
+                        data: None,
+                        error: None,
+                        yield_sha256: None,
+                    }));
+                    next
+                })
+                .expect("queued items");
+            let emit: Emit = Arc::new(|_| {});
+            let authorize: Authorize = Arc::new(|_| Ok(()));
+            let dispatcher = WorkpoolDispatcher::new(
+                store.clone(),
+                Arc::clone(&admission),
+                Arc::clone(&emit),
+                Arc::clone(&authorize),
+            );
+            dispatcher.state.lock().expect("state").pending.insert(
+                "other-item".into(),
+                PendingRequest {
+                    pool_id: "another-pool".into(),
+                    parent_session_id: parent.into(),
+                    worker_id: None,
+                    cancel: None,
+                },
+            );
+            pump(
+                &store,
+                &admission,
+                &emit,
+                &authorize,
+                &dispatcher.state,
+                &pool.pool_id,
+            )
+            .expect("pump");
+            let items = store.load(&pool.pool_id).expect("pool").items;
+            let queued = items
+                .iter()
+                .filter(|item| item.status == WorkpoolItemStatus::Queued)
+                .count();
+            assert_eq!(queued, waiting, "slots {slots:?}");
+            assert!(items.iter().all(|item| item.error.is_none()));
+            dispatcher.stop_scheduling();
         }
     }
 

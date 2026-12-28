@@ -661,6 +661,90 @@ async fn nested_call_records_its_stage_times_and_an_empty_slowest_handler_list()
     session.dispose().await;
 }
 
+/// senpi#8072: only the real pipeline knows where validation, execution and result hooks end.
+#[tokio::test]
+async fn the_five_slowest_hook_runs_are_recorded_on_the_nested_call_they_served() {
+    // Given: a parent calling a real and an unknown tool, and three extensions hooking both sides of a call.
+    let session = test_session();
+    session.register_tool_definition(
+        test_definition("leaf"),
+        empty_source_info(),
+        test_tool("leaf"),
+    );
+    let weak = session.weak_accessor();
+    let mut root = test_tool("root");
+    root.execute = Arc::new(move |_, _, _, _| {
+        let session = weak().expect("live session");
+        Box::pin(async move {
+            session
+                .execute_tool("leaf", serde_json::json!({}), Default::default())
+                .await
+                .expect("leaf");
+            session
+                .execute_tool("missing", serde_json::json!({}), Default::default())
+                .await
+                .expect_err("unknown tool");
+            AgentToolResult::text("root")
+        })
+    });
+    session.register_tool_definition(test_definition("root"), empty_source_info(), root);
+    session.set_active_tools_by_name(vec!["root".into(), "leaf".into()]);
+    let extensions = (1..=3)
+        .map(|index| {
+            let mut extension = maho_ext_api::LoadedExtension::new(
+                &format!("<inline:hook-{index}>"),
+                session.cwd().into(),
+                Default::default(),
+            );
+            for kind in [
+                maho_ext_api::EventKind::ToolCall,
+                maho_ext_api::EventKind::ToolResult,
+            ] {
+                extension.handlers.insert(
+                    kind,
+                    vec![Arc::new(|_, _| {
+                        Box::pin(async { Ok(maho_ext_api::EventResult::None) })
+                    })],
+                );
+            }
+            extension
+        })
+        .collect();
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            extensions,
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    // When
+    let result = session
+        .execute_tool("root", serde_json::json!({}), Default::default())
+        .await
+        .expect("root");
+    session.dispose().await;
+    // Then: five of the six hook runs stay on the executed call, slowest first.
+    let nested = result.nested_calls.expect("nested record");
+    let [leaf, missing] = nested.calls.as_slice() else {
+        panic!("two nested calls");
+    };
+    let slowest = leaf.slowest_handlers.as_ref().expect("hook runs");
+    assert_eq!(slowest.len(), 5);
+    assert!(slowest.is_sorted_by(|a, b| a.duration_ms >= b.duration_ms));
+    let runs: std::collections::BTreeSet<String> = slowest
+        .iter()
+        .map(|hook| format!("{:?} {}", hook.hook_name, hook.extension_path))
+        .collect();
+    assert_eq!(runs.len(), 5);
+    assert!(runs.iter().all(|run| run.contains("<inline:hook-")));
+    // Then: a call that never executed is all preflight and served no hook.
+    assert_eq!(missing.status, maho_ai::types::NestedToolCallStatus::Error);
+    assert_eq!(missing.preflight_ms, missing.duration_ms);
+    assert_eq!((missing.execute_ms, missing.after_ms), (Some(0), Some(0)));
+    assert_eq!(missing.slowest_handlers, Some(Vec::new()));
+}
+
 #[tokio::test]
 async fn a_task_carrying_the_parent_invocation_records_its_tool_calls_on_the_parent() {
     // Given

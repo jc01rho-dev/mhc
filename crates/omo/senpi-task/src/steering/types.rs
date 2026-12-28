@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use crate::host::HostError;
+use crate::lifecycle::admission_lease::SessionAdmissionLease;
 use crate::lifecycle::{DestroyCause, HostSessionCancelPort};
 use crate::manager::ManagedChildHandle;
 use crate::state::{DeliverAs, TaskRecord, TaskRunStats, TaskStatus};
@@ -54,8 +55,20 @@ pub type StopHookFn = dyn Fn(&str) + Send + Sync;
 pub type HeldSendFn =
     dyn Fn(&TaskRecord, &str) -> Option<Result<SendOutcome, SteeringError>> + Send + Sync;
 
+/// Whether a finished child may run again.
+pub enum RevivalAdmission {
+    /// The lease, when there is a limit to keep, is held until the revived record is saved.
+    Admitted(Option<Arc<dyn SessionAdmissionLease>>),
+    /// Nothing was sent; the caller gets this answer.
+    Refused(SendOutcome),
+}
+
+pub type AdmitRevivalFn =
+    dyn Fn(&TaskRecord) -> Result<RevivalAdmission, SteeringError> + Send + Sync;
+
 #[derive(Clone)]
 pub struct SteeringPort {
+    pub admit_revival: Option<Arc<AdmitRevivalFn>>,
     pub store: TaskRecordStore,
     pub live_handle: Arc<LiveHandleFn>,
     pub send_while_run_held: Option<Arc<HeldSendFn>>,
@@ -101,7 +114,8 @@ impl SendInput {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SendOutcome {
-    /// Nothing was sent: the child's session is unresponsive; retry when it returns to running.
+    /// Nothing was sent, for a passing reason: the child's session is unresponsive, or another
+    /// admission of its parent did not finish in time. Retry later.
     Unresponsive {
         task_id: String,
         retryable: bool,

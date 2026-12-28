@@ -96,7 +96,7 @@ pub fn compose_task_engine_with_clock(
     rpc_respawn: Option<Arc<dyn senpi_task::manager::types::RpcRespawnRunner>>,
     now: Option<senpi_task::lifecycle::context::NowFn>,
 ) -> TaskEngine {
-    compose_task_engine_parts(deps, rpc_respawn, now, None)
+    compose_task_engine_parts(deps, rpc_respawn, now, None, None)
 }
 /// Composes the engine with a planner that reads `resolve_config` per plan (`getOmoConfig`), so a
 /// mid-session omo.json(c) edit reaches the next spawn; `deps.config` stays the composition-time
@@ -106,7 +106,23 @@ pub fn compose_task_engine_with_live_config(
     rpc_respawn: Option<Arc<dyn senpi_task::manager::types::RpcRespawnRunner>>,
     resolve_config: crate::planner::ResolveOmoConfig,
 ) -> TaskEngine {
-    compose_task_engine_parts(deps, rpc_respawn, None, Some(resolve_config))
+    compose_task_engine_parts(deps, rpc_respawn, None, Some(resolve_config), None)
+}
+/// Composes the live-config engine with the caller's explicit local child policy. Only the
+/// OmOMeow gateway composition enables the cap; every other caller keeps the existing behavior.
+pub fn compose_task_engine_with_live_config_and_local_child_limit(
+    deps: ComposeTaskEngineDeps,
+    rpc_respawn: Option<Arc<dyn senpi_task::manager::types::RpcRespawnRunner>>,
+    resolve_config: crate::planner::ResolveOmoConfig,
+    local_child_limit: Option<usize>,
+) -> TaskEngine {
+    compose_task_engine_parts(
+        deps,
+        rpc_respawn,
+        None,
+        Some(resolve_config),
+        local_child_limit,
+    )
 }
 /// Narrows a live config's `task.allowedProviders` to the stricter of `kept` and the live list.
 fn narrow_task_allowed_providers(config: &mut Value, kept: &Option<Vec<String>>) {
@@ -143,6 +159,7 @@ fn compose_task_engine_parts(
     rpc_respawn: Option<Arc<dyn senpi_task::manager::types::RpcRespawnRunner>>,
     now: Option<senpi_task::lifecycle::context::NowFn>,
     resolve_config: Option<crate::planner::ResolveOmoConfig>,
+    local_child_limit: Option<usize>,
 ) -> TaskEngine {
     // Cloned before `deps.resolve_registry` moves into the planner; the spawn-plan catalog recheck
     // (#16731) reads the same live registry through its refreshable runtime.
@@ -395,6 +412,7 @@ fn compose_task_engine_parts(
             message: error.to_string(),
         })
     }));
+    options.local_child_limit = local_child_limit;
     let manager = Arc::new(TaskManager::new(options));
     let _ = manager_ref.set(Arc::downgrade(&manager));
     // The pause controller owns the durable Stop/Resume transaction; the DAG pause source joins it

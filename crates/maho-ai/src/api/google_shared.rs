@@ -272,6 +272,14 @@ pub fn requires_tool_call_id(model_id: &str) -> bool {
         || gemini_major_version.is_some_and(|version| version >= 3)
 }
 
+/// Vertex's Gemini 3+ parser rejects a user turn whose functionResponse parts are followed by any
+/// other part in the same turn, misreporting the request as "Requests ending with a model turn are
+/// not supported" even though it ends on a user turn (senpi#3633). Gemini 2 and earlier accept
+/// either order, so merged user turns are reordered only for the generations that reject this shape.
+fn requires_function_response_trailing_order(model_id: &str) -> bool {
+    get_gemini_major_version(model_id).is_some_and(|version| version >= 3)
+}
+
 fn supports_multimodal_function_response(model_id: &str) -> bool {
     match get_gemini_major_version(model_id) {
         Some(version) => version >= 3,
@@ -645,6 +653,29 @@ pub fn convert_messages(
             previous.parts.extend(content.parts);
         } else {
             turns.push(content);
+        }
+    }
+
+    // Gemini 3+ requires functionResponse parts to be last in a user turn. Reordering a merged
+    // turn can cost a prefix-cache hit, but sending trailing text or inlineData returns a 400.
+    if requires_function_response_trailing_order(&model.id) {
+        for content in &mut turns {
+            if content.role != "user" {
+                continue;
+            }
+            let has_function_response = content
+                .parts
+                .iter()
+                .any(|part| part.contains_key("functionResponse"));
+            if !has_function_response {
+                continue;
+            }
+            let (mut other_parts, function_response_parts): (Vec<_>, Vec<_>) =
+                std::mem::take(&mut content.parts)
+                    .into_iter()
+                    .partition(|part| !part.contains_key("functionResponse"));
+            other_parts.extend(function_response_parts);
+            content.parts = other_parts;
         }
     }
     turns

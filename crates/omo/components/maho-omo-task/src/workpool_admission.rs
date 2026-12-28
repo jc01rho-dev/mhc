@@ -268,6 +268,13 @@ impl WorkpoolAdmission for SpawnPolicyAdmission {
     fn has_free_slot(&self, model: &str) -> bool {
         self.inner.has_free_slot(model)
     }
+    fn local_child_slots(
+        &self,
+        parent_session_id: &str,
+        pending: &[Option<String>],
+    ) -> Option<usize> {
+        self.inner.local_child_slots(parent_session_id, pending)
+    }
     /// A recovered pool can reach dispatch before the tracker has replayed its session, when the
     /// state the policy reads is still empty. Holding the turn leaves the item queued; the
     /// session's attach after the replay schedules the pool again and the policy then decides on

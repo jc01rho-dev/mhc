@@ -107,6 +107,15 @@ async fn status_defaults_and_override() {
 }
 
 #[tokio::test]
+async fn status_ticker_defaults_true_and_reads_false_from_file() {
+    assert!(loaded(json!({})).await.settings.status_ticker);
+    let result = loaded(json!({"statusTicker": false})).await;
+    assert!(result.warnings.is_empty());
+    assert!(!result.settings.status_ticker);
+    assert!(result.settings.status_events);
+}
+
+#[tokio::test]
 async fn language_env_beats_file() {
     let settings = loaded(json!({"languages":{"js":true}})).await.settings;
     let env = Environment::from([("SENPI_CODEMODE_JS".into(), "0".into())]);

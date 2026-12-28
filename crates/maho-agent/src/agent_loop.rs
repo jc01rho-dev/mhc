@@ -2456,7 +2456,19 @@ pub use crate::types::AgentToolCallOutcome;
 
 type FinalizedToolCallOutcome = AgentToolCallOutcome;
 
+/// A stage a call enters after its preflight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolCallStage {
+    Execute,
+    After,
+}
+
+/// Receives each stage as the call enters it.
+pub type ToolCallStageSink = Arc<dyn Fn(ToolCallStage) + Send + Sync>;
+
 pub struct RunToolCallOptions {
+    /// Boundaries for callers recording nested-call stage timings. Immediate outcomes stay in preflight.
+    pub on_stage: Option<ToolCallStageSink>,
     pub assistant_message: AssistantMessage,
     pub context: Arc<AgentContext>,
     pub tools: Vec<AgentTool>,
@@ -2500,6 +2512,9 @@ pub async fn run_tool_call(
             is_error: *is_error,
         };
     }
+    if let Some(on_stage) = &options.on_stage {
+        on_stage(ToolCallStage::Execute);
+    }
     let emit: AgentEventSink = Arc::new(|_| Box::pin(async {}));
     let executed = execute_prepared_tool_call_with_update(
         &preparation,
@@ -2508,6 +2523,9 @@ pub async fn run_tool_call(
         options.on_update,
     )
     .await;
+    if let Some(on_stage) = &options.on_stage {
+        on_stage(ToolCallStage::After);
+    }
     finalize_executed_tool_call(
         &options.context,
         &options.assistant_message,
@@ -3697,6 +3715,7 @@ mod audit_gap_tests {
         };
         let context = Arc::new(AgentContext::default());
         let options = RunToolCallOptions {
+            on_stage: None,
             assistant_message: response(StopReason::ToolUse),
             context: context.clone(),
             tools: vec![tool],
@@ -3741,6 +3760,81 @@ mod audit_gap_tests {
     }
 
     #[tokio::test]
+    async fn stage_boundaries_surround_execution_and_skip_immediate_outcomes() {
+        // Given: a tool, both hooks and a stage sink that log the order they run in.
+        let seen: Arc<Mutex<Vec<&'static str>>> = Arc::default();
+        let log = |entry: &'static str| {
+            let seen = seen.clone();
+            move || seen.lock().expect("seen").push(entry)
+        };
+        let (before, execute, after) = (log("before"), log("execute"), log("after"));
+        let tool = AgentTool {
+            label: "nested".into(),
+            prepare_arguments: None,
+            execute: Arc::new(move |_, _, _, _| {
+                execute();
+                Box::pin(async { AgentToolResult::text("ok") })
+            }),
+            replay: None,
+            execution_mode: None,
+            tool: Tool {
+                name: "nested".into(),
+                description: String::new(),
+                parameters: serde_json::json!({"type":"object"}),
+                output_schema: None,
+                freeform: None,
+                constrained_sampling: None,
+            },
+        };
+        let before: crate::types::BeforeToolCall = Arc::new(move |_, _| {
+            before();
+            Box::pin(async { None })
+        });
+        let after: crate::types::AfterToolCall = Arc::new(move |_, _| {
+            after();
+            Box::pin(async { None })
+        });
+        let stages = seen.clone();
+        let on_stage: ToolCallStageSink = Arc::new(move |stage| {
+            stages.lock().expect("seen").push(match stage {
+                ToolCallStage::Execute => "stage:execute",
+                ToolCallStage::After => "stage:after",
+            });
+        });
+        let run = |name: &str| {
+            run_tool_call(
+                ToolCall {
+                    id: "call".into(),
+                    name: name.into(),
+                    ..Default::default()
+                },
+                RunToolCallOptions {
+                    on_stage: Some(on_stage.clone()),
+                    assistant_message: response(StopReason::ToolUse),
+                    context: Arc::new(AgentContext::default()),
+                    tools: vec![tool.clone()],
+                    before_tool_call: Some(before.clone()),
+                    after_tool_call: Some(after.clone()),
+                    signal: None,
+                    on_update: None,
+                },
+            )
+        };
+        // When: an unknown tool settles in preflight, then a known tool runs.
+        let missing = run("missing").await;
+        let missing_stages = std::mem::take(&mut *seen.lock().expect("seen"));
+        let ran = run("nested").await;
+        // Then: only the executed call reports its boundaries, around the tool body.
+        assert!(missing.is_error);
+        assert!(missing_stages.is_empty());
+        assert!(!ran.is_error);
+        assert_eq!(
+            *seen.lock().expect("seen"),
+            ["before", "stage:execute", "execute", "stage:after", "after"]
+        );
+    }
+
+    #[tokio::test]
     async fn each_prepared_call_shares_one_input_identity_across_hooks_and_execution() {
         use crate::invocation_input::{InvocationInput, current_invocation_input};
         // Given: a tool and both hooks that record the input identity they run under.
@@ -3772,6 +3866,7 @@ mod audit_gap_tests {
         };
         let (before, after) = (seen.clone(), seen.clone());
         let options = || RunToolCallOptions {
+            on_stage: None,
             assistant_message: response(StopReason::ToolUse),
             context: Arc::new(AgentContext::default()),
             tools: vec![tool.clone()],

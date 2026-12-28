@@ -237,7 +237,7 @@ pub fn definition() -> ToolDefinition {
         TOOL_NAME,
         "Run a prompt on another, idle worker machine of the OmOMeow fleet in a fresh omo session and return its final answer. \
 Use it instead of task/agent for independent, self-contained work that would crowd this machine (builds, test suites, large investigations). \
-The other session has no access to this conversation: put everything it needs in the prompt. One machine runs one task at a time, so a call may wait for a free machine.",
+The other session has no access to this conversation: put everything it needs in the prompt. For four or more independent pieces, distribute them here from the start. Runs spread over the least busy machines and may wait for a per-machine or fleet-wide slot.",
         parameters(),
         Arc::new(|_call| {
             Box::pin(async {

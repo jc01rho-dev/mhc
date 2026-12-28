@@ -6,7 +6,7 @@ mod types;
 pub use engine::SteeringEngine;
 pub use types::{
     CANCEL_PENDING_REASON, CancelAbort, CancelOptions, CancelOutcome, DestructionPort,
-    InterruptOutcome, SendInput, SendOutcome, SteeringError, SteeringPort,
+    InterruptOutcome, RevivalAdmission, SendInput, SendOutcome, SteeringError, SteeringPort,
 };
 
 #[cfg(test)]

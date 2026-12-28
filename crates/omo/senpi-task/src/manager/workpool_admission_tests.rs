@@ -95,6 +95,10 @@ struct Harness {
     admission: ManagerWorkpoolAdmission,
 }
 fn harness(limit: usize) -> Harness {
+    harness_with(limit, |_| {})
+}
+
+fn harness_with(limit: usize, customize: impl FnOnce(&mut TaskManagerOptions)) -> Harness {
     let project = Project::new();
     let store = project.store();
     let runner = FakeRunner::new();
@@ -121,6 +125,7 @@ fn harness(limit: usize) -> Harness {
         },
         ..ManagerConfig::default()
     };
+    customize(&mut options);
     let manager = Arc::new(TaskManager::new(options));
     let admission = ManagerWorkpoolAdmission::new(manager.clone());
     Harness {
@@ -271,8 +276,49 @@ fn queued_cancel_removes_waiter_and_releasing_head_does_not_run_cancelled_reques
 }
 
 #[test]
-fn valid_reuse_binds_next_epoch_and_uses_real_manager_revival_path() {
-    let h = harness(3);
+fn queued_launch_reports_admission_refusal_after_slot_is_released() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let full = Arc::new(AtomicBool::new(false));
+    let active_limit = full.clone();
+    let h = harness_with(1, |options| {
+        options.fallible_admit = Some(Arc::new(move |_| {
+            Ok(if active_limit.load(Ordering::Acquire) {
+                crate::manager::types::SpawnAdmission::Rejected {
+                    message: "local limit reached".into(),
+                    max_children: None,
+                    residents: None,
+                }
+            } else {
+                crate::manager::types::SpawnAdmission::Admitted
+            })
+        }));
+    });
+    assert!(h.manager.reserve_slot("test/model", "st_00000001", 0));
+    let (mut pool, item) = pool(&h, "", None);
+    save_pool(&h, &mut pool);
+    let (request, _current, events, _binds, finished) = request(&h, pool, item, None);
+    let _handle = h.admission.request(request);
+    full.store(true, Ordering::Release);
+    h.manager
+        .release_reserved_slot("st_00000001", "test/model", 0);
+    finished
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("admission finished");
+    let events = events.lock().expect("events");
+    let refusal = events
+        .iter()
+        .find(|event| event.kind == crate::workpool::types::WorkpoolEventKind::AdmissionFailed)
+        .expect("admission failure");
+    assert_eq!(
+        refusal.error.as_ref().map(|error| error.code),
+        Some(crate::workpool::types::WorkpoolErrorCode::AdmissionRefused)
+    );
+    assert!(h.runner.specs().is_empty());
+    assert!(h.manager.has_free_slot("test/model"));
+}
+
+fn start_child(h: &Harness) -> crate::manager::types::StartedTask {
     let start = ManagerStartSpec {
         parent_session_id: "parent".into(),
         root_session_id: Some("root".into()),
@@ -281,10 +327,21 @@ fn valid_reuse_binds_next_epoch_and_uses_real_manager_revival_path() {
         model: Some("test/model".into()),
         ..ManagerStartSpec::default()
     };
-    let started = match h.manager.start(&start) {
+    match h.manager.start(&start) {
         crate::manager::types::StartResult::Started(task) => task,
         _ => panic!("real manager task start"),
-    };
+    }
+}
+
+/// A finished child a pool may use again, and that pool with the child's next turn queued.
+fn finished_worker_with_next_turn(
+    h: &Harness,
+) -> (
+    crate::manager::types::StartedTask,
+    WorkpoolWorker,
+    WorkpoolRecord,
+) {
+    let started = start_child(h);
     h.runner
         .wait_handle(&started.task_id)
         .enable_workpool_rebinding();
@@ -311,7 +368,7 @@ fn valid_reuse_binds_next_epoch_and_uses_real_manager_revival_path() {
         completed_turns: 0,
         idle_since: 0,
     };
-    let (mut pool, _item) = pool(&h, &started.task_id, Some(worker.clone()));
+    let (mut pool, _item) = pool(h, &started.task_id, Some(worker.clone()));
     pool.items[0].status = WorkpoolItemStatus::Assigned;
     pool.items[0].binding = Some(crate::workpool::types::WorkpoolBinding {
         task_id: started.task_id.clone(),
@@ -323,7 +380,121 @@ fn valid_reuse_binds_next_epoch_and_uses_real_manager_revival_path() {
         message_sha256: None,
         entry_ids: None,
     });
+    save_pool(h, &mut pool);
+    (started, worker, pool)
+}
+
+#[test]
+fn reuse_past_the_local_child_limit_is_refused_and_leaves_the_worker_finished() {
+    let h = harness_with(3, |options| options.local_child_limit = Some(1));
+    let (started, worker, pool) = finished_worker_with_next_turn(&h);
+    start_child(&h);
+    let item = pool.items[0].clone();
+    let (request, _current, events, _binds, finished) = request(&h, pool, item, Some(worker));
+    let _handle = h.admission.request(request);
+    finished
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("admission finished");
+    let events = events.lock().expect("events");
+    let refusal = events
+        .iter()
+        .find_map(|event| event.error.as_ref())
+        .expect("refusal");
+    assert_eq!(
+        refusal.code,
+        crate::workpool::types::WorkpoolErrorCode::WorkerNotContinuable
+    );
+    assert!(
+        refusal.message.contains("fleet_task"),
+        "{}",
+        refusal.message
+    );
+    let kept = h
+        .store
+        .load(&started.task_id)
+        .expect("load")
+        .expect("record");
+    assert_eq!(kept.status, TaskStatus::Completed);
+    assert_eq!(kept.notification.run_epoch, 0);
+    assert_eq!(kept.final_response.as_deref(), Some("done"));
+    assert!(
+        h.runner
+            .wait_handle(&started.task_id)
+            .follow_up_calls()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_pool_larger_than_the_local_child_limit_completes_every_item_in_turn() {
+    use crate::workpool::types::WorkpoolEventKind::{AdmissionFailed, Dispatched, WorkerIdle};
+    use crate::workpool::worker_capability::create_workpool_yield_capability;
+    let h = harness_with(3, |options| options.local_child_limit = Some(1));
+    let (mut pool, item) = pool(&h, "", None);
+    pool.items = (0..3)
+        .map(|index| WorkpoolItem {
+            key: format!("k{index}"),
+            item_id: format!("wi_{index:032}"),
+            ..item.clone()
+        })
+        .collect();
     save_pool(&h, &mut pool);
+    let store = WorkpoolStore::new(h.store.state_dir());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let dispatcher = crate::workpool::dispatcher::WorkpoolDispatcher::new(
+        store.clone(),
+        Arc::new(ManagerWorkpoolAdmission::new(h.manager.clone())),
+        Arc::new(move |event: WorkpoolEvent| {
+            if matches!(event.kind, AdmissionFailed | Dispatched | WorkerIdle) {
+                tx.send(event).expect("pool event");
+            }
+        }),
+        Arc::new(|_| Ok(())),
+    );
+    dispatcher.schedule(pool.pool_id.clone());
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        for (index, item) in pool.items.iter().enumerate() {
+            let event = rx.recv().await.expect("dispatch");
+            assert_eq!(event.kind, Dispatched, "{:?}", event.error);
+            assert_eq!(event.item_id.as_ref(), Some(&item.item_id));
+            assert_eq!(h.runner.specs().len(), index + 1);
+            let id = event.task_id.expect("child");
+            let submit = create_workpool_yield_capability(
+                store.clone(),
+                h.store.clone(),
+                id.clone(),
+                event.run_epoch.expect("epoch"),
+                None,
+            );
+            submit(serde_json::json!({"op":"yield","results":[{"key":item.key,"data":index}]}))
+                .expect("yield");
+            h.runner
+                .handle(&id)
+                .expect("dispatched worker")
+                .complete("done");
+            let idle = rx.recv().await.expect("completion");
+            assert_eq!(idle.kind, WorkerIdle, "{:?}", idle.error);
+            assert_eq!(idle.task_id, Some(id));
+        }
+    })
+    .await
+    .expect("pool drained");
+    dispatcher.stop_scheduling();
+    let done = store.load(&pool.pool_id).expect("final pool");
+    assert_eq!(done.items.len(), 3);
+    assert!(
+        done.items
+            .iter()
+            .all(|item| item.status == WorkpoolItemStatus::Completed)
+    );
+}
+
+#[test]
+fn valid_reuse_binds_next_epoch_and_uses_real_manager_revival_path() {
+    // One free local slot: the revival takes the admission lease without meeting one that this
+    // path still holds.
+    let h = harness_with(3, |options| options.local_child_limit = Some(1));
+    let (started, worker, pool) = finished_worker_with_next_turn(&h);
     let item = pool.items[0].clone();
     let (request, _current, events, binds, _finished) = request(&h, pool, item, Some(worker));
     let _handle = h.admission.request(request);

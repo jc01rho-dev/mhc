@@ -93,6 +93,7 @@ struct HandleState {
     liveness_listeners:
         Vec<Arc<dyn Fn(crate::state::host_liveness::HostLivenessStatus) + Send + Sync>>,
     self_resumed_listeners: Vec<Arc<dyn Fn() + Send + Sync>>,
+    on_liveness_read: Option<Box<dyn FnOnce() + Send>>,
 }
 
 pub(crate) struct FakeHandle {
@@ -200,6 +201,11 @@ impl FakeHandle {
         }
     }
 
+    /// Runs once at the next liveness read, the last thing a send does before it admits a revival.
+    pub fn at_next_liveness_read(&self, action: impl FnOnce() + Send + 'static) {
+        lock(&self.state).on_liveness_read = Some(Box::new(action));
+    }
+
     /// The child starts a turn on its own after it finished (`onSelfResumed`).
     pub fn publish_self_resumed(&self) {
         let listeners = lock(&self.state).self_resumed_listeners.clone();
@@ -284,6 +290,10 @@ impl ManagedChildHandle for FakeHandle {
     }
 
     fn liveness(&self) -> Option<crate::state::host_liveness::HostLivenessStatus> {
+        let action = lock(&self.state).on_liveness_read.take();
+        if let Some(action) = action {
+            action();
+        }
         lock(&self.state).liveness
     }
 
