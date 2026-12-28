@@ -687,12 +687,22 @@ async fn stop_active(
                     tokio::time::Instant::now() + Duration::from_millis(JS_INTERRUPT_GRACE_MS);
             }
         }
+        // A result can race the interrupt, and even a settled JS cell can still have
+        // native awaits in flight. Retire before settling a stopped scoped run.
+        if slot.has_scope()
+            && frame["type"] == "result"
+            && runs
+                .active()
+                .is_some_and(|run| frame["cellId"] == run.input.cell_id)
+        {
+            break;
+        }
         if route(frame, runs, calls) {
             calls.clear_tool_calls();
             return Ok((true, None));
         }
     }
-    // senpi#8106 `onForcedRestart`: the worker could not settle cooperatively and takes its globals.
+    // senpi#8106: scoped stops and unresponsive workers both lose their globals.
     runs.globals.on_worker_lost(reason, false);
     let retirement = slot.retire().await?;
     if let Some(mut run) = runs.release_active() {

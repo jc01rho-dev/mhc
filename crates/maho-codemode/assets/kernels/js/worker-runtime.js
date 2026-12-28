@@ -8,7 +8,7 @@ import { terminateProcessGroups, terminateProcessTrees } from "./process-tree.js
 import { createHeapProbe } from "./worker-heap.js";
 import { createWorkerMemory } from "./worker-memory.js";
 import { compilesAsJavaScript } from "./cell-compiles.js";
-import { assertCellLive, cellGlobals, cellPromise, currentCell, releasedCellError, runOutsideCell } from "./cell-run-context.js";
+import { assertCellLive, currentCell, releasedCellError, runOutsideCell } from "./cell-run-context.js";
 import { awaitMaybePromise, indirectEval, wrapUserCode } from "./worker-indirect-eval.js";
 import { installScopeHelper, scopedChild } from "./worker-scope.js";
 import { installShellCapture } from "./worker-shell-capture.js";
@@ -125,16 +125,12 @@ export class JsWorkerRuntime {
 			const wrapped = wrapUserCode(cellCode);
 			try {
 				const source = bindKernelBun(wrapped.source);
-				pending = currentCell()
-					? indirectEval(`((globalThis, Promise) => ${source})`, cellId)(cellGlobals, cellPromise)
-					: indirectEval(source, cellId);
+				pending = indirectEval(source, cellId)(wrapped.markAutoDisplay);
 			} catch (error) {
 				// User code runs inside an async function: its exceptions reject the promise instead.
 				if (error instanceof SyntaxError) error.code = "js_cell_parse_error";
 				throw error;
 			}
-			// A result authorizes reuse. If the actual execution cannot unwind, stop_active must retire
-			// this worker instead of running a new cell alongside a suspended continuation.
 			const value = await awaitMaybePromise(pending);
 			await this.#drainPendingDisplays();
 			assertCellLive();

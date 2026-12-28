@@ -3,7 +3,7 @@ import { compilesAsJavaScript } from "./cell-compiles.js";
 import { REGEX_PREFIX_KEYWORDS, isDecimalDigit, isDeclarationContinuation, isExpressionOperator, isIdentifierStart, isLineTerminator, nextSignificantIndex, readIdentifier, skipBlockComment, skipLineComment, skipNumberLiteral, skipQuotedLiteral, skipRegexLiteral, skipTemplateLiteral } from "./js-source-scan.js";
 
 /** Capture only an expression tail in a cell without its own explicit return. */
-export function captureLastExpression(code) {
+export function captureLastExpression(code, marker) {
 	const { lastStatementStart, bareBlockStart, firstReturn, expressionEnd } = scanTopLevelStatements(code);
 	let start = lastStatementStart;
 	// Try the entire object expression before accepting a split at `}`: `{} + 2` is one expression,
@@ -22,7 +22,7 @@ export function captureLastExpression(code) {
 	if (firstReturn !== undefined && (start !== bareBlockStart || firstReturn < start)) return code;
 	const tail = code.slice(start).trim();
 	if (!tail || isStatementOnly(tail) || isAssignmentExpression(tail)) return code;
-	return `${code.slice(0, start)}return ${tail.replace(/;+$/u, "")};`;
+	return `${code.slice(0, start)}return ${marker}(), ${tail.replace(/;+$/u, "")};`;
 }
 
 // oxlint-disable-next-line eslint/no-misleading-character-class -- ECMAScript identifiers permit ZWNJ and ZWJ as individual continuation characters.

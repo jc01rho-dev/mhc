@@ -40,6 +40,11 @@ impl WorkerSlot {
     pub fn present(&self) -> bool {
         self.worker.is_some()
     }
+    pub(super) fn has_scope(&self) -> bool {
+        self.worker
+            .as_ref()
+            .is_some_and(|worker| worker.scope_root.is_some())
+    }
     pub fn pid(&self) -> Option<u32> {
         self.worker.as_ref().and_then(WorkerHost::pid)
     }

@@ -15,9 +15,15 @@ export async function awaitMaybePromise(value) {
 
 export function wrapUserCode(code) {
 	const persistentCode = persistTopLevelDeclarations(code);
-	const body = captureLastExpression(persistentCode);
-	// Only an expression the kernel returned on the user's behalf is auto-displayed, and only that value is bounded:
-	// an explicit `return` is what the cell asked for, and a bare assignment displays nothing (senpi#8077).
-	const autoDisplay = body !== persistentCode;
-	return { source: `(async () => {\n${body}\n})()`, autoDisplay };
+	let marker = "__senpiAutoDisplay";
+	while (persistentCode.includes(marker)) marker += "_";
+	const body = captureLastExpression(persistentCode, marker);
+	// Only executing the generated return opts into the display limit. An earlier
+	// explicit return bypasses it even in a block the scanner didn't recognize.
+	const wrapped = {
+		source: `(${marker}) => (async () => {\n${body}\n})()`,
+		autoDisplay: false,
+		markAutoDisplay: () => { wrapped.autoDisplay = true; },
+	};
+	return wrapped;
 }
