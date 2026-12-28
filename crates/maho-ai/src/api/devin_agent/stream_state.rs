@@ -12,13 +12,18 @@ use crate::api::devin_agent::r#gen::cascade_pb::{
 };
 use crate::types::{AssistantMessage, ContentBlock, StopReason as MessageStopReason, ToolCall};
 use crate::utils::event_stream::AssistantMessageEventStream;
-use crate::utils::json_parse::parse_streaming_json;
+use crate::utils::json_parse::{
+    StreamingJsonAccumulator, parse_streaming_json, should_reparse_streaming_json,
+};
 
 /// `DevinToolCallState`.
 pub struct DevinToolCallState {
     pub content_index: usize,
-    /// Raw JSON accumulated across chunks; the content block holds the parsed view.
-    pub arguments_json: String,
+    /// Incremental parser for the JSON accumulated across chunks; the content block holds the
+    /// parsed view.
+    pub argument_parser: StreamingJsonAccumulator,
+    /// Byte length of the argument buffer last cloned into the content block.
+    pub parsed_len: usize,
 }
 
 /// `DevinStreamState`.
@@ -200,7 +205,8 @@ fn append_tool_call(
             tool_call_id.clone(),
             DevinToolCallState {
                 content_index,
-                arguments_json: String::new(),
+                argument_parser: StreamingJsonAccumulator::new(),
+                parsed_len: 0,
             },
         );
         events.push(crate::types::AssistantMessageEvent::ToolcallStart {
@@ -235,17 +241,27 @@ fn append_tool_call(
         return;
     }
     // A chunk either repeats everything so far plus new bytes, or carries only the new bytes.
-    // PERF-DIVERGENCE(senpi devin-agent): upstream builds a fresh accumulated string per chunk; this port appends in place and borrows the delta. Delta and accumulated values are identical.
-    let delta = if call.arguments_json.starts_with(&entry.arguments_json) {
-        let start = entry.arguments_json.len();
-        entry.arguments_json.push_str(&call.arguments_json[start..]);
-        &call.arguments_json[start..]
+    let so_far = entry.argument_parser.raw();
+    let delta = if call.arguments_json.starts_with(so_far) {
+        &call.arguments_json[so_far.len()..]
     } else {
-        entry.arguments_json.push_str(&call.arguments_json);
         call.arguments_json.as_str()
     };
-    let arguments = parse_streaming_json(Some(&entry.arguments_json));
-    block.arguments = arguments.as_object().cloned().unwrap_or_default();
+    entry.argument_parser.append(delta);
+    let total_len = entry.argument_parser.raw().len();
+    // PERF-DIVERGENCE(senpi packages/ai/src/api/devin-agent/stream-state.ts): upstream publishes
+    // a new parsed view per delta; this port scans incrementally and clones the view only when
+    // `should_reparse_streaming_json` allows, and always at block end. Delta and final values are
+    // identical.
+    if should_reparse_streaming_json(total_len, entry.parsed_len) {
+        entry.parsed_len = total_len;
+        block.arguments = entry
+            .argument_parser
+            .value()
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+    }
     if !delta.is_empty() {
         events.push(crate::types::AssistantMessageEvent::ToolcallDelta {
             content_index,
@@ -314,13 +330,22 @@ pub fn finalize_blocks(
         });
     }
     for (_, entry) in state.tool_calls.iter() {
-        if let ContentBlock::ToolCall(block) = &output.content[entry.content_index] {
-            events.push(crate::types::AssistantMessageEvent::ToolcallEnd {
-                content_index: entry.content_index,
-                tool_call: block.clone(),
-                partial: output.clone(),
-            });
-        }
+        let final_arguments = parse_streaming_json(Some(entry.argument_parser.raw()))
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        let tool_call = {
+            let ContentBlock::ToolCall(block) = &mut output.content[entry.content_index] else {
+                continue;
+            };
+            block.arguments = final_arguments;
+            block.clone()
+        };
+        events.push(crate::types::AssistantMessageEvent::ToolcallEnd {
+            content_index: entry.content_index,
+            tool_call,
+            partial: output.clone(),
+        });
     }
     state.tool_calls.clear();
 }
@@ -332,5 +357,93 @@ fn map_stop_reason(reason: StopReason) -> MessageStopReason {
         StopReason::MaxTokens | StopReason::MaxNewlines => MessageStopReason::Length,
         StopReason::Error | StopReason::ContentFilter => MessageStopReason::Error,
         _ => MessageStopReason::Stop,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::AssistantMessageEvent;
+    use serde_json::json;
+
+    fn response(part: &str) -> GetChatMessageResponse {
+        GetChatMessageResponse {
+            message_id: "m1".into(),
+            delta_tool_calls: vec![ChatToolCall {
+                id: "call-1".into(),
+                name: "edit".into(),
+                arguments_json: part.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn tool_call(output: &AssistantMessage) -> &ToolCall {
+        let ContentBlock::ToolCall(call) = &output.content[0] else {
+            panic!("expected a tool call block");
+        };
+        call
+    }
+
+    #[test]
+    fn accumulates_split_nested_arguments_and_publishes_the_final_value() {
+        let mut output: AssistantMessage = serde_json::from_value(json!({
+            "role": "assistant",
+            "api": "devin-agent",
+            "provider": "devin",
+            "model": "swe-1-6",
+            "content": [],
+            "usage": {
+                "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0,
+                "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0 }
+            },
+            "stopReason": "stop",
+            "timestamp": 1
+        }))
+        .expect("assistant message");
+        let events = AssistantMessageEventStream::with_capture_blocks(true);
+        let mut state = create_devin_stream_state();
+        let blob = "x".repeat(9_000);
+        let parts = [
+            String::from(r#"{"path":"src/app.rs","meta":{"count":4,"#),
+            format!(r#""tags":["a","b"]}},"blob":"{blob}""#),
+            String::from(r#","ok":true}"#),
+        ];
+
+        for part in &parts {
+            apply_devin_response(&response(part), &mut output, &events, &mut state);
+        }
+        let partial = tool_call(&output);
+        assert_eq!(partial.arguments.get("path"), Some(&json!("src/app.rs")));
+        assert_eq!(
+            partial.arguments.get("meta"),
+            Some(&json!({"count": 4, "tags": ["a", "b"]}))
+        );
+
+        finalize_blocks(&mut output, &events, &mut state);
+        let finished = tool_call(&output);
+        assert_eq!(
+            serde_json::Value::Object(finished.arguments.clone()),
+            json!({
+                "path": "src/app.rs",
+                "meta": { "count": 4, "tags": ["a", "b"] },
+                "blob": blob,
+                "ok": true
+            })
+        );
+        let deltas: Vec<String> = events
+            .queue()
+            .into_iter()
+            .filter_map(|event| match event {
+                AssistantMessageEvent::ToolcallDelta { delta, .. } => Some(delta),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deltas, parts);
+        let serialized = serde_json::to_value(finished).expect("tool call json");
+        assert!(serialized.get("partialJson").is_none());
+        assert!(serialized.get("argumentParser").is_none());
+        assert!(serialized.get("parsedLen").is_none());
     }
 }
