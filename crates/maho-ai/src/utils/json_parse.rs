@@ -198,6 +198,8 @@ enum Phase {
 struct Frame {
     phase: Phase,
     key: String,
+    // With preserve_order, only a duplicate member can occupy a non-tail slot.
+    child_slot: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -345,7 +347,10 @@ fn open_container<'a>(root: &'a mut Value, ancestors: &[Frame]) -> Option<&'a mu
     let mut container = root;
     for frame in ancestors {
         container = match container {
-            Value::Object(object) => object.get_mut(&frame.key)?,
+            Value::Object(object) => match frame.child_slot {
+                Some(slot) => object.values_mut().nth(slot)?,
+                None => object.values_mut().next_back()?,
+            },
             Value::Array(items) => items.last_mut()?,
             _ => return None,
         };
@@ -602,6 +607,7 @@ impl StreamingJsonAccumulator {
         self.stack.push(Frame {
             phase,
             key: String::new(),
+            child_slot: None,
         });
         Some(())
     }
@@ -613,8 +619,20 @@ impl StreamingJsonAccumulator {
     }
 
     fn attach(&mut self, value: Value) -> Option<()> {
+        let opening = value.is_object() || value.is_array();
         self.place(value)?;
         self.leaf_shown = false;
+        // While a child is open its parent does not change. Resolve a duplicate's
+        // insertion position once, not by hashing the parent key for every child.
+        if opening && let Some((top, ancestors)) = self.stack.split_last_mut() {
+            top.child_slot = if self.displaced.is_some() {
+                let object = open_container(&mut self.value, ancestors)?.as_object()?;
+                Some(object.keys().position(|key| key == &top.key)?)
+            } else {
+                None
+            };
+            top.key.clear();
+        }
         self.displaced = None;
         if let Some(top) = self.stack.last_mut() {
             top.phase = if top.phase == Phase::MemberValue {
@@ -1432,6 +1450,29 @@ mod tests {
             assert!(
                 (number.len()..=4 * number.len()).contains(&stats.primitive_chars),
                 "{stats:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn child_arrays_do_not_revisit_a_long_parent_key() {
+        let key = "parent".repeat(4096);
+        for prefix in [String::new(), format!(r#""{key}":false,"other":7,"#)] {
+            let mut accumulator = StreamingJsonAccumulator::new();
+            accumulator.append(&format!(r#"{{{prefix}"{key}":["#));
+            let copied = accumulator.stats().key_chars;
+            for _ in 0..4096 {
+                accumulator.append("1,");
+            }
+            accumulator.append("2],\"tail\":true}");
+            let value = accumulator.value();
+            assert_eq!(value[&key][4096], 2);
+            assert_eq!(value["tail"], true);
+            assert_eq!(accumulator.stats().key_chars, copied + 4);
+            assert!(scanned_once(&accumulator));
+            assert_eq!(
+                value.to_string(),
+                parse_streaming_json(Some(accumulator.raw())).to_string()
             );
         }
     }
