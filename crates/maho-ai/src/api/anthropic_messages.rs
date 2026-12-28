@@ -64,7 +64,8 @@ use crate::utils::diagnostics::{
 use crate::utils::event_stream::AssistantMessageEventStream;
 use crate::utils::headers::{headers_to_record, provider_headers_to_record};
 use crate::utils::json_parse::{
-    parse_json_with_repair, parse_streaming_json, should_reparse_streaming_json,
+    StreamingJsonAccumulator, parse_json_with_repair, parse_streaming_json,
+    should_reparse_streaming_json,
 };
 use crate::utils::pi_user_agent::get_pi_user_agent;
 use crate::utils::prompt_cache_ttl::{allows_anthropic_long_cache_retention, get_anthropic_compat};
@@ -2930,6 +2931,7 @@ struct StreamState {
     indices: Vec<Option<usize>>,
     partial_json: Vec<Option<String>>,
     partial_json_parsed_len: Vec<usize>,
+    argument_parsers: Vec<Option<StreamingJsonAccumulator>>,
     input_transformations: Option<Vec<Value>>,
     usage_model: Model,
     server_fallback_receipt: Option<ServerFallbackReceipt>,
@@ -2950,6 +2952,7 @@ impl StreamState {
         self.indices.push(Some(index));
         self.partial_json.push(None);
         self.partial_json_parsed_len.push(0);
+        self.argument_parsers.push(None);
         self.output.content.len() - 1
     }
 }
@@ -3258,12 +3261,14 @@ fn handle_content_block_delta(
                 let scratch = state.partial_json[content_index].get_or_insert_with(String::new);
                 scratch.push_str(&partial);
                 let total_len = scratch.len();
-                // PERF-DIVERGENCE(senpi packages/ai/src/api/anthropic-messages.ts): upstream re-parses the whole argument buffer on every delta; this port re-parses small buffers every delta and large ones at geometric intervals, and always at block end. Final arguments are identical.
+                let parser = state.argument_parsers[content_index]
+                    .get_or_insert_with(StreamingJsonAccumulator::new);
+                let parsed = parser.append(&partial);
+                // PERF-DIVERGENCE(senpi packages/ai/src/api/anthropic-messages.ts): upstream publishes the accumulator's shared tree on every delta; this port appends every delta incrementally and clones the value on the same throttled cadence as before (small buffers every delta, large ones at 1/8 growth), and always publishes the final value at block end. Final arguments are identical.
                 if should_reparse_streaming_json(
                     total_len,
                     state.partial_json_parsed_len[content_index],
                 ) {
-                    let parsed = parse_streaming_json(Some(scratch));
                     state.partial_json_parsed_len[content_index] = total_len;
                     if let Some(ContentBlock::ToolCall(call)) =
                         state.output.content.get_mut(content_index)
@@ -3342,10 +3347,17 @@ fn handle_content_block_stop(
         }
         Some(ContentBlock::ToolCall(_)) => {
             let partial_json = state.partial_json[content_index].take().unwrap_or_default();
-            let parsed = parse_streaming_json(Some(&partial_json));
+            let parsed = match state.argument_parsers[content_index].as_mut() {
+                Some(parser) => parser.replace(&partial_json).as_object().cloned(),
+                None => parse_streaming_json(Some(&partial_json))
+                    .as_object()
+                    .cloned(),
+            }
+            .unwrap_or_default();
+            state.argument_parsers[content_index] = None;
             if let Some(ContentBlock::ToolCall(call)) = state.output.content.get_mut(content_index)
             {
-                call.arguments = parsed.as_object().cloned().unwrap_or_default();
+                call.arguments = parsed;
             }
             let Some(ContentBlock::ToolCall(call)) = state.output.content.get(content_index) else {
                 return;
@@ -3459,6 +3471,7 @@ fn merge_provider_native_input(raw: &Value, partial_json: &str) -> Value {
 fn strip_streaming_scratch(state: &mut StreamState) {
     state.indices.iter_mut().for_each(|index| *index = None);
     for content_index in 0..state.output.content.len() {
+        state.argument_parsers[content_index] = None;
         let Some(partial_json) = state.partial_json[content_index].take() else {
             continue;
         };
@@ -4211,6 +4224,7 @@ async fn run_stream(
         indices: Vec::new(),
         partial_json: Vec::new(),
         partial_json_parsed_len: Vec::new(),
+        argument_parsers: Vec::new(),
         input_transformations: None,
         usage_model: model.clone(),
         server_fallback_receipt: None,
@@ -5066,6 +5080,98 @@ mod cache_checkpoint_tests {
         assert!(mark_assistant_message_cache_checkpoint(&mut blocks, &cache));
         assert_eq!(blocks[0]["cache_control"], cache);
         assert!(blocks[1].get("cache_control").is_none());
+    }
+}
+
+#[cfg(test)]
+mod streaming_json_tests {
+    use super::*;
+
+    fn stream_state(model: &Model) -> StreamState {
+        StreamState {
+            output: create_output(model, &StreamOptions::default()),
+            indices: Vec::new(),
+            partial_json: Vec::new(),
+            partial_json_parsed_len: Vec::new(),
+            argument_parsers: Vec::new(),
+            input_transformations: None,
+            usage_model: model.clone(),
+            server_fallback_receipt: None,
+            abort_controller: AbortController::new(),
+            abort_server_side_fallback: false,
+            sent_preferred_strict_tools: false,
+        }
+    }
+
+    #[test]
+    fn tool_call_arguments_accumulate_split_nested_deltas_and_finalize_complete() {
+        // Given: a tool_use block whose nested object argument arrives split across deltas
+        let model = crate::models_generated::get_builtin_provider_models("anthropic")
+            .expect("models")[0]
+            .clone();
+        let mut state = stream_state(&model);
+        let sink = AssistantMessageEventStream::assistant();
+        handle_content_block_start(
+            &mut state,
+            &model,
+            &json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "tool_use", "id": "toolu_1", "name": "edit", "input": {}},
+            }),
+            &sink,
+        );
+
+        // When: partial JSON arrives in fragments split inside keys, values and nested objects
+        let fragments = [
+            r#"{"path":"src/a.ts","meta":{"count":"#,
+            r#"42,"tags":["x","#,
+            r#""y"]},"tail":"done""#,
+            "}",
+        ];
+        let mut accumulated = String::new();
+        for fragment in fragments {
+            accumulated.push_str(fragment);
+            handle_content_block_delta(
+                &mut state,
+                &json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "input_json_delta", "partial_json": fragment},
+                }),
+                &sink,
+            );
+            let Some(ContentBlock::ToolCall(call)) = state.output.content.first() else {
+                panic!("expected tool call block");
+            };
+            assert_eq!(
+                call.arguments,
+                parse_streaming_json(Some(&accumulated))
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default()
+            );
+        }
+
+        // Then: block end publishes the final complete value and drops the scratch state
+        handle_content_block_stop(
+            &mut state,
+            &json!({"type": "content_block_stop", "index": 0}),
+            &sink,
+        );
+        let Some(ContentBlock::ToolCall(call)) = state.output.content.first() else {
+            panic!("expected tool call block");
+        };
+        assert_eq!(
+            Value::Object(call.arguments.clone()),
+            json!({
+                "path": "src/a.ts",
+                "meta": {"count": 42, "tags": ["x", "y"]},
+                "tail": "done",
+            })
+        );
+        assert!(state.partial_json[0].is_none());
+        assert!(state.argument_parsers[0].is_none());
     }
 }
 
