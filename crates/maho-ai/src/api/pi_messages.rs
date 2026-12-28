@@ -527,7 +527,7 @@ impl EventConverter {
                 delta,
             } => {
                 let parser = self.argument_parsers.entry(*content_index).or_default();
-                let value = parser.append(delta);
+                parser.append(delta);
                 let total_len = parser.raw().len();
                 let parsed_len = self
                     .argument_parsers_parsed_len
@@ -536,7 +536,7 @@ impl EventConverter {
                 // PERF-DIVERGENCE(senpi packages/ai/src/api/pi-messages.ts): upstream publishes a new argument snapshot on every delta; this port updates the accumulator on every delta but clones the value only at the same throttled intervals as before, and settles the final value when the call ends. Final arguments are identical.
                 if should_reparse_streaming_json(total_len, *parsed_len) {
                     *parsed_len = total_len;
-                    let parsed = value.as_object().cloned().unwrap_or_default();
+                    let parsed = parser.value().as_object().cloned().unwrap_or_default();
                     if let Some(ContentBlock::ToolCall(call)) =
                         self.partial.content.get_mut(*content_index)
                     {
