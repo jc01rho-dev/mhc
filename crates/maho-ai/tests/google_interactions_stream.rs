@@ -629,6 +629,24 @@ async fn replays_a_claude_tool_turn_with_the_target_effort() {
     }
 }
 
+#[tokio::test]
+async fn failed_interaction_retains_the_provider_stop_reason() {
+    let server = Server::start(Reply::Sse(vec![json!({
+        "event_type": "interaction.completed",
+        "interaction": { "id": "i-1", "status": "failed" },
+    })]))
+    .await;
+    let message = result(stream(
+        &model(&server.base_url()),
+        &context(),
+        Some(options(Some(AUTH_HEADER))),
+    ))
+    .await;
+    server.stop();
+    assert_eq!(message.stop_reason, StopReason::Error);
+    assert_eq!(message.raw_stop_reason.as_deref(), Some("failed"));
+}
+
 /// `google-interactions.test.ts` "fails a stream that closes before interaction.completed".
 #[tokio::test]
 async fn a_stream_cut_before_interaction_completed_is_an_error() {

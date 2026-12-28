@@ -337,7 +337,7 @@ async fn drive(
         partial: output.clone(),
     });
     let mut converter = StepConverter::new(model, output, sink);
-    let result: Result<(String, StopReason), InteractionError> = async {
+    let result: Result<String, InteractionError> = async {
         let mut body = response.bytes_stream();
         let mut decoder = crate::utils::utf8_stream::Utf8ChunkDecoder::default();
         let mut buffer = String::new();
@@ -391,31 +391,27 @@ async fn drive(
         {
             return Err(InteractionError::Message("Request was aborted".into()));
         }
-        let Some(status) = converter.status.clone() else {
-            return Err(InteractionError::Message(
-                "Google stream ended before interaction.completed".into(),
-            ));
-        };
-        let stop_reason = match status.as_str() {
-            "completed" => StopReason::Stop,
-            "requires_action" => StopReason::ToolUse,
-            "incomplete" => StopReason::Length,
-            _ => StopReason::Error,
-        };
-        if stop_reason == StopReason::Error {
-            return Err(InteractionError::Message(format!(
-                "Interaction ended with status {status}"
-            )));
-        }
-        Ok((status, stop_reason))
+        converter.status.take().ok_or_else(|| {
+            InteractionError::Message("Google stream ended before interaction.completed".into())
+        })
     }
     .await;
     converter.settle_open_tool_calls();
-    let (status, stop_reason) = result?;
-    output.raw_stop_reason = Some(status);
-    output.stop_reason = stop_reason;
+    let status = result?;
+    output.raw_stop_reason = Some(status.clone());
+    output.stop_reason = match status.as_str() {
+        "completed" => StopReason::Stop,
+        "requires_action" => StopReason::ToolUse,
+        "incomplete" => StopReason::Length,
+        _ => StopReason::Error,
+    };
+    if output.stop_reason == StopReason::Error {
+        return Err(InteractionError::Message(format!(
+            "Interaction ended with status {status}"
+        )));
+    }
     sink.push(AssistantMessageEvent::Done {
-        reason: match stop_reason {
+        reason: match output.stop_reason {
             StopReason::ToolUse => DoneReason::ToolUse,
             StopReason::Length => DoneReason::Length,
             _ => DoneReason::Stop,
