@@ -322,6 +322,23 @@ fn does_not_add_a_thought_signature_for_non_gemini_3_models() {
 }
 
 #[test]
+fn requires_tool_call_id_matches_vendor_prefixed_and_path_model_ids() {
+    for (expected, model_id) in [
+        (false, "gemini-2.5-flash"),
+        (false, "google-gemini-2.5-flash"),
+        (true, "gemini-3.6-flash"),
+        (true, "google-gemini-4-hydrogen"),
+        (true, "google-gemini-3_7-flash"),
+        (true, "models/gemini-3-pro-preview"),
+        (false, "gemma-3-27b-it"),
+        (true, "claude-sonnet-4-5"),
+        (true, "gpt-oss-120b"),
+    ] {
+        assert_eq!(requires_tool_call_id(model_id), expected, "{model_id}");
+    }
+}
+
+#[test]
 fn requires_tool_call_id_returns_false_for_gemini_2_5_flash() {
     assert!(!requires_tool_call_id("gemini-2.5-flash"));
 }
