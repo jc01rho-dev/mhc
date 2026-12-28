@@ -52,7 +52,9 @@ use crate::utils::cursor_context_limit::record_cursor_context_limit;
 use crate::utils::diagnostics::now_ms;
 use crate::utils::event_stream::AssistantMessageEventStream;
 use crate::utils::headers::provider_headers_to_record;
-use crate::utils::json_parse::{parse_json_with_repair, parse_streaming_json};
+use crate::utils::json_parse::{
+    StreamingJsonAccumulator, parse_json_with_repair, parse_streaming_json,
+};
 use crate::utils::sanitize_unicode::sanitize_surrogates;
 use crate::utils::uuid::uuidv7;
 
@@ -2144,7 +2146,10 @@ pub fn process_interaction_update(
                         .get(&settled)
                         .and_then(|entry| entry.partial_json.clone());
                     let mut arguments = match partial {
-                        Some(partial) => parse_streaming_json(Some(&partial)),
+                        Some(partial) => match state.streaming.take_argument_parser(settled) {
+                            Some(mut parser) => parser.replace(&partial).clone(),
+                            None => parse_streaming_json(Some(&partial)),
+                        },
                         None => Value::Object(previous_args.clone()),
                     };
                     let decoded = decode_mcp_args_map(
@@ -2289,7 +2294,7 @@ fn apply_streamed_args_delta(
         return;
     }
     let snapshot = args_text_delta;
-    // PERF-DIVERGENCE(senpi cursor-agent.ts): upstream rebuilds the args string via concatenation per delta; this port appends in place and borrows the prefix instead of cloning the whole buffer several times. Buffer contents are identical.
+    // PERF-DIVERGENCE(senpi cursor-agent.ts): upstream publishes the accumulator's shared tree on every delta; this port appends every delta incrementally and clones the accumulated value only on the existing throttled cadence, always publishing the final value when the call ends. Buffer contents are identical.
     let Some(entry) = state.streaming.get_mut(&target) else {
         return;
     };
@@ -2303,21 +2308,34 @@ fn apply_streamed_args_delta(
     let buffer = entry.partial_json.get_or_insert_with(String::new);
     buffer.push_str(chunk);
     let next_len = buffer.len();
-    if next_len - last_parse_len >= STREAMING_ARGS_REPARSE_DELTA {
-        let parsed = parse_streaming_json(Some(buffer.as_str()));
-        if let Value::Object(map) = parsed {
-            if let ContentBlock::ToolCall(call) = &mut output.content[target] {
-                call.arguments = map;
-            }
+    let parsed_arguments = {
+        let parsed = state.streaming.argument_parser(target).append(chunk);
+        if next_len - last_parse_len >= STREAMING_ARGS_REPARSE_DELTA {
+            parsed.as_object().cloned()
+        } else {
+            None
+        }
+    };
+    if let Some(map) = parsed_arguments {
+        if let ContentBlock::ToolCall(call) = &mut output.content[target] {
+            call.arguments = map;
+        }
+        if let Some(entry) = state.streaming.get_mut(&target) {
             entry.last_parse_len = Some(next_len);
         }
     }
     // `parsedThrough` counts UTF-16 code units of the buffer prefix last parsed into `arguments`.
-    let parsed_through = entry.last_parse_len.map_or(0, |len| {
-        crate::utils::assistant_capture::utf16_len(
-            &entry.partial_json.as_deref().unwrap_or("")[..len],
-        )
-    });
+    let parsed_through = state
+        .streaming
+        .get(&target)
+        .and_then(|entry| {
+            entry.last_parse_len.map(|len| {
+                crate::utils::assistant_capture::utf16_len(
+                    &entry.partial_json.as_deref().unwrap_or("")[..len],
+                )
+            })
+        })
+        .unwrap_or(0);
     stream.push_with_hint(
         AssistantMessageEvent::ToolcallDelta {
             content_index: target,
@@ -2568,7 +2586,10 @@ pub fn flush_open_tool_calls(
             .get(&index)
             .and_then(|entry| entry.partial_json.clone());
         if let Some(partial_json) = partial_json {
-            let parsed = parse_streaming_json(Some(&partial_json));
+            let parsed = match state.streaming.take_argument_parser(index) {
+                Some(mut parser) => parser.replace(&partial_json).clone(),
+                None => parse_streaming_json(Some(&partial_json)),
+            };
             if let (Value::Object(map), Some(ContentBlock::ToolCall(call))) =
                 (parsed, output.content.get_mut(index))
             {
@@ -2616,6 +2637,39 @@ pub fn flush_open_tool_calls(
     state.current_tool_call = None;
 }
 
+/// Per-block streaming side-car state plus each block's incremental tool-argument parser.
+#[derive(Default)]
+pub struct StreamingBlocks {
+    states: HashMap<usize, StreamingBlockState>,
+    argument_parsers: HashMap<usize, StreamingJsonAccumulator>,
+}
+
+impl StreamingBlocks {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn insert(&mut self, index: usize, state: StreamingBlockState) {
+        self.states.insert(index, state);
+    }
+
+    fn get(&self, index: &usize) -> Option<&StreamingBlockState> {
+        self.states.get(index)
+    }
+
+    fn get_mut(&mut self, index: &usize) -> Option<&mut StreamingBlockState> {
+        self.states.get_mut(index)
+    }
+
+    fn argument_parser(&mut self, index: usize) -> &mut StreamingJsonAccumulator {
+        self.argument_parsers.entry(index).or_default()
+    }
+
+    fn take_argument_parser(&mut self, index: usize) -> Option<StreamingJsonAccumulator> {
+        self.argument_parsers.remove(&index)
+    }
+}
+
 pub struct BlockState {
     pub current_text_block: Option<TextContent>,
     pub current_text_index: Option<usize>,
@@ -2624,7 +2678,7 @@ pub struct BlockState {
     pub current_tool_call: Option<usize>,
     pub open_tool_calls: HashMap<String, (usize, String)>,
     pub resolved_mcp_tool_call_ids: HashSet<String>,
-    pub streaming: HashMap<usize, StreamingBlockState>,
+    pub streaming: StreamingBlocks,
     pub on_tool_result: Option<CursorToolResultHandler>,
 }
 
@@ -6480,7 +6534,7 @@ async fn run_stream(
         current_tool_call: None,
         open_tool_calls: HashMap::new(),
         resolved_mcp_tool_call_ids: HashSet::new(),
-        streaming: HashMap::new(),
+        streaming: StreamingBlocks::new(),
         on_tool_result: options.on_tool_result.clone().or_else(|| {
             options
                 .exec_handlers
@@ -6884,7 +6938,7 @@ mod tests {
             current_tool_call: None,
             open_tool_calls: HashMap::new(),
             resolved_mcp_tool_call_ids: HashSet::new(),
-            streaming: HashMap::new(),
+            streaming: StreamingBlocks::new(),
             on_tool_result: None,
         }
     }
@@ -6902,6 +6956,114 @@ mod tests {
                 "name": "completion",
                 "keep": "streamed-only"
             })
+        );
+    }
+
+    #[test]
+    fn streamed_mcp_arguments_accumulate_split_nested_deltas_and_finalize() {
+        fn drive(
+            message: interaction_update::Message,
+            output: &mut AssistantMessage,
+            stream: &AssistantMessageEventStream,
+            state: &mut BlockState,
+            usage_state: &mut UsageState,
+        ) {
+            let update = InteractionUpdate {
+                message: Some(message),
+            };
+            process_interaction_update(&update, output, stream, state, usage_state);
+        }
+
+        let stream = AssistantMessageEventStream::assistant();
+        let mut output = assistant_for_tests();
+        let mut state = empty_block_state();
+        let mut usage_state = UsageState::default();
+        let mcp_call = || PbToolCall {
+            tool: Some(tool_call::Tool::McpToolCall(McpToolCall {
+                args: Some(McpArgs {
+                    name: "edit".to_owned(),
+                    tool_name: "edit".to_owned(),
+                    tool_call_id: "call_1".to_owned(),
+                    ..McpArgs::default()
+                }),
+                ..McpToolCall::default()
+            })),
+            tool_call_id: None,
+        };
+        drive(
+            interaction_update::Message::ToolCallStarted(ToolCallStartedUpdate {
+                call_id: "env-1".to_owned(),
+                tool_call: Some(mcp_call()),
+                ..ToolCallStartedUpdate::default()
+            }),
+            &mut output,
+            &stream,
+            &mut state,
+            &mut usage_state,
+        );
+
+        let filler = "x".repeat(1100);
+        let first = format!(r#"{{"pad":"{filler}","meta":{{"count":4"#);
+        let fragments = [
+            first.clone(),
+            r#"2,"tags":["x","y"]},"tail":{"done":tr"#.to_owned(),
+            "ue}}".to_owned(),
+        ];
+        let mut accumulated = String::new();
+        for fragment in &fragments {
+            accumulated.push_str(fragment);
+            drive(
+                interaction_update::Message::PartialToolCall(PartialToolCallUpdate {
+                    call_id: "env-1".to_owned(),
+                    args_text_delta: accumulated.clone(),
+                    ..PartialToolCallUpdate::default()
+                }),
+                &mut output,
+                &stream,
+                &mut state,
+                &mut usage_state,
+            );
+        }
+        let ContentBlock::ToolCall(call) = &output.content[0] else {
+            panic!("expected tool call block");
+        };
+        assert_eq!(
+            Value::Object(call.arguments.clone()),
+            parse_streaming_json(Some(first.as_str())),
+            "the first 1024-byte threshold publishes the incrementally accumulated nested prefix"
+        );
+        assert_eq!(
+            Value::Object(call.arguments.clone()),
+            parse_streaming_json(Some(first.as_str())),
+            "later deltas stay throttled until the call completes"
+        );
+
+        drive(
+            interaction_update::Message::ToolCallCompleted(ToolCallCompletedUpdate {
+                call_id: "env-1".to_owned(),
+                tool_call: Some(mcp_call()),
+                ..ToolCallCompletedUpdate::default()
+            }),
+            &mut output,
+            &stream,
+            &mut state,
+            &mut usage_state,
+        );
+        let ContentBlock::ToolCall(call) = &output.content[0] else {
+            panic!("expected tool call block");
+        };
+        assert_eq!(
+            Value::Object(call.arguments.clone()),
+            json!({
+                "pad": filler,
+                "meta": {"count": 42, "tags": ["x", "y"]},
+                "tail": {"done": true},
+            }),
+            "completion publishes the final complete nested value"
+        );
+        assert!(
+            state.streaming.argument_parsers.is_empty(),
+            "the parser is dropped once the call settles"
         );
     }
 
