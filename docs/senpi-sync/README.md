@@ -101,7 +101,7 @@ pin can advance independently; see `PINS.md`.
    packages.
 2. **Every first-parent src merge is checked.** Every line from
    `log --first-parent --merges $BASE..$HEAD -- ':(glob)packages/*/src/**'` has a verdict
-   (ported / port / n/a), or is shown to be a release/merge commit carrying no source
+   from Rule 3, or is shown to be a release/merge commit carrying no source
    delta of its own.
 3. **Each entry carries a verdict** from Rule 3. A reference in a commit title is not proof
    of a port: read the current implementation and its callers.
