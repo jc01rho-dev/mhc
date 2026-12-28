@@ -4,7 +4,10 @@
 
 use super::*;
 
-use maho_ai::types::{ContentBlock, DoneReason, StopReason, TextContent, ThinkingContent};
+use maho_ai::types::{
+    ContentBlock, DoneReason, Message, StopReason, TextContent, ThinkingContent, ToolResultMessage,
+    UserContent, UserMessage,
+};
 use maho_ai::utils::assistant_capture::{
     AssistantProgress, AssistantRecord, BlockMetadata, assistant_records, get_assistant_capture,
     push_assistant_progress, subscribe_assistant_capture,
@@ -240,6 +243,240 @@ async fn forwards_the_kept_attempts_own_records_and_none_from_the_discarded_atte
             .collect::<Vec<_>>()),
         Some(vec!["empty_assistant_response_recovery"])
     );
+}
+
+fn anthropic_model() -> Model {
+    let mut model = model();
+    model.id = "claude-sonnet-4-6".to_owned();
+    model.api = "anthropic-messages".to_owned();
+    model
+}
+
+fn anthropic_empty_turn(
+    raw_stop_reason: &str,
+    stop_reason: StopReason,
+    error_message: Option<&str>,
+) -> AssistantMessage {
+    let model = anthropic_model();
+    let mut message = crate::assistant_terminal_state::create_terminal_failure_assistant_message(
+        &model,
+        stop_reason,
+        &crate::assistant_terminal_state::AgentStreamError::Other {
+            message: String::new(),
+        },
+        None,
+    );
+    message.content.clear();
+    message.stop_reason = stop_reason;
+    message.raw_stop_reason = Some(raw_stop_reason.to_owned());
+    message.error_message = error_message.map(str::to_owned);
+    message.timestamp = 1;
+    message
+}
+
+fn user_message() -> Message {
+    Message::User(UserMessage {
+        content: UserContent::Text("Send PONG.".to_owned()),
+        timestamp: 1,
+        client_message_id: None,
+        client_turn_id: None,
+        details: None,
+        prompt_cache_breakpoint: None,
+    })
+}
+
+fn send_result_details(status: &str) -> Option<serde_json::Value> {
+    Some(serde_json::json!({ "kind": "send_result", "status": status, "op": "post" }))
+}
+
+fn tool_result(tool_name: &str, details: Option<serde_json::Value>, is_error: bool) -> Message {
+    Message::ToolResult(ToolResultMessage {
+        tool_call_id: "toolu_send".to_owned(),
+        tool_name: tool_name.to_owned(),
+        content: vec![ContentBlock::text(if is_error {
+            "Not confirmed yet."
+        } else {
+            "Sent."
+        })],
+        details,
+        usage: None,
+        nested_calls: None,
+        added_tool_names: None,
+        is_error,
+        timestamp: 1,
+    })
+}
+
+async fn run_delivery(
+    messages: Vec<Message>,
+    terminal: AssistantMessage,
+) -> (usize, Vec<AssistantMessageEvent>) {
+    let model = anthropic_model();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = calls.clone();
+    let source: StreamFn = Arc::new(move |_, _, _| {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let stream = AssistantMessageEventStream::assistant();
+        stream.push(AssistantMessageEvent::Done {
+            reason: DoneReason::Stop,
+            message: terminal.clone(),
+        });
+        stream
+    });
+    let context = maho_ai::types::Context {
+        system_prompt: None,
+        messages,
+        tools: None,
+        active_tool_names: None,
+    };
+    let wrapped = with_empty_assistant_recovery(&model, source)(&model, &context, None);
+    let events = tokio::time::timeout(std::time::Duration::from_secs(5), wrapped.collect())
+        .await
+        .expect("bounded")
+        .expect("collected");
+    (calls.load(std::sync::atomic::Ordering::SeqCst), events)
+}
+
+// agent-loop-anthropic-delivery.test.ts
+#[test]
+fn only_a_confirmed_send_message_result_counts_as_delivered() {
+    assert!(follows_delivered_message(&[tool_result(
+        "send_message",
+        send_result_details("done"),
+        false
+    )]));
+    assert!(!follows_delivered_message(&[]));
+    assert!(!follows_delivered_message(&[user_message()]));
+    assert!(!follows_delivered_message(&[tool_result(
+        "send_message",
+        send_result_details("done"),
+        true
+    )]));
+    assert!(!follows_delivered_message(&[tool_result(
+        "send_message",
+        send_result_details("pending"),
+        false
+    )]));
+    assert!(!follows_delivered_message(&[tool_result(
+        "other",
+        send_result_details("done"),
+        false
+    )]));
+    assert!(!follows_delivered_message(&[tool_result(
+        "send_message",
+        None,
+        false
+    )]));
+    assert!(!follows_delivered_message(&[tool_result(
+        "send_message",
+        Some(serde_json::json!("done")),
+        false
+    )]));
+}
+
+#[tokio::test]
+async fn settles_a_native_empty_end_turn_after_send_message_without_another_request() {
+    let (calls, events) = run_delivery(
+        vec![
+            user_message(),
+            tool_result("send_message", send_result_details("done"), false),
+        ],
+        anthropic_empty_turn("end_turn", StopReason::Stop, None),
+    )
+    .await;
+    assert_eq!(calls, 1, "the delivered empty turn must not be retried");
+    let Some(AssistantMessageEvent::Done { message, .. }) = events.last() else {
+        panic!(
+            "the delivered empty turn must finish, got {:?}",
+            events.last()
+        );
+    };
+    assert!(message.content.is_empty());
+    assert_eq!(message.api, "anthropic-messages");
+    assert_eq!(message.raw_stop_reason.as_deref(), Some("end_turn"));
+    assert_eq!(message.stop_reason, StopReason::Stop);
+    assert!(message.error_message.is_none());
+    assert!(message.diagnostics.is_none());
+}
+
+#[tokio::test]
+async fn retains_bounded_empty_recovery_for_undelivered_turns() {
+    let cases = [
+        ("no-call", vec![user_message()], "end_turn"),
+        (
+            "failed",
+            vec![tool_result(
+                "send_message",
+                send_result_details("done"),
+                true,
+            )],
+            "end_turn",
+        ),
+        (
+            "pending",
+            vec![tool_result(
+                "send_message",
+                send_result_details("pending"),
+                false,
+            )],
+            "end_turn",
+        ),
+        (
+            "done",
+            vec![tool_result(
+                "send_message",
+                send_result_details("done"),
+                false,
+            )],
+            "stop_sequence",
+        ),
+    ];
+    for (status, messages, reason) in cases {
+        let (calls, events) = run_delivery(
+            messages,
+            anthropic_empty_turn(reason, StopReason::Stop, None),
+        )
+        .await;
+        assert_eq!(
+            calls, 2,
+            "{status} then {reason} must retain one retry attempt"
+        );
+        let Some(AssistantMessageEvent::Error { error, .. }) = events.last() else {
+            panic!(
+                "{status} then {reason}: expected an error terminal, got {:?}",
+                events.last()
+            );
+        };
+        assert_eq!(error.stop_reason, StopReason::Error);
+        assert_eq!(error.error_message.as_deref(), Some(EMPTY_RESPONSE_ERROR));
+    }
+}
+
+#[tokio::test]
+async fn preserves_a_native_refusal_even_after_delivery() {
+    let (calls, events) = run_delivery(
+        vec![tool_result(
+            "send_message",
+            send_result_details("done"),
+            false,
+        )],
+        anthropic_empty_turn(
+            "refusal",
+            StopReason::Error,
+            Some("The model refused to complete the request"),
+        ),
+    )
+    .await;
+    assert_eq!(calls, 1, "a native refusal is not an empty stop");
+    let Some(AssistantMessageEvent::Done { message, .. }) = events.last() else {
+        panic!(
+            "the refusal must pass through unchanged, got {:?}",
+            events.last()
+        );
+    };
+    assert_eq!(message.stop_reason, StopReason::Error);
+    assert_eq!(message.raw_stop_reason.as_deref(), Some("refusal"));
+    assert!(message.content.is_empty());
 }
 
 #[tokio::test]

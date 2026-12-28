@@ -228,6 +228,7 @@ mod tests {
                     ..Default::default()
                 },
                 maho_agent::agent_loop::RunToolCallOptions {
+                    on_stage: None,
                     assistant_message: serde_json::from_value(serde_json::json!({
                         "content": [], "api": "openai-completions", "provider": "test", "model": "test",
                         "usage": maho_ai::types::Usage::default(), "stopReason": "toolUse", "timestamp": 0

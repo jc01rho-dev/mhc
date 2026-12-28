@@ -455,6 +455,22 @@ impl SessionRecordScheduler {
         }
     }
 }
+/// The sealed secret answer a presenter client sends (senpi `mcp_presenter_secret_answer`, senpi#6086): a presenter
+/// client record the private handler takes, whose reply keeps the type its holder routes.
+pub const MCP_PRESENTER_SECRET_ANSWER: &str = "mcp_presenter_secret_answer";
+/// The private reply type a sealed-secret holder reads (senpi#6086).
+pub const MCP_PRESENTER_SECRET_REPLY: &str = "mcp_presenter_secret_reply";
+/// The private reply type every other private presenter record keeps.
+pub const MCP_FORM_REPLY: &str = "mcp_form_reply";
+/// The reply type of a private presenter record: a sealed-secret holder reads only `mcp_presenter_secret_reply`, so the
+/// secret answer is refused in that type; every other private record keeps `mcp_form_reply` (senpi#6086).
+pub fn private_reply_type(record: &Value) -> &'static str {
+    if record.get("type").and_then(Value::as_str) == Some(MCP_PRESENTER_SECRET_ANSWER) {
+        MCP_PRESENTER_SECRET_REPLY
+    } else {
+        MCP_FORM_REPLY
+    }
+}
 /// The writer's MCP presenter integration (senpi `SessionEventWriter` presenter state): one authority when the
 /// deployment enables presenters, a presenter connection per registered RPC connection, and one private form
 /// binding per session. Private records bypass event queues, snapshots, mirrors, replay and overflow previews.
@@ -588,12 +604,16 @@ impl SessionMcpPresenters {
             binding.dispose();
         }
     }
-    /// senpi `handleMcpForm`: `None` when presenters are off or the record is not private; otherwise the
-    /// `mcp_form_reply` to write raw to the sending connection (outside queues, snapshots and replay).
+    /// senpi `handleMcpForm`: `None` when presenters are off or the record is not private; otherwise the private
+    /// reply (`mcp_form_reply`, or `mcp_presenter_secret_reply` for the sealed secret answer, senpi#6086) to write
+    /// raw to the sending connection (outside queues, snapshots and replay).
     pub fn handle(&self, value: &Value, connection: Option<&str>) -> Option<Value> {
         let authority = self.authority.get()?;
         let kind = value.get("type").and_then(Value::as_str)?;
-        if !kind.starts_with("mcp_form_") && kind != "mcp_presenter_context" {
+        if !kind.starts_with("mcp_form_")
+            && kind != "mcp_presenter_context"
+            && kind != MCP_PRESENTER_SECRET_ANSWER
+        {
             return None;
         }
         let sender = connection.and_then(|id| self.connection(id));
@@ -618,7 +638,7 @@ impl SessionMcpPresenters {
                 }
             }
         };
-        let mut answer = serde_json::json!({"type":"mcp_form_reply"});
+        let mut answer = serde_json::json!({"type": private_reply_type(value)});
         if let Some(id) = value.get("id").filter(|id| id.is_string()) {
             answer["id"] = id.clone();
         }
@@ -878,5 +898,44 @@ mod tests {
         unbind.unbind(&presenters);
         assert!(presenters.binding("s").is_none());
         assert!(crate::mcp_form_types::private_mcp_forms("durable-writer-test").is_none());
+    }
+    #[test]
+    fn presenters_refuse_a_secret_answer_in_the_secret_reply_type() {
+        let presenters = SessionMcpPresenters::default();
+        let secret =
+            json!({"type":"mcp_presenter_secret_answer","id":"secret","v":1,"sessionId":"s"});
+        assert_eq!(presenters.handle(&secret, Some("c")), None);
+        presenters.enable();
+        presenters.register_connection("c", std::sync::Arc::new(|_| true));
+        let refused = presenters.handle(&secret, Some("c")).unwrap();
+        assert_eq!(refused["type"], "mcp_presenter_secret_reply");
+        assert_eq!(refused["id"], "secret");
+        assert_eq!(refused["error"], "presenter_not_authorized");
+        let form = presenters
+            .handle(
+                &json!({"type":"mcp_form_sync","id":"form","sessionId":"s"}),
+                Some("c"),
+            )
+            .unwrap();
+        assert_eq!(form["type"], "mcp_form_reply");
+        assert_eq!(form["error"], "presenter_not_authorized");
+    }
+    #[test]
+    fn private_reply_type_follows_the_record_type() {
+        assert_eq!(
+            private_reply_type(&json!({"type":"mcp_presenter_secret_answer","id":"a"})),
+            "mcp_presenter_secret_reply"
+        );
+        for record in [
+            json!({"type":"mcp_presenter_context","id":"a"}),
+            json!({"type":"mcp_form_presented","id":"a"}),
+            json!({"type":"mcp_form_response","id":"a"}),
+            json!({"type":"mcp_form_sync","id":"a"}),
+            json!({"type":"get_state"}),
+            json!({"type":1}),
+            json!({}),
+        ] {
+            assert_eq!(private_reply_type(&record), "mcp_form_reply");
+        }
     }
 }

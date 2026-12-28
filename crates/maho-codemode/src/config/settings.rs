@@ -103,6 +103,8 @@ pub struct CodemodeSettings {
     pub task_tools: CodemodeTaskTools,
     pub output_sink: CodemodeOutputSink,
     pub status_events: bool,
+    /// The once-per-second refresh of a detached cell's elapsed label in the footer status (default on).
+    pub status_ticker: bool,
     pub environments: crate::environments::js_environments::EnvironmentSettings,
     /// Host-supplied (never read from codemode.json): `Some(passthrough)` scrubs secret-looking
     /// variables from the eval kernel environment; `None` leaves it untouched.
@@ -125,6 +127,7 @@ impl Default for CodemodeSettings {
             task_tools: CodemodeTaskTools::default(),
             output_sink: CodemodeOutputSink::default(),
             status_events: true,
+            status_ticker: true,
             environments: Default::default(),
             env_passthrough: None,
         }

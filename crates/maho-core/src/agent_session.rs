@@ -1877,7 +1877,7 @@ type NestedHostCallSlot = (
 struct ExecutionIdentity<'a> {
     tool_call_id: Option<&'a str>,
     arguments_prepared: bool,
-    stage: Option<crate::session_record::NestedStageSink>,
+    stage: Option<maho_agent::agent_loop::ToolCallStageSink>,
 }
 
 /// What a tool body carries into work it moves onto another task: the call's id, its nested-call recorder and the
@@ -24353,7 +24353,7 @@ impl AgentSession {
             .as_ref()
             .and_then(|(id, recorder)| lock(recorder).start(id, tool_name, &params));
         let started = std::time::Instant::now();
-        let stage: Option<crate::session_record::NestedStageSink> = match (&nested, record) {
+        let stage: Option<maho_agent::agent_loop::ToolCallStageSink> = match (&nested, record) {
             (Some((_, recorder)), Some(index)) => {
                 let recorder = Arc::clone(recorder);
                 Some(Arc::new(move |stage| lock(&recorder).enter(index, stage)))
@@ -24626,7 +24626,7 @@ impl AgentSession {
         }
         let execution_signal = options.signal.clone();
         if let Some(stage) = &stage {
-            stage(crate::session_record::NestedStage::Execute);
+            stage(maho_agent::agent_loop::ToolCallStage::Execute);
         }
         let mut execution = (tool.execute)(
             prepared.id.clone(),
@@ -24655,7 +24655,7 @@ impl AgentSession {
             }
         } else { execution.await };
         if let Some(stage) = &stage {
-            stage(crate::session_record::NestedStage::After);
+            stage(maho_agent::agent_loop::ToolCallStage::After);
         }
         let mut guard = self.extension_runner.lock().await.clone();
         if let Some(runner) = guard.as_mut()

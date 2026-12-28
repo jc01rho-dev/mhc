@@ -35,6 +35,8 @@ pub mod google_shared_gemini3_unsigned_tool_call;
 pub mod google_shared_image_tool_result_routing;
 #[path = "google_shared_retry.rs"]
 pub mod google_shared_retry;
+#[path = "google_shared_role_alternation.rs"]
+pub mod google_shared_role_alternation;
 #[path = "google_shared_signed_empty_blocks.rs"]
 pub mod google_shared_signed_empty_blocks;
 #[path = "google_shared_tool_call_id.rs"]
