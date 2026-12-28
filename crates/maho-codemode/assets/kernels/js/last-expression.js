@@ -79,6 +79,19 @@ function scanTopLevelStatements(code, bareBlockIsObject = false) {
 	const controlParens = [];
 	const pendingQuestions = [];
 	const atStatementStart = (index) => nextSignificantIndex(code, start) === index;
+	const lineBreak = (afterIndex) => {
+		if (round === 0 && square === 0 && (curly === 0 || curly === cellBlockDepth)) {
+			if (!canStartRegex) {
+				const nextIndex = nextSignificantIndex(code, afterIndex);
+				if (nextIndex < code.length && !isStatementContinuation(code, nextIndex, lastSignificant)) {
+					if (curly === 0) start = nextIndex;
+					else nestedStatementStart = nextIndex;
+				}
+			}
+			// In the object rescan a line break cannot turn a division operator into a regex start.
+			if (curly === 0 && !bareBlockIsObject) canStartRegex = true;
+		}
+	};
 	for (let index = 0; index < code.length; index += 1) {
 		const char = code[index];
 		const next = code[index + 1];
@@ -87,20 +100,21 @@ function scanTopLevelStatements(code, bareBlockIsObject = false) {
 			continue;
 		}
 		if (char === "/" && next === "*") {
-			index = skipBlockComment(code, index) - 1;
+			const commentEnd = skipBlockComment(code, index);
+			let hasLineTerminator = false;
+			for (let scan = index + 2; scan < commentEnd; scan += 1) {
+				if (isLineTerminator(code[scan])) {
+					hasLineTerminator = true;
+					break;
+				}
+			}
+			// A line break inside a block comment still acts as an ASI line terminator.
+			if (hasLineTerminator) lineBreak(commentEnd);
+			index = commentEnd - 1;
 			continue;
 		}
 		if (isLineTerminator(char)) {
-			if (round === 0 && square === 0 && (curly === 0 || curly === cellBlockDepth)) {
-				if (!canStartRegex) {
-					const nextIndex = nextSignificantIndex(code, index + 1);
-					if (nextIndex < code.length && !isStatementContinuation(code, nextIndex, lastSignificant)) {
-						if (curly === 0) start = nextIndex;
-						else nestedStatementStart = nextIndex;
-					}
-				}
-				if (curly === 0) canStartRegex = true;
-			}
+			lineBreak(index + 1);
 			continue;
 		}
 		if (/\s/u.test(char)) continue;
