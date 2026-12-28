@@ -572,13 +572,22 @@ async fn discarding_a_blocked_worker_retires_a_moved_group_after_leader_exit() {
         .await
         .unwrap();
     let port = listener.local_addr().unwrap().port();
-    // Only the grandchild holds the socket. It exits on peer close even if retirement fails.
+    // The grandchild hands off to another member of the same group after the move.
+    // Both clients exit on peer close even if retirement fails.
     let code = format!(
         r#"await using owner = scope();
 const script = `const socket = require('node:net').connect({port}, '127.0.0.1');
-socket.on('data', data => socket.write(data));
-socket.on('end', () => process.exit(0));`;
-const leader = owner.spawn(['sh', '-c', '"$1" -e "$2" &', 'sh', process.execPath, script], {{stdout:'ignore', stderr:'ignore'}});
+socket.on('end', () => process.exit(0));
+socket.on('data', data => {{
+  if (data.toString() === '>') {{
+    Bun.spawn([process.execPath, '-e', process.env.SUCCESSOR_CODE], {{stdin:'ignore', stdout:'ignore', stderr:'ignore'}});
+    process.exit(0);
+  }}
+  socket.write(data);
+}});`;
+const leader = owner.spawn(['sh', '-c', '"$1" -e "$2" &', 'sh', process.execPath, script], {{
+  env: {{ ...process.env, SUCCESSOR_CODE: script }}, stdout:'ignore', stderr:'ignore'
+}});
 await leader.exited;
 globalThis.kept = owner.move();
 return leader.exitCode;"#
@@ -592,10 +601,15 @@ return leader.exitCode;"#
         let (mut socket, _) = listener.accept().await.unwrap();
         socket.write_all(b"!").await.unwrap();
         assert_eq!(socket.read_u8().await.unwrap(), b'!');
-        socket
+        socket.write_all(b">").await.unwrap();
+        assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
+        let (mut successor, _) = listener.accept().await.unwrap();
+        successor.write_all(b"?").await.unwrap();
+        assert_eq!(successor.read_u8().await.unwrap(), b'?');
+        successor
     })
     .await
-    .expect("descendant alive after the successful move");
+    .expect("successor alive after the successful move");
 
     assert!(!stop_with_directory(&kernel, "ready(); while (true) {}").await);
     let closed = tokio::time::timeout(Duration::from_secs(5), socket.read(&mut [0])).await;
