@@ -32,7 +32,9 @@ use crate::utils::diagnostics::{
 use crate::utils::event_stream::{
     AssistantMessageEventStream, create_assistant_message_event_stream,
 };
-use crate::utils::json_parse::{StreamingJsonAccumulator, should_reparse_streaming_json};
+use crate::utils::json_parse::{
+    StreamingJsonAccumulator, finalize_tool_arguments, should_reparse_streaming_json,
+};
 use crate::utils::prompt_cache_ttl::{
     get_bedrock_model_match_candidates, supports_one_hour_cache_ttl, supports_prompt_caching,
 };
@@ -209,18 +211,11 @@ fn flush_redacted_content(meta: &mut BlockMeta, block: &mut ContentBlock) {
 }
 
 fn finalize_streaming_block(meta: &mut BlockMeta, block: &mut ContentBlock) {
-    meta.content_block_index = None;
-    let raw_len = meta.argument_parser.raw().len();
-    if let ContentBlock::ToolCall(call) = block
-        && raw_len > 0
-        && meta.partial_json_parsed_len != raw_len
-    {
-        call.arguments = meta
-            .argument_parser
-            .value()
-            .as_object()
-            .cloned()
-            .unwrap_or_default();
+    if meta.content_block_index.take().is_none() {
+        return;
+    }
+    if let ContentBlock::ToolCall(call) = block {
+        finalize_tool_arguments(call, meta.argument_parser.raw());
     }
     meta.argument_parser = StreamingJsonAccumulator::new();
     meta.partial_json_parsed_len = 0;
@@ -1093,13 +1088,12 @@ async fn run_stream(
     sink: AssistantMessageEventStream,
 ) {
     let mut output = create_output(&model);
-    let outcome = drive(&model, &context, &options, &mut output, &sink).await;
+    let mut blocks = Vec::new();
+    let outcome = drive(&model, &context, &options, &mut output, &mut blocks, &sink).await;
+    for (meta, block) in blocks.iter_mut().zip(&mut output.content) {
+        finalize_streaming_block(meta, block);
+    }
     if let Err(failure) = outcome {
-        for (index, block) in output.content.iter_mut().enumerate() {
-            let mut meta = BlockMeta::default();
-            let _ = index;
-            finalize_streaming_block(&mut meta, block);
-        }
         output.stop_reason = if options
             .request
             .signal
@@ -1124,6 +1118,16 @@ async fn run_stream(
             },
             error: output,
         });
+    } else {
+        sink.push(AssistantMessageEvent::Done {
+            reason: match output.stop_reason {
+                StopReason::Length => DoneReason::Length,
+                StopReason::ToolUse => DoneReason::ToolUse,
+                StopReason::Deferred => DoneReason::Deferred,
+                _ => DoneReason::Stop,
+            },
+            message: output,
+        });
     }
 }
 
@@ -1132,6 +1136,7 @@ async fn drive(
     context: &Context,
     options: &StreamOptions,
     output: &mut AssistantMessage,
+    blocks: &mut Vec<BlockMeta>,
     sink: &AssistantMessageEventStream,
 ) -> Result<(), BedrockFailure> {
     let resolved_context = crate::types::transcript::resolve_provider_context(context, false);
@@ -1455,7 +1460,6 @@ async fn drive(
     };
     let (response, request_id) = response;
     let status = response.status().as_u16();
-    let mut blocks: Vec<BlockMeta> = Vec::new();
     let mut buffer: Vec<u8> = Vec::new();
     let mut stream = response.bytes_stream();
     use futures::StreamExt;
@@ -1479,7 +1483,7 @@ async fn drive(
                 failure.request_id = request_id.clone();
                 return Err(failure);
             }
-            handle_event(&frame, &mut blocks, output, model, sink)?;
+            handle_event(&frame, blocks, output, model, sink)?;
         }
     }
 
@@ -1505,20 +1509,6 @@ async fn drive(
         ));
     }
 
-    for (index, block) in output.content.iter_mut().enumerate() {
-        if let Some(meta) = blocks.get_mut(index) {
-            finalize_streaming_block(meta, block);
-        }
-    }
-    sink.push(AssistantMessageEvent::Done {
-        reason: match output.stop_reason {
-            StopReason::Length => DoneReason::Length,
-            StopReason::ToolUse => DoneReason::ToolUse,
-            StopReason::Deferred => DoneReason::Deferred,
-            _ => DoneReason::Stop,
-        },
-        message: output.clone(),
-    });
     Ok(())
 }
 
@@ -1911,46 +1901,26 @@ fn handle_content_block_stop(
     else {
         return Ok(());
     };
-    blocks[index].content_block_index = None;
-
-    match output.content.get(index).cloned() {
-        Some(ContentBlock::Text(block)) => sink.push(AssistantMessageEvent::TextEnd {
+    let Some(block) = output.content.get_mut(index) else {
+        return Ok(());
+    };
+    finalize_streaming_block(&mut blocks[index], block);
+    match block {
+        ContentBlock::Text(text) => sink.push(AssistantMessageEvent::TextEnd {
             content_index: index,
-            content: block.text,
+            content: text.text.clone(),
             partial: output.clone(),
         }),
-        Some(ContentBlock::Thinking(_)) => {
-            let mut meta = std::mem::take(&mut blocks[index]);
-            if let Some(block) = output.content.get_mut(index) {
-                flush_redacted_content(&mut meta, block);
-                if let ContentBlock::Thinking(thinking) = block {
-                    sink.push(AssistantMessageEvent::ThinkingEnd {
-                        content_index: index,
-                        content: thinking.thinking.clone(),
-                        partial: output.clone(),
-                    });
-                }
-            }
-            blocks[index] = meta;
-        }
-        Some(ContentBlock::ToolCall(_)) => {
-            let arguments = blocks[index]
-                .argument_parser
-                .value()
-                .as_object()
-                .cloned()
-                .unwrap_or_default();
-            blocks[index].argument_parser = StreamingJsonAccumulator::new();
-            blocks[index].partial_json_parsed_len = 0;
-            if let Some(ContentBlock::ToolCall(call)) = output.content.get_mut(index) {
-                call.arguments = arguments;
-                sink.push(AssistantMessageEvent::ToolcallEnd {
-                    content_index: index,
-                    tool_call: call.clone(),
-                    partial: output.clone(),
-                });
-            }
-        }
+        ContentBlock::Thinking(thinking) => sink.push(AssistantMessageEvent::ThinkingEnd {
+            content_index: index,
+            content: thinking.thinking.clone(),
+            partial: output.clone(),
+        }),
+        ContentBlock::ToolCall(call) => sink.push(AssistantMessageEvent::ToolcallEnd {
+            content_index: index,
+            tool_call: call.clone(),
+            partial: output.clone(),
+        }),
         _ => {}
     }
     Ok(())
@@ -2599,6 +2569,115 @@ mod tests {
             thinking.thinking_signature.as_deref(),
             Some(encoded.as_str())
         );
+    }
+
+    #[tokio::test]
+    async fn deep_tool_arguments_are_rejected_on_block_stop_length_and_unexpected_eof() {
+        use crate::utils::capture_test_server::{FixtureServer, aws_event_frame, fixture_context};
+
+        let raw = format!(
+            r#"{{"items":{}0{},"dryRun":true}}"#,
+            "[".repeat(160),
+            "]".repeat(160)
+        );
+        for reason in [StopReason::ToolUse, StopReason::Length, StopReason::Error] {
+            let mut body = aws_event_frame("messageStart", &json!({"role":"assistant"}));
+            body.extend(aws_event_frame("contentBlockStart", &json!({
+                "contentBlockIndex": 0, "start": {"toolUse": {"toolUseId": "call", "name": "edit"}}
+            })));
+            body.extend(aws_event_frame(
+                "contentBlockDelta",
+                &json!({
+                    "contentBlockIndex": 0, "delta": {"toolUse": {"input": raw}}
+                }),
+            ));
+            if reason == StopReason::ToolUse {
+                body.extend(aws_event_frame(
+                    "contentBlockStop",
+                    &json!({"contentBlockIndex": 0}),
+                ));
+                body.extend(aws_event_frame(
+                    "messageStop",
+                    &json!({"stopReason":"tool_use"}),
+                ));
+            } else if reason == StopReason::Length {
+                body.extend(aws_event_frame(
+                    "messageStop",
+                    &json!({"stopReason":"max_tokens"}),
+                ));
+            }
+            let server = FixtureServer::start("application/vnd.amazon.eventstream", body).await;
+            let mut model = bedrock_model("openai.gpt-5.6");
+            model.base_url = server.origin.clone();
+            let mut options = StreamOptions::default();
+            options.request.api_key = Some("fixture".into());
+            let events = stream(&model, &fixture_context(), Some(options));
+            let output = tokio::time::timeout(std::time::Duration::from_secs(5), events.result())
+                .await
+                .expect("terminal event")
+                .expect("assistant message");
+            assert_eq!(output.stop_reason, reason);
+            let ContentBlock::ToolCall(call) = &output.content[0] else {
+                panic!("tool call");
+            };
+            assert!(call.arguments.is_empty());
+            assert_eq!(call.incomplete, Some(true));
+            assert!(call.error_message.is_some());
+            if reason == StopReason::ToolUse {
+                assert!(events.queue().iter().any(|event| matches!(event,
+                    AssistantMessageEvent::ToolcallEnd { tool_call, .. } if tool_call == call
+                )));
+            }
+        }
+    }
+
+    #[test]
+    fn stopped_tool_arguments_match_streaming_parser_at_every_prefix() {
+        let model = bedrock_model("openai.gpt-5.6");
+        let raw = r#"{"n":5,"n":1E+2,"items":[{"text":"a\u00e9"}]}"#;
+        for end in 0..=raw.len() {
+            let prefix = &raw[..end];
+            let sink = create_assistant_message_event_stream();
+            let mut output = create_output(&model);
+            let mut blocks = Vec::new();
+            handle_content_block_start(
+                &json!({"contentBlockIndex": 0, "start": {"toolUse": {"toolUseId": "call", "name": "edit"}}}),
+                &mut blocks,
+                &mut output,
+                &sink,
+            );
+            handle_content_block_delta(
+                &json!({"contentBlockIndex": 0, "delta": {"toolUse": {"input": prefix}}}),
+                &mut blocks,
+                &mut output,
+                &sink,
+            )
+            .expect("delta");
+            if prefix.ends_with("1E+") {
+                let ContentBlock::ToolCall(preview) = &output.content[0] else {
+                    panic!("tool preview");
+                };
+                assert_eq!(preview.arguments["n"], json!(1));
+            }
+            handle_content_block_stop(
+                &json!({"contentBlockIndex": 0}),
+                &mut blocks,
+                &mut output,
+                &sink,
+            )
+            .expect("stop");
+            let Some(AssistantMessageEvent::ToolcallEnd { tool_call, .. }) = sink.queue().pop()
+            else {
+                panic!("toolcall end");
+            };
+            assert_eq!(
+                Value::Object(tool_call.arguments),
+                crate::utils::json_parse::parse_streaming_json(Some(prefix)),
+                "{prefix}"
+            );
+            assert_eq!(tool_call.incomplete, None);
+            assert_eq!(tool_call.error_message, None);
+        }
     }
 
     #[test]
