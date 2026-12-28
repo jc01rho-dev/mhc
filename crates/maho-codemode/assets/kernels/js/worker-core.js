@@ -61,7 +61,13 @@ export function createWorkerCore(transport, options) {
 			return;
 		}
 		const startedAtMs = performance.now();
-		const cell = { cellId: message.cellId, interruption: null };
+		const cell = { cellId: message.cellId, interruption: null, pendingInputs: 0 };
+		const finish = result => {
+			// Even an error result authorizes reuse. Let stop_active retire the worker if a
+			// sibling can still resume and mutate objects shared with the next cell.
+			if (cell.released && cell.pendingInputs > 0) return;
+			emit({ type: "result", cellId: message.cellId, ...result, durationMs: durationMs(startedAtMs), ...runtime.memoryReport, ...globalsReport() });
+		};
 		activeCell = cell;
 		try {
 			if (message.modelEnv) applyModelEnvironment(message.modelEnv);
@@ -72,9 +78,9 @@ export function createWorkerCore(transport, options) {
 				callTool,
 			});
 			const outcome = await (releasesCells ? runInCell(cell, run) : run());
-			emit({ type: "result", cellId: message.cellId, ok: true, valueRepr: formatValueRepr(outcome.value, { autoDisplay: outcome.autoDisplay }), durationMs: durationMs(startedAtMs), ...runtime.memoryReport, ...globalsReport() });
+			finish({ ok: true, valueRepr: formatValueRepr(outcome.value, { autoDisplay: outcome.autoDisplay }) });
 		} catch (error) {
-			emit({ type: "result", cellId: message.cellId, ok: false, error: bridgeError(error), durationMs: durationMs(startedAtMs), ...runtime.memoryReport, ...globalsReport() });
+			finish({ ok: false, error: bridgeError(error) });
 		} finally {
 			activeCell = null;
 		}

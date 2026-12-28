@@ -406,6 +406,59 @@ const { value: guarded } = await new Promise(() => ready()).catch(() => ({ value
 }
 
 #[tokio::test]
+async fn a_rejected_all_cannot_leave_a_callback_to_mutate_the_next_cell() {
+    let kernel = scope_kernel("scope-pending-sibling").await;
+    let before = kernel
+        .run(
+            input(
+                "before",
+                "globalThis.gate = new Promise(resolve => { globalThis.resumeOld = resolve; }); return 1;",
+            ),
+            |_| {},
+        )
+        .await
+        .expect("before");
+    assert_eq!(value(&before), json!(1));
+    let retained = stop_with_directory(
+        &kernel,
+        r#"await Promise.all([
+  gate.then(() => { globalThis.state.value = 0; }),
+  new Promise(() => ready())
+]);"#,
+    )
+    .await;
+    let after = kernel
+        .run(
+            input(
+                "after",
+                r#"globalThis.state = { value: 42 };
+globalThis.resumeOld?.();
+await Promise.resolve();
+return state.value;"#,
+            ),
+            |_| {},
+        )
+        .await
+        .expect("after");
+    kernel.close().await.expect("close");
+    assert_eq!(value(&after), json!(42));
+    assert!(!retained);
+}
+
+#[tokio::test]
+async fn stopping_all_with_no_pending_siblings_keeps_the_worker() {
+    let kernel = scope_kernel("scope-settled-siblings").await;
+    assert!(
+        stop_with_directory(
+            &kernel,
+            "await Promise.all([Promise.resolve(1), new Promise(() => ready())]);"
+        )
+        .await
+    );
+    kernel.close().await.expect("close");
+}
+
+#[tokio::test]
 async fn an_uninterruptible_await_does_not_authorize_worker_reuse() {
     let kernel = scope_kernel("scope-unsettled").await;
     assert!(

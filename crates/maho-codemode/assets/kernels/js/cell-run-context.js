@@ -77,10 +77,29 @@ export function cellOfRejection(reason) {
 	return cellRuns.getStore();
 }
 
-// Combinators must still wait for their inputs, and Promise.resolve(p) must preserve a native p.
 // Only new Promise and Promise.withResolvers create a resolver pair owned by the cell.
-const nativeMethods = new Map(["resolve", "reject", "all", "allSettled", "race", "any", "try"]
+const nativeMethods = new Map(["resolve", "reject", "try"]
 	.map(name => [name, Promise[name]?.bind(Promise)]));
+
+// A combinator can settle before its inputs. Track the actual input (including a .then chain
+// on an earlier cell's promise), without iterating twice or assimilating a thenable twice.
+function* trackInputs(cell, inputs) {
+	const settled = () => { cell.pendingInputs--; };
+	for (const input of inputs) {
+		const promise = Promise.resolve(input);
+		cell.pendingInputs++;
+		Promise.prototype.then.call(promise, settled, settled);
+		yield promise;
+	}
+}
+
+for (const name of ["all", "allSettled", "race", "any"]) {
+	const combine = Promise[name].bind(Promise);
+	nativeMethods.set(name, inputs => {
+		const cell = currentCell();
+		return combine(cell ? trackInputs(cell, inputs) : inputs);
+	});
+}
 
 // Interrupt the actual promise the cell created, not the runtime's wait for the whole cell. A saved
 // resolver then cannot wake the old await. Leave the worker's own Promise and cleanup code alone.
