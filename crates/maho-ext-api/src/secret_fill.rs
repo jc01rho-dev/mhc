@@ -1847,6 +1847,7 @@ mod tests {
         scrub.add(value);
         let mut message = maho_ai::types::Message::System(maho_ai::types::SystemMessage {
             content: maho_ai::types::UserContent::Text(format!("sys {value}")),
+            stable_prefix: None,
             sections: [
                 (format!("k-{value}"), Some(format!("first {value}"))),
                 (format!("k-{encoded}"), Some(format!("second {encoded}"))),

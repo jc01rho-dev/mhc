@@ -3572,6 +3572,14 @@ impl ExtensionRunner {
                         }
                     }
                     if let Some(prompt) = next.system_prompt {
+                        // A replacement (e.g. a model preset) starts a new base for later appends.
+                        if !prompt.starts_with(&before) {
+                            combined.system_prompt_stable_prefix_len = None;
+                        } else if !before.is_empty() && prompt.len() > before.len() {
+                            combined
+                                .system_prompt_stable_prefix_len
+                                .get_or_insert(before.len());
+                        }
                         if let ExtensionEvent::BeforeAgentStart(current) = &mut event {
                             current.system_prompt = prompt.clone();
                         }

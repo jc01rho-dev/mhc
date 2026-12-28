@@ -46,7 +46,12 @@ pub fn derive_openai_prompt_cache_key(
         })
         .collect();
     let system_text = initial
-        .map(|message| get_system_message_text(&message.content, &message.sections))
+        .map(|message| {
+            message
+                .stable_prefix
+                .clone()
+                .unwrap_or_else(|| get_system_message_text(&message.content, &message.sections))
+        })
         .unwrap_or_default();
     let prefix = Value::Array(vec![
         json!(PREFIX_VERSION),
@@ -112,6 +117,26 @@ mod tests {
         assert!(a.starts_with("maho-responses-prefix-v1-"));
         assert!(a.chars().count() <= OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH);
         assert_ne!(Some(a), derive_openai_prompt_cache_key("gpt-6", &context));
+    }
+
+    #[test]
+    fn unmarked_key_includes_sections_but_an_empty_mark_is_explicit() {
+        use crate::types::Message;
+        use crate::types::transcript::create_initial_system_message;
+
+        let key = |prefix: Option<&str>, tail: &str| {
+            let mut initial = create_initial_system_message(Some("base"), None).expect("system");
+            initial.stable_prefix = prefix.map(str::to_owned);
+            initial.sections.insert("context".into(), Some(tail.into()));
+            let context = TranscriptContext {
+                messages: vec![Message::System(initial)],
+                active_tool_names: None,
+            };
+            derive_openai_prompt_cache_key("gpt-5", &context).expect("key")
+        };
+        assert_ne!(key(None, "A"), key(None, "B"));
+        assert_eq!(key(Some(""), "A"), key(Some(""), "B"));
+        assert_ne!(key(Some(""), "A"), key(Some("base"), "A"));
     }
 
     #[test]

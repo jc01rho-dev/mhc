@@ -1440,6 +1440,7 @@ mod tests {
                 }),
                 Message::System(crate::types::SystemMessage {
                     content: crate::types::UserContent::Text("later".into()),
+                    stable_prefix: None,
                     sections: Default::default(),
                     tools_added: vec![],
                     tools_removed: vec![],

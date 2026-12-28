@@ -1021,6 +1021,7 @@ struct AgentSessionState {
     loaded_context_files: Option<Vec<crate::system_prompt::ContextFile>>,
     resolved_system_prompt: Option<(Option<String>, Vec<String>)>,
     system_prompt_override: Option<String>,
+    system_prompt_stable_prefix_len: Option<usize>,
     /// senpi `_promptSurface` (`None` falls back to `resolvePromptSurface(process.env)`).
     prompt_surface: Option<maho_ext_api::PromptSurface>,
     /// senpi `_browserEngine` (`connected` / `builtin` / `none`).
@@ -6407,6 +6408,7 @@ impl AgentSession {
             loaded_context_files: None,
             resolved_system_prompt: None,
             system_prompt_override: None,
+            system_prompt_stable_prefix_len: None,
             prompt_surface: None,
             browser_engine: None,
             telemetry_callers: host_only_telemetry(),
@@ -12191,7 +12193,11 @@ impl AgentSession {
                     .map_err(|error| error.to_string())?,
                 );
             }
-            self.state().system_prompt_override = before.system_prompt.clone();
+            {
+                let mut state = self.state();
+                state.system_prompt_override = before.system_prompt.clone();
+                state.system_prompt_stable_prefix_len = before.system_prompt_stable_prefix_len;
+            }
             self.agent.set_system_prompt(
                 before
                     .system_prompt
@@ -12199,9 +12205,13 @@ impl AgentSession {
             );
         } else {
             // Ensure the base prompt is used (in case a previous turn had modifications).
-            self.state().system_prompt_override = None;
-            self.agent
-                .set_system_prompt(self.state().base_system_prompt.clone());
+            let base = {
+                let mut state = self.state();
+                state.system_prompt_override = None;
+                state.system_prompt_stable_prefix_len = None;
+                state.base_system_prompt.clone()
+            };
+            self.agent.set_system_prompt(base);
         }
         Ok(())
     }
@@ -20809,7 +20819,11 @@ impl AgentSession {
         if current == surface {
             return;
         }
-        self.state().system_prompt_override = None;
+        {
+            let mut state = self.state();
+            state.system_prompt_override = None;
+            state.system_prompt_stable_prefix_len = None;
+        }
         self.set_active_tools_by_name(self.get_active_tool_names());
     }
 
@@ -24879,7 +24893,7 @@ impl AgentSession {
                 let output = stream.clone();
                 let weak = weak.clone();
                 let model = model.clone();
-                let context = context.clone();
+                let mut context = context.clone();
                 let cancellation = maho_ai::utils::abort::AbortController::new();
                 let cancelled = cancellation.signal();
                 stream.set_cancellation_handler(Box::new(move || {
@@ -24900,6 +24914,19 @@ impl AgentSession {
                         return;
                     };
                     let session = AgentSession { inner };
+                    // Only mark the normalized prompt this turn produced, never a side request.
+                    if let Some(maho_ai::types::Message::System(initial)) =
+                        context.messages.first_mut()
+                        && initial.stable_prefix.is_none()
+                        && let maho_ai::types::UserContent::Text(prompt) = &initial.content
+                    {
+                        let state = session.state();
+                        if let Some(len) = state.system_prompt_stable_prefix_len
+                            && state.system_prompt_override.as_ref() == Some(prompt)
+                        {
+                            initial.stable_prefix = Some(prompt[..len].to_owned());
+                        }
+                    }
                     let mut options = options.unwrap_or_default();
                     if let Err(error) =
                         session.apply_stream_request_settings(&model, &mut options.simple)

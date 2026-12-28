@@ -701,6 +701,7 @@ async fn before_agent_start_chains_in_senpi_order() {
         .unwrap()
         .unwrap();
     assert_eq!(merged.system_prompt.as_deref(), Some("base\nfirst\nsecond"));
+    assert_eq!(merged.system_prompt_stable_prefix_len, Some("base".len()));
     assert!(merged.messages.is_empty());
     println!(
         "systemPrompt={:?}; handlers=first,second; errors={}",

@@ -3640,6 +3640,8 @@ pub struct BeforeAgentStartEventResult {
 }
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BeforeAgentStartCombinedResult {
+    /// Byte length of the prompt before the first append in the current chain.
+    pub system_prompt_stable_prefix_len: Option<usize>,
     pub system_prompt_parts: Option<Vec<DynamicSystemPromptPart>>,
     pub messages: Vec<CustomMessage>,
     /// Messages whose handler asked for `BeforePrompt` placement, in handler order.

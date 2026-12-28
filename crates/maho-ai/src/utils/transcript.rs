@@ -14,6 +14,7 @@ pub fn create_initial_system_message(
     }
     Some(SystemMessage {
         content: UserContent::Text(system_prompt.unwrap_or_default().to_owned()),
+        stable_prefix: None,
         sections: IndexMap::new(),
         tools_added: tools.unwrap_or_default().to_vec(),
         tools_removed: Vec::new(),
@@ -137,6 +138,7 @@ pub fn get_current_system_message(messages: &[Message]) -> Option<SystemMessage>
     }
     Some(SystemMessage {
         content: UserContent::Text(content.join("\n\n")),
+        stable_prefix: get_initial_system_message(messages).and_then(|m| m.stable_prefix.clone()),
         sections,
         tools_added: tools,
         tools_removed: Vec::new(),
@@ -358,6 +360,7 @@ mod tests {
     fn system(added: Vec<Tool>, removed: &[&str]) -> Message {
         Message::System(SystemMessage {
             content: UserContent::Text(String::new()),
+            stable_prefix: None,
             sections: IndexMap::new(),
             tools_added: added,
             tools_removed: removed
