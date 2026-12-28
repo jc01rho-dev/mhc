@@ -40,7 +40,9 @@ use crate::types::{
 };
 use crate::utils::event_stream::AssistantMessageEventStream;
 use crate::utils::hash::short_hash;
-use crate::utils::json_parse::{StreamingJsonAccumulator, should_reparse_streaming_json};
+use crate::utils::json_parse::{
+    StreamingJsonAccumulator, finalize_tool_arguments, should_reparse_streaming_json,
+};
 use crate::utils::sanitize_unicode::sanitize_surrogates;
 use crate::utils::tool_schema_compat::normalize_tool_parameters_for_object_root;
 
@@ -1533,7 +1535,7 @@ pub async fn process_responses_stream(
 
 fn finish(
     state: &StreamState,
-    output: &AssistantMessage,
+    output: &mut AssistantMessage,
     model: &Model,
 ) -> Result<(), ResponsesStreamError> {
     let has_finalized_tool_call = output.content.iter().enumerate().any(|(index, block)| {
@@ -1561,6 +1563,14 @@ fn finish(
                     tool_call.name, tool_call.id
                 )));
             }
+        }
+    }
+    // A length-limited response can retain an open call without an output_item.done.
+    for slot in state.slots.values() {
+        if let Some(parser) = &slot.argument_parser
+            && let Some(ContentBlock::ToolCall(call)) = output.content.get_mut(slot.content_index)
+        {
+            finalize_tool_arguments(call, parser.raw());
         }
     }
     Ok(())
@@ -2067,7 +2077,8 @@ fn handle_event(
                     None
                 }
             };
-            // PERF-DIVERGENCE(senpi packages/ai/src/api/openai-responses-shared.ts): upstream publishes the argument value on every delta; this port appends incrementally and clones a snapshot only when should_reparse_streaming_json allows, and always at block end. Final arguments are identical.
+            // PERF-DIVERGENCE(senpi packages/ai/src/api/openai-responses-shared.ts): throttle
+            // preview snapshots; the final call is parsed from the authoritative raw arguments.
             if let Some((total_len, parsed)) = published {
                 slot.partial_json_parsed_len = total_len;
                 if let Some(ContentBlock::ToolCall(block)) = output.content.get_mut(content_index) {
@@ -2088,6 +2099,7 @@ fn handle_event(
             }) else {
                 return Ok(());
             };
+            // Still a preview: output_item.done or response.completed can correct this raw JSON.
             let (previous_partial_json, parsed) = {
                 let Some(slot) = state.slots.get_mut(&content_index) else {
                     return Ok(());
@@ -2273,44 +2285,16 @@ fn handle_event(
                 state.remove_slot(content_index);
             } else if item_type == "function_call"
                 && kind == Some(SlotKind::ToolCall)
-                && state
-                    .slots
-                    .get(&content_index)
-                    .is_some_and(|slot| slot.argument_parser.is_some())
-            {
-                let slot_partial_json = state
+                && let Some(parser) = state
                     .slots
                     .get(&content_index)
                     .and_then(|slot| slot.argument_parser.as_ref())
-                    .map(|parser| parser.raw().to_owned())
-                    .unwrap_or_default();
-                let arguments = field_str(&item, "arguments")
-                    .filter(|arguments| !arguments.is_empty())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| {
-                        if slot_partial_json.is_empty() {
-                            String::from("{}")
-                        } else {
-                            slot_partial_json
-                        }
-                    });
-                let parsed = {
-                    let Some(parser) = state
-                        .slots
-                        .get_mut(&content_index)
-                        .and_then(|slot| slot.argument_parser.as_mut())
-                    else {
-                        return Ok(());
-                    };
-                    parser
-                        .replace(&arguments)
-                        .as_object()
-                        .cloned()
-                        .unwrap_or_default()
-                };
+            {
+                let arguments =
+                    non_empty_field_str(&item, "arguments").unwrap_or_else(|| parser.raw());
                 let namespace = field_str(&item, "namespace").map(str::to_owned);
                 if let Some(ContentBlock::ToolCall(block)) = output.content.get_mut(content_index) {
-                    block.arguments = parsed;
+                    finalize_tool_arguments(block, arguments);
                     if let Some(namespace) = namespace {
                         block.namespace = Some(namespace);
                     }
@@ -3245,6 +3229,84 @@ mod tests {
                     && tool_call.name == "edit"
                     && Value::Object(tool_call.arguments.clone()) == expected
         ));
+    }
+
+    #[test]
+    fn function_call_depth_limit_applies_only_to_the_final_arguments() {
+        let model = test_model("openai-responses", "test", None);
+        let deep = format!(
+            r#"{{"items":{}0{},"dryRun":true}}"#,
+            "[".repeat(160),
+            "]".repeat(160)
+        );
+        let valid = r#"{"dryRun":true}"#;
+        let item = json!({"type":"function_call", "id":"fc_1", "call_id":"call_1", "name":"run"});
+        let stale = r#"{"dryRun":false}"#;
+        let completed = json!({"type":"response.completed", "response":{"status":"completed"}});
+        let backfill = json!({"type":"response.completed", "response":{"status":"completed", "output":[{
+            "type":"function_call", "id":"fc_1", "call_id":"call_1", "name":"run",
+            "status":"completed", "arguments":valid
+        }]}});
+        let limited = json!({"type":"response.incomplete", "response":{
+            "status":"incomplete", "incomplete_details":{"reason":"max_output_tokens"}
+        }});
+        let deep = deep.as_str();
+        for (delta, correction, item_args, terminal, too_deep) in [
+            (deep, None, Some(""), &completed, true),
+            (valid, None, Some(deep), &completed, true),
+            (deep, Some(valid), Some(""), &completed, false),
+            (stale, Some(deep), Some(valid), &completed, false),
+            (stale, Some(deep), None, &backfill, false),
+            (deep, None, None, &limited, true),
+        ] {
+            let mut output: AssistantMessage = serde_json::from_value(json!({
+                "content": [], "api": model.api, "provider": model.provider, "model": model.id,
+                "usage": Usage::default(), "stopReason": "pending", "timestamp": 0,
+            }))
+            .expect("output fixture");
+            let stream = AssistantMessageEventStream::assistant();
+            let mut events = vec![
+                json!({"type":"response.output_item.added", "item":item}),
+                json!({"type":"response.function_call_arguments.delta", "delta":delta}),
+            ];
+            if let Some(arguments) = correction {
+                events.push(
+                    json!({"type":"response.function_call_arguments.done", "arguments":arguments}),
+                );
+            }
+            if let Some(arguments) = item_args {
+                let mut done = item.clone();
+                done["arguments"] = json!(arguments);
+                events.push(json!({"type":"response.output_item.done", "item":done}));
+            }
+            events.push(terminal.clone());
+            process_responses_events(events, &mut output, &stream, &model, &Default::default())
+                .expect("responses stream");
+            let [ContentBlock::ToolCall(call)] = output.content.as_slice() else {
+                panic!("expected one function call");
+            };
+            if too_deep {
+                assert!(call.arguments.is_empty());
+                assert_eq!(call.incomplete, Some(true));
+                assert!(call.error_message.is_some());
+            } else {
+                assert_eq!(
+                    Value::Object(call.arguments.clone()),
+                    json!({"dryRun":true})
+                );
+                assert_eq!(call.incomplete, None);
+                assert_eq!(call.error_message, None);
+            }
+            if terminal == &limited {
+                assert_eq!(output.stop_reason, StopReason::Length);
+            } else {
+                assert_eq!(output.stop_reason, StopReason::ToolUse);
+                assert!(matches!(
+                    stream.queue().last(),
+                    Some(AssistantMessageEvent::ToolcallEnd { tool_call, .. }) if tool_call == call
+                ));
+            }
+        }
     }
 
     #[test]
