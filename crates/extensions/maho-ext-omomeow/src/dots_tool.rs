@@ -1,5 +1,5 @@
 //! The `dots_task` tool of omo-nyang `src/dots-tool.ts`. Which worker takes a piece, and when the fleet takes it instead, is
-//! decided by that script alone; this module only runs `dots-tool.ts run JSON` and hands back its answer.
+//! decided by that script alone; this module only runs `dots-tool.ts run` and hands back its answer.
 
 use maho_agent::types::AgentToolResult;
 use maho_ai::utils::abort::AbortSignal;
@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
+use tokio::io::AsyncWriteExt;
 
 pub const TOOL_NAME: &str = "dots_task";
 
@@ -28,7 +29,7 @@ pub fn dots_tool_script(directory: &Path) -> PathBuf {
     directory.join("dots-tool.ts")
 }
 
-/// Runs the script with its stdin held open. Closing it is how the script learns that nobody wants the answer any more, so an
+/// Runs the script with the input as the first line of its stdin, which is then held open. Closing it is how the script learns that nobody wants the answer any more, so an
 /// aborted call, a dropped future and a dead engine all end in the script cancelling the job it had started.
 pub fn piece_call(bun: String, script: PathBuf) -> PieceCall {
     Arc::new(move |input, signal| {
@@ -37,13 +38,16 @@ pub fn piece_call(bun: String, script: PathBuf) -> PieceCall {
             let mut child = tokio::process::Command::new(bun)
                 .arg(&script)
                 .arg("run")
-                .arg(input.to_string())
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
                 .map_err(|error| error.to_string())?;
-            let wanted = child.stdin.take();
+            let mut wanted = child.stdin.take();
+            if let Some(stdin) = &mut wanted {
+                // A script that ended before reading says why on stderr, which is reported below.
+                let _ = stdin.write_all(format!("{input}\n").as_bytes()).await;
+            }
             let mut finished = Box::pin(child.wait_with_output());
             let output = match &signal {
                 Some(signal) => tokio::select! {
@@ -162,7 +166,7 @@ mod tests {
     #[tokio::test]
     async fn the_last_line_of_the_script_is_the_answer() {
         let (path, call) = script(
-            "[ \"$1\" = run ] || exit 3\necho log line\nprintf '{\"text\":\"%s\",\"error\":true}\\n' ok\n",
+            "[ \"$1\" = run ] || exit 3\nread -r line\n[ \"$line\" = '{\"prompt\":\"p\"}' ] || exit 4\necho log line\nprintf '{\"text\":\"%s\",\"error\":true}\\n' ok\n",
         );
         let reply = call(json!({"prompt": "p"}), None).await.unwrap();
         assert_eq!(
