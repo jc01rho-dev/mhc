@@ -26,9 +26,13 @@ coding-agent).
 ## Rule 3 — Each item is checked against the fork, and carries a verdict
 
 For every changelog entry and every first-parent src merge, the round writes one verdict
-row: `ported` (with the mhc module), `port` (target module), `n/a` (with the reason),
-`unmeasured` (with why), or a `GAP-ASSIGNED` / `FIXED-BY/#N` marker where applicable.
-An item with no verdict is an open item, not a closed round.
+row:
+
+- `covered` — present in mhc; the note names the file read.
+- `FIXED-BY/#N` — ported in PR #N.
+- `partial` / `gap` — part / all of it is missing; the note names the tracking issue.
+- `n/a` — the fork has no such subsystem; the note names it.
+- `unverified` — not checked yet. The round stays open.
 
 ## Measuring coverage (exact commands and counts)
 
@@ -45,7 +49,7 @@ GIT_PAGER=cat git --git-dir=$MIRROR diff --name-only $BASE $HEAD -- ':(glob)pack
 GIT_PAGER=cat git --git-dir=$MIRROR diff -U0 $BASE $HEAD -- ':(glob)packages/*/CHANGELOG.md' | grep -c '^+- '
 # per-package bullet counts:
 for f in $(GIT_PAGER=cat git --git-dir=$MIRROR diff --name-only $BASE $HEAD -- ':(glob)packages/*/CHANGELOG.md'); do
-  printf '%-40s %s\n' "$f" "$(GIT_PAGER=cat git --git-dir=$MIRROR diff -U0 $BASE $HEAD -- "$f" | grep -c '^+- ')"
+  printf '%-40s %s\n' "$f" "$(GIT_PAGER=cat git --git-dir=$MIRROR diff -U0 $BASE $HEAD -- "$f" | grep -c '^+- ' || true)"  # grep exits 1 on 0 bullets
 done
 
 # 2. Every first-parent merge whose diff touches packages/*/src.
@@ -55,7 +59,7 @@ GIT_PAGER=cat git --git-dir=$MIRROR log --first-parent --merges --oneline $BASE.
 # 3. Whole-range totals for the ledger header.
 GIT_PAGER=cat git --git-dir=$MIRROR log --first-parent --oneline $BASE..$HEAD | wc -l         # first-parent commits
 GIT_PAGER=cat git --git-dir=$MIRROR log --first-parent --merges --oneline $BASE..$HEAD | wc -l # first-parent merges
-GIT_PAGER=cat git --git-dir=$MIRROR log --oneline --no-merges $BASE..$HEAD | wc -l             # non-merge commits
+GIT_PAGER=cat git --git-dir=$MIRROR log --oneline --no-merges $BASE..$HEAD | wc -l             # non-merge commits on every reachable path, not only first-parent
 ```
 
 Notes that bit the v2026.12.1-6 round:
@@ -83,7 +87,7 @@ Notes that bit the v2026.12.1-6 round:
 - `git diff --name-only` listed 6 `packages/*/CHANGELOG.md` files; `grep -c '^+- '` over
   all of them = 305 (268 coding-agent + 37 omitted).
 - First-parent merges touching `packages/*/src/**`: 227 (of 309 first-parent merges,
-  353 first-parent commits, 1433 non-merge commits).
+  353 first-parent commits, 1433 non-merge commits on all paths).
 
 ## Pre-close checklist
 
@@ -99,9 +103,8 @@ pin can advance independently; see `PINS.md`.
    `log --first-parent --merges $BASE..$HEAD -- ':(glob)packages/*/src/**'` has a verdict
    (ported / port / n/a), or is shown to be a release/merge commit carrying no source
    delta of its own.
-3. **Each entry carries a verdict.** A reference in a commit title is not proof of
-   a port. Check the current implementation and callers. Record unresolved entries
-   explicitly; neither `unmeasured` nor an assignment proves behavior parity.
+3. **Each entry carries a verdict** from Rule 3. A reference in a commit title is not proof
+   of a port: read the current implementation and its callers.
 4. **Coverage counts are recorded** in the ledger header (per-package bullet counts,
    first-parent src-merge count, tag range) and they agree with a re-run of the commands
    above.
