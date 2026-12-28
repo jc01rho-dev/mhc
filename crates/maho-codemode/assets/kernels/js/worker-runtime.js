@@ -81,6 +81,7 @@ export class JsWorkerRuntime {
 			callTool: (name, args) => this.#callTool(name, args, true),
 			emitStatus: (event) => this.#emitStatus(event),
 			moveChild: (child) => this.#movedChildren.add(child),
+			releaseGroup: (pid) => this.#onChildEvent?.({ pid, state: "group-released" }),
 			scopeRoot: options.scopeRoot,
 		});
 	}
@@ -141,7 +142,7 @@ export class JsWorkerRuntime {
 			const unawaitedNotice = promiseTracker.finishCellNotice();
 			if (unawaitedNotice !== undefined) this.#emitText("stderr", unawaitedNotice);
 			this.#lastMemoryReport = { memory: this.#memory?.afterCell() };
-			// Only a successful handoff escapes cell teardown. Keep the host PID until the child exits.
+			// Only a successful handoff escapes cell teardown. The host still owns the scoped group.
 			for (const child of this.#children.keys()) {
 				if (!this.#movedChildren.has(child)) continue;
 				this.#children.delete(child);
@@ -179,9 +180,10 @@ export class JsWorkerRuntime {
 		this.#children.set(child, stop);
 		const pid = Number.isInteger(child.pid) && child.pid > 0 ? child.pid : null;
 		if (!stop && pid !== null && process.platform !== "win32" && spawnOptions?.detached !== false) this.#ownedGroups.set(pid, child);
-		// The host keeps its own copy of live pids: if this worker is terminated
-		// while blocked, only the host can still retire them.
-		if (pid !== null) this.#onChildEvent?.({ pid, state: "spawned" });
+		// A blocked worker cannot run the stack's closer. Register the group before the
+		// leader can exit; its exit only retires the PID, not the group.
+		const scopedGroup = stop && process.platform !== "win32";
+		if (pid !== null) this.#onChildEvent?.({ pid, state: "spawned", ...(scopedGroup && { scopedGroup: true }) });
 		const forget = () => {
 			if (!stop) this.#children.delete(child);
 			if (pid !== null && this.#ownedGroups.get(pid) === child) this.#ownedGroups.delete(pid);

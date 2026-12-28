@@ -17,7 +17,7 @@ const ENDED_WATCH_RE = /^No terminal session found with id/u;
  * Teardown runs outside the cell context, so it still works after the cell was stopped; a stopped cell's children are
  * also ended by the runtime, its servers and temp dirs by the release hooks below, its watches by the host.
  */
-export function installScopeHelper({ callTool, emitStatus, moveChild, scopeRoot = tmpdir() }) {
+export function installScopeHelper({ callTool, emitStatus, moveChild, releaseGroup, scopeRoot = tmpdir() }) {
 	class CellScope extends AsyncDisposableStack {
 		#children = [];
 		#watches = [];
@@ -56,12 +56,28 @@ export function installScopeHelper({ callTool, emitStatus, moveChild, scopeRoot 
 			// Bun only creates a separate POSIX group with detached:true. Share its one-shot
 			// closer with the runtime until a successful move hands it to the stack alone.
 			let stopping;
-			const stop = () => stopping ??= runOutsideCell(() => stopChild(child));
+			let released = false;
+			const releaseIfEmpty = () => {
+				if (released || process.platform === "win32") return;
+				try {
+					process.kill(-child.pid, 0);
+				} catch (error) {
+					// Only ESRCH proves the group is gone. Never revisit a freed PGID on later disposal.
+					if (error?.code !== "ESRCH") return;
+					released = true;
+					releaseGroup(child.pid);
+				}
+			};
+			const stop = () => stopping ??= runOutsideCell(async () => {
+				if (!released) await stopChild(child);
+				releaseIfEmpty();
+			});
 			const owned = { [Symbol.for("senpi.scope.stopChild")]: stop };
 			if (process.platform !== "win32") owned.detached = true;
 			const child = Array.isArray(command)
 				? Bun.spawn(command, { ...options, ...owned })
 				: Bun.spawn({ ...command, ...owned });
+			child.exited.then(releaseIfEmpty, releaseIfEmpty);
 			try {
 				super.defer(stop);
 				this.#children.push(child);

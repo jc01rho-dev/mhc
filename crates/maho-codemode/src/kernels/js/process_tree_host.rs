@@ -208,6 +208,111 @@ async fn wait_for_exit(pids: &[u32], grace_ms: u64) -> Vec<u32> {
     remaining
 }
 
+#[cfg(unix)]
+type GroupMembers = HashMap<u32, String>;
+
+#[cfg(unix)]
+pub(super) type ScopedGroups = HashMap<u32, Option<tokio::task::JoinHandle<GroupMembers>>>;
+
+#[cfg(unix)]
+async fn group_members(include: impl Fn(u32) -> bool) -> HashMap<u32, GroupMembers> {
+    let mut members = HashMap::<u32, GroupMembers>::new();
+    for line in ps(&["-axo", "pid=,pgid=,lstart="]).await.lines() {
+        let mut fields = line.split_whitespace();
+        if let (Some(Ok(pid)), Some(Ok(group))) =
+            (fields.next().map(str::parse), fields.next().map(str::parse))
+            && include(group)
+        {
+            let start = fields.collect::<Vec<_>>().join(" ");
+            if !start.is_empty() {
+                members.entry(group).or_default().insert(pid, start);
+            }
+        }
+    }
+    members
+}
+
+/// Never await `ps` inside the cancellation-sensitive worker message read. Only
+/// surviving groups need a witness: a recycled PGID can itself become leaderless.
+#[cfg(unix)]
+pub(super) fn scoped_leader_exited(groups: &mut ScopedGroups, group: u32) {
+    use rustix::process::{Pid, test_kill_process_group};
+
+    if let Some(snapshot) = groups.get_mut(&group) {
+        if i32::try_from(group)
+            .ok()
+            .and_then(Pid::from_raw)
+            .is_some_and(|pgid| test_kill_process_group(pgid).is_ok())
+        {
+            *snapshot = Some(tokio::spawn(async move {
+                group_members(|id| id == group)
+                    .await
+                    .remove(&group)
+                    .unwrap_or_default()
+            }));
+        } else {
+            groups.remove(&group);
+        }
+    }
+}
+
+/// Live leaders go through the parent-checked tree sweep. Only a leaderless scoped
+/// group can escape it: its members have already been reparented outside the worker.
+#[cfg(unix)]
+pub(super) async fn retire_scoped_groups(groups: ScopedGroups, worker: Option<u32>) {
+    use rustix::process::{Pid, Signal, getpgrp, kill_process_group, test_kill_process};
+
+    if groups.is_empty() {
+        return;
+    }
+    let mut witnesses = HashMap::new();
+    for (group, snapshot) in groups {
+        let members = match snapshot {
+            Some(task) => match task.await {
+                Ok(members) => Some(members),
+                Err(error) => {
+                    maho_ext_api::diagnostic(&format!("scoped group snapshot failed: {error}"));
+                    continue;
+                }
+            },
+            None => None, // The worker was blocked before it could report the exit.
+        };
+        witnesses.insert(group, members);
+    }
+    let mut signalled = Vec::new();
+    for (group, pids) in group_members(|id| witnesses.contains_key(&id)).await {
+        if let Some(Some(original)) = witnesses.get(&group)
+            && !pids
+                .iter()
+                .any(|(pid, start)| original.get(pid) == Some(start))
+        {
+            continue;
+        }
+        let Some(pgid) = i32::try_from(group).ok().and_then(Pid::from_raw) else {
+            continue;
+        };
+        // A live PID (including EPERM) could be a new leader. Require ESRCH right
+        // before signalling, and never signal individual PIDs from the snapshot.
+        if group > 1
+            && Some(group) != worker
+            && pgid != getpgrp()
+            && !pids.contains_key(&group)
+            && test_kill_process(pgid) == Err(rustix::io::Errno::SRCH)
+        {
+            match kill_process_group(pgid, Signal::KILL) {
+                Ok(()) => signalled.extend(pids.into_keys()),
+                Err(rustix::io::Errno::SRCH) => (),
+                Err(error) => maho_ext_api::diagnostic(&format!(
+                    "scoped group {group} retirement failed: {error}"
+                )),
+            }
+        }
+    }
+    if !signalled.is_empty() {
+        wait_for_exit(&signalled, 1000).await;
+    }
+}
+
 pub async fn terminate_process_trees(roots: &[u32], options: TerminateProcessTreesOptions) {
     let mut live = Vec::new();
     for pid in roots {

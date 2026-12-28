@@ -15,6 +15,8 @@ pub struct WorkerSlot {
     mode: JavaScriptKernelMode,
     generation: u64,
     child_pids: std::collections::HashSet<u32>,
+    #[cfg(unix)]
+    scoped_groups: super::process_tree_host::ScopedGroups,
 }
 
 impl Default for WorkerSlot {
@@ -25,6 +27,8 @@ impl Default for WorkerSlot {
             mode: JavaScriptKernelMode::Worker,
             generation: 0,
             child_pids: Default::default(),
+            #[cfg(unix)]
+            scoped_groups: Default::default(),
         }
     }
 }
@@ -137,9 +141,21 @@ impl WorkerSlot {
             match message["event"]["state"].as_str() {
                 Some("spawned") => {
                     self.child_pids.insert(pid);
+                    #[cfg(unix)]
+                    if message["event"]["scopedGroup"] == true {
+                        self.scoped_groups.insert(pid, None);
+                    } else {
+                        self.scoped_groups.remove(&pid);
+                    }
                 }
                 Some("exited") => {
                     self.child_pids.remove(&pid);
+                    #[cfg(unix)]
+                    super::process_tree_host::scoped_leader_exited(&mut self.scoped_groups, pid);
+                }
+                #[cfg(unix)]
+                Some("group-released") => {
+                    self.scoped_groups.remove(&pid);
                 }
                 _ => {}
             }
@@ -170,6 +186,12 @@ impl WorkerSlot {
             )
             .await;
         }
+        #[cfg(unix)]
+        super::process_tree_host::retire_scoped_groups(
+            std::mem::take(&mut self.scoped_groups),
+            worker.group_pid(),
+        )
+        .await;
         // A worker blocked in a synchronous call is abandoned at the deadline; its termination keeps running detached.
         let _scope_root = worker.scope_root.take();
         let termination = tokio::spawn(async move { worker.terminate().await });

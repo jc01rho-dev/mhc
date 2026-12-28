@@ -560,3 +560,45 @@ async fn scope_is_not_installed_by_default() {
     kernel.close().await.expect("close");
     assert_eq!(value(&after), json!(3));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn discarding_a_blocked_worker_retires_a_moved_group_after_leader_exit() {
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let kernel = scope_kernel("scope-orphan-retirement").await;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    // Only the grandchild holds the socket. It exits on peer close even if retirement fails.
+    let code = format!(
+        r#"await using owner = scope();
+const script = `const socket = require('node:net').connect({port}, '127.0.0.1');
+socket.on('data', data => socket.write(data));
+socket.on('end', () => process.exit(0));`;
+const leader = owner.spawn(['sh', '-c', '"$1" -e "$2" &', 'sh', process.execPath, script], {{stdout:'ignore', stderr:'ignore'}});
+await leader.exited;
+globalThis.kept = owner.move();
+return leader.exitCode;"#
+    );
+    let first = kernel
+        .run(input("move", &code), |_| {})
+        .await
+        .expect("move");
+    assert_eq!(value(&first), json!(0));
+    let mut socket = tokio::time::timeout(Duration::from_secs(10), async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        socket.write_all(b"!").await.unwrap();
+        assert_eq!(socket.read_u8().await.unwrap(), b'!');
+        socket
+    })
+    .await
+    .expect("descendant alive after the successful move");
+
+    assert!(!stop_with_directory(&kernel, "ready(); while (true) {}").await);
+    let closed = tokio::time::timeout(Duration::from_secs(5), socket.read(&mut [0])).await;
+    kernel.close().await.expect("close");
+    assert_eq!(closed.expect("descendant socket closed").unwrap(), 0);
+}
