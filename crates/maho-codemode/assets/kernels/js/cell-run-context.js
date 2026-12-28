@@ -77,9 +77,40 @@ export function cellOfRejection(reason) {
 	return cellRuns.getStore();
 }
 
+// A callback belongs to the cell attaching it, not the one that created the promise.
+// Rejecting an enclosing new Promise cannot cancel that callback. Observe its chain
+// without installing a rejection handler or retaining completed values until stop.
+function then(onFulfilled, onRejected) {
+	const chain = Promise.prototype.then.call(this, onFulfilled, onRejected);
+	const cell = currentCell();
+	if (cell?.continuations) cell.continuations.push(new WeakRef(chain));
+	// A custom Symbol.species can return a frozen object or supply its own then.
+	if (Object.getPrototypeOf(chain) !== Promise.prototype || !Object.isExtensible(chain) || Object.hasOwn(chain, "then")) return chain;
+	return withCellThen(chain);
+}
+
+// Only decorate fresh promises from the cell facade, never the worker's prototype
+// or an existing promise passed through Promise.resolve by identity.
+function withCellThen(promise) {
+	return Object.defineProperty(promise, "then", { value: then, configurable: true, writable: true });
+}
+
+export function hasPendingContinuation(cell) {
+	return cell.continuations.some(ref => {
+		const chain = ref.deref();
+		return chain !== undefined && Bun.peek.status(chain) === "pending";
+	});
+}
+
 // Only new Promise and Promise.withResolvers create a resolver pair owned by the cell.
-const nativeMethods = new Map(["resolve", "reject", "try"]
-	.map(name => [name, Promise[name]?.bind(Promise)]));
+const nativeMethods = new Map();
+for (const name of ["resolve", "reject", "try"]) {
+	const method = Promise[name]?.bind(Promise);
+	if (method) nativeMethods.set(name, (...args) => {
+		const result = method(...args);
+		return result === args[0] ? result : withCellThen(result);
+	});
+}
 
 // A combinator can settle before its inputs. Track the actual input (including a .then chain
 // on an earlier cell's promise), without iterating twice or assimilating a thenable twice.
@@ -97,7 +128,7 @@ for (const name of ["all", "allSettled", "race", "any"]) {
 	const combine = Promise[name].bind(Promise);
 	nativeMethods.set(name, inputs => {
 		const cell = currentCell();
-		return combine(cell ? trackInputs(cell, inputs) : inputs);
+		return withCellThen(combine(cell ? trackInputs(cell, inputs) : inputs));
 	});
 }
 
@@ -126,7 +157,7 @@ export const cellPromise = new Proxy(Promise, {
 				throw error;
 			}
 		});
-		return promise;
+		return withCellThen(promise);
 	},
 });
 

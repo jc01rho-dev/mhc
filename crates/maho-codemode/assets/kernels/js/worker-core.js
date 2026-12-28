@@ -1,4 +1,4 @@
-import { assertCellLive, releaseCell, releasedCellError, runInCell } from "./cell-run-context.js";
+import { assertCellLive, hasPendingContinuation, releaseCell, releasedCellError, runInCell } from "./cell-run-context.js";
 import { kernelToolCallContext } from "./kernel-tools-context.js";
 import { kernelToolError } from "./kernel-tools-errors.js";
 import { createKernelToolPump } from "./kernel-tools-pump.js";
@@ -61,11 +61,11 @@ export function createWorkerCore(transport, options) {
 			return;
 		}
 		const startedAtMs = performance.now();
-		const cell = { cellId: message.cellId, interruption: null, pendingInputs: 0 };
+		const cell = { cellId: message.cellId, interruption: null, pendingInputs: 0, continuations: [] };
 		const finish = result => {
 			// Even an error result authorizes reuse. Let stop_active retire the worker if a
-			// sibling can still resume and mutate objects shared with the next cell.
-			if (cell.released && cell.pendingInputs > 0) return;
+			// sibling or a callback inside it can still mutate objects in the next cell.
+			if (cell.released && (cell.pendingInputs > 0 || hasPendingContinuation(cell))) return;
 			emit({ type: "result", cellId: message.cellId, ...result, durationMs: durationMs(startedAtMs), ...runtime.memoryReport, ...globalsReport() });
 		};
 		activeCell = cell;
@@ -82,6 +82,7 @@ export function createWorkerCore(transport, options) {
 		} catch (error) {
 			finish({ ok: false, error: bridgeError(error) });
 		} finally {
+			cell.continuations = null;
 			activeCell = null;
 		}
 	}

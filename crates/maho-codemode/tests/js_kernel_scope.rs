@@ -405,9 +405,8 @@ const { value: guarded } = await new Promise(() => ready()).catch(() => ({ value
     assert_eq!(value(&after), json!(42));
 }
 
-#[tokio::test]
-async fn a_rejected_all_cannot_leave_a_callback_to_mutate_the_next_cell() {
-    let kernel = scope_kernel("scope-pending-sibling").await;
+async fn assert_pending_callback_retires_worker(session: &str, code: &str) {
+    let kernel = scope_kernel(session).await;
     let before = kernel
         .run(
             input(
@@ -419,14 +418,7 @@ async fn a_rejected_all_cannot_leave_a_callback_to_mutate_the_next_cell() {
         .await
         .expect("before");
     assert_eq!(value(&before), json!(1));
-    let retained = stop_with_directory(
-        &kernel,
-        r#"await Promise.all([
-  gate.then(() => { globalThis.state.value = 0; }),
-  new Promise(() => ready())
-]);"#,
-    )
-    .await;
+    let retained = stop_with_directory(&kernel, code).await;
     let after = kernel
         .run(
             input(
@@ -443,6 +435,32 @@ return state.value;"#,
     kernel.close().await.expect("close");
     assert_eq!(value(&after), json!(42));
     assert!(!retained);
+}
+
+#[tokio::test]
+async fn a_rejected_all_cannot_leave_a_callback_to_mutate_the_next_cell() {
+    assert_pending_callback_retires_worker(
+        "scope-pending-sibling",
+        r#"await Promise.all([
+  gate.then(() => { globalThis.state.value = 0; }),
+  new Promise(() => ready())
+]);"#,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn rejecting_a_wrapper_does_not_cancel_its_callback_on_an_earlier_promise() {
+    assert_pending_callback_retires_worker(
+        "scope-pending-callback",
+        r#"await Promise.all([
+  new Promise(resolve => {
+    gate.then(() => { globalThis.state.value = 0; resolve(); });
+  }),
+  new Promise(() => ready())
+]);"#,
+    )
+    .await;
 }
 
 #[tokio::test]
