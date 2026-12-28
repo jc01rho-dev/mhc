@@ -322,6 +322,9 @@ fn erasure_keeps_every_remaining_token_in_place() {
         ("sql<User>`x`", "sql      `x`"),
         ("sql<A | B>`x`", "sql       `x`"),
         ("x as number\n(42)", "x;         \n(42)"),
+        ("x as number\n[42]", "x;         \n[42]"),
+        ("x as A | B\n[].at(0)", "x;        \n[].at(0)"),
+        ("x as T[K]", "x        "),
         ("x as {\n a: 1 }", "x     \n       "),
     ] {
         assert_eq!(

@@ -4,12 +4,12 @@ import { REGEX_PREFIX_KEYWORDS, isDecimalDigit, isDeclarationContinuation, isExp
 
 /** Capture only an expression tail in a cell without its own explicit return. */
 export function captureLastExpression(code) {
-	const { lastStatementStart, bareBlockStart, firstReturn } = scanTopLevelStatements(code);
+	const { lastStatementStart, bareBlockStart, firstReturn, expressionEnd } = scanTopLevelStatements(code);
 	let start = lastStatementStart;
 	// Try the entire object expression before accepting a split at `}`: `{} + 2` is one expression,
 	// but `{ using x = null; } + 2` ends a block and `{} /re/.test(s)` starts a regex.
 	if (bareBlockStart !== undefined) {
-		const candidate = code.slice(bareBlockStart).trim().replace(/;+$/u, "");
+		const candidate = code.slice(bareBlockStart, expressionEnd).trim().replace(/;+$/u, "");
 		if (compilesAsJavaScript(`return (${candidate}\n);`)) start = bareBlockStart;
 		else if (start === bareBlockStart) return code;
 	}
@@ -61,6 +61,7 @@ function scanTopLevelStatements(code) {
 	let asyncAtStatementStart = false;
 	let topBlock = null;
 	let bareBlockStart;
+	let expressionEnd;
 	let pendingStatementEnd = false;
 	let pendingDoWhile = false;
 	let firstReturn;
@@ -128,7 +129,7 @@ function scanTopLevelStatements(code) {
 				}
 			}
 			canStartRegex = !isPropertyName && REGEX_PREFIX_KEYWORDS.has(token);
-			pendingControlParen = !isPropertyName && CONTROL_PAREN_KEYWORDS.has(token);
+			pendingControlParen = !isPropertyName && (CONTROL_PAREN_KEYWORDS.has(token) || (previousToken === "for" && token === "await"));
 			lastToken = isPropertyName ? "" : token;
 			lastSignificant = code[end - 1];
 			index = end - 1;
@@ -196,7 +197,9 @@ function scanTopLevelStatements(code) {
 		}
 		if (char === ";" && round === 0 && square === 0 && curly === 0) {
 			const nextIndex = nextSignificantIndex(code, index + 1);
-			if (nextIndex < code.length && !isContinuationKeyword(code, nextIndex)) start = nextIndex;
+			// Ignore the terminator in the compile probe even when comments follow it.
+			if (nextIndex === code.length) expressionEnd = index;
+			else if (!isContinuationKeyword(code, nextIndex)) start = nextIndex;
 			canStartRegex = true;
 			lastSignificant = char;
 			pendingControlParen = false;
@@ -208,6 +211,7 @@ function scanTopLevelStatements(code) {
 	}
 	return {
 		lastStatementStart: start,
+		expressionEnd,
 		bareBlockStart,
 		firstReturn,
 	};

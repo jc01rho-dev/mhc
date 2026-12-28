@@ -26,7 +26,17 @@ fn model_dialect_selection_preserves_family_boundaries() {
 
 #[test]
 fn disabled_languages_are_rejected() {
-    assert!(build_eval_prompt(&Languages { js: false }, &EvalPromptOptions::default()).is_err());
+    let disabled = Languages { js: false };
+    assert!(build_eval_prompt(&disabled, &EvalPromptOptions::default()).is_err());
+    let options = EvalPromptOptions {
+        js_runtime: js_runtime("bun", "1.4.5"),
+        js_cells: maho_codemode::config::feature_settings::JsCellsSettings {
+            typescript: true,
+            scope: true,
+        },
+        ..Default::default()
+    };
+    assert!(build_eval_prompt(&disabled, &options).is_err());
 }
 
 #[test]

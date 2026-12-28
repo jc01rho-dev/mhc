@@ -52,10 +52,45 @@ pub fn erase_typescript(code: &str) -> TypeErasure {
     parser
         .set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())
         .expect("TypeScript grammar");
-    let Some(tree) = parser.parse(code, None) else {
+    let Some(mut tree) = parser.parse(code, None) else {
         return TypeErasure::Invalid;
     };
-    if tree.root_node().has_error() || contains_flow_type(tree.root_node()) {
+    // TypeScript allows no line break before the `[` of an array or indexed access type; the grammar does, so
+    // `x as T` swallows an array that starts the next statement. Parse again with that statement boundary.
+    let mut probe = code.as_bytes().to_vec();
+    loop {
+        let boundaries = postfix_types_over_a_line_break(code, &probe, tree.root_node());
+        if boundaries.is_empty() {
+            break;
+        }
+        for (start, end) in boundaries {
+            probe[start..end].fill(b' ');
+            probe[start] = b';';
+        }
+        let Some(reparsed) = parser.parse(&probe, None) else {
+            return TypeErasure::Invalid;
+        };
+        tree = reparsed;
+    }
+    if tree.root_node().has_error() {
+        // The grammar has no rule for `export { type as value }`, which exports a value named `type`.
+        let root = tree.root_node();
+        let broken_clause = root.named_children(&mut root.walk()).find(|node| {
+            node.kind() == "export_statement"
+                && node
+                    .named_children(&mut node.walk())
+                    .any(|child| child.kind() == "export_clause" && child.has_error())
+        });
+        return broken_clause.map_or(TypeErasure::Invalid, |export| {
+            let (line, column) = line_column(code, export.start_byte());
+            TypeErasure::Unsupported {
+                construct: "value export",
+                line,
+                column,
+            }
+        });
+    }
+    if contains_flow_type(tree.root_node()) {
         return TypeErasure::Invalid;
     }
     let mut blanks = Vec::new();
@@ -80,6 +115,29 @@ pub fn erase_typescript(code: &str) -> TypeErasure {
         }
     }
     TypeErasure::Erased(apply_blanks(code, blanks))
+}
+
+/// The gaps between a type and a `[` on a later line that the grammar joined to it.
+fn postfix_types_over_a_line_break(
+    code: &str,
+    probe: &[u8],
+    root: Node<'_>,
+) -> Vec<(usize, usize)> {
+    let mut boundaries = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if matches!(node.kind(), "lookup_type" | "array_type")
+            && let Some(base) = node.named_child(0)
+            && let Some(bracket) = next_syntax_sibling(base)
+            && bracket.kind() == "["
+            && probe[base.end_byte()] != b';'
+            && code[base.end_byte()..bracket.start_byte()].contains(is_line_terminator)
+        {
+            boundaries.push((base.end_byte(), bracket.start_byte()));
+        }
+        stack.extend(node.named_children(&mut node.walk()));
+    }
+    boundaries
 }
 
 // The grammar also accepts Flow. Inspect descendants before a whole annotation or declaration is erased.
@@ -333,6 +391,12 @@ fn ends_statement(code: &str, node: Node<'_>) -> bool {
     std::iter::successors(Some(node), |n| n.parent())
         .find_map(next_syntax_sibling)
         .is_some_and(|next| {
+            // A `;` that is not in the source is the boundary `erase_typescript` parsed with.
+            if next.kind() == ";" {
+                return code.as_bytes().get(next.start_byte()) != Some(&b';')
+                    && next.start_byte() == node.end_byte()
+                    && !next.byte_range().is_empty();
+            }
             code[next.byte_range()].starts_with(['(', '['])
                 && code[node.end_byte()..next.start_byte()].contains(is_line_terminator)
         })
