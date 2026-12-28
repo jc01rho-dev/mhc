@@ -99,6 +99,7 @@ async fn operators_continue_objects_but_can_start_expressions_after_blocks() {
             "{ valueOf() { return 12; } } / 3; // result",
             "{ valueOf() { return 12; } } / 3; /* result */",
             "{ valueOf() { return 12; } }\n/ 3; // result",
+            "{ valueOf() { return 12; } } / 3; // 4; {}",
             "{ a: 1 } !== null",
             "{ using x = null; } -2",
             "if (true) {} +3",
@@ -113,6 +114,7 @@ async fn operators_continue_objects_but_can_start_expressions_after_blocks() {
             Some(serde_json::json!("[object Object]2")),
             Some(serde_json::json!("[object Object]2")),
             Some(serde_json::json!(true)),
+            Some(serde_json::json!(4)),
             Some(serde_json::json!(4)),
             Some(serde_json::json!(4)),
             Some(serde_json::json!(4)),
@@ -148,6 +150,7 @@ async fn only_cell_returns_bypass_the_auto_display_limit() {
     return "x".repeat(10000);
   }
 } 0"#,
+            r#"outer: { return "x".repeat(10000); }; 0"#,
         ],
     )
     .await;
@@ -162,6 +165,7 @@ async fn only_cell_returns_bypass_the_auto_display_limit() {
     assert_eq!(results[5].as_deref(), Some(full.as_str()));
     assert_eq!(results[6].as_deref(), Some(full.as_str()));
     assert_eq!(results[7].as_deref(), Some(full.as_str()));
+    assert_eq!(results[8].as_deref(), Some(full.as_str()));
 }
 
 /// mhc keeps showing a bare object literal, which upstream runs as a block since senpi#7489.
