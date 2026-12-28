@@ -28,7 +28,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["preserve_order"] }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 xkeysym = "=0.2.1"
-zbus = { version = "=5.19.0", default-features = false, features = [
+zbus = { version = "=5.19.1", default-features = false, features = [
     "async-io",
     "blocking-api",
 ] }
