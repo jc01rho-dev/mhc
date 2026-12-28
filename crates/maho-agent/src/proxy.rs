@@ -15,7 +15,9 @@ use maho_ai::utils::abort::AbortSignal;
 use maho_ai::utils::event_stream::{
     AssistantMessageEventStream, create_assistant_message_event_stream,
 };
-use maho_ai::utils::json_parse::parse_streaming_json;
+use maho_ai::utils::json_parse::{
+    StreamingJsonAccumulator, parse_streaming_json, should_reparse_streaming_json,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -194,13 +196,9 @@ pub fn stream_proxy(
     stream
 }
 
-async fn run_proxy_stream(
-    stream: &AssistantMessageEventStream,
-    model: &Model,
-    context: &Context,
-    options: &ProxyStreamOptions,
-) {
-    let mut partial = AssistantMessage {
+/// A fresh assistant message whose stream has not produced anything yet.
+fn pending_message(model: &Model) -> AssistantMessage {
+    AssistantMessage {
         credential_served_recently: None,
         thinking_level: None,
         provider_diagnostic: None,
@@ -226,14 +224,31 @@ async fn run_proxy_stream(
         end_turn: None,
         timing: None,
         timestamp: now_ms(),
-    };
-    let mut partial_json: BTreeMap<usize, String> = BTreeMap::new();
+    }
+}
+
+/// Raw arguments and last published length of one tool call still streaming, by content index.
+#[derive(Default)]
+struct StreamedArguments {
+    accumulator: StreamingJsonAccumulator,
+    /// Accumulator raw length at the last arguments value cloned into the tool-call block.
+    published_len: usize,
+}
+
+async fn run_proxy_stream(
+    stream: &AssistantMessageEventStream,
+    model: &Model,
+    context: &Context,
+    options: &ProxyStreamOptions,
+) {
+    let mut partial = pending_message(model);
+    let mut argument_accumulators: BTreeMap<usize, StreamedArguments> = BTreeMap::new();
     let mut saw_terminal_event = false;
 
     match read_proxy_body(
         stream,
         &mut partial,
-        &mut partial_json,
+        &mut argument_accumulators,
         &mut saw_terminal_event,
         model,
         context,
@@ -246,6 +261,7 @@ async fn run_proxy_stream(
                 // A clean EOF without a done/error event means the server dropped the
                 // response mid-stream. Surface it as an error instead of leaving
                 // consumers waiting on a result that never arrives.
+                settle_open_tool_calls(&mut partial, &argument_accumulators);
                 partial.stop_reason = StopReason::Error;
                 partial.error_message = Some(
                     "Connection closed by proxy server before the response completed".to_owned(),
@@ -258,6 +274,7 @@ async fn run_proxy_stream(
         }
         Err(error) => {
             let aborted = options.signal.as_ref().is_some_and(AbortSignal::aborted);
+            settle_open_tool_calls(&mut partial, &argument_accumulators);
             partial.stop_reason = if aborted {
                 StopReason::Aborted
             } else {
@@ -285,7 +302,7 @@ struct ProxyError {
 async fn read_proxy_body(
     stream: &AssistantMessageEventStream,
     partial: &mut AssistantMessage,
-    partial_json: &mut BTreeMap<usize, String>,
+    argument_accumulators: &mut BTreeMap<usize, StreamedArguments>,
     saw_terminal_event: &mut bool,
     model: &Model,
     context: &Context,
@@ -389,7 +406,7 @@ async fn read_proxy_body(
                     continue;
                 }
                 let line = String::from_utf8_lossy(line);
-                if let Some(event) = process_line(&line, partial, partial_json)? {
+                if let Some(event) = process_line(&line, partial, argument_accumulators)? {
                     if matches!(
                         event,
                         AssistantMessageEvent::Done { .. } | AssistantMessageEvent::Error { .. }
@@ -413,7 +430,7 @@ async fn read_proxy_body(
     // process whatever is left in the buffer.
     if !buffer.is_empty() {
         let line = String::from_utf8_lossy(&buffer).into_owned();
-        if let Some(event) = process_line(&line, partial, partial_json)? {
+        if let Some(event) = process_line(&line, partial, argument_accumulators)? {
             if matches!(
                 event,
                 AssistantMessageEvent::Done { .. } | AssistantMessageEvent::Error { .. }
@@ -430,7 +447,7 @@ async fn read_proxy_body(
 fn process_line(
     line: &str,
     partial: &mut AssistantMessage,
-    partial_json: &mut BTreeMap<usize, String>,
+    argument_accumulators: &mut BTreeMap<usize, StreamedArguments>,
 ) -> Result<Option<AssistantMessageEvent>, ProxyError> {
     let Some(data) = line.strip_prefix("data: ") else {
         return Ok(None);
@@ -443,7 +460,7 @@ fn process_line(
         serde_json::from_str(data).map_err(|error| ProxyError {
             message: error.to_string(),
         })?;
-    process_proxy_event(proxy_event, partial, partial_json)
+    process_proxy_event(proxy_event, partial, argument_accumulators)
 }
 
 /// TS assigns into a possibly-sparse content array (`content[i] = block`). This port pads any gap
@@ -455,11 +472,24 @@ fn ensure_block(content: &mut Vec<ContentBlock>, index: usize) {
     }
 }
 
+/// Gives the calls a cut stream left open the arguments a full parse of their text gives.
+fn settle_open_tool_calls(
+    partial: &mut AssistantMessage,
+    argument_accumulators: &BTreeMap<usize, StreamedArguments>,
+) {
+    for (content_index, streamed) in argument_accumulators {
+        if let Some(ContentBlock::ToolCall(tool_call)) = partial.content.get_mut(*content_index) {
+            let parsed = parse_streaming_json(Some(streamed.accumulator.raw()));
+            tool_call.arguments = parsed.as_object().cloned().unwrap_or_default();
+        }
+    }
+}
+
 /// Process a proxy event and update the partial message.
 fn process_proxy_event(
     proxy_event: ProxyAssistantMessageEvent,
     partial: &mut AssistantMessage,
-    partial_json: &mut BTreeMap<usize, String>,
+    argument_accumulators: &mut BTreeMap<usize, StreamedArguments>,
 ) -> Result<Option<AssistantMessageEvent>, ProxyError> {
     Ok(match proxy_event {
         ProxyAssistantMessageEvent::Start => Some(AssistantMessageEvent::Start {
@@ -585,7 +615,7 @@ fn process_proxy_event(
                 thought_signature: None,
                 namespace: None,
             });
-            partial_json.insert(content_index, String::new());
+            argument_accumulators.insert(content_index, StreamedArguments::default());
             Some(AssistantMessageEvent::ToolcallStart {
                 content_index,
                 partial: partial.clone(),
@@ -602,10 +632,20 @@ fn process_proxy_event(
             let content = partial.content.get_mut(content_index).ok_or_else(invalid)?;
             match content {
                 ContentBlock::ToolCall(tool_call) => {
-                    let entry = partial_json.entry(content_index).or_default();
-                    entry.push_str(&delta);
-                    let parsed = parse_streaming_json(Some(entry));
-                    tool_call.arguments = parsed.as_object().cloned().unwrap_or_default();
+                    let streamed = argument_accumulators.entry(content_index).or_default();
+                    streamed.accumulator.append(&delta);
+                    let total_len = streamed.accumulator.raw().len();
+                    // Cloning the parsed value on every delta is a deep copy, so publish at the
+                    // same geometric intervals as the other streaming ports, and always at call end.
+                    if should_reparse_streaming_json(total_len, streamed.published_len) {
+                        streamed.published_len = total_len;
+                        tool_call.arguments = streamed
+                            .accumulator
+                            .value()
+                            .as_object()
+                            .cloned()
+                            .unwrap_or_default();
+                    }
                     Some(AssistantMessageEvent::ToolcallDelta {
                         content_index,
                         delta,
@@ -625,9 +665,16 @@ fn process_proxy_event(
             };
             match content {
                 ContentBlock::ToolCall(current) => {
-                    let tool_call = tool_call.unwrap_or_else(|| current.clone());
+                    let streamed = argument_accumulators.remove(&content_index);
+                    let tool_call = tool_call.unwrap_or_else(|| {
+                        let mut current = current.clone();
+                        if let Some(streamed) = &streamed {
+                            let parsed = parse_streaming_json(Some(streamed.accumulator.raw()));
+                            current.arguments = parsed.as_object().cloned().unwrap_or_default();
+                        }
+                        current
+                    });
                     partial.content[content_index] = ContentBlock::ToolCall(tool_call.clone());
-                    partial_json.remove(&content_index);
                     Some(AssistantMessageEvent::ToolcallEnd {
                         content_index,
                         tool_call,
@@ -643,6 +690,7 @@ fn process_proxy_event(
             usage,
             provider_thinking_level,
         } => {
+            settle_open_tool_calls(partial, argument_accumulators);
             partial.stop_reason = reason;
             partial.usage = usage;
             if provider_thinking_level.is_some() {
@@ -661,6 +709,7 @@ fn process_proxy_event(
             usage,
             provider_thinking_level,
         } => {
+            settle_open_tool_calls(partial, argument_accumulators);
             partial.stop_reason = error_stop_reason(reason);
             partial.error_message = error_message;
             partial.error_cause = error_cause;
@@ -961,5 +1010,109 @@ mod tests {
     #[tokio::test]
     async fn cancellation_settles_with_an_unfinished_error_body() {
         abort_stalled_response(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{").await;
+    }
+
+    fn process_event(
+        partial: &mut AssistantMessage,
+        argument_accumulators: &mut BTreeMap<usize, StreamedArguments>,
+        event: ProxyAssistantMessageEvent,
+    ) -> AssistantMessageEvent {
+        process_proxy_event(event, partial, argument_accumulators)
+            .expect("process proxy event")
+            .expect("event emitted")
+    }
+
+    #[test]
+    fn streamed_tool_arguments_accumulate_split_deltas_nested_object_and_final_value() {
+        // Given a nested payload split into small deltas, including splits inside keys and strings.
+        let raw = r#"{"path":"src/app.ts","meta":{"count":42,"ok":true,"tags":["a","b"]},"text":"hi there"}"#;
+        let mut partial = pending_message(&model());
+        let mut argument_accumulators = BTreeMap::new();
+        process_event(
+            &mut partial,
+            &mut argument_accumulators,
+            ProxyAssistantMessageEvent::ToolcallStart {
+                content_index: 0,
+                id: "call".to_owned(),
+                tool_name: "edit".to_owned(),
+            },
+        );
+
+        // When every fragment arrives as its own delta.
+        let mut prefix = String::new();
+        for delta in raw.as_bytes().chunks(3) {
+            let delta = std::str::from_utf8(delta).expect("utf8");
+            prefix.push_str(delta);
+            process_event(
+                &mut partial,
+                &mut argument_accumulators,
+                ProxyAssistantMessageEvent::ToolcallDelta {
+                    content_index: 0,
+                    delta: delta.to_owned(),
+                },
+            );
+            // Then the block keeps the full parse of the prefix, without scratch state.
+            let ContentBlock::ToolCall(call) = &partial.content[0] else {
+                panic!("expected tool call block");
+            };
+            let expected = parse_streaming_json(Some(&prefix))
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            assert_eq!(call.arguments, expected, "prefix: {prefix}");
+            assert!(!call.arguments.contains_key("partialJson"));
+        }
+
+        // When the call ends without an explicit final payload.
+        process_event(
+            &mut partial,
+            &mut argument_accumulators,
+            ProxyAssistantMessageEvent::ToolcallEnd {
+                content_index: 0,
+                tool_call: None,
+            },
+        );
+
+        // Then the published arguments are the complete nested object.
+        let ContentBlock::ToolCall(call) = &partial.content[0] else {
+            panic!("expected tool call block");
+        };
+        let expected: Value = serde_json::from_str(raw).expect("whole payload");
+        assert_eq!(Value::Object(call.arguments.clone()), expected);
+
+        // And a call left open by a cut stream settles to its full parse when done arrives.
+        process_event(
+            &mut partial,
+            &mut argument_accumulators,
+            ProxyAssistantMessageEvent::ToolcallStart {
+                content_index: 1,
+                id: "open".to_owned(),
+                tool_name: "lookup".to_owned(),
+            },
+        );
+        process_event(
+            &mut partial,
+            &mut argument_accumulators,
+            ProxyAssistantMessageEvent::ToolcallDelta {
+                content_index: 1,
+                delta: r#"{"nested":{"value":"hel"#.to_owned(),
+            },
+        );
+        process_event(
+            &mut partial,
+            &mut argument_accumulators,
+            ProxyAssistantMessageEvent::Done {
+                reason: StopReason::Stop,
+                usage: Usage::default(),
+                provider_thinking_level: None,
+            },
+        );
+        let ContentBlock::ToolCall(open) = &partial.content[1] else {
+            panic!("expected open tool call block");
+        };
+        assert_eq!(
+            Value::Object(open.arguments.clone()),
+            parse_streaming_json(Some(r#"{"nested":{"value":"hel"#))
+        );
     }
 }
