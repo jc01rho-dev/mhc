@@ -114,6 +114,7 @@ pub struct JavaScriptKernelStart {
 }
 
 pub struct JavaScriptKernel {
+    watches: Arc<Mutex<crate::tool::scoped_watches::WorkerWatches>>,
     memory_measure: crate::extension::kernel_registry::KernelMeasure,
     cached_memory: Arc<Mutex<Option<u64>>>,
     commands: mpsc::UnboundedSender<Command>,
@@ -307,6 +308,7 @@ impl JavaScriptKernel {
             }),
             Arc::new(move || worker_pid.lock().expect("JS pid lock").is_some()),
         ));
+        let watches = slot.watches.clone();
         let actor = tokio::spawn(run_actor(
             options,
             slot,
@@ -323,6 +325,7 @@ impl JavaScriptKernel {
             shutdown.abort(owner_signal.reason());
         }
         Ok(Self {
+            watches,
             memory_measure,
             cached_memory,
             commands,
@@ -401,7 +404,11 @@ impl JavaScriptKernel {
         let loaded_path = input.loaded_path.take();
         let model_env = input.model_env.take();
         let loader = self.loader.clone();
+        let watches = self.watches.clone();
         let prepare = Box::new(move || {
+            if let Some(cell) = input.scoped_watches.take() {
+                cell.bind(watches);
+            }
             let (code, source) =
                 crate::kernels::shared::cell_source_at_start::input_at_start(&input)?;
             if code.starts_with(PREPARED_CELL_PREFIX) {

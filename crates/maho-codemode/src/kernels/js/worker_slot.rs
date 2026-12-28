@@ -3,10 +3,14 @@ use super::{
     worker_host::{JavaScriptKernelMode, WorkerHost},
     worker_startup::{WorkerStartupOptions, explicit_or_resolved_worker_entry},
 };
-use crate::kernels::shared::subprocess_process::ProcessError;
+use crate::{
+    kernels::shared::subprocess_process::ProcessError, tool::scoped_watches::WorkerWatches,
+};
 use serde_json::Value;
+use std::sync::{Arc, Mutex};
 
 pub struct WorkerSlot {
+    pub(super) watches: Arc<Mutex<WorkerWatches>>,
     worker: Option<WorkerHost>,
     mode: JavaScriptKernelMode,
     generation: u64,
@@ -16,6 +20,7 @@ pub struct WorkerSlot {
 impl Default for WorkerSlot {
     fn default() -> Self {
         Self {
+            watches: Default::default(),
             worker: None,
             mode: JavaScriptKernelMode::Worker,
             generation: 0,
@@ -143,6 +148,12 @@ impl WorkerSlot {
     }
     pub async fn retire(&mut self) -> Result<WorkerRetirement, ProcessError> {
         self.generation += 1;
+        let watches = self.watches.clone();
+        let (result, ()) = tokio::join!(self.retire_process(), WorkerWatches::retire(&watches));
+        result
+    }
+
+    async fn retire_process(&mut self) -> Result<WorkerRetirement, ProcessError> {
         let Some(mut worker) = self.worker.take() else {
             return Ok(WorkerRetirement::Terminated);
         };

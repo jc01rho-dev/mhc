@@ -93,12 +93,6 @@ impl CellHandler {
         self.emit_status = Some(emitter);
     }
 
-    /// Consumes a `scope().monitor()` report. It is read even after the cell was stopped: that is when the host has
-    /// to know which watches the cell still held.
-    pub fn observe_scoped_watch(&mut self, message: &Value) -> bool {
-        self.scoped_watches.observe(message)
-    }
-
     pub async fn handle(&mut self, message: &Value) -> Result<(), String> {
         if !self.builder.state.active {
             return Ok(());
@@ -160,6 +154,27 @@ impl CellHandler {
         let metric = create_tool_call_metric(name, started);
         let metric_index = self.builder.state.tool_call_metrics.len();
         self.builder.state.tool_call_metrics.push(metric.clone());
+        let scoped = message["scoped"] == true && matches!(name, "monitor" | "kill_bash");
+        let starts_watch = scoped && name == "monitor";
+        let mut message = message.clone();
+        let enabled = self.builder.state.input.language == super::types::EvalLanguage::Js
+            && self.runtime.settings.js_cells.scope;
+        let refused = if starts_watch {
+            !enabled
+                || message["args"]["persistent"] == true
+                || !message["args"]["action"].is_null()
+        } else if scoped {
+            let id = message["args"]["bash_id"].as_str();
+            let token = message["args"]["scopeToken"].as_str();
+            let owned = enabled
+                && id
+                    .zip(token)
+                    .is_some_and(|(id, token)| self.scoped_watches.claim(id, token));
+            message["args"] = json!({"bash_id":id});
+            !owned
+        } else {
+            false
+        };
         let args = bound_tool_call_args(&message["args"]);
         let capture = ToolCallCapture {
             call_id: cap_code_points(call_id, MAX_CAPTURED_IDENTIFIER_CODE_POINTS),
@@ -175,10 +190,7 @@ impl CellHandler {
         let agent_bridge = self.agent_bridge.clone();
         let emit_status = self.emit_status.clone();
         let environments = self.environments.clone();
-        let scoped = message["scoped"] == true && matches!(name, "monitor" | "kill_bash");
-        let starts_watch = scoped && name == "monitor";
         let watches = self.scoped_watches.clone();
-        let message = message.clone();
         let call: PendingCellToolCall = Box::pin(async move {
             let name = message["toolName"].as_str().unwrap_or("");
             let call_id = message["callId"].as_str().unwrap_or("");
@@ -187,7 +199,9 @@ impl CellHandler {
                 ..Default::default()
             };
             let mut error_code = None;
-            let reply = if name == "completion"
+            let reply = if refused {
+                Err("Invalid scoped watch request".into())
+            } else if name == "completion"
                 && let Some(complete) = runtime.complete.as_ref()
             {
                 match crate::completion::tool_bridge::to_completion_request(&message["args"]) {
@@ -329,11 +343,20 @@ impl CellHandler {
                     Ok(outcome) => outcome
                         .map(|result| {
                             let ok = !tool_result_is_error(&result);
+                            let mut value = marshal_tool_result(&result);
                             if starts_watch
                                 && ok
-                                && let Some(id) = result.details["bash_id"].as_str()
+                                && let Some(id) = result.details["bash_id"]
+                                    .as_str()
+                                    .filter(|id| !id.is_empty())
                             {
-                                watches.hold(id);
+                                value["scopeToken"] =
+                                    json!(watches.hold(id, runtime.executor.clone()));
+                            } else if scoped
+                                && name == "kill_bash"
+                                && let Some(id) = message["args"]["bash_id"].as_str()
+                            {
+                                watches.confirm_stop(id, &result);
                             }
                             let preview = ok.then(|| tool_call_result_preview(&result)).flatten();
                             let error = (!ok)
@@ -351,7 +374,7 @@ impl CellHandler {
                                     })
                                 })
                                 .flatten();
-                            (marshal_tool_result(&result), ok, preview, error)
+                            (value, ok, preview, error)
                         })
                         .map_err(|error| {
                             error_code =

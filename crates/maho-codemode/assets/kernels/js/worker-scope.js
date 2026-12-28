@@ -20,6 +20,7 @@ const ENDED_WATCH_RE = /^No terminal session found with id/u;
 export function installScopeHelper({ callTool, emitStatus, moveChild, scopeRoot = tmpdir() }) {
 	class CellScope extends AsyncDisposableStack {
 		#children = [];
+		#watches = [];
 
 		#assertOpen() {
 			assertCellLive();
@@ -29,6 +30,7 @@ export function installScopeHelper({ callTool, emitStatus, moveChild, scopeRoot 
 		move() {
 			const stack = super.move();
 			for (const child of this.#children) moveChild(child);
+			for (const watch of this.#watches) emitStatus({ op: SCOPE_MONITOR_OP, moved: true, ...watch });
 			return stack;
 		}
 
@@ -97,14 +99,17 @@ export function installScopeHelper({ callTool, emitStatus, moveChild, scopeRoot 
 			const result = await callTool("monitor", args ?? {});
 			const bashId = result?.details?.bash_id;
 			if (isToolError(result) || typeof bashId !== "string") throw new Error(`monitor did not start a watch: ${result?.text ?? String(result)}`);
+			const scopeToken = result.scopeToken;
+			delete result.scopeToken;
 			emitStatus({ op: SCOPE_MONITOR_OP, bashId, held: true });
 			const stop = async () => {
-				const stopped = await callTool("kill_bash", { bash_id: bashId });
+				const stopped = await callTool("kill_bash", { bash_id: bashId, ...(scopeToken && { scopeToken }) });
 				if (isToolError(stopped) && !ENDED_WATCH_RE.test(stopped.text ?? "")) throw new Error(`kill_bash ${bashId}: ${stopped.text}`);
 				emitStatus({ op: SCOPE_MONITOR_OP, bashId, held: false });
 			};
 			try {
 				super.defer(stop);
+				this.#watches.push({ bashId, scopeToken });
 			} catch (error) {
 				await stop();
 				throw error;

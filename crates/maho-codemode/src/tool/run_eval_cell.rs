@@ -341,7 +341,14 @@ pub async fn run_eval_cell(
             return Err(error);
         }
     };
+    let watches = options
+        .settings
+        .js_cells
+        .scope
+        .then(|| handler.scoped_watches.clone());
+    let watch_cell = invocation.cell_id.clone();
     let run_input = EvalKernelRunInput {
+        scoped_watches: watches.clone(),
         // senpi#8614: the model may have switched since the kernel started, so each cell carries the
         // requesting model's environment from this call's context.
         model_env: invocation.context.as_ref().map(|context| {
@@ -367,6 +374,22 @@ pub async fn run_eval_cell(
             let _ = started_tx.send(serde_json::json!({"type":"host-started"}));
         })),
         on_message: Some(Arc::new(move |message| {
+            // Transfer synchronously: the kernel can start the next cell before this one drains its frames.
+            if let Some(watches) = &watches {
+                if watches.observe(message) {
+                    return;
+                }
+                if message["type"] == "result"
+                    && message["ok"] == true
+                    && message["cellId"] == watch_cell
+                {
+                    watches.commit_moves();
+                }
+            } else if message["type"] == "status"
+                && message["event"]["op"] == crate::bridge::reserved::SCOPE_MONITOR_OP
+            {
+                return;
+            }
             let _ = messages_tx.send(message.clone());
         })),
         resolve_at_start: load_at_start(&invocation, &options),
@@ -454,7 +477,6 @@ pub async fn run_eval_cell(
                     *live.lock().expect("live result lock")=handler.builder.live_result();live_gate.rebuilt();
                 },
                 message=messages.recv()=>if let Some(message)=message {
-                    if handler.observe_scoped_watch(&message) {continue;}
                     if !active.load(std::sync::atomic::Ordering::SeqCst) {continue;}
                     if message["type"]=="host-started" {
                         handler.builder.state.run_started_at=work_cell.lock().expect("managed cell lock").source.run_started_at_ms;
@@ -487,9 +509,6 @@ pub async fn run_eval_cell(
         };
         // Kernel results can become ready together with their final output frames.
         while let Ok(message) = messages.try_recv() {
-            if handler.observe_scoped_watch(&message) {
-                continue;
-            }
             if message["type"] == "host-started" {
                 handler.builder.state.run_started_at = work_cell
                     .lock()
@@ -549,9 +568,6 @@ pub async fn run_eval_cell(
         }
         bridge_calls.clear();
         while let Ok(message) = messages.try_recv() {
-            if handler.observe_scoped_watch(&message) {
-                continue;
-            }
             if active.load(std::sync::atomic::Ordering::SeqCst)
                 && message["type"] == "status"
                 && let Err(error) = handler.handle(&message).await
@@ -583,18 +599,16 @@ pub async fn run_eval_cell(
                 cell.source.interrupt_note = note;
             }
         }
-        if !result.as_ref().is_ok_and(|frame| frame["ok"] == true) {
-            for failure in handler
-                .scoped_watches
-                .stop_held(&work_options.executor)
-                .await
-            {
-                match &mut result {
-                    Err(error) => error.push_str(&format!("\n{failure}")),
-                    Ok(_) => {
-                        if let Err(error) = handler.builder.push(&format!("{failure}\n")).await {
-                            result = Err(format!("{error}\n{failure}"));
-                        }
+        for failure in handler.scoped_watches.stop_held().await {
+            match &mut result {
+                Err(error) => error.push_str(&format!("\n{failure}")),
+                Ok(frame) if frame["ok"] == true => {
+                    frame["ok"] = serde_json::json!(false);
+                    frame["error"] = serde_json::json!({"message":failure});
+                }
+                Ok(_) => {
+                    if let Err(error) = handler.builder.push(&format!("{failure}\n")).await {
+                        result = Err(format!("{error}\n{failure}"));
                     }
                 }
             }
@@ -709,7 +723,7 @@ pub async fn run_eval_cell(
             Err(error) => {
                 let mut error = format!("Eval execution task failed: {error}");
                 failed_execution.cancel(AbortReason::new("Error", &error));
-                for failure in failed_watches.stop_held(&failed_options.executor).await {
+                for failure in failed_watches.stop_held().await {
                     error.push_str(&format!("\n{failure}"));
                 }
                 let pending = async {
