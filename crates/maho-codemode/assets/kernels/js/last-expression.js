@@ -4,22 +4,30 @@ import { REGEX_PREFIX_KEYWORDS, isDecimalDigit, isDeclarationContinuation, isExp
 
 /** Capture only an expression tail in a cell without its own explicit return. */
 export function captureLastExpression(code, marker) {
-	const { lastStatementStart, bareBlockStart, firstReturn, expressionEnd } = scanTopLevelStatements(code);
-	let start = lastStatementStart;
-	// Try the entire object expression before accepting a split at `}`: `{} + 2` is one expression,
-	// but `{ using x = null; } + 2` ends a block and `{} /re/.test(s)` starts a regex.
-	if (bareBlockStart !== undefined) {
-		const candidateCompiles = (end) => {
-			const candidate = code.slice(bareBlockStart, end).trim().replace(/;+$/u, "");
-			return compilesAsJavaScript(`return (${candidate}\n);`);
-		};
-		// A tentative block close makes a following `/` look like a regex start and can swallow the
-		// expression terminator through a trailing comment; retry with the bare braces as an object literal.
-		if (candidateCompiles(expressionEnd) || candidateCompiles(scanTopLevelStatements(code, true).expressionEnd)) start = bareBlockStart;
-		else if (start === bareBlockStart) return code;
+	const statementScan = scanTopLevelStatements(code);
+	const objectScan = scanTopLevelStatements(code, true);
+	const candidateFor = (scan) => {
+		if (scan.bareBlockStart === undefined) return undefined;
+		const start = scan.bareBlockStart;
+		const end = scan.expressionEnd ?? code.length;
+		const candidate = code.slice(start, end).trim().replace(/;+$/u, "");
+		if (!compilesAsJavaScript(`return (${candidate}\n);`)) return undefined;
+		return { start, end, firstReturn: scan.firstReturn, bareBlockStart: scan.bareBlockStart };
+	};
+	// Prefer a real object expression as one full candidate: its start, end and return scope all come from
+	// the object pass. Otherwise fall back to the statement scan, which keeps blocks, regex and later statements.
+	const objectCandidate = candidateFor(objectScan);
+	// A return in an earlier statement block is still the cell's return even when the object pass read that block as an object.
+	if (objectCandidate !== undefined && statementScan.firstReturn !== undefined && statementScan.firstReturn < objectCandidate.start) return code;
+	let candidate = objectCandidate ?? candidateFor(statementScan);
+	if (candidate === undefined) {
+		const { lastStatementStart, expressionEnd, bareBlockStart, firstReturn } = statementScan;
+		if (bareBlockStart !== undefined && lastStatementStart === bareBlockStart) return code;
+		candidate = { start: lastStatementStart, end: expressionEnd ?? code.length, firstReturn, bareBlockStart };
 	}
 	// In a confirmed object expression `return` can be a property name, not a cell return.
-	if (firstReturn !== undefined && (start !== bareBlockStart || firstReturn < start)) return code;
+	if (candidate.firstReturn !== undefined && (candidate.start !== candidate.bareBlockStart || candidate.firstReturn < candidate.start)) return code;
+	const start = candidate.start;
 	const tail = code.slice(start).trim();
 	if (!tail || isStatementOnly(tail) || isAssignmentExpression(tail)) return code;
 	return `${code.slice(0, start)}return ${marker}(), ${tail.replace(/;+$/u, "")};`;
@@ -194,6 +202,9 @@ function scanTopLevelStatements(code, bareBlockIsObject = false) {
 		if (char === "{" && round === 0 && square === 0 && curly === cellBlockDepth) {
 			// Only statement blocks inherit the cell's return scope. Once inside a function,
 			// arrow, class or object, even a nested control block belongs to that scope.
+			// A top-level `{` after a closed `}` cannot continue that object expression; it starts the next one.
+			const afterClosedObject = bareBlockIsObject && curly === 0 && lastSignificant === "}";
+			if (afterClosedObject) start = index;
 			const bare = curly === 0
 				? atStatementStart(index)
 				: /[{};]/u.test(lastSignificant) ||
