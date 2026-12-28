@@ -2173,7 +2173,7 @@ fn process_interaction_update_inner(
                             .map(|args| &args.args),
                     )
                     .filter(|args| !args.is_empty());
-                    let mut previous_task = (call.name == "task").then(|| {
+                    let previous_task = (call.name == "task").then(|| {
                         if raw.is_some() {
                             std::mem::take(&mut call.arguments)
                         } else {
@@ -2181,21 +2181,17 @@ fn process_interaction_update_inner(
                         }
                     });
                     if let Some(raw) = raw {
-                        // A nonempty completion can stand on its own if the stream is too deep.
-                        let flags = (call.incomplete.take(), call.error_message.take());
                         finalize_tool_arguments(call, raw);
-                        if call.incomplete == Some(true) {
-                            // Never restore a throttled task prefix from rejected raw text.
-                            previous_task = None;
-                        }
-                        if decoded.is_some() || call.incomplete != Some(true) {
-                            (call.incomplete, call.error_message) = flags;
-                        }
                     }
-                    if let Some(decoded) = decoded {
+                    // MCP completion is a patch, not an authoritative replacement. Neither
+                    // it nor an earlier task preview can recover a rejected argument stream.
+                    if call.incomplete != Some(true)
+                        && let Some(decoded) = decoded
+                    {
                         merge_mcp_completion(&mut call.arguments, &decoded);
                     }
-                    if let Some(previous) = previous_task
+                    if call.incomplete != Some(true)
+                        && let Some(previous) = previous_task
                         && let Value::Object(kept) = keep_usable_cursor_task_args(
                             Value::Object(previous),
                             Value::Object(std::mem::take(&mut call.arguments)),
@@ -7034,21 +7030,23 @@ mod tests {
     }
 
     #[test]
-    fn deep_streamed_mcp_args_fail_at_completion_and_flush_unless_replaced() {
-        let prefix = format!(r#"{{"prompt":"{}","items":"#, "x".repeat(1100));
+    fn deep_streamed_mcp_args_fail_even_with_a_partial_completion() {
+        let prefix = format!(
+            r#"{{"path":"a.rs","prompt":"{}","items":"#,
+            "x".repeat(1100)
+        );
         let raw = format!(
             r#"{prefix}{}0{},"dryRun":true}}"#,
             "[".repeat(160),
             "]".repeat(160)
         );
-        let replacement =
-            BTreeMap::from([("dryRun".to_owned(), value_to_bytes(&json!(true)).into())]);
-        for completion in [None, Some(BTreeMap::new()), Some(replacement)] {
+        let partial = BTreeMap::from([("path".to_owned(), value_to_bytes(&json!("a.rs")).into())]);
+        let dry_run = BTreeMap::from([("dryRun".to_owned(), value_to_bytes(&json!(true)).into())]);
+        for completion in [None, Some(BTreeMap::new()), Some(partial), Some(dry_run)] {
             let stream = AssistantMessageEventStream::assistant();
             let mut output = assistant_for_tests();
             let mut state = empty_block_state();
             let mut parsers = ArgumentParsers::new();
-            let replaced = completion.as_ref().is_some_and(|args| !args.is_empty());
             let mut drive = |message| {
                 process_interaction_update_inner(
                     &InteractionUpdate {
@@ -7092,15 +7090,10 @@ mod tests {
             else {
                 panic!("expected toolcall end");
             };
-            if replaced {
-                assert_eq!(Value::Object(tool_call.arguments), json!({"dryRun": true}));
-                assert_eq!(tool_call.incomplete, None);
-                assert_eq!(tool_call.error_message, None);
-            } else {
-                assert!(tool_call.arguments.is_empty());
-                assert_eq!(tool_call.incomplete, Some(true));
-                assert!(tool_call.error_message.is_some());
-            }
+            assert!(tool_call.arguments.is_empty());
+            assert_eq!(tool_call.incomplete, Some(true));
+            assert!(tool_call.error_message.is_some());
+            assert_eq!(output.content[0], ContentBlock::ToolCall(tool_call));
             assert!(parsers.is_empty());
         }
     }
