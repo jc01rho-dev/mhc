@@ -1756,10 +1756,12 @@ fn create_slot(
         "function_call" => {
             let call_id = field_str(item, "call_id").unwrap_or_default();
             let item_id = field_str(item, "id").unwrap_or_default();
+            let mut argument_parser = StreamingJsonAccumulator::new();
+            let initial = argument_parser.replace(field_str(item, "arguments").unwrap_or_default());
             let tool_call = ToolCall {
                 id: format!("{call_id}|{item_id}"),
                 name: field_str(item, "name").unwrap_or_default().to_owned(),
-                arguments: Map::new(),
+                arguments: initial.as_object().cloned().unwrap_or_default(),
                 incomplete: None,
                 error_message: None,
                 thought_signature: None,
@@ -1774,8 +1776,7 @@ fn create_slot(
                 tracked_item_id,
                 tracked_call_id,
             );
-            let mut argument_parser = StreamingJsonAccumulator::new();
-            argument_parser.replace(field_str(item, "arguments").unwrap_or_default());
+            slot.partial_json_parsed_len = argument_parser.raw().len();
             slot.argument_parser = Some(argument_parser);
             state.register_slot(slot);
             state.partial_json_blocks.insert(content_index);
@@ -3186,10 +3187,10 @@ mod tests {
         let events = [
             json!({"type": "response.output_item.added", "output_index": 0, "item": {
                 "type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "edit",
-                "arguments": ""
+                "arguments": "{\"path\":\"src"
             }}),
             json!({"type": "response.function_call_arguments.delta", "output_index": 0,
-                "item_id": "fc_1", "delta": "{\"path\":\"src/"}),
+                "item_id": "fc_1", "delta": "/"}),
             json!({"type": "response.function_call_arguments.delta", "output_index": 0,
                 "item_id": "fc_1", "delta": "app.ts\",\"edits\":[{\"oldText\":\"a\","}),
             json!({"type": "response.function_call_arguments.delta", "output_index": 0,
@@ -3204,6 +3205,12 @@ mod tests {
         process_responses_events(events, &mut output, &stream, &model, &Default::default())
             .expect("responses stream");
 
+        assert!(stream.queue().iter().any(|event| matches!(
+            event,
+            AssistantMessageEvent::ToolcallStart { partial, .. }
+                if matches!(partial.content.first(), Some(ContentBlock::ToolCall(call))
+                    if call.arguments.get("path") == Some(&json!("src")))
+        )));
         let published: Vec<Value> = stream
             .queue()
             .into_iter()

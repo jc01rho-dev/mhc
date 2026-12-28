@@ -65,6 +65,10 @@ pub enum ProxyAssistantMessageEvent {
         content_index: usize,
         delta: String,
     },
+    MessageToolArgumentsReset {
+        content_index: usize,
+        raw_argument_prefix: String,
+    },
     /// Servers SHOULD send the final ToolCall; flagged incomplete calls emit no argument deltas, so
     /// delta reconstruction alone cannot represent them, and metadata such as `namespace` only
     /// exists on the final call.
@@ -656,6 +660,27 @@ fn process_proxy_event(
             }
         }
 
+        ProxyAssistantMessageEvent::MessageToolArgumentsReset {
+            content_index,
+            raw_argument_prefix,
+        } => {
+            let Some(ContentBlock::ToolCall(call)) = partial.content.get_mut(content_index) else {
+                return Err(ProxyError {
+                    message: "Received message_tool_arguments_reset for non-toolCall content"
+                        .into(),
+                });
+            };
+            let streamed = argument_accumulators.entry(content_index).or_default();
+            call.arguments = streamed
+                .accumulator
+                .replace(&raw_argument_prefix)
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            streamed.published_len = raw_argument_prefix.len();
+            None
+        }
+
         ProxyAssistantMessageEvent::ToolcallEnd {
             content_index,
             tool_call,
@@ -1020,6 +1045,41 @@ mod tests {
         process_proxy_event(event, partial, argument_accumulators)
             .expect("process proxy event")
             .expect("event emitted")
+    }
+
+    #[test]
+    fn proxy_reset_replaces_the_prefix_without_emitting_a_delta() {
+        let mut partial = pending_message(&model());
+        let mut parsers = BTreeMap::new();
+        let reset = r#"data: {"type":"message_tool_arguments_reset","contentIndex":0,"rawArgumentPrefix":"{\"new\":1"}"#;
+        assert!(process_line(reset, &mut partial, &mut parsers).is_err());
+        process_event(
+            &mut partial,
+            &mut parsers,
+            ProxyAssistantMessageEvent::ToolcallStart {
+                content_index: 0,
+                id: "id".into(),
+                tool_name: "edit".into(),
+            },
+        );
+        let delta = |text: &str| ProxyAssistantMessageEvent::ToolcallDelta {
+            content_index: 0,
+            delta: text.into(),
+        };
+        process_event(&mut partial, &mut parsers, delta(r#"{"old":0"#));
+        assert!(
+            process_line(reset, &mut partial, &mut parsers)
+                .expect("reset")
+                .is_none()
+        );
+        process_event(&mut partial, &mut parsers, delta("2}"));
+        let ContentBlock::ToolCall(call) = &partial.content[0] else {
+            panic!("tool call");
+        };
+        assert_eq!(
+            Value::Object(call.arguments.clone()),
+            serde_json::json!({"new":12})
+        );
     }
 
     #[test]
