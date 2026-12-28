@@ -22,7 +22,7 @@ use crate::utils::error_body::{
 };
 use crate::utils::event_stream::AssistantMessageEventStream;
 use crate::utils::headers::{headers_to_record, merge_provider_headers_to_record};
-use crate::utils::json_parse::{StreamingJsonAccumulator, should_reparse_streaming_json};
+use crate::utils::json_parse::{StreamingJsonAccumulator, finalize_tool_arguments};
 use crate::utils::pi_user_agent::get_pi_user_agent;
 use crate::utils::provider_retry::{
     ProviderErrorStatus, ProviderRequestError, ProviderRetryError, ProviderRetryOptions,
@@ -614,39 +614,13 @@ fn parse_sse_event(raw: &str) -> Result<Option<Value>, InteractionError> {
         .map_err(|error| InteractionError::Message(error.to_string()))
 }
 
-/// One streaming ToolCall's argument parser, keyed by its content slot: a step that never gets
-/// `step.stop` can lose its wire index to a later one, but its block keeps its slot.
-struct ToolArgumentStream {
-    accumulator: StreamingJsonAccumulator,
-    /// Length of the buffer last copied into the ToolCall block.
-    published_len: usize,
-}
-impl ToolArgumentStream {
-    /// Copies the parsed value into `output`'s block when the buffer is due a publish, or always
-    /// when `force` is set (the call ended).
-    fn publish(&mut self, output: &mut AssistantMessage, slot: usize, force: bool) {
-        let total_len = self.accumulator.raw().len();
-        if !force && !should_reparse_streaming_json(total_len, self.published_len) {
-            return;
-        }
-        self.published_len = total_len;
-        if let Some(ContentBlock::ToolCall(call)) = output.content.get_mut(slot) {
-            call.arguments = self
-                .accumulator
-                .value()
-                .as_object()
-                .cloned()
-                .unwrap_or_default();
-        }
-    }
-}
-
 struct StepConverter<'a> {
     model: &'a Model,
     output: &'a mut AssistantMessage,
     sink: &'a AssistantMessageEventStream,
     blocks: HashMap<usize, usize>,
-    tool_arguments: HashMap<usize, ToolArgumentStream>,
+    // A step missing `step.stop` can lose its wire index, but keeps its content slot.
+    tool_arguments: HashMap<usize, StreamingJsonAccumulator>,
     status: Option<String>,
 }
 impl<'a> StepConverter<'a> {
@@ -666,8 +640,16 @@ impl<'a> StepConverter<'a> {
     }
     /// Gives the calls that never got `step.stop` the arguments a full parse of their text gives.
     fn settle_open_tool_calls(&mut self) {
-        for (slot, mut stream) in self.tool_arguments.drain() {
-            stream.publish(self.output, slot, true);
+        for (slot, accumulator) in std::mem::take(&mut self.tool_arguments) {
+            let Some(ContentBlock::ToolCall(call)) = self.output.content.get_mut(slot) else {
+                continue;
+            };
+            let published = std::mem::take(&mut call.arguments);
+            finalize_tool_arguments(call, accumulator.raw());
+            // Publish corrections without replaying any raw delta.
+            if call.arguments != published || call.incomplete == Some(true) {
+                self.emit_end(slot);
+            }
         }
     }
     fn handle(&mut self, event: &Value) -> Result<(), InteractionError> {
@@ -730,13 +712,8 @@ impl<'a> StepConverter<'a> {
                     ..Default::default()
                 }));
                 self.blocks.insert(index, slot);
-                self.tool_arguments.insert(
-                    slot,
-                    ToolArgumentStream {
-                        accumulator: StreamingJsonAccumulator::new(),
-                        published_len: 0,
-                    },
-                );
+                self.tool_arguments
+                    .insert(slot, StreamingJsonAccumulator::new());
             }
             _ => {}
         }
@@ -801,12 +778,14 @@ impl<'a> StepConverter<'a> {
             }
         } else if kind == "arguments_delta"
             && let Some(arguments) = delta["arguments"].as_str()
+            && let Some(accumulator) = self.tool_arguments.get_mut(&slot)
+            && let Some(ContentBlock::ToolCall(call)) = self.output.content.get_mut(slot)
         {
-            let Some(stream) = self.tool_arguments.get_mut(&slot) else {
-                return;
-            };
-            stream.accumulator.append(arguments);
-            stream.publish(self.output, slot, false);
+            call.arguments = accumulator
+                .append(arguments)
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
             emitted = Some(AssistantMessageEvent::ToolcallDelta {
                 content_index: slot,
                 delta: arguments.to_owned(),
@@ -821,9 +800,14 @@ impl<'a> StepConverter<'a> {
         let Some(slot) = self.blocks.remove(&index) else {
             return;
         };
-        if let Some(mut stream) = self.tool_arguments.remove(&slot) {
-            stream.publish(self.output, slot, true);
+        if let Some(accumulator) = self.tool_arguments.remove(&slot)
+            && let Some(ContentBlock::ToolCall(call)) = self.output.content.get_mut(slot)
+        {
+            finalize_tool_arguments(call, accumulator.raw());
         }
+        self.emit_end(slot);
+    }
+    fn emit_end(&self, slot: usize) {
         let event = match self.output.content.get(slot) {
             Some(ContentBlock::Text(block)) => Some(AssistantMessageEvent::TextEnd {
                 content_index: slot,
