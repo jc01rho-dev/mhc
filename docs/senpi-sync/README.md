@@ -35,9 +35,10 @@ An item with no verdict is an open item, not a closed round.
 Set `MIRROR` to the senpi bare mirror and `BASE`/`HEAD` to the range tags/commits.
 
 ```bash
-MIRROR=/tmp/swarm-mirrors/senpi.git
-BASE=<base-commit>     # e.g. 47333c26cd  (v2026.11.23)
-HEAD=<head-commit>     # e.g. 95fd841bbe  (v2026.12.1-6)
+set -eo pipefail
+: "${MIRROR:?Set MIRROR to the senpi bare repository}"
+BASE=v2026.11.23
+HEAD=v2026.12.1-6
 
 # 1. Which package changelogs changed, and how many bullets each added.
 GIT_PAGER=cat git --git-dir=$MIRROR diff --name-only $BASE $HEAD -- ':(glob)packages/*/CHANGELOG.md'
@@ -86,8 +87,8 @@ Notes that bit the v2026.12.1-6 round:
 
 ## Pre-close checklist
 
-A round may not close (no `PINS.md` / `SENPI_CATALOG_PIN` bump, no "done") until all of
-these hold:
+Before closing a behavior ledger, check the following. The separate model catalog
+pin can advance independently; see `PINS.md`.
 
 1. **Every package changelog in range is in the ledger.** Every file returned by
    `diff --name-only $BASE $HEAD -- ':(glob)packages/*/CHANGELOG.md'` either has its
@@ -98,10 +99,12 @@ these hold:
    `log --first-parent --merges $BASE..$HEAD -- ':(glob)packages/*/src/**'` has a verdict
    (ported / port / n/a), or is shown to be a release/merge commit carrying no source
    delta of its own.
-3. **Each entry carries a verdict.** No row is left without `ported`, `port`, `n/a`,
-   `unmeasured`, `GAP-ASSIGNED` or `FIXED-BY/#N`.
+3. **Each entry carries a verdict.** A reference in a commit title is not proof of
+   a port. Check the current implementation and callers. Record unresolved entries
+   explicitly; neither `unmeasured` nor an assignment proves behavior parity.
 4. **Coverage counts are recorded** in the ledger header (per-package bullet counts,
    first-parent src-merge count, tag range) and they agree with a re-run of the commands
    above.
-5. **Omitted-package addendum exists** if any package changelog outside coding-agent had
-   entries; it lists the exact bullets with verdicts and cites this methodology.
+5. **No package is missing.** If a previous ledger omitted a package, add a linked
+   supplement with the missing bullets and their verdicts. For a new ledger, include
+   all packages directly.
