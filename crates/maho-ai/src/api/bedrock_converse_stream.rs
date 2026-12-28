@@ -32,7 +32,7 @@ use crate::utils::diagnostics::{
 use crate::utils::event_stream::{
     AssistantMessageEventStream, create_assistant_message_event_stream,
 };
-use crate::utils::json_parse::{parse_streaming_json, should_reparse_streaming_json};
+use crate::utils::json_parse::{StreamingJsonAccumulator, should_reparse_streaming_json};
 use crate::utils::prompt_cache_ttl::{
     get_bedrock_model_match_candidates, supports_one_hour_cache_ttl, supports_prompt_caching,
 };
@@ -185,7 +185,7 @@ fn create_output(model: &Model) -> AssistantMessage {
 #[derive(Debug, Clone, Default)]
 struct BlockMeta {
     content_block_index: Option<usize>,
-    partial_json: String,
+    argument_parser: StreamingJsonAccumulator,
     partial_json_parsed_len: usize,
     redacted_chunks: Option<Vec<Vec<u8>>>,
 }
@@ -210,14 +210,20 @@ fn flush_redacted_content(meta: &mut BlockMeta, block: &mut ContentBlock) {
 
 fn finalize_streaming_block(meta: &mut BlockMeta, block: &mut ContentBlock) {
     meta.content_block_index = None;
+    let raw_len = meta.argument_parser.raw().len();
     if let ContentBlock::ToolCall(call) = block
-        && !meta.partial_json.is_empty()
-        && meta.partial_json_parsed_len != meta.partial_json.len()
+        && raw_len > 0
+        && meta.partial_json_parsed_len != raw_len
     {
-        let parsed = parse_streaming_json(Some(&meta.partial_json));
-        call.arguments = parsed.as_object().cloned().unwrap_or_default();
+        call.arguments = meta
+            .argument_parser
+            .value()
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
     }
-    meta.partial_json.clear();
+    meta.argument_parser = StreamingJsonAccumulator::new();
+    meta.partial_json_parsed_len = 0;
     flush_redacted_content(meta, block);
 }
 
@@ -1705,7 +1711,7 @@ fn handle_content_block_start(
     }));
     blocks.push(BlockMeta {
         content_block_index: Some(content_block_index as usize),
-        partial_json: String::new(),
+        argument_parser: StreamingJsonAccumulator::new(),
         partial_json_parsed_len: 0,
         redacted_chunks: None,
     });
@@ -1740,7 +1746,7 @@ fn handle_content_block_delta(
                 .push(ContentBlock::Text(TextContent::default()));
             blocks.push(BlockMeta {
                 content_block_index: Some(content_block_index),
-                partial_json: String::new(),
+                argument_parser: StreamingJsonAccumulator::new(),
                 partial_json_parsed_len: 0,
                 redacted_chunks: None,
             });
@@ -1770,14 +1776,21 @@ fn handle_content_block_delta(
         let Some(index) = index else { return Ok(()) };
         if matches!(output.content.get(index), Some(ContentBlock::ToolCall(_))) {
             let meta = &mut blocks[index];
-            meta.partial_json.push_str(input);
-            let total_len = meta.partial_json.len();
-            // PERF-DIVERGENCE(senpi packages/ai/src/api/bedrock-converse-stream.ts): upstream re-parses the whole argument buffer on every delta; this port re-parses small buffers every delta and large ones at geometric intervals, and always at block end. Final arguments are identical.
+            meta.argument_parser.append(input);
+            let total_len = meta.argument_parser.raw().len();
+            // PERF-DIVERGENCE(senpi packages/ai/src/api/bedrock-converse-stream.ts): this port
+            // appends each delta to the incremental argument parser, then publishes a cloned
+            // value only at the throttle points below so work stays linear while consumers see
+            // the same updates.
             if should_reparse_streaming_json(total_len, meta.partial_json_parsed_len) {
-                let parsed = parse_streaming_json(Some(&meta.partial_json));
                 meta.partial_json_parsed_len = total_len;
                 if let Some(ContentBlock::ToolCall(call)) = output.content.get_mut(index) {
-                    call.arguments = parsed.as_object().cloned().unwrap_or_default();
+                    call.arguments = meta
+                        .argument_parser
+                        .value()
+                        .as_object()
+                        .cloned()
+                        .unwrap_or_default();
                 }
             }
             sink.push(AssistantMessageEvent::ToolcallDelta {
@@ -1799,7 +1812,7 @@ fn handle_content_block_delta(
         }));
         blocks.push(BlockMeta {
             content_block_index: Some(content_block_index),
-            partial_json: String::new(),
+            argument_parser: StreamingJsonAccumulator::new(),
             partial_json_parsed_len: 0,
             redacted_chunks: None,
         });
@@ -1921,10 +1934,16 @@ fn handle_content_block_stop(
             blocks[index] = meta;
         }
         Some(ContentBlock::ToolCall(_)) => {
-            let parsed = parse_streaming_json(Some(&blocks[index].partial_json));
-            blocks[index].partial_json.clear();
+            let arguments = blocks[index]
+                .argument_parser
+                .value()
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            blocks[index].argument_parser = StreamingJsonAccumulator::new();
+            blocks[index].partial_json_parsed_len = 0;
             if let Some(ContentBlock::ToolCall(call)) = output.content.get_mut(index) {
-                call.arguments = parsed.as_object().cloned().unwrap_or_default();
+                call.arguments = arguments;
                 sink.push(AssistantMessageEvent::ToolcallEnd {
                     content_index: index,
                     tool_call: call.clone(),
@@ -2580,5 +2599,77 @@ mod tests {
             thinking.thinking_signature.as_deref(),
             Some(encoded.as_str())
         );
+    }
+
+    #[test]
+    fn tool_call_arguments_accumulate_split_nested_deltas_and_publish_the_final_value() {
+        let model = bedrock_model("anthropic.claude-3-5-sonnet");
+        let sink = create_assistant_message_event_stream();
+        let mut output = create_output(&model);
+        let mut blocks: Vec<BlockMeta> = Vec::new();
+
+        handle_content_block_start(
+            &json!({
+                "contentBlockIndex": 1,
+                "start": { "toolUse": { "toolUseId": "tool-1", "name": "edit" } }
+            }),
+            &mut blocks,
+            &mut output,
+            &sink,
+        );
+        for input in [
+            r#"{"path":"a.ts","meta":{"count":"#,
+            r#"42,"tags":["x","y"]"#,
+            "}}",
+        ] {
+            handle_content_block_delta(
+                &json!({
+                    "contentBlockIndex": 1,
+                    "delta": { "toolUse": { "input": input } }
+                }),
+                &mut blocks,
+                &mut output,
+                &sink,
+            )
+            .expect("delta");
+        }
+
+        assert_eq!(
+            blocks[0].argument_parser.raw(),
+            r#"{"path":"a.ts","meta":{"count":42,"tags":["x","y"]}}"#
+        );
+        let ContentBlock::ToolCall(before_stop) = &output.content[0] else {
+            panic!("tool call block");
+        };
+        assert_eq!(
+            before_stop.arguments.get("meta"),
+            Some(&json!({ "count": 42, "tags": ["x", "y"] }))
+        );
+
+        handle_content_block_stop(
+            &json!({ "contentBlockIndex": 1 }),
+            &mut blocks,
+            &mut output,
+            &sink,
+        )
+        .expect("stop");
+
+        let ContentBlock::ToolCall(call) = &output.content[0] else {
+            panic!("tool call block");
+        };
+        assert_eq!(
+            call.arguments.get("path").and_then(Value::as_str),
+            Some("a.ts")
+        );
+        assert_eq!(
+            call.arguments.get("meta"),
+            Some(&json!({ "count": 42, "tags": ["x", "y"] }))
+        );
+        assert!(blocks[0].argument_parser.raw().is_empty());
+        let events = sink.queue();
+        let Some(AssistantMessageEvent::ToolcallEnd { tool_call, .. }) = events.last() else {
+            panic!("toolcall end");
+        };
+        assert_eq!(tool_call.arguments, call.arguments);
     }
 }
