@@ -587,6 +587,12 @@ await tool.started({shared, keptDir, activeDir});"#;
             .expect("bounded timeout");
     let result = result.expect("timeout result");
     assert_eq!(result["ok"], false);
+    assert!(
+        result["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("timed out")),
+        "{result}"
+    );
     assert_eq!(result["durationMs"], CELL_TIMEOUT_MS);
     for dir in [active, moved] {
         assert!(!dir.try_exists().unwrap(), "{dir:?}");
