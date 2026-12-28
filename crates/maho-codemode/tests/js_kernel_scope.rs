@@ -617,13 +617,13 @@ async fn discarding_a_worker_retires_a_group_whose_leader_exited_while_it_was_bl
     // Both reads block the worker: the first ends when the leader exits, the second once the
     // grandchild is connected. The worker never returns to its event loop to reap the leader.
     let code = format!(
-        r#"const left = dir + '/left', joined = dir + '/joined';
+        r#"const fs = await import('node:fs');
+const left = dir + '/left', joined = dir + '/joined';
 Bun.spawnSync(['mkfifo', left, joined]);
 const script = `const socket = require('node:net').connect({port}, '127.0.0.1', () => require('node:fs').writeFileSync(${{JSON.stringify(joined)}}, 'x'));
 socket.on('end', () => process.exit(0));
 socket.resume();`;
 s.spawn(['sh', '-c', 'exec 3>"$3"; "$1" -e "$2" 3>&- &', 'sh', process.execPath, script, left], {{stdout:'ignore', stderr:'ignore'}});
-const fs = require('node:fs');
 fs.readFileSync(left);
 fs.readFileSync(joined);
 ready();
