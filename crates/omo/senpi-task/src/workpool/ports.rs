@@ -69,8 +69,12 @@ pub trait WorkpoolAdmission: Send + Sync {
         parent_session_id: &str,
     ) -> Result<(), WorkpoolAdmissionError>;
     fn has_free_slot(&self, model: &str) -> bool;
-    /// Children the parent may still run under the local child limit; `None` when it has no limit.
-    fn local_child_slots(&self, _parent_session_id: &str) -> Option<usize> {
+    /// Remaining slots after unsaved reservations of this parent; `None` when unlimited.
+    fn local_child_slots(
+        &self,
+        _parent_session_id: &str,
+        _pending: &[Option<String>],
+    ) -> Option<usize> {
         None
     }
     /// The spawn policy the admission enforces, if any: the workpool tool asks for it before

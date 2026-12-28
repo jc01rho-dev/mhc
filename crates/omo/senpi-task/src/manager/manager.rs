@@ -62,8 +62,8 @@ use crate::state::{
     sync_task_id_floor,
 };
 use crate::steering::{
-    CancelOptions, CancelOutcome, DestructionPort, InterruptOutcome, SendInput, SendOutcome,
-    SteeringEngine, SteeringError, SteeringPort,
+    CancelOptions, CancelOutcome, DestructionPort, InterruptOutcome, RevivalAdmission, SendInput,
+    SendOutcome, SteeringEngine, SteeringError, SteeringPort,
 };
 use crate::store::{
     ClaimError, ClaimOptions, NameBinding, PersistedTaskEvent, StoreError, TaskRecordSaver,
@@ -1007,14 +1007,22 @@ impl TaskManager {
         }
     }
 
-    /// A failed store read leaves no room here; the admission itself then reports the error.
-    pub fn local_child_slots(&self, session_id: &str) -> Option<usize> {
+    /// Use one snapshot: a pending child may have been saved since the dispatcher reserved it.
+    pub(crate) fn local_child_slots(
+        &self,
+        session_id: &str,
+        pending: &[Option<String>],
+    ) -> Option<usize> {
         let limit = self.inner.local_child_limit?;
-        let active = self
-            .inner
-            .unfinished_children(session_id)
-            .map_or(limit, |active| active.len());
-        Some(limit.saturating_sub(active))
+        let Ok(active) = self.inner.unfinished_children(session_id, None) else {
+            // An actual admission will report the store error.
+            return Some(0);
+        };
+        let unsaved = pending
+            .iter()
+            .filter(|id| !active.iter().any(|task| id.as_ref() == Some(&task.task_id)))
+            .count();
+        Some(limit.saturating_sub(active.len() + unsaved))
     }
 
     pub fn launch_prepared(
@@ -1091,21 +1099,31 @@ impl TaskManager {
         revived.notification.run_epoch = epoch;
         let mut pending = revived.clone();
         pending.status = TaskStatus::Pending;
-        let admission = match self.inner.admit_revival(&record.parent_session_id) {
-            Ok(lease) => lease,
-            Err(reason) => {
-                return Ok(SendOutcome::NotContinuable {
-                    task_id: task_id.to_string(),
-                    reason,
-                    suggestion: "Nothing was sent; the finished task is unchanged.".into(),
-                });
-            }
+        let admission = match self.inner.admit_revival(&record)? {
+            RevivalAdmission::Admitted(lease) => lease,
+            RevivalAdmission::Refused(outcome) => return Ok(outcome),
         };
-        let saved = self.inner.store.replace(&pending);
+        let mut claimed = false;
+        let saved = self.inner.store.mutate(task_id, |fresh| {
+            if fresh.notification.run_epoch != record.notification.run_epoch
+                || fresh.status != record.status
+                || fresh.residency_state != record.residency_state
+            {
+                return fresh.clone();
+            }
+            claimed = true;
+            pending.clone()
+        });
         if let Some(lease) = admission {
             lease.release();
         }
-        saved.map_err(SteeringError::Store)?;
+        if saved?.is_none() || !claimed {
+            return Ok(SendOutcome::Stale {
+                task_id: task_id.to_owned(),
+                run_epoch: record.notification.run_epoch,
+                reason: "Worker changed before revival; nothing was sent.".into(),
+            });
+        }
         let rebind = handle.rebind_workpool_identity(identity);
         match rebind {
             Some(Ok(())) => {}
@@ -3609,8 +3627,8 @@ fn steering_port(
     let stats = this;
     SteeringPort {
         admit_revival: Some(Arc::new(move |record| match revival.upgrade() {
-            Some(inner) => inner.admit_revival(&record.parent_session_id),
-            None => Ok(None),
+            Some(inner) => inner.admit_revival(record),
+            None => Ok(RevivalAdmission::Admitted(None)),
         })),
         send_while_run_held: None,
         store,
@@ -3652,14 +3670,18 @@ fn steering_port(
 }
 
 impl Inner {
+    /// `reviving` is left out: a child another send already restarted needs no slot of its own.
     fn unfinished_children(
         &self,
         session_id: &str,
-    ) -> Result<Vec<TaskRecord>, crate::store::StoreError> {
+        reviving: Option<&str>,
+    ) -> Result<Vec<TaskRecord>, StoreError> {
         Ok(self
             .store
             .list_matching(|record| {
-                record.parent_session_id == session_id && !record.status.is_terminal()
+                record.parent_session_id == session_id
+                    && !record.status.is_terminal()
+                    && reviving != Some(record.task_id.as_str())
             })?
             .records)
     }
@@ -3667,11 +3689,12 @@ impl Inner {
     fn local_child_refusal(
         &self,
         session_id: &str,
-    ) -> Result<Option<(String, usize, Vec<TaskRecord>)>, crate::store::StoreError> {
+        reviving: Option<&str>,
+    ) -> Result<Option<(String, usize, Vec<TaskRecord>)>, StoreError> {
         let Some(limit) = self.local_child_limit else {
             return Ok(None);
         };
-        let active = self.unfinished_children(session_id)?;
+        let active = self.unfinished_children(session_id, reviving)?;
         if active.len() < limit {
             return Ok(None);
         }
@@ -3684,11 +3707,11 @@ impl Inner {
 
     /// The local limit comes first: residency admission may evict a finished child to make room.
     fn admit_child(&self, session_id: &str) -> Result<SpawnAdmission, crate::host::HostError> {
-        let refusal =
-            self.local_child_refusal(session_id)
-                .map_err(|error| crate::host::HostError {
-                    message: error.to_string(),
-                })?;
+        let refusal = self
+            .local_child_refusal(session_id, None)
+            .map_err(|error| crate::host::HostError {
+                message: error.to_string(),
+            })?;
         if let Some((message, limit, active)) = refusal {
             return Ok(SpawnAdmission::Rejected {
                 message,
@@ -3716,31 +3739,49 @@ impl Inner {
 
     /// A finished child that runs again counts like a new one. The lease is the one starts take, so
     /// a start and a revival cannot both claim the last slot.
-    fn admit_revival(
-        &self,
-        session_id: &str,
-    ) -> Result<Option<Arc<dyn SessionAdmissionLease>>, String> {
+    fn admit_revival(&self, record: &TaskRecord) -> Result<RevivalAdmission, SteeringError> {
         if self.local_child_limit.is_none() {
-            return Ok(None);
+            return Ok(RevivalAdmission::Admitted(None));
         }
+        let session_id = &record.parent_session_id;
         let lease = match acquire_session_admission_lease(
             self.store.state_dir(),
             session_id,
             AdmissionLeaseTimingOverrides::default(),
-        ) {
-            Ok(AcquireAdmissionLeaseResult::Acquired(lease)) => lease,
-            Ok(AcquireAdmissionLeaseResult::Contended) => {
-                return Err("Residency admission is contended.".to_string());
+        )? {
+            AcquireAdmissionLeaseResult::Acquired(lease) => lease,
+            AcquireAdmissionLeaseResult::Contended => {
+                return Ok(RevivalAdmission::Refused(SendOutcome::Unresponsive {
+                    task_id: record.task_id.clone(),
+                    retryable: true,
+                    reason: "Another child of this session is still being admitted; nothing was sent. Retry."
+                        .to_string(),
+                }));
             }
-            Err(error) => return Err(error.to_string()),
         };
-        let refusal = match self.local_child_refusal(session_id) {
-            Ok(None) => return Ok(Some(lease)),
+        let refusal = self.local_child_refusal(session_id, Some(&record.task_id));
+        let reason = match refusal {
+            Ok(None) if lease.is_owner() => return Ok(RevivalAdmission::Admitted(Some(lease))),
+            Ok(None) => {
+                lease.release();
+                return Ok(RevivalAdmission::Refused(SendOutcome::Unresponsive {
+                    task_id: record.task_id.clone(),
+                    retryable: true,
+                    reason: "Admission lease displaced; nothing was sent. Retry.".into(),
+                }));
+            }
             Ok(Some((reason, ..))) => reason,
-            Err(error) => error.to_string(),
+            Err(error) => {
+                lease.release();
+                return Err(error.into());
+            }
         };
         lease.release();
-        Err(refusal)
+        Ok(RevivalAdmission::Refused(SendOutcome::NotContinuable {
+            task_id: record.task_id.clone(),
+            reason,
+            suggestion: "Nothing was sent; the finished task is unchanged.".to_string(),
+        }))
     }
 
     fn announce_self_resumed(&self, task_id: &str) {

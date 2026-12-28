@@ -146,8 +146,12 @@ impl WorkpoolAdmission for ManagerWorkpoolAdmission {
     fn has_free_slot(&self, model: &str) -> bool {
         self.manager.has_free_slot(model)
     }
-    fn local_child_slots(&self, parent_session_id: &str) -> Option<usize> {
-        self.manager.local_child_slots(parent_session_id)
+    fn local_child_slots(
+        &self,
+        parent_session_id: &str,
+        pending: &[Option<String>],
+    ) -> Option<usize> {
+        self.manager.local_child_slots(parent_session_id, pending)
     }
 
     fn request(

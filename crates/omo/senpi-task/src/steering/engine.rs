@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use super::types::{
     CANCEL_PENDING_REASON, CancelAbort, CancelOptions, CancelOutcome, DEFAULT_SEND_DELIVERY,
-    InterruptOutcome, SendInput, SendOutcome, SteeringError, SteeringPort,
+    InterruptOutcome, RevivalAdmission, SendInput, SendOutcome, SteeringError, SteeringPort,
 };
 use crate::agents::interaction_policy_for_agent;
 use crate::host::HostError;
@@ -374,15 +374,11 @@ impl SteeringEngine {
             });
         }
         // Revive is a follow-up prompt on the SAME session, not a fresh child.
-        let admission = match self.port.admit_revival.as_ref().map(|admit| admit(&record)) {
-            Some(Err(reason)) => {
-                return Ok(SendOutcome::NotContinuable {
-                    task_id: record.task_id,
-                    reason,
-                    suggestion: "Nothing was sent; the finished task is unchanged.".to_string(),
-                });
-            }
-            Some(Ok(lease)) => lease,
+        let admission = match &self.port.admit_revival {
+            Some(admit) => match admit(&record)? {
+                RevivalAdmission::Admitted(lease) => lease,
+                RevivalAdmission::Refused(outcome) => return Ok(outcome),
+            },
             None => None,
         };
         let mut revived_record = None;

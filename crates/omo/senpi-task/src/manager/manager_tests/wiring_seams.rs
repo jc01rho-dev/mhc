@@ -68,6 +68,19 @@ fn with_local_limit(limit: usize) -> super::fakes::Harness {
 fn local_child_limit_refuses_the_next_child_until_one_finishes() {
     let harness = with_local_limit(2);
     let first = started(harness.manager.start(&background(named("one"), true)));
+    let bound = Some(first.task_id.clone());
+    assert_eq!(
+        harness
+            .manager
+            .local_child_slots("parent-1", std::slice::from_ref(&bound)),
+        Some(1)
+    );
+    assert_eq!(
+        harness
+            .manager
+            .local_child_slots("parent-1", &[bound, None]),
+        Some(0)
+    );
     started(harness.manager.start(&background(named("two"), true)));
 
     let StartResult::ResidencyDenied { reason, cause } =
@@ -126,6 +139,32 @@ fn local_child_limit_refuses_to_rerun_a_finished_child_without_touching_it() {
     wait_terminal(&harness.manager, &second.task_id);
     assert!(matches!(send(), SendOutcome::Revived { .. }));
     assert_eq!(handle.follow_up_calls(), ["again"]);
+}
+
+#[test]
+fn a_child_another_send_just_restarted_is_reported_stale_not_over_the_limit() {
+    let harness = with_local_limit(1);
+    let child = started(harness.manager.start(&background(named("one"), true)));
+    let handle = harness.in_process.wait_handle(&child.task_id);
+    handle.complete("done");
+    wait_terminal(&harness.manager, &child.task_id);
+
+    let store = harness.manager.store().clone();
+    let task_id = child.task_id.clone();
+    handle.at_next_liveness_read(move || {
+        let mut restarted = store.load(&task_id).expect("load").expect("record");
+        restarted.status = crate::state::TaskStatus::Running;
+        restarted.notification.run_epoch += 1;
+        store
+            .replace(&restarted)
+            .expect("the other send restarts it");
+    });
+    let outcome = harness
+        .manager
+        .send_to_task(&SendInput::new(child.task_id.clone(), "again"))
+        .expect("send");
+    assert!(matches!(outcome, SendOutcome::Stale { .. }), "{outcome:?}");
+    assert!(handle.follow_up_calls().is_empty());
 }
 
 #[test]

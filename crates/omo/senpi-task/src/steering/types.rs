@@ -55,10 +55,16 @@ pub type StopHookFn = dyn Fn(&str) + Send + Sync;
 pub type HeldSendFn =
     dyn Fn(&TaskRecord, &str) -> Option<Result<SendOutcome, SteeringError>> + Send + Sync;
 
-/// Admits a finished child that is about to run again. The returned lease covers the count until the
-/// revived record is saved; the error is the reason to tell the caller.
+/// Whether a finished child may run again.
+pub enum RevivalAdmission {
+    /// The lease, when there is a limit to keep, is held until the revived record is saved.
+    Admitted(Option<Arc<dyn SessionAdmissionLease>>),
+    /// Nothing was sent; the caller gets this answer.
+    Refused(SendOutcome),
+}
+
 pub type AdmitRevivalFn =
-    dyn Fn(&TaskRecord) -> Result<Option<Arc<dyn SessionAdmissionLease>>, String> + Send + Sync;
+    dyn Fn(&TaskRecord) -> Result<RevivalAdmission, SteeringError> + Send + Sync;
 
 #[derive(Clone)]
 pub struct SteeringPort {
@@ -108,7 +114,8 @@ impl SendInput {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SendOutcome {
-    /// Nothing was sent: the child's session is unresponsive; retry when it returns to running.
+    /// Nothing was sent, for a passing reason: the child's session is unresponsive, or another
+    /// admission of its parent did not finish in time. Retry later.
     Unresponsive {
         task_id: String,
         retryable: bool,
