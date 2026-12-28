@@ -893,6 +893,15 @@ struct Task {
     environment: std::collections::BTreeMap<String, String>,
 }
 
+/// OmOMeow gateway workers carry one of these markers; plain mhc sessions do not.
+#[cfg(feature = "omo")]
+pub(crate) fn omomeow_local_child_limit(
+    environment: &std::collections::BTreeMap<String, String>,
+) -> Option<usize> {
+    let marked = |name: &str| environment.get(name).is_some_and(|value| !value.is_empty());
+    (marked("OMOMEOW_TASK_ID") || marked("OMOMEOW_FLEET_RUN")).then_some(3)
+}
+
 #[cfg(feature = "omo")]
 pub fn task_entry(
     parent: TaskParent,
@@ -1113,6 +1122,7 @@ impl Extension for Task {
             let actions = actions.clone();
             let shared = shared.clone(); let engine_slot = engine_slot.clone();
             let coordinator = coordinator.clone(); let environment = environment.clone(); let flag_runtime = flag_runtime.clone();
+            let local_child_limit = omomeow_local_child_limit(&environment);
             Box::pin(async move {
                 let mut bound_context = ctx.clone(); shared.bind(&mut bound_context);
                 let ctx = &bound_context;
@@ -1191,11 +1201,11 @@ impl Extension for Task {
                     let mut slot = engine_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     let stale = slot.as_ref().is_none_or(|(cwd, retained, _)| *cwd != ctx.cwd || *retained != config);
                     if stale {
-                        let engine = maho_omo_task::engine::compose_task_engine_with_live_config(maho_omo_task::engine::ComposeTaskEngineDeps {
+                        let engine = maho_omo_task::engine::compose_task_engine_with_live_config_and_local_child_limit(maho_omo_task::engine::ComposeTaskEngineDeps {
                             cwd: ctx.cwd.clone(), config: config.clone(), runners, actions: actions.clone(), coordinator: Some(coordinator.clone()),
                             resolve_registry: Arc::new(move || Some(registry.clone())),
                             host_transport: Some(super::host_transport::create_cli_host_transport_with_agent_dir(executor.clone(), Some(ctx.agent_dir.clone()))),
-                        }, Some(Arc::new(super::task_host::HostRespawn { runner: Default::default(), assembly: host_assembly.clone(), settings: config.clone(), fallback: maho_omo_task::engine_runners::build_rpc_respawn_runner(process) })), live_config);
+                        }, Some(Arc::new(super::task_host::HostRespawn { runner: Default::default(), assembly: host_assembly.clone(), settings: config.clone(), fallback: maho_omo_task::engine_runners::build_rpc_respawn_runner(process) })), live_config, local_child_limit);
                         *slot = Some((ctx.cwd.clone(), config, engine));
                     }
                     let Some((_, _, engine)) = slot.as_ref() else { return Err(ExtensionFailure::new("task engine slot empty after composition")); };
@@ -1895,6 +1905,37 @@ mod mcp_registry_tests {
                 "{reason:?}"
             );
         }
+    }
+}
+
+#[cfg(all(test, feature = "omo"))]
+mod local_child_limit_tests {
+    use super::omomeow_local_child_limit;
+    use std::collections::BTreeMap;
+
+    fn env(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn only_gateway_worker_markers_enable_the_local_child_limit() {
+        assert_eq!(omomeow_local_child_limit(&env(&[])), None);
+        assert_eq!(omomeow_local_child_limit(&env(&[("HOME", "/tmp")])), None);
+        assert_eq!(
+            omomeow_local_child_limit(&env(&[("OMOMEOW_TASK_ID", "")])),
+            None
+        );
+        assert_eq!(
+            omomeow_local_child_limit(&env(&[("OMOMEOW_TASK_ID", "task-1")])),
+            Some(3)
+        );
+        assert_eq!(
+            omomeow_local_child_limit(&env(&[("OMOMEOW_FLEET_RUN", "fleet-1")])),
+            Some(3)
+        );
     }
 }
 

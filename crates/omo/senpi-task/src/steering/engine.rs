@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use super::types::{
     CANCEL_PENDING_REASON, CancelAbort, CancelOptions, CancelOutcome, DEFAULT_SEND_DELIVERY,
-    InterruptOutcome, SendInput, SendOutcome, SteeringError, SteeringPort,
+    InterruptOutcome, RevivalAdmission, SendInput, SendOutcome, SteeringError, SteeringPort,
 };
 use crate::agents::interaction_policy_for_agent;
 use crate::host::HostError;
@@ -374,6 +374,13 @@ impl SteeringEngine {
             });
         }
         // Revive is a follow-up prompt on the SAME session, not a fresh child.
+        let admission = match &self.port.admit_revival {
+            Some(admit) => match admit(&record)? {
+                RevivalAdmission::Admitted(lease) => lease,
+                RevivalAdmission::Refused(outcome) => return Ok(outcome),
+            },
+            None => None,
+        };
         let mut revived_record = None;
         let mut terminal_before_revival = None;
         let updated = self.port.store.mutate(&record.task_id, |fresh| {
@@ -388,7 +395,11 @@ impl SteeringEngine {
             revived_record = Some(next.clone());
             terminal_before_revival = Some(fresh.clone());
             next
-        })?;
+        });
+        if let Some(lease) = admission {
+            lease.release();
+        }
+        let updated = updated?;
         let Some(revived) = revived_record.filter(|_| updated.is_some()) else {
             let fresh = self.port.store.load(&record.task_id)?.ok_or_else(|| {
                 SteeringError::Store(crate::store::StoreError::NotFound(record.task_id.clone()))

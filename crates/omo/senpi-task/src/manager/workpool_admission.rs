@@ -146,6 +146,13 @@ impl WorkpoolAdmission for ManagerWorkpoolAdmission {
     fn has_free_slot(&self, model: &str) -> bool {
         self.manager.has_free_slot(model)
     }
+    fn local_child_slots(
+        &self,
+        parent_session_id: &str,
+        pending: &[Option<String>],
+    ) -> Option<usize> {
+        self.manager.local_child_slots(parent_session_id, pending)
+    }
 
     fn request(
         &self,
@@ -490,14 +497,26 @@ impl WorkpoolAdmission for ManagerWorkpoolAdmission {
                 ));
                 return;
             }
-            if let Some(lease) = &admission_lease
-                && (!lease.is_owner()
-                    || manager
+            if let Some(lease) = &admission_lease {
+                let refusal = if lease.is_owner() {
+                    manager
                         .admission_authorize(&pool.parent_session_id)
-                        .is_err())
-            {
-                manager.release_reserved_slot(&task_id, &model, epoch);
-                return;
+                        .err()
+                        .map(|error| error.to_string())
+                } else {
+                    Some("Residency admission lease was displaced.".to_owned())
+                };
+                if let Some(reason) = refusal {
+                    manager.release_reserved_slot(&task_id, &model, epoch);
+                    request.event(event(
+                        request.as_ref(),
+                        crate::workpool::types::WorkpoolEventKind::AdmissionFailed,
+                        &task_id,
+                        epoch,
+                        Some((WorkpoolErrorCode::AdmissionRefused, reason)),
+                    ));
+                    return;
+                }
             }
             if request.worker().is_none() && manager.store().save(&record).is_err() {
                 manager.release_reserved_slot(&task_id, &model, epoch);
