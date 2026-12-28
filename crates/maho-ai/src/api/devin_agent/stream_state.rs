@@ -12,18 +12,13 @@ use crate::api::devin_agent::r#gen::cascade_pb::{
 };
 use crate::types::{AssistantMessage, ContentBlock, StopReason as MessageStopReason, ToolCall};
 use crate::utils::event_stream::AssistantMessageEventStream;
-use crate::utils::json_parse::{
-    StreamingJsonAccumulator, parse_streaming_json, should_reparse_streaming_json,
-};
+use crate::utils::json_parse::{StreamingJsonAccumulator, finalize_tool_arguments};
 
 /// `DevinToolCallState`.
 pub struct DevinToolCallState {
     pub content_index: usize,
-    /// Incremental parser for the JSON accumulated across chunks; the content block holds the
-    /// parsed view.
-    pub argument_parser: StreamingJsonAccumulator,
-    /// Byte length of the argument buffer last cloned into the content block.
-    pub parsed_len: usize,
+    /// Raw JSON accumulated across chunks; the content block holds the parsed view.
+    pub arguments_json: String,
 }
 
 /// `DevinStreamState`.
@@ -48,6 +43,16 @@ pub fn apply_devin_response(
     events: &AssistantMessageEventStream,
     state: &mut DevinStreamState,
 ) {
+    apply_devin_response_with_parsers(message, output, events, state, &mut HashMap::new());
+}
+
+pub(super) fn apply_devin_response_with_parsers(
+    message: &GetChatMessageResponse,
+    output: &mut AssistantMessage,
+    events: &AssistantMessageEventStream,
+    state: &mut DevinStreamState,
+    parsers: &mut HashMap<usize, StreamingJsonAccumulator>,
+) {
     if !message.message_id.is_empty() && output.response_id.is_none() {
         output.response_id = Some(message.message_id.clone());
     }
@@ -62,7 +67,7 @@ pub fn apply_devin_response(
         append_text(&message.delta_text, output, events, state);
     }
     for call in &message.delta_tool_calls {
-        append_tool_call(call, output, events, state);
+        append_tool_call(call, output, events, state, parsers);
     }
     if let Some(usage) = message.usage.as_ref() {
         output.usage.input = usage.input_tokens;
@@ -174,6 +179,7 @@ fn append_tool_call(
     output: &mut AssistantMessage,
     events: &AssistantMessageEventStream,
     state: &mut DevinStreamState,
+    parsers: &mut HashMap<usize, StreamingJsonAccumulator>,
 ) {
     if state.text_index.is_some() {
         close_text(output, events, state);
@@ -205,8 +211,7 @@ fn append_tool_call(
             tool_call_id.clone(),
             DevinToolCallState {
                 content_index,
-                argument_parser: StreamingJsonAccumulator::new(),
-                parsed_len: 0,
+                arguments_json: String::new(),
             },
         );
         events.push(crate::types::AssistantMessageEvent::ToolcallStart {
@@ -241,34 +246,30 @@ fn append_tool_call(
         return;
     }
     // A chunk either repeats everything so far plus new bytes, or carries only the new bytes.
-    let so_far = entry.argument_parser.raw();
-    let delta = if call.arguments_json.starts_with(so_far) {
-        &call.arguments_json[so_far.len()..]
-    } else {
-        call.arguments_json.as_str()
-    };
-    entry.argument_parser.append(delta);
-    let total_len = entry.argument_parser.raw().len();
-    // PERF-DIVERGENCE(senpi packages/ai/src/api/devin-agent/stream-state.ts): upstream publishes
-    // a new parsed view per delta; this port scans incrementally and clones the view only when
-    // `should_reparse_streaming_json` allows, and always at block end. Delta and final values are
-    // identical.
-    if should_reparse_streaming_json(total_len, entry.parsed_len) {
-        entry.parsed_len = total_len;
-        block.arguments = entry
-            .argument_parser
-            .value()
-            .as_object()
-            .cloned()
-            .unwrap_or_default();
+    let delta = call
+        .arguments_json
+        .strip_prefix(&entry.arguments_json)
+        .unwrap_or(&call.arguments_json);
+    if delta.is_empty() {
+        return;
     }
-    if !delta.is_empty() {
-        events.push(crate::types::AssistantMessageEvent::ToolcallDelta {
-            content_index,
-            delta: delta.to_owned(),
-            partial: output.clone(),
-        });
-    }
+    // Only the stream driver retains parsers across frames. Public callers can resume from raw JSON.
+    let parser = parsers.entry(content_index).or_insert_with(|| {
+        let mut parser = StreamingJsonAccumulator::new();
+        parser.append(&entry.arguments_json);
+        parser
+    });
+    entry.arguments_json.push_str(delta);
+    block.arguments = parser
+        .append(delta)
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    events.push(crate::types::AssistantMessageEvent::ToolcallDelta {
+        content_index,
+        delta: delta.to_owned(),
+        partial: output.clone(),
+    });
 }
 
 fn close_text(
@@ -329,18 +330,12 @@ pub fn finalize_blocks(
             partial: output.clone(),
         });
     }
-    for (_, entry) in state.tool_calls.iter() {
-        let final_arguments = parse_streaming_json(Some(entry.argument_parser.raw()))
-            .as_object()
-            .cloned()
-            .unwrap_or_default();
-        let tool_call = {
-            let ContentBlock::ToolCall(block) = &mut output.content[entry.content_index] else {
-                continue;
-            };
-            block.arguments = final_arguments;
-            block.clone()
+    for entry in state.tool_calls.values() {
+        let ContentBlock::ToolCall(block) = &mut output.content[entry.content_index] else {
+            continue;
         };
+        finalize_tool_arguments(block, &entry.arguments_json);
+        let tool_call = block.clone();
         events.push(crate::types::AssistantMessageEvent::ToolcallEnd {
             content_index: entry.content_index,
             tool_call,
@@ -386,9 +381,8 @@ mod tests {
         call
     }
 
-    #[test]
-    fn accumulates_split_nested_arguments_and_publishes_the_final_value() {
-        let mut output: AssistantMessage = serde_json::from_value(json!({
+    fn assistant_message() -> AssistantMessage {
+        serde_json::from_value(json!({
             "role": "assistant",
             "api": "devin-agent",
             "provider": "devin",
@@ -401,7 +395,85 @@ mod tests {
             "stopReason": "stop",
             "timestamp": 1
         }))
-        .expect("assistant message");
+        .expect("assistant message")
+    }
+
+    #[test]
+    fn publishes_each_argument_suffix_and_snapshot_across_the_reparse_threshold() {
+        let mut output = assistant_message();
+        let events = AssistantMessageEventStream::with_capture_blocks(true);
+        let mut state = create_devin_stream_state();
+        let mut parsers = HashMap::new();
+        let blob = "x".repeat(8192 - r#"{"blob":""#.len());
+        let prefix = format!(r#"{{"blob":"{blob}"#);
+        let cumulative = format!("{prefix}y");
+        for part in [prefix.as_str(), &cumulative, &cumulative, "z"] {
+            apply_devin_response_with_parsers(
+                &response(part),
+                &mut output,
+                &events,
+                &mut state,
+                &mut parsers,
+            );
+        }
+        assert_eq!(
+            state.tool_calls["call-1"].arguments_json,
+            format!("{cumulative}z")
+        );
+        let queue = events.queue();
+        let mut deltas = queue.iter().filter_map(|event| match event {
+            AssistantMessageEvent::ToolcallDelta { delta, partial, .. } => {
+                Some((delta.as_str(), tool_call(partial)))
+            }
+            _ => None,
+        });
+        for (suffix, expected) in [(prefix.as_str(), ""), ("y", "y"), ("z", "yz")] {
+            let (delta, call) = deltas.next().expect("tool call delta");
+            assert_eq!(delta, suffix);
+            assert_eq!(call.arguments["blob"], format!("{blob}{expected}"));
+        }
+        assert!(deltas.next().is_none());
+    }
+
+    #[test]
+    fn rejects_overdeep_arguments_in_the_end_event_and_output() {
+        let mut output = assistant_message();
+        let events = AssistantMessageEventStream::with_capture_blocks(true);
+        let mut state = create_devin_stream_state();
+        let raw = format!(
+            r#"{{"items":{}0{},"dryRun":true}}"#,
+            "[".repeat(160),
+            "]".repeat(160)
+        );
+        apply_devin_response_with_parsers(
+            &response(&raw),
+            &mut output,
+            &events,
+            &mut state,
+            &mut HashMap::new(),
+        );
+        finalize_blocks(&mut output, &events, &mut state);
+
+        let finished = tool_call(&output);
+        assert!(finished.arguments.is_empty());
+        assert_eq!(finished.incomplete, Some(true));
+        assert!(finished.error_message.is_some());
+        let queue = events.queue();
+        let Some(AssistantMessageEvent::ToolcallEnd {
+            tool_call: ended,
+            partial,
+            ..
+        }) = queue.last()
+        else {
+            panic!("expected a tool call end");
+        };
+        assert_eq!(ended, finished);
+        assert_eq!(tool_call(partial), finished);
+    }
+
+    #[test]
+    fn accumulates_split_nested_arguments_and_publishes_the_final_value() {
+        let mut output = assistant_message();
         let events = AssistantMessageEventStream::with_capture_blocks(true);
         let mut state = create_devin_stream_state();
         let blob = "x".repeat(9_000);
