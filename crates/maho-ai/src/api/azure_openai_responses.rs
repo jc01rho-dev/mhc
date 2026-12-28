@@ -292,7 +292,7 @@ pub fn build_params(
     if options.cache_retention.or(model.cache_retention) != Some(CacheRetention::None)
         && let Some(key) = derive_openai_prompt_cache_key(
             &model.id,
-            &crate::types::transcript::normalize_context(original_context),
+            &crate::api::openai_prompt_cache::cache_transcript(original_context, context),
         )
     {
         params.insert("prompt_cache_key".into(), json!(key));

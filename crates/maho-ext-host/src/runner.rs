@@ -3496,6 +3496,7 @@ impl ExtensionRunner {
         observe: Option<&PromptStartObserver<'_>>,
     ) -> Result<Option<BeforeAgentStartCombinedResult>, ExtensionFailure> {
         self.runtime.assert_active()?;
+        let mut stable_len = event.system_prompt.len();
         let mut event = ExtensionEvent::BeforeAgentStart(event);
         let mut combined = BeforeAgentStartCombinedResult::default();
         // senpi#7944: without the `extensions.prompt` grant every handler still runs, but only one registered
@@ -3572,14 +3573,22 @@ impl ExtensionRunner {
                         }
                     }
                     if let Some(prompt) = next.system_prompt {
-                        // A replacement (e.g. a model preset) starts a new base for later appends.
-                        if !prompt.starts_with(&before) {
-                            combined.system_prompt_stable_prefix_len = None;
-                        } else if !before.is_empty() && prompt.len() > before.len() {
-                            combined
-                                .system_prompt_stable_prefix_len
-                                .get_or_insert(before.len());
+                        // senpi#4447: a stable handler can extend a fully stable prompt. Once a
+                        // volatile tail exists, even a rewrite can only shorten the shared part.
+                        let stable = path.starts_with("<builtin:")
+                            && !matches!(path.as_str(), "<builtin:hooks>" | "<builtin:memory>");
+                        if stable && stable_len == before.len() {
+                            stable_len = prompt.len();
+                        } else if !prompt.starts_with(&before[..stable_len]) {
+                            stable_len = before[..stable_len]
+                                .chars()
+                                .zip(prompt.chars())
+                                .take_while(|(left, right)| left == right)
+                                .map(|(ch, _)| ch.len_utf8())
+                                .sum();
                         }
+                        combined.system_prompt_stable_prefix_len =
+                            (stable_len > 0 && stable_len < prompt.len()).then_some(stable_len);
                         if let ExtensionEvent::BeforeAgentStart(current) = &mut event {
                             current.system_prompt = prompt.clone();
                         }

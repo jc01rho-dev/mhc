@@ -293,7 +293,7 @@ pub fn build_request_body(
     } else {
         crate::api::openai_prompt_cache::derive_openai_prompt_cache_key(
             &model.id,
-            &crate::types::transcript::normalize_context(original_context),
+            &crate::api::openai_prompt_cache::cache_transcript(original_context, context),
         )
     };
     body.insert(String::from("prompt_cache_key"), json!(prompt_cache_key));
