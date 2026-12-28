@@ -327,7 +327,11 @@ const ready = shell => print("READY=" + JSON.stringify({{ dir, shell }}));
             .await
             .expect("bounded stop");
     assert_eq!(result.expect("stopped result")["ok"], false);
-    assert!(!ready.dir.try_exists().unwrap(), "{:?}", ready.dir);
+    assert!(
+        !ready.dir.try_exists().expect("ready directory probe"),
+        "{:?}",
+        ready.dir
+    );
     assert!(!retained, "an active scoped stop must retire the worker");
     ready
 }
