@@ -492,6 +492,7 @@ async fn prepare_request(
     fallback: impl Fn() -> String,
 ) -> (maho_ai::types::Model, maho_ai::types::SimpleStreamOptions) {
     let mut options = options.unwrap_or_default();
+    release_session_affinity_identity(&mut options.stream);
     let key = options.stream.request.api_key.clone().unwrap_or_default();
     let (credential, ticket) = {
         let state = runtime
@@ -545,6 +546,22 @@ async fn prepare_request(
     }
     options.stream.request.headers = Some(request_headers);
     (model, options)
+}
+/// The session fills an unnamed `metadata.user_id` with its hashed affinity key, but this service
+/// reads the device identity there; an id the caller chose stays.
+fn release_session_affinity_identity(stream: &mut maho_ai::types::StreamOptions) {
+    let Some(key) = &stream.session_affinity_key else {
+        return;
+    };
+    let owned = format!("user_{key}_");
+    if let Some(metadata) = &mut stream.metadata
+        && metadata
+            .get("user_id")
+            .and_then(Value::as_str)
+            .is_some_and(|user_id| user_id.starts_with(&owned))
+    {
+        metadata.remove("user_id");
+    }
 }
 fn add_device_metadata(payload: &mut Value, provider: &str, device: Option<&str>) {
     if provider != "glm-zcode"
@@ -1698,6 +1715,20 @@ mod tests {
             json!({"device_id":"fixture-device","account_uuid":"","session_id":crate::signing::session_id()})
         );
         assert_eq!(payload["metadata"]["custom"], 1);
+    }
+    #[test]
+    fn device_identity_replaces_the_session_affinity_id_but_not_a_caller_id() {
+        for (user_id, kept) in [("user_abc_account__session_1", false), ("caller", true)] {
+            let mut stream = maho_ai::types::StreamOptions {
+                session_affinity_key: Some("abc".into()),
+                metadata: json!({"user_id":user_id,"trace":1}).as_object().cloned(),
+                ..Default::default()
+            };
+            release_session_affinity_identity(&mut stream);
+            let metadata = stream.metadata.expect("metadata");
+            assert_eq!(metadata["trace"], 1);
+            assert_eq!(metadata.contains_key("user_id"), kept);
+        }
     }
     #[test]
     fn request_metadata_leaves_foreign_and_existing_identity_untouched() {
