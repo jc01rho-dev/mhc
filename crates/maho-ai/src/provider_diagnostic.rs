@@ -1,3 +1,8 @@
+//! Provider diagnostics come from structured HTTP responses, SDK errors or stream error envelopes.
+//! They leave the error message unchanged but can inform retries. An HTTP status (400..=599) of
+//! 408 allows same-model retry unless the failure is terminal. Errors inside a successful HTTP
+//! stream have no HTTP error status.
+
 pub use crate::types::{
     PROVIDER_DIAGNOSTIC_MAX_BYTES, ProviderDiagnostic, ProviderDiagnosticCategory,
     ProviderDiagnosticEvidence, ProviderDiagnosticRoute,

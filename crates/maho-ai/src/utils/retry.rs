@@ -135,10 +135,26 @@ const NON_QUOTA_NON_RETRYABLE_PATTERNS: &[&str] = &[
 static NON_QUOTA_NON_RETRYABLE_PATTERN: LazyLock<Regex> =
     LazyLock::new(|| provider_error_pattern(&owned(NON_QUOTA_NON_RETRYABLE_PATTERNS)));
 
-static NON_RETRYABLE_PROVIDER_ERROR_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
-    let mut patterns = quota_exhaustion_patterns();
-    patterns.extend(owned(NON_QUOTA_NON_RETRYABLE_PATTERNS));
-    provider_error_pattern(&patterns)
+// Legacy status text includes SDK status prefixes and the empty-body gateway's "returned 408".
+static MISTRAL_HTTP_STATUS_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
+    RegexBuilder::new(r"^(?:Error:\s*)?Mistral API error \(([45][0-9]{2})\):")
+        .case_insensitive(true)
+        .build()
+        .unwrap_or_else(|e| panic!("mistral status pattern: {e}"))
+});
+static HTTP_STATUS_IN_MESSAGE: LazyLock<Regex> = LazyLock::new(|| {
+    RegexBuilder::new(
+        r"(?:^(?:Error:\s*)?|\b(?:HTTP|status|returned)\s+)([45][0-9]{2})(?:[\s),:]|$)",
+    )
+    .case_insensitive(true)
+    .build()
+    .unwrap_or_else(|e| panic!("status pattern: {e}"))
+});
+static HTTP_408_REASON_PHRASE: LazyLock<Regex> = LazyLock::new(|| {
+    RegexBuilder::new(r"\b408\s+Request\s+Timeout\b")
+        .case_insensitive(true)
+        .build()
+        .unwrap_or_else(|e| panic!("408 reason pattern: {e}"))
 });
 
 static RETRYABLE_PROVIDER_ERROR_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
@@ -185,6 +201,7 @@ static RETRYABLE_PROVIDER_ERROR_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
         "timed? out",
         "timeout",
         "terminated",
+        "ECONNRESET",
         "websocket.?closed",
         "websocket.?error",
         "ended without",
@@ -444,10 +461,15 @@ pub fn is_retryable_assistant_error(message: &AssistantMessage) -> bool {
     {
         return false;
     }
-    match message.error_message.as_deref() {
-        Some(error) if !error.is_empty() => is_retryable_error_message(error),
-        _ => false,
-    }
+    let http_status = message
+        .provider_diagnostic
+        .as_ref()
+        .and_then(|diagnostic| diagnostic.http_status);
+    message.error_message.as_deref().is_some_and(|error| {
+        !error.is_empty()
+            && classify_error_message_with_status(error, http_status)
+                == ErrorMessageClass::Retryable
+    })
 }
 
 static PROVIDER_STREAM_STALL_ERROR_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
@@ -669,28 +691,36 @@ pub fn is_quota_exhaustion_message(error_message: Option<&str>) -> bool {
 }
 
 pub fn classify_error_message(error_message: &str) -> ErrorMessageClass {
+    classify_error_message_with_status(error_message, None)
+}
+
+fn http_status_in_message(text: &str) -> Option<u16> {
+    let captures = MISTRAL_HTTP_STATUS_PREFIX
+        .captures(text)
+        .or_else(|| HTTP_STATUS_IN_MESSAGE.captures(text))?;
+    captures.get(1)?.as_str().parse().ok()
+}
+
+/// Structured status takes precedence over legacy text for the 408 signal only.
+pub(super) fn classify_error_message_with_status(
+    error_message: &str,
+    http_status: Option<u16>,
+) -> ErrorMessageClass {
     let text = strip_provider_request_ids(error_message);
-    if error_message.is_empty() {
-        ErrorMessageClass::Unknown
-    } else if text.contains(GOOGLE_PLAN_RATE_LIMIT_MARKER) {
-        ErrorMessageClass::Retryable
-    } else if NON_RETRYABLE_PROVIDER_ERROR_PATTERN.is_match(&text) {
-        // senpi#4632: when the only non-retryable signal is bare "billing" prose on a transient
-        // 5xx, the failure is a server-side transient, not a spent account — let the retryable
-        // patterns (503, timeout, ...) decide. A stronger quota marker or a request-shape /
-        // subscription marker keeps the terminal verdict, whatever status wraps it.
-        if is_quota_exhaustion_text(&text) || NON_QUOTA_NON_RETRYABLE_PATTERN.is_match(&text) {
-            ErrorMessageClass::NonRetryable
-        } else if TRANSIENT_SERVER_SIGNAL_PATTERN.is_match(&text) {
-            if RETRYABLE_PROVIDER_ERROR_PATTERN.is_match(&text) {
-                ErrorMessageClass::Retryable
-            } else {
-                ErrorMessageClass::Unknown
-            }
-        } else {
-            ErrorMessageClass::NonRetryable
-        }
-    } else if RETRYABLE_PROVIDER_ERROR_PATTERN.is_match(&text) {
+    if text.contains(GOOGLE_PLAN_RATE_LIMIT_MARKER) {
+        return ErrorMessageClass::Retryable;
+    }
+    if is_quota_exhaustion_text(&text) || NON_QUOTA_NON_RETRYABLE_PATTERN.is_match(&text) {
+        return ErrorMessageClass::NonRetryable;
+    }
+    // The Mistral prefix is the HTTP status; anything after it is free-form response text.
+    let status = http_status.or_else(|| http_status_in_message(&text));
+    // A reason phrase quoted in a non-408 body must not re-enter via the generic "timeout" pattern.
+    let without_408_reason = HTTP_408_REASON_PHRASE.replace_all(&text, "");
+    if status == Some(408)
+        || (status.is_none() && without_408_reason != text)
+        || RETRYABLE_PROVIDER_ERROR_PATTERN.is_match(&without_408_reason)
+    {
         ErrorMessageClass::Retryable
     } else {
         ErrorMessageClass::Unknown
@@ -824,6 +854,83 @@ mod tests {
         "500 server_error: Invalid request: tools.0.function.parameters: invalid tool schema";
     const GATEWAY_MODEL_REQUEST_REJECTED_MESSAGE: &str =
         "Error: The model request was rejected. Check the request and try again.";
+
+    /// "classifies legacy 408 text by its status wording"
+    #[test]
+    fn classifies_legacy_408_text_by_its_status_wording() {
+        for (message, retryable) in [
+            ("408 upstream request did not complete", true),
+            ("Provider failed with status 408", true),
+            ("Gateway error: 408 Request Timeout", true),
+            (
+                "Mistral API error (408): The gateway did not complete the request",
+                true,
+            ),
+            (
+                "Mistral API error (400): Expected a status other than HTTP 408 Request Timeout",
+                false,
+            ),
+            ("Invalid parameter at position 408", false),
+            ("400 Bad Request: max_tokens must be <= 408", false),
+            (
+                "400 Bad Request: expected a status other than HTTP 408 Request Timeout",
+                false,
+            ),
+        ] {
+            assert_eq!(is_retryable_error_message(message), retryable, "{message}");
+        }
+    }
+
+    /// "prefers structured HTTP $httpStatus to the body"
+    #[test]
+    fn prefers_structured_http_status_to_the_body() {
+        for (http_status, message, expected) in [
+            (408, "Request rejected by the gateway", true),
+            (408, "invalid tool schema", false),
+            (
+                400,
+                "Upstream provider gateway returned 408 with no response body",
+                false,
+            ),
+            (400, "HTTP 408 Request Timeout", false),
+        ] {
+            let mut assistant = error_message(message);
+            assistant.provider_diagnostic =
+                crate::utils::event_stream::StreamError::diagnostic_from_status(Some(http_status));
+            assert_eq!(
+                is_retryable_assistant_error(&assistant),
+                expected,
+                "{message}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retries_a_408_or_reset_connection_on_the_same_model_before_answering() {
+        for message in [
+            "Upstream provider gateway returned 408 with no response body",
+            "HTTP 408 Request Timeout",
+            "read ECONNRESET",
+        ] {
+            let mut calls = 0;
+            let response = retry_assistant_call(
+                || {
+                    calls += 1;
+                    std::future::ready(if calls < 3 {
+                        error_message(message)
+                    } else {
+                        ok_message()
+                    })
+                },
+                Some(&zero_delay_policy(true, 2)),
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(response.stop_reason, StopReason::Stop, "{message}");
+            assert_eq!(calls, 3, "{message}");
+        }
+    }
 
     /// "applies bounded injectable Codex-style jitter"
     #[test]
