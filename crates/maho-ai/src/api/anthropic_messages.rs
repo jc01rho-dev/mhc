@@ -2518,7 +2518,7 @@ fn create_client(
     options: &StreamOptions,
     api_key: Option<&str>,
     dynamic_headers: Option<&BTreeMap<String, String>>,
-    session_id: Option<&str>,
+    affinity_key: Option<&str>,
 ) -> AnthropicClient {
     let compat = get_anthropic_compat(model);
     let needs_interleaved_beta =
@@ -2573,7 +2573,9 @@ fn create_client(
         if let Some(beta_header) = &beta_header {
             base.insert("anthropic-beta".into(), Some(beta_header.clone()));
         }
-        if let Some(session_id) = session_id.filter(|_| compat.send_session_affinity_headers) {
+        if let Some(affinity_key) =
+            affinity_key.filter(|key| compat.send_session_affinity_headers && !key.is_empty())
+        {
             let header = if compat.session_affinity_format
                 == Some(crate::types::AnthropicSessionAffinityFormat::Openrouter)
             {
@@ -2581,7 +2583,7 @@ fn create_client(
             } else {
                 "x-session-affinity"
             };
-            base.insert(header.to_owned(), Some(session_id.to_owned()));
+            base.insert(header.to_owned(), Some(affinity_key.to_owned()));
         }
         model.base_url.clone()
     };
@@ -3900,10 +3902,13 @@ async fn drive(
         options.cache_retention.or(model.cache_retention),
         options.request.env.as_ref(),
     );
-    let cache_session_id = if cache_retention == CacheRetention::None {
+    let affinity_key = if cache_retention == CacheRetention::None {
         None
     } else {
-        options.session_id.clone()
+        options
+            .session_affinity_key
+            .as_deref()
+            .or(options.session_id.as_deref())
     };
 
     let mut client = create_client(
@@ -3912,7 +3917,7 @@ async fn drive(
         options,
         api_key.as_deref(),
         dynamic_headers.as_ref(),
-        cache_session_id.as_deref(),
+        affinity_key,
     );
     if let Some(config) = &federation {
         let token = anthropic_federation::token(config, options, false)

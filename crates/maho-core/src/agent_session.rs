@@ -20028,6 +20028,7 @@ impl AgentSession {
                                 api_key: auth.api_key,
                                 env: auth.env,
                                 signal: Some(stream_signal),
+                                affinity_session_id: Some(self.session_id()),
                                 headers: auth.headers.map(|headers| {
                                     headers
                                         .into_iter()
@@ -25088,6 +25089,14 @@ impl AgentSession {
         if options.stream.session_id.is_none() {
             options.stream.session_id = Some(self.session_id());
         }
+        let session_affinity =
+            self.with_settings_manager(|manager| manager.get_prompt_cache_session_affinity());
+        crate::session_affinity_key::apply_session_affinity(
+            model,
+            &mut options.stream,
+            session_affinity,
+            Path::new(&self.agent_dir()),
+        );
         // senpi#8850 sdk.ts streamFn: a session that keeps no transcript asks subprocess-backed
         // providers to keep none either.
         if !self.with_session_manager(|manager| manager.is_persisted()) {

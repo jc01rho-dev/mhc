@@ -1546,6 +1546,14 @@ impl SettingsManager {
             .find_map(|layer| layer.get("contextFiles")?.get(key))
     }
 
+    /// `getPromptCacheSessionAffinity`: defaults to enabled.
+    pub fn get_prompt_cache_session_affinity(&self) -> bool {
+        self.get_value("promptCache")
+            .and_then(|settings| settings.get("sessionAffinity"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+    }
+
     /// `handoffHint` settings with their defaults (senpi#3230).
     pub fn get_handoff_hint_settings(&self) -> crate::settings_shapes::ResolvedHandoffHintSettings {
         let configured = self
@@ -3398,6 +3406,22 @@ mod tests {
             manager.get_value("theme"),
             Some(&serde_json::json!("custom"))
         );
+    }
+
+    #[test]
+    fn prompt_cache_session_affinity_defaults_to_enabled_and_can_be_turned_off() {
+        for (json, expected) in [
+            ("{}", true),
+            (r#"{"promptCache":{"safetyBufferSeconds":10}}"#, true),
+            (r#"{"promptCache":{"sessionAffinity":false}}"#, false),
+        ] {
+            assert_eq!(
+                SettingsManager::in_memory(settings(json), false)
+                    .get_prompt_cache_session_affinity(),
+                expected,
+                "{json}"
+            );
+        }
     }
 
     #[test]

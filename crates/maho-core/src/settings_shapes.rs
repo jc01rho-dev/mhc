@@ -20,6 +20,9 @@ pub struct PromptCacheSettings {
     pub safety_buffer_seconds: Option<i64>,
     pub goal_backstop_max_seconds: Option<i64>,
     pub keep_alive: Option<PromptCacheKeepAliveSettings>,
+    /// Default true: send a hashed per-session key on Anthropic Messages requests so a multi-account
+    /// gateway keeps a session on one account.
+    pub session_affinity: Option<bool>,
 }
 
 /// Offer "start fresh with a handoff" when a large session's cache has expired (senpi#3230).
@@ -145,9 +148,10 @@ mod tests {
     #[test]
     fn prompt_cache_settings_deserialize_camel_case() {
         let settings: PromptCacheSettings = serde_json::from_str(
-            r#"{"cacheAwareTimeouts":false,"safetyBufferSeconds":10,"goalBackstopMaxSeconds":200,"keepAlive":{"enabled":true,"maxRequestsPerSession":5}}"#,
+            r#"{"cacheAwareTimeouts":false,"safetyBufferSeconds":10,"goalBackstopMaxSeconds":200,"keepAlive":{"enabled":true,"maxRequestsPerSession":5},"sessionAffinity":false}"#,
         )
         .expect("settings");
+        assert_eq!(settings.session_affinity, Some(false));
         assert_eq!(settings.cache_aware_timeouts, Some(false));
         assert_eq!(settings.safety_buffer_seconds, Some(10));
         assert_eq!(
