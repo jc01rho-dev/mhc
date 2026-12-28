@@ -233,6 +233,40 @@ async fn native_turn_handshakes_projects_prompt_and_bills_result() {
 }
 
 #[tokio::test]
+async fn overdeep_tool_arguments_are_incomplete_on_block_stop_and_query_failure() {
+    use serde_json::json;
+
+    let raw = format!(
+        r#"{{"items":{}0{},"dryRun":true}}"#,
+        "[".repeat(160),
+        "]".repeat(160)
+    );
+    let start = json!({"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call","name":"Edit","input":{}}}});
+    let delta = json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":raw}}});
+    let stop = json!({"type":"stream_event","event":{"type":"content_block_stop","index":0}});
+    let closed = turn_after(
+        &[start.clone(), delta.clone(), stop],
+        json!({"type":"result","subtype":"success","result":"","stop_reason":"tool_use","usage":{}}),
+        false,
+    ).await;
+    let cut = turn_after(
+        &[start, delta],
+        json!({"type":"result","subtype":"error_during_execution","is_error":true,"errors":["failed"],"usage":{}}),
+        false,
+    ).await;
+    assert_eq!(closed.stop_reason, StopReason::ToolUse);
+    assert_eq!(cut.stop_reason, StopReason::Error);
+    for output in [closed, cut] {
+        let [ContentBlock::ToolCall(call)] = output.content.as_slice() else {
+            panic!("expected one tool call");
+        };
+        assert!(call.arguments.is_empty());
+        assert_eq!(call.incomplete, Some(true));
+        assert!(call.error_message.is_some());
+    }
+}
+
+#[tokio::test]
 async fn structured_model_refusal_terminates_before_content() {
     let output = turn(serde_json::json!({"type":"system","subtype":"model_refusal_no_fallback","api_refusal_category":"cyber","api_refusal_explanation":"blocked","content":"Claude refused this request."}), false).await;
     assert_eq!(output.stop_reason, StopReason::Error);

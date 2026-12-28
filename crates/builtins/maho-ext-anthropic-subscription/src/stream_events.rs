@@ -4,9 +4,7 @@ use maho_ai::{
         AssistantMessage, AssistantMessageEvent as Event, ContentBlock, TextContent,
         ThinkingContent, ToolCall,
     },
-    utils::json_parse::{
-        StreamingJsonAccumulator, parse_streaming_json, should_reparse_streaming_json,
-    },
+    utils::json_parse::{StreamingJsonAccumulator, finalize_tool_arguments},
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -14,20 +12,12 @@ use std::collections::BTreeMap;
 /// Diagnostic on the assistant message when one query streamed more than one Anthropic response.
 pub const RESPONSE_RESTART_DIAGNOSTIC: &str = "claude_sdk_oauth_response_restart";
 
-/// One streaming tool call's argument scratch: the incremental parser and how much of its raw text the block's
-/// `arguments` already shows. Kept off the block, which every emitted event carries.
-#[derive(Default)]
-struct StreamingToolArguments {
-    accumulator: StreamingJsonAccumulator,
-    published_len: usize,
-}
-
 pub struct StreamEventContext {
     pub model: Model,
     pub output: AssistantMessage,
     pub custom_tool_name_to_pi: BTreeMap<String, String>,
     indices: Vec<Option<u64>>,
-    tool_arguments: BTreeMap<usize, StreamingToolArguments>,
+    tool_arguments: BTreeMap<usize, StreamingJsonAccumulator>,
     /// The Anthropic responses this query streamed (senpi `SdkResponseTracker`). Claude Code runs a second response
     /// inside the same query when the first stops at its output cap (its output-limit recovery appends a nudge and
     /// queries again) and when it retries a request; each response numbers its blocks from zero and reports usage
@@ -140,10 +130,7 @@ impl StreamEventContext {
     pub fn settle_open_tool_arguments(&mut self) -> Vec<usize> {
         for (position, arguments) in &self.tool_arguments {
             if let Some(ContentBlock::ToolCall(block)) = self.output.content.get_mut(*position) {
-                block.arguments = parse_streaming_json(Some(arguments.accumulator.raw()))
-                    .as_object()
-                    .cloned()
-                    .unwrap_or_default();
+                finalize_tool_arguments(block, arguments.raw());
             }
         }
         self.tool_arguments.keys().copied().collect()
@@ -224,18 +211,11 @@ impl StreamEventContext {
             (Some("input_json_delta"), ContentBlock::ToolCall(block)) => {
                 let text = delta["partial_json"].as_str()?;
                 let arguments = self.tool_arguments.entry(index).or_default();
-                arguments.accumulator.append(text);
-                let total_len = arguments.accumulator.raw().len();
-                // PERF-DIVERGENCE(senpi packages/coding-agent/src/core/extensions/builtin/anthropic-subscription/stream-events.ts): upstream lends the accumulator's live value to the block on every delta; a Rust `Value` cannot be shared, so this port publishes a clone only when the reparse throttle allows (small buffers every delta, large ones at geometric intervals) and always at block end. Final arguments are identical.
-                if should_reparse_streaming_json(total_len, arguments.published_len) {
-                    arguments.published_len = total_len;
-                    block.arguments = arguments
-                        .accumulator
-                        .value()
-                        .as_object()
-                        .cloned()
-                        .unwrap_or_default();
-                }
+                block.arguments = arguments
+                    .append(text)
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default();
                 Some(Event::ToolcallDelta {
                     content_index: index,
                     delta: text.into(),
@@ -259,15 +239,13 @@ impl StreamEventContext {
                 partial: self.output.clone(),
             }),
             ContentBlock::ToolCall(block) => {
-                let raw = self
-                    .tool_arguments
-                    .remove(&position)
-                    .map(|arguments| arguments.accumulator.raw().to_owned())
-                    .unwrap_or_default();
-                block.arguments = crate::tools::map_tool_args(
-                    &block.name,
-                    parse_streaming_json(Some(&raw)).as_object(),
-                );
+                if let Some(arguments) = self.tool_arguments.remove(&position) {
+                    finalize_tool_arguments(block, arguments.raw());
+                }
+                if block.incomplete != Some(true) {
+                    block.arguments =
+                        crate::tools::map_tool_args(&block.name, Some(&block.arguments));
+                }
                 Some(Event::ToolcallEnd {
                     content_index: position,
                     tool_call: block.clone(),
@@ -286,6 +264,7 @@ impl StreamEventContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use maho_ai::utils::json_parse::parse_streaming_json;
     use serde_json::json;
     fn context() -> StreamEventContext {
         StreamEventContext::new(
@@ -358,6 +337,40 @@ mod tests {
         };
         assert_eq!(tool_call.name, "read");
         assert_eq!(tool_call.arguments["path"], "src");
+    }
+    #[test]
+    fn every_tool_delta_publishes_its_raw_text_and_latest_large_snapshot() {
+        let mut context = context();
+        single(context.apply_stream_event(&json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call","name":"Read","input":{}}})));
+        let prefix = "{\"file_path\":\"";
+        let path = "x".repeat(8192 - prefix.len());
+        let first = format!("{prefix}{path}");
+        let mut expected = path;
+        for (chunk, suffix) in [(first.as_str(), ""), ("a", "a"), ("b\"}", "b")] {
+            expected.push_str(suffix);
+            let event = single(context.apply_stream_event(&json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":chunk}})));
+            let Event::ToolcallDelta { delta, partial, .. } = event else {
+                panic!("tool delta");
+            };
+            assert_eq!(delta, chunk);
+            let ContentBlock::ToolCall(call) = &partial.content[0] else {
+                panic!("tool call");
+            };
+            assert_eq!(call.arguments["file_path"], expected);
+        }
+    }
+    #[test]
+    fn structured_tool_input_is_mapped_on_close_without_deltas() {
+        let mut context = context();
+        single(context.apply_stream_event(&json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call","name":"Read","input":{"file_path":"src"}}})));
+        let event =
+            single(context.apply_stream_event(&json!({"type":"content_block_stop","index":0})));
+        let Event::ToolcallEnd { tool_call, .. } = event else {
+            panic!("tool end");
+        };
+        assert_eq!(tool_call.arguments["path"], "src");
+        assert_eq!(tool_call.incomplete, None);
+        assert_eq!(tool_call.error_message, None);
     }
     #[test]
     fn split_tool_json_deltas_accumulate_nested_arguments_and_final_value() {
