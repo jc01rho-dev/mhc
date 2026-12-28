@@ -1516,6 +1516,11 @@ mod tests {
     #[test]
     fn previews_can_retain_more_than_partial_json_but_finalization_uses_raw() {
         for (raw, preview, final_value) in [
+            (
+                r#"{"s":"export  "#,
+                json!({"s":"export  "}),
+                json!({"s":"export"}),
+            ),
             (r#"{"n":1E+"#, json!({"n":1}), json!({})),
             (r#"{"u":"x\ud83d\ude"#, json!({"u":"x"}), json!({})),
             ("{\"s\":\"raw\nline", json!({"s":"raw\nline"}), json!({})),
@@ -1544,9 +1549,20 @@ mod tests {
                 );
                 let parsed = parse_streaming_json(Some(prefix));
                 if valid {
-                    // Preview-only differences: partial null, uppercase exponent and the pending
-                    // second half of a surrogate pair. Finalization must still use the parser.
+                    // The upstream preview keeps whitespace in an open string. For these
+                    // prefixes use the independent partial parser before its input trim.
                     let expected = match prefix {
+                        p if p.ends_with(crate::utils::js::is_js_whitespace)
+                            && !crate::utils::js::trim(p).is_empty() =>
+                        {
+                            PartialParser {
+                                s: p.chars().collect(),
+                                index: 0,
+                                depth: 0,
+                            }
+                            .parse_any()
+                            .expect("valid prefix ending in whitespace")
+                        }
                         "n" | "nu" | "nul" => Value::Null,
                         r#"{"neg":-0,"exp":1E"# | r#"{"neg":-0,"exp":1E+"# => {
                             json!({"neg":-0.0,"exp":1})
