@@ -186,6 +186,7 @@ async fn a_transcript_system_message_exposes_its_tools_to_claude_code() {
         messages: vec![
             Message::System(maho_ai::types::SystemMessage {
                 content: UserContent::Text("session prompt".into()),
+                stable_prefix: None,
                 sections: Default::default(),
                 tools_added: vec![tool("read"), tool("bash"), tool("repoSearch")],
                 tools_removed: Vec::new(),

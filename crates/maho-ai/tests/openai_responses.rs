@@ -2144,6 +2144,62 @@ fn responses_message_conversion_keeps_the_system_role_and_image_inputs() {
 }
 
 #[test]
+fn responses_key_on_the_marked_prefix_without_dropping_volatile_instructions() {
+    use maho_ai::api::openai_codex_responses::{CodexResponsesOptions, build_request_body};
+
+    let capture = |stable: &str, tail: &str| {
+        let context: Context = serde_json::from_value(json!({
+            "messages": [{
+                "role": "system", "content": format!("{stable}\n{tail}"),
+                "stablePrefix": stable, "timestamp": 0
+            }, {"role": "user", "content": "hello", "timestamp": 1}]
+        }))
+        .expect("marked transcript");
+        let openai = model("openai-responses", "openai", "gpt-5.5");
+        let codex = model("openai-codex-responses", "chatgpt-subscription", &openai.id);
+        let azure = model(
+            "azure-openai-responses",
+            "azure-openai-responses",
+            &openai.id,
+        );
+        let options = responses_options();
+        let grammar = BTreeMap::new();
+        let payloads = [
+            openai_responses::build_params(
+                &openai,
+                &context,
+                &options,
+                &openai_responses::get_compat(&openai, None),
+                &grammar,
+            )
+            .expect("OpenAI"),
+            build_request_body(
+                &codex,
+                &context,
+                &CodexResponsesOptions::default(),
+                None,
+                &grammar,
+                None,
+            )
+            .expect("subscription"),
+            azure_openai_responses::build_params(&azure, &context, &options, &azure.id, &grammar)
+                .expect("Azure"),
+        ];
+        let key = payloads[0]["prompt_cache_key"]
+            .as_str()
+            .expect("prefix key");
+        for payload in &payloads {
+            assert_eq!(payload["prompt_cache_key"].as_str(), Some(key));
+            assert!(payload["input"].to_string().contains(tail));
+        }
+        key.to_owned()
+    };
+    let first = capture("Shared instructions", "Tail A");
+    assert_eq!(first, capture("Shared instructions", "Tail B"));
+    assert_ne!(first, capture("Other instructions", "Tail B"));
+}
+
+#[test]
 fn responses_params_default_to_short_cache_and_omit_none_retention() {
     let model = model("openai-responses", "openai", "gpt-5.5");
     let context = hello_context();

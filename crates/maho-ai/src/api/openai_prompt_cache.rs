@@ -2,7 +2,7 @@
 
 use serde_json::{Map, Value, json};
 
-use crate::types::TranscriptContext;
+use crate::types::{Context, Message, TranscriptContext};
 use crate::utils::hash::short_hash;
 use crate::utils::text::get_system_message_text;
 use crate::utils::transcript::get_initial_system_message;
@@ -10,6 +10,20 @@ use crate::utils::transcript::get_initial_system_message;
 pub const OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH: usize = 64;
 
 const PREFIX_VERSION: &str = "maho-responses-prefix-v1";
+
+/// Legacy adapters flatten the first system message into a string. Restore only its
+/// cache marker; the effective tools and unmarked prompt must match the wire context.
+pub(super) fn cache_transcript(original: &Context, resolved: &Context) -> TranscriptContext {
+    let mut transcript = crate::types::transcript::normalize_context(resolved);
+    if original.system_prompt.as_deref().is_none_or(str::is_empty)
+        && original.tools.as_deref().is_none_or(<[_]>::is_empty)
+        && let Some(initial) = get_initial_system_message(&original.messages)
+        && let Some(Message::System(system)) = transcript.messages.first_mut()
+    {
+        system.stable_prefix.clone_from(&initial.stable_prefix);
+    }
+    transcript
+}
 
 /// Cache affinity belongs to the reusable leading prefix, never to a conversation UUID.
 pub fn derive_openai_prompt_cache_key(
@@ -46,7 +60,12 @@ pub fn derive_openai_prompt_cache_key(
         })
         .collect();
     let system_text = initial
-        .map(|message| get_system_message_text(&message.content, &message.sections))
+        .map(|message| {
+            message
+                .stable_prefix
+                .clone()
+                .unwrap_or_else(|| get_system_message_text(&message.content, &message.sections))
+        })
         .unwrap_or_default();
     let prefix = Value::Array(vec![
         json!(PREFIX_VERSION),
@@ -112,6 +131,51 @@ mod tests {
         assert!(a.starts_with("maho-responses-prefix-v1-"));
         assert!(a.chars().count() <= OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH);
         assert_ne!(Some(a), derive_openai_prompt_cache_key("gpt-6", &context));
+    }
+
+    #[test]
+    fn unmarked_key_includes_sections_but_an_empty_mark_is_explicit() {
+        use crate::types::Message;
+        use crate::types::transcript::create_initial_system_message;
+
+        let key = |prefix: Option<&str>, tail: &str| {
+            let mut initial = create_initial_system_message(Some("base"), None).expect("system");
+            initial.stable_prefix = prefix.map(str::to_owned);
+            initial.sections.insert("context".into(), Some(tail.into()));
+            let context = TranscriptContext {
+                messages: vec![Message::System(initial)],
+                active_tool_names: None,
+            };
+            derive_openai_prompt_cache_key("gpt-5", &context).expect("key")
+        };
+        assert_ne!(key(None, "A"), key(None, "B"));
+        assert_eq!(key(Some(""), "A"), key(Some(""), "B"));
+        assert_ne!(key(Some(""), "A"), key(Some("base"), "A"));
+    }
+
+    #[test]
+    fn folded_instructions_change_only_an_unmarked_key() {
+        use crate::types::transcript::{normalize_context, resolve_provider_context};
+        let key = |prefix: Option<&str>, update: &str| {
+            let original: Context = serde_json::from_value(json!({"messages": [
+                {"role":"system","content":"stable tail","stablePrefix":prefix,"timestamp":0},
+                {"role":"user","content":"hi","timestamp":1},
+                {"role":"system","content":update,"timestamp":2}
+            ]}))
+            .expect("context");
+            let resolved = resolve_provider_context(&original, false);
+            let key =
+                derive_openai_prompt_cache_key("model", &cache_transcript(&original, &resolved));
+            if prefix.is_none() {
+                assert_eq!(
+                    key,
+                    derive_openai_prompt_cache_key("model", &normalize_context(&resolved))
+                );
+            }
+            key.expect("cache key")
+        };
+        assert_ne!(key(None, "first"), key(None, "second"));
+        assert_eq!(key(Some("stable"), "first"), key(Some("stable"), "second"));
     }
 
     #[test]

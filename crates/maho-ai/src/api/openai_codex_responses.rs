@@ -183,7 +183,7 @@ impl From<crate::api::openai_responses::ResponsesApiError> for CodexError {
 /// `buildRequestBody`.
 pub fn build_request_body(
     model: &Model,
-    context: &Context,
+    original_context: &Context,
     options: &CodexResponsesOptions,
     cache_retention: Option<CacheRetention>,
     grammar_tool_input_properties: &BTreeMap<String, String>,
@@ -233,6 +233,9 @@ pub fn build_request_body(
     } else {
         None
     };
+    let resolved_context =
+        crate::types::transcript::resolve_provider_context(original_context, false);
+    let context = &resolved_context;
     let tool_placement = split_deferred_tools(context, deferred_tools_mode.is_some(), None);
     let messages = convert_responses_messages(
         model,
@@ -290,7 +293,7 @@ pub fn build_request_body(
     } else {
         crate::api::openai_prompt_cache::derive_openai_prompt_cache_key(
             &model.id,
-            &crate::types::transcript::normalize_context(context),
+            &crate::api::openai_prompt_cache::cache_transcript(original_context, context),
         )
     };
     body.insert(String::from("prompt_cache_key"), json!(prompt_cache_key));
@@ -1699,8 +1702,6 @@ pub fn stream(
     context: &Context,
     options: Option<StreamOptions>,
 ) -> AssistantMessageEventStream {
-    let resolved_context = crate::types::transcript::resolve_provider_context(context, false);
-    let context = &resolved_context;
     let stream = crate::utils::event_stream::AssistantMessageEventStream::with_capture_blocks(true);
     let model = model.clone();
     let context = context.clone();
@@ -1834,7 +1835,6 @@ async fn drive(
     stream: &AssistantMessageEventStream,
 ) -> Result<(), CodexError> {
     let resolved_context = crate::types::transcript::resolve_provider_context(context, false);
-    let context = &resolved_context;
     let api_key = options
         .request
         .api_key
@@ -1844,7 +1844,7 @@ async fn drive(
 
     let account_id = extract_account_id(&api_key);
     let grammar_tool_input_properties = create_grammar_tool_input_properties(
-        context.tools.as_deref(),
+        resolved_context.tools.as_deref(),
         model
             .compat
             .as_ref()
@@ -2382,7 +2382,6 @@ pub fn stream_simple(
     options: Option<SimpleStreamOptions>,
 ) -> AssistantMessageEventStream {
     let resolved_context = crate::types::transcript::resolve_provider_context(context, false);
-    let context = &resolved_context;
     let simple = options.unwrap_or_default();
     let api_key = simple
         .stream
@@ -2396,11 +2395,11 @@ pub fn stream_simple(
             &format!("No API key for provider: {}", model.provider),
         );
     };
-    let mut stream_options = match build_base_options(model, context, Some(&simple), Some(&api_key))
-    {
-        Ok(stream_options) => stream_options,
-        Err(error) => return error_stream(model, &error.to_string()),
-    };
+    let mut stream_options =
+        match build_base_options(model, &resolved_context, Some(&simple), Some(&api_key)) {
+            Ok(stream_options) => stream_options,
+            Err(error) => return error_stream(model, &error.to_string()),
+        };
     if let Some(tool_choice) = simple.tool_choice {
         stream_options.extra.insert(
             String::from("toolChoice"),

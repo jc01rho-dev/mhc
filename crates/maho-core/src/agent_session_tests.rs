@@ -27072,6 +27072,108 @@ fn text_handler(ran: Arc<std::sync::atomic::AtomicUsize>) -> maho_ext_api::Exten
     })
 }
 
+/// senpi#7268: the prompt an extension appended to still names the part before the append, so requests that
+/// differ only in that tail share one cache key.
+#[tokio::test]
+async fn a_request_marks_the_prompt_before_an_extension_append_as_its_stable_prefix() {
+    use maho_ai::providers::faux::{
+        RegisterFauxProviderOptions, faux_assistant_message, faux_provider,
+    };
+    let provider = faux_provider(RegisterFauxProviderOptions {
+        tokens_per_second: Some(0.0),
+        ..Default::default()
+    })
+    .expect("valid faux provider");
+    // The faux call log folds system messages into text; capture the actual request instead.
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let capture = || {
+        let requests = requests.clone();
+        maho_ai::providers::faux::FauxResponseStep::Factory(Arc::new(move |context, _, _, _| {
+            lock(&requests).push(maho_ai::types::transcript::normalize_context(context));
+            Box::pin(async { faux_assistant_message("done", Default::default()) })
+        }))
+    };
+    provider.set_responses(vec![capture(), capture()]);
+    let session = test_session_with_stream_function(true);
+    session.install_default_stream_function();
+    session
+        .agent
+        .set_model(provider.get_model(Some("faux-1")).expect("model"));
+    let mut runtime = session.model_runtime().clone();
+    runtime.register_native_provider(provider.provider.clone());
+    runtime
+        .register_provider(
+            "faux",
+            crate::provider_composer::ProviderConfigInput {
+                config: crate::model_config_schema::ModelsJsonProvider {
+                    api_key: Some("faux-test".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .expect("auth");
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:tail>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::BeforeAgentStart,
+        vec![Arc::new(|event, _| {
+            let maho_ext_api::ExtensionEvent::BeforeAgentStart(event) = event else {
+                panic!("before agent start");
+            };
+            let prompt = format!("{}+{}", event.system_prompt, event.prompt);
+            Box::pin(async move {
+                Ok(maho_ext_api::EventResult::BeforeAgentStart(
+                    maho_ext_api::BeforeAgentStartEventResult {
+                        system_prompt: Some(prompt),
+                        ..Default::default()
+                    },
+                ))
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    for tail in ["one", "two"] {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            session.prompt(tail, PromptOptions::default()),
+        )
+        .await
+        .expect("bounded prompt")
+        .expect("prompt");
+    }
+    session.dispose().await;
+    let requests = lock(&requests);
+    assert_eq!(requests.len(), 2);
+    let mut keys = Vec::new();
+    for (request, tail) in requests.iter().zip(["one", "two"]) {
+        let Some(maho_ai::types::Message::System(system)) = request.messages.first() else {
+            panic!("the request opens with its system message");
+        };
+        let stable = system.stable_prefix.as_deref().expect("marked prefix");
+        assert!(!stable.is_empty());
+        assert_eq!(
+            system.content,
+            maho_ai::types::UserContent::Text(format!("{stable}+{tail}"))
+        );
+        keys.push(
+            maho_ai::api::openai_prompt_cache::derive_openai_prompt_cache_key("faux-1", request)
+                .expect("key"),
+        );
+    }
+    assert_eq!(keys[0], keys[1]);
+}
+
 /// What one `before_agent_start` handler's text becomes under `grants`: the system prompt it leaves, how many
 /// messages it leaves, and how often it ran. `live` registers it through the runtime instead of at load.
 async fn before_agent_start_text(

@@ -988,6 +988,7 @@ fn declare_tool_changes(
         index,
         Message::System(SystemMessage {
             content: UserContent::Text(String::new()),
+            stable_prefix: None,
             sections: Default::default(),
             tools_added: changes.tools_added,
             tools_removed: changes.tools_removed,
@@ -3127,6 +3128,7 @@ mod provider_context_tests {
     fn system(added: Vec<Tool>, removed: &[&str]) -> AgentMessage {
         Message::System(SystemMessage {
             content: UserContent::Text(String::new()),
+            stable_prefix: None,
             sections: Default::default(),
             tools_added: added,
             tools_removed: removed

@@ -701,6 +701,7 @@ async fn before_agent_start_chains_in_senpi_order() {
         .unwrap()
         .unwrap();
     assert_eq!(merged.system_prompt.as_deref(), Some("base\nfirst\nsecond"));
+    assert_eq!(merged.system_prompt_stable_prefix_len, Some("base".len()));
     assert!(merged.messages.is_empty());
     println!(
         "systemPrompt={:?}; handlers=first,second; errors={}",
@@ -708,6 +709,63 @@ async fn before_agent_start_chains_in_senpi_order() {
         runner.errors.len()
     );
 }
+#[tokio::test]
+async fn prompt_tail_rewrites_preserve_only_the_stable_prefix() {
+    let replace = |text: &'static str| -> ExtensionHandler {
+        Arc::new(move |_, _| {
+            Box::pin(async move {
+                Ok(EventResult::BeforeAgentStart(BeforeAgentStartEventResult {
+                    system_prompt: Some(text.into()),
+                    ..Default::default()
+                }))
+            })
+        })
+    };
+    let kind = EventKind::BeforeAgentStart;
+    for (handlers, expected) in [
+        (
+            vec![
+                extension("a", kind, prompt(" A")),
+                extension("b", kind, replace("base B")),
+                extension("c", kind, prompt(" C")),
+            ],
+            Some(4),
+        ),
+        (
+            vec![extension("<builtin:preset>", kind, replace("new"))],
+            None,
+        ),
+        (
+            vec![
+                extension("<builtin:preset>", kind, replace("new")),
+                extension("b", kind, prompt(" tail")),
+            ],
+            Some(3),
+        ),
+        (
+            vec![
+                extension("<builtin:preset>", kind, replace("a한")),
+                extension("b", kind, replace("a하")),
+            ],
+            Some(1),
+        ),
+        (
+            vec![
+                extension("a", kind, replace("other")),
+                extension("b", kind, prompt(" tail")),
+            ],
+            None,
+        ),
+    ] {
+        let merged = runner(handlers)
+            .emit_before_agent_start(before())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(merged.system_prompt_stable_prefix_len, expected);
+    }
+}
+
 #[tokio::test]
 async fn before_agent_start_routes_before_prompt_messages_separately() {
     fn message(

@@ -244,12 +244,13 @@ pub fn build_azure_headers(
 /// `buildParams`.
 pub fn build_params(
     model: &Model,
-    context: &Context,
+    original_context: &Context,
     options: &StreamOptions,
     deployment_name: &str,
     grammar_tool_input_properties: &BTreeMap<String, String>,
 ) -> Result<Map<String, Value>, String> {
-    let resolved_context = crate::types::transcript::resolve_provider_context(context, false);
+    let resolved_context =
+        crate::types::transcript::resolve_provider_context(original_context, false);
     let context = &resolved_context;
     let reasoning_summary = reasoning_summary(options);
     let summary_is_truthy = matches!(&reasoning_summary, Some(Some(value)) if !value.is_empty());
@@ -291,7 +292,7 @@ pub fn build_params(
     if options.cache_retention.or(model.cache_retention) != Some(CacheRetention::None)
         && let Some(key) = derive_openai_prompt_cache_key(
             &model.id,
-            &crate::types::transcript::normalize_context(context),
+            &crate::api::openai_prompt_cache::cache_transcript(original_context, context),
         )
     {
         params.insert("prompt_cache_key".into(), json!(key));
@@ -411,8 +412,6 @@ pub fn stream(
     context: &Context,
     options: Option<StreamOptions>,
 ) -> AssistantMessageEventStream {
-    let resolved_context = crate::types::transcript::resolve_provider_context(context, false);
-    let context = &resolved_context;
     let stream = crate::utils::event_stream::AssistantMessageEventStream::with_capture_blocks(true);
     let model = model.clone();
     let context = context.clone();
@@ -466,7 +465,6 @@ async fn drive(
     sink: &AssistantMessageEventStream,
 ) -> Result<(), ResponsesApiError> {
     let resolved_context = crate::types::transcript::resolve_provider_context(context, false);
-    let context = &resolved_context;
     let deployment_name = resolve_deployment_name(model, options);
     let Some(api_key) = options
         .request
@@ -485,7 +483,7 @@ async fn drive(
         .map(|compat| compat.openai_responses())
         .unwrap_or_default();
     let grammar_tool_input_properties = create_grammar_tool_input_properties(
-        context.tools.as_deref(),
+        resolved_context.tools.as_deref(),
         compat.supports_openai_grammar_tools.unwrap_or(false),
     )
     .map_err(ResponsesApiError::Message)?;
@@ -639,7 +637,6 @@ pub fn stream_simple(
     options: Option<SimpleStreamOptions>,
 ) -> AssistantMessageEventStream {
     let resolved_context = crate::types::transcript::resolve_provider_context(context, false);
-    let context = &resolved_context;
     let simple = options.unwrap_or_default();
     let Some(api_key) = simple
         .stream
@@ -653,11 +650,11 @@ pub fn stream_simple(
             &format!("No API key for provider: {}", model.provider),
         );
     };
-    let mut stream_options = match build_base_options(model, context, Some(&simple), Some(&api_key))
-    {
-        Ok(stream_options) => stream_options,
-        Err(error) => return error_stream(model, &error.to_string()),
-    };
+    let mut stream_options =
+        match build_base_options(model, &resolved_context, Some(&simple), Some(&api_key)) {
+            Ok(stream_options) => stream_options,
+            Err(error) => return error_stream(model, &error.to_string()),
+        };
     if let Some(tool_choice) = simple.tool_choice {
         stream_options.extra.insert(
             "toolChoice".into(),

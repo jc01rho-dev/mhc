@@ -3910,6 +3910,7 @@ mod audit_compat_tests {
         .expect("tool");
         let system = crate::types::SystemMessage {
             content: UserContent::Text("update".into()),
+            stable_prefix: None,
             sections: Default::default(),
             tools_added: vec![tool],
             tools_removed: vec![],

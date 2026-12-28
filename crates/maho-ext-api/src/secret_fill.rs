@@ -860,6 +860,9 @@ impl FilledSecretScrub {
         match message {
             Message::System(system) => {
                 self.scrub_user_content(&mut system.content);
+                if let Some(prefix) = &mut system.stable_prefix {
+                    *prefix = self.text(prefix);
+                }
                 for (key, section) in std::mem::take(&mut system.sections) {
                     let masked_key = self.text(&key);
                     let key = unique_key(&masked_key, |candidate| {
@@ -1847,6 +1850,7 @@ mod tests {
         scrub.add(value);
         let mut message = maho_ai::types::Message::System(maho_ai::types::SystemMessage {
             content: maho_ai::types::UserContent::Text(format!("sys {value}")),
+            stable_prefix: Some(format!("sys {value}")),
             sections: [
                 (format!("k-{value}"), Some(format!("first {value}"))),
                 (format!("k-{encoded}"), Some(format!("second {encoded}"))),
@@ -1861,6 +1865,10 @@ mod tests {
         let maho_ai::types::Message::System(system) = message else {
             panic!("still a system message");
         };
+        assert_eq!(
+            system.stable_prefix,
+            Some(format!("sys {FILLED_SECRET_MASK}"))
+        );
         assert_eq!(system.sections.len(), 2, "{:?}", system.sections);
         assert_eq!(
             system.sections.get(&format!("k-{FILLED_SECRET_MASK}")),

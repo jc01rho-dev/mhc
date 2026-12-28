@@ -627,6 +627,7 @@ mod tests {
     fn provider_context_folds_mid_turn_system_messages_out_of_the_prompt() {
         let system = maho_ai::types::Message::System(maho_ai::types::SystemMessage {
             content: maho_ai::types::UserContent::Text("updated rules".into()),
+            stable_prefix: None,
             sections: Default::default(),
             tools_added: Vec::new(),
             tools_removed: Vec::new(),

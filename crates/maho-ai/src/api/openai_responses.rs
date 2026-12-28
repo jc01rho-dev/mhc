@@ -1022,14 +1022,14 @@ pub fn build_params(
 
 fn build_params_with_media(
     model: &Model,
-    context: &Context,
+    original_context: &Context,
     options: &StreamOptions,
     compat: &ResponsesCompat,
     grammar_tool_input_properties: &BTreeMap<String, String>,
     video_files: Option<&BTreeMap<String, String>>,
 ) -> Result<Map<String, Value>, String> {
     let resolved_context = crate::types::transcript::resolve_provider_context(
-        context,
+        original_context,
         model.compat.as_ref().is_some_and(|compat| {
             compat.openai_responses().supports_mid_convo_system_messages == Some(true)
         }),
@@ -1043,9 +1043,8 @@ fn build_params_with_media(
         None
     };
     let mut tool_placement = split_deferred_tools(context, deferred_tools_mode.is_some(), None);
-    let transcript = crate::types::transcript::normalize_context(context);
-    let placement = crate::types::transcript::resolve_transcript_tools(
-        &transcript.messages,
+    let placement = crate::types::transcript::resolve_context_transcript_tools(
+        context,
         deferred_tools_mode.is_some(),
     );
     tool_placement.immediate = placement
@@ -1128,7 +1127,10 @@ fn build_params_with_media(
     params.insert("input".into(), Value::Array(messages));
     params.insert("stream".into(), json!(true));
     if cache_retention != CacheRetention::None
-        && let Some(key) = derive_openai_prompt_cache_key(&model.id, &transcript)
+        && let Some(key) = derive_openai_prompt_cache_key(
+            &model.id,
+            &crate::api::openai_prompt_cache::cache_transcript(original_context, context),
+        )
     {
         params.insert("prompt_cache_key".into(), json!(key));
     }
@@ -2177,13 +2179,6 @@ pub fn stream(
     context: &Context,
     options: Option<StreamOptions>,
 ) -> AssistantMessageEventStream {
-    let resolved_context = crate::types::transcript::resolve_provider_context(
-        context,
-        model.compat.as_ref().is_some_and(|compat| {
-            compat.openai_responses().supports_mid_convo_system_messages == Some(true)
-        }),
-    );
-    let context = &resolved_context;
     let stream = crate::utils::event_stream::AssistantMessageEventStream::with_capture_blocks(true);
     let model = model.clone();
     let context = context.clone();
@@ -2302,14 +2297,14 @@ async fn run_stream(
 
 async fn drive(
     model: &Model,
-    context: &Context,
+    original_context: &Context,
     options: &StreamOptions,
     output: &mut AssistantMessage,
     sink: &AssistantMessageEventStream,
     tracking: &mut ForcedToolChoiceStreamTracking,
 ) -> Result<(), ResponsesApiError> {
     let resolved_context = crate::types::transcript::resolve_provider_context(
-        context,
+        original_context,
         model.compat.as_ref().is_some_and(|compat| {
             compat.openai_responses().supports_mid_convo_system_messages == Some(true)
         }),
@@ -2362,7 +2357,7 @@ async fn drive(
     .await?;
     let mut params = build_params_with_media(
         model,
-        context,
+        original_context,
         options,
         &compat,
         &grammar_tool_input_properties,

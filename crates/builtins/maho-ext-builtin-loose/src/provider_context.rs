@@ -59,6 +59,7 @@ mod tests {
         let system = |text: &str, added: Vec<Tool>| {
             Message::System(SystemMessage {
                 content: UserContent::Text(text.into()),
+                stable_prefix: None,
                 sections: Default::default(),
                 tools_added: added,
                 tools_removed: Vec::new(),

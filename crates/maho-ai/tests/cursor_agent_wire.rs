@@ -1261,6 +1261,7 @@ async fn refreshes_the_map_and_mcp_catalog_without_losing_a_native_todo_when_dis
     let mut messages = initial.messages.clone();
     messages.push(Message::System(SystemMessage {
         content: UserContent::Text(String::new()),
+        stable_prefix: None,
         sections: Default::default(),
         tools_added: vec![host_tool("lookup_issue")],
         tools_removed: Vec::new(),
