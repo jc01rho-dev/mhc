@@ -1,48 +1,9 @@
 //! Port of senpi packages/coding-agent/src/core/retry-fallback/circuit-probes.ts.
 
-use std::sync::LazyLock;
-
-use regex::{Regex, RegexBuilder};
-
 use super::billing::is_billing_error_message;
 use super::circuit::{
     CircuitAdmission, CircuitFailureInput, CircuitLane, FallbackCircuitAccess, ProbeToken,
 };
-
-/// senpi ai `QUOTA_EXHAUSTION_PATTERNS` (`utils/retry.ts`): account quota, budget, credit, and billing
-/// exhaustion, matched after provider request ids are stripped.
-static QUOTA_EXHAUSTION_PATTERN: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    let mut patterns: Vec<String> = [
-        "GoUsageLimitError",
-        "FreeUsageLimitError",
-        "Monthly usage limit reached",
-        "available balance",
-        "insufficient_quota",
-        "out of budget",
-        "quota exceeded",
-        "billing",
-        "credits_required",
-        "credits are required",
-    ]
-    .map(str::to_owned)
-    .to_vec();
-    patterns.extend(
-        maho_ai::utils::retry::USAGE_LIMIT_EXHAUSTION
-            .markers
-            .iter()
-            .map(|marker| (*marker).to_owned()),
-    );
-    patterns.push(regex::escape(
-        maho_ai::utils::retry::ANTHROPIC_THIRD_PARTY_BILLING_MARKER,
-    ));
-    patterns.push(regex::escape(
-        maho_ai::utils::retry::GOOGLE_PLAN_ALLOWANCE_MARKER,
-    ));
-    RegexBuilder::new(&patterns.join("|"))
-        .case_insensitive(true)
-        .build()
-        .ok()
-});
 
 /// senpi ai `isQuotaExhaustionMessage`.
 pub fn is_quota_exhaustion_message(error_message: Option<&str>) -> bool {
@@ -55,9 +16,7 @@ pub fn is_quota_exhaustion_message(error_message: Option<&str>) -> bool {
     if stripped.contains(maho_ai::utils::retry::GOOGLE_PLAN_RATE_LIMIT_MARKER) {
         return false;
     }
-    QUOTA_EXHAUSTION_PATTERN
-        .as_ref()
-        .is_some_and(|pattern| pattern.is_match(&stripped))
+    maho_ai::utils::retry::is_quota_exhaustion_message(Some(&stripped))
 }
 
 /// Non-retryable failures that still say the entry is unusable for everyone: billing and account
@@ -177,6 +136,16 @@ mod tests {
         assert!(!is_health_exhaustion_failure(Some("429 rate limit")));
         assert!(!is_health_exhaustion_failure(Some("401 unauthorized")));
         assert!(!is_health_exhaustion_failure(None));
+    }
+
+    #[test]
+    fn a_billing_scope_503_is_not_quota_exhaustion() {
+        let billing_scope_503 = r#"opendesign API error (503): {"error":{"type":"server_error","code":"workspace_billing_scope_unavailable","message":"[code=workspace_billing_scope_unavailable] resolve Billing Scope: Get "https://amr-api.open-design.ai/api/internal/billing/scope/x": dial tcp: i/o timeout"}}"#;
+        assert!(!is_quota_exhaustion_message(Some(billing_scope_503)));
+        assert!(!is_health_exhaustion_failure(Some(billing_scope_503)));
+        assert!(is_quota_exhaustion_message(Some(
+            r#"gateway API error (503): {"error":{"type":"server_error","code":"insufficient_quota","message":"insufficient_quota: you exceeded your current quota"}}"#
+        )));
     }
 
     #[test]

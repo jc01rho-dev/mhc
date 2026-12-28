@@ -76,7 +76,8 @@ fn owned(patterns: &[&str]) -> Vec<String> {
     patterns.iter().map(|p| (*p).to_owned()).collect()
 }
 
-static NON_RETRYABLE_PROVIDER_ERROR_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+/// senpi ai `QUOTA_EXHAUSTION_PATTERNS`: account quota, budget, credit, and billing exhaustion.
+fn quota_exhaustion_patterns() -> Vec<String> {
     let mut patterns = owned(&[
         "GoUsageLimitError",
         "FreeUsageLimitError",
@@ -92,15 +93,51 @@ static NON_RETRYABLE_PROVIDER_ERROR_PATTERN: LazyLock<Regex> = LazyLock::new(|| 
     patterns.extend(owned(USAGE_LIMIT_EXHAUSTION.markers));
     patterns.push(regex::escape(ANTHROPIC_THIRD_PARTY_BILLING_MARKER));
     patterns.push(regex::escape(GOOGLE_PLAN_ALLOWANCE_MARKER));
-    patterns.extend(owned(&[
-        r"(?:is not|are not) (?:supported|available) on the Google AI Ultra plan",
-        r"\b401\b[^\n]*run /login to sign in again",
-        r"invalid request: tools\.",
-        r"invalid request: functions\.",
-        r"tools\.[^ ]*function\.parameters",
-        r"tools\.\d+\.function\.parameters",
-        "invalid tool schema",
-    ]));
+    patterns
+}
+
+/// Quota markers that prove a spent account on their own. The bare `billing` substring is
+/// deliberately excluded: senpi#4632 shows a gateway 503 whose body merely mentions a billing
+/// lookup ("resolve Billing Scope: ... dial tcp: i/o timeout") — a dependency failure, not a
+/// spent account — and the substring also matches inside the code token
+/// `workspace_billing_scope_unavailable`.
+static STRONG_QUOTA_EXHAUSTION_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    let patterns: Vec<String> = quota_exhaustion_patterns()
+        .into_iter()
+        .filter(|pattern| pattern != "billing")
+        .collect();
+    provider_error_pattern(&patterns)
+});
+
+/// Transient server-side evidence that gates bare billing prose (senpi#4632): a 5xx status token
+/// in the message, or the OpenAI-envelope `server_error` type. A genuine quota refusal carries an
+/// explicit code (insufficient_quota, usage_limit_reached, credits_required, ...) and keeps its
+/// verdict via the strong pattern above, whatever status wraps it.
+static TRANSIENT_SERVER_SIGNAL_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    RegexBuilder::new(
+        r#"(?:^|[^0-9])(?:500|502|503|504|520|522|524)(?:[^0-9]|$)|"type"\s*:\s*"server_error""#,
+    )
+    .case_insensitive(true)
+    .build()
+    .unwrap_or_else(|e| panic!("transient server signal pattern: {e}"))
+});
+
+const NON_QUOTA_NON_RETRYABLE_PATTERNS: &[&str] = &[
+    r"(?:is not|are not) (?:supported|available) on the Google AI Ultra plan",
+    r"\b401\b[^\n]*run /login to sign in again",
+    r"invalid request: tools\.",
+    r"invalid request: functions\.",
+    r"tools\.[^ ]*function\.parameters",
+    r"tools\.\d+\.function\.parameters",
+    "invalid tool schema",
+];
+
+static NON_QUOTA_NON_RETRYABLE_PATTERN: LazyLock<Regex> =
+    LazyLock::new(|| provider_error_pattern(&owned(NON_QUOTA_NON_RETRYABLE_PATTERNS)));
+
+static NON_RETRYABLE_PROVIDER_ERROR_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    let mut patterns = quota_exhaustion_patterns();
+    patterns.extend(owned(NON_QUOTA_NON_RETRYABLE_PATTERNS));
     provider_error_pattern(&patterns)
 });
 
@@ -611,6 +648,26 @@ impl ErrorMessageClass {
     }
 }
 
+static QUOTA_EXHAUSTION_PATTERN: LazyLock<Regex> =
+    LazyLock::new(|| provider_error_pattern(&quota_exhaustion_patterns()));
+
+fn is_quota_exhaustion_text(text: &str) -> bool {
+    QUOTA_EXHAUSTION_PATTERN.is_match(text)
+        // senpi#4632: bare "billing" prose on a transient 5xx is not a quota exhaustion unless a
+        // stronger quota marker is also present.
+        && (STRONG_QUOTA_EXHAUSTION_PATTERN.is_match(text)
+            || !TRANSIENT_SERVER_SIGNAL_PATTERN.is_match(text))
+}
+
+/// senpi ai `isQuotaExhaustionMessage`.
+pub fn is_quota_exhaustion_message(error_message: Option<&str>) -> bool {
+    let Some(error_message) = error_message else {
+        return false;
+    };
+    let text = strip_provider_request_ids(error_message);
+    is_quota_exhaustion_text(&text)
+}
+
 pub fn classify_error_message(error_message: &str) -> ErrorMessageClass {
     let text = strip_provider_request_ids(error_message);
     if error_message.is_empty() {
@@ -618,7 +675,21 @@ pub fn classify_error_message(error_message: &str) -> ErrorMessageClass {
     } else if text.contains(GOOGLE_PLAN_RATE_LIMIT_MARKER) {
         ErrorMessageClass::Retryable
     } else if NON_RETRYABLE_PROVIDER_ERROR_PATTERN.is_match(&text) {
-        ErrorMessageClass::NonRetryable
+        // senpi#4632: when the only non-retryable signal is bare "billing" prose on a transient
+        // 5xx, the failure is a server-side transient, not a spent account — let the retryable
+        // patterns (503, timeout, ...) decide. A stronger quota marker or a request-shape /
+        // subscription marker keeps the terminal verdict, whatever status wraps it.
+        if is_quota_exhaustion_text(&text) || NON_QUOTA_NON_RETRYABLE_PATTERN.is_match(&text) {
+            ErrorMessageClass::NonRetryable
+        } else if TRANSIENT_SERVER_SIGNAL_PATTERN.is_match(&text) {
+            if RETRYABLE_PROVIDER_ERROR_PATTERN.is_match(&text) {
+                ErrorMessageClass::Retryable
+            } else {
+                ErrorMessageClass::Unknown
+            }
+        } else {
+            ErrorMessageClass::NonRetryable
+        }
     } else if RETRYABLE_PROVIDER_ERROR_PATTERN.is_match(&text) {
         ErrorMessageClass::Retryable
     } else {
@@ -1871,6 +1942,50 @@ mod tests {
             ErrorMessageClass::Unknown
         );
         assert_eq!(classify_error_message(""), ErrorMessageClass::Unknown);
+    }
+
+    // senpi#4632: a custom OpenAI-compatible gateway answered 503 with a body whose message
+    // merely mentions a billing lookup ("resolve Billing Scope: ... dial tcp: i/o timeout").
+    const BILLING_SCOPE_503: &str = r#"opendesign API error (503): {"error":{"type":"server_error","code":"workspace_billing_scope_unavailable","message":"[code=workspace_billing_scope_unavailable] resolve Billing Scope: Get "https://amr-api.open-design.ai/api/internal/billing/scope/x": dial tcp: i/o timeout"}}"#;
+
+    #[test]
+    fn billing_scope_503_is_retryable_not_a_quota_exhaustion() {
+        assert_eq!(
+            classify_error_message(BILLING_SCOPE_503),
+            ErrorMessageClass::Retryable
+        );
+        assert!(!is_quota_exhaustion_message(Some(BILLING_SCOPE_503)));
+    }
+
+    #[test]
+    fn quota_refusal_stays_terminal_even_on_a_5xx_status() {
+        let quota_503 = r#"gateway API error (503): {"error":{"type":"server_error","code":"insufficient_quota","message":"insufficient_quota: you exceeded your current quota"}}"#;
+        assert_eq!(
+            classify_error_message(quota_503),
+            ErrorMessageClass::NonRetryable
+        );
+        assert!(is_quota_exhaustion_message(Some(quota_503)));
+    }
+
+    #[test]
+    fn genuine_429_quota_bodies_stay_terminal() {
+        let quota_429 = r#"openai API error (429): {"error":{"code":"insufficient_quota","message":"You exceeded your current quota"}}"#;
+        assert_eq!(
+            classify_error_message(quota_429),
+            ErrorMessageClass::NonRetryable
+        );
+        let credits_required = r#"anthropic API error (429): {"error":{"type":"rate_limit_error","message":"credits_required: Usage credits are required for this model."}}"#;
+        assert!(is_quota_exhaustion_message(Some(credits_required)));
+    }
+
+    #[test]
+    fn bare_billing_prose_without_a_transient_signal_stays_terminal() {
+        assert_eq!(
+            classify_error_message(
+                "The account billing is exhausted; purchase credits to continue."
+            ),
+            ErrorMessageClass::NonRetryable
+        );
     }
 
     #[test]
