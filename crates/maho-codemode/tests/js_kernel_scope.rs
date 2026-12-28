@@ -590,7 +590,7 @@ async fn discarding_a_blocked_worker_retires_a_moved_group_after_leader_exit() {
         .await
         .unwrap();
     let port = listener.local_addr().unwrap().port();
-    // The grandchild hands off to another member of the same group after the move.
+    // The successor stays in the moved group but does not inherit its environment.
     // Both clients exit on peer close even if retirement fails.
     let code = format!(
         r#"await using owner = scope();
@@ -598,7 +598,7 @@ const script = `const socket = require('node:net').connect({port}, '127.0.0.1');
 socket.on('end', () => process.exit(0));
 socket.on('data', data => {{
   if (data.toString() === '>') {{
-    Bun.spawn([process.execPath, '-e', process.env.SUCCESSOR_CODE], {{stdin:'ignore', stdout:'ignore', stderr:'ignore'}});
+    Bun.spawn([process.execPath, '-e', process.env.SUCCESSOR_CODE], {{env: {{}}, stdin:'ignore', stdout:'ignore', stderr:'ignore'}});
     process.exit(0);
   }}
   socket.write(data);
