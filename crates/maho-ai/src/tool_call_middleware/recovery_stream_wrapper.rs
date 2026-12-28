@@ -256,7 +256,8 @@ pub fn wrap_stream_with_invoke_recovery(
                                     partial.content.get(content_index),
                                     Some(crate::types::ContentBlock::Text(_))
                                 )
-                                || !content_lifecycle.can_start(content_index)
+                                || !content_lifecycle
+                                    .can_start(content_index, RecoveryContentKind::Text)
                             {
                                 terminate_for_failure!(
                                     &partial,
@@ -379,7 +380,8 @@ pub fn wrap_stream_with_invoke_recovery(
                                     partial.content.get(content_index),
                                     Some(crate::types::ContentBlock::Thinking(_))
                                 )
-                                || !content_lifecycle.can_start(content_index)
+                                || !content_lifecycle
+                                    .can_start(content_index, RecoveryContentKind::Thinking)
                             {
                                 terminate_for_failure!(
                                     &partial,
@@ -474,7 +476,8 @@ pub fn wrap_stream_with_invoke_recovery(
                                     partial.content.get(content_index),
                                     Some(crate::types::ContentBlock::ToolCall(_))
                                 )
-                                || !content_lifecycle.can_start(content_index)
+                                || !content_lifecycle
+                                    .can_start(content_index, RecoveryContentKind::ToolCall)
                             {
                                 terminate_for_failure!(
                                     &partial,
@@ -873,10 +876,294 @@ mod tests {
                     "blocks": 2,
                     "activeIndex": 0,
                     "activeKind": "thinking",
-                    "lastEndedIndex": -1,
+                    "lastStartedIndex": 0,
                 },
             }))
         );
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Step {
+        Start(usize),
+        Delta(usize),
+        End(usize),
+        TextStart(usize),
+    }
+
+    fn read_call(index: usize) -> ToolCall {
+        ToolCall {
+            id: format!("call_{index}"),
+            name: "read".into(),
+            arguments: serde_json::Map::from_iter([("path".to_string(), json!(index))]),
+            incomplete: None,
+            error_message: None,
+            thought_signature: None,
+            namespace: None,
+        }
+    }
+
+    /// Pushes `steps` after `content`, whose blocks already ended, and returns the source content.
+    fn push_steps(
+        inner: &AssistantMessageEventStream,
+        mut content: Vec<ContentBlock>,
+        steps: &[Step],
+    ) -> Vec<ContentBlock> {
+        for step in steps {
+            match *step {
+                Step::Start(index) => {
+                    if index == content.len() {
+                        content.push(ContentBlock::ToolCall(ToolCall {
+                            arguments: serde_json::Map::new(),
+                            ..read_call(index)
+                        }));
+                    }
+                    inner.push(AssistantMessageEvent::ToolcallStart {
+                        content_index: index,
+                        partial: message(content.clone(), StopReason::Pending),
+                    });
+                }
+                Step::Delta(index) => {
+                    content[index] = ContentBlock::ToolCall(read_call(index));
+                    inner.push(AssistantMessageEvent::ToolcallDelta {
+                        content_index: index,
+                        delta: json!({ "path": index }).to_string(),
+                        partial: message(content.clone(), StopReason::Pending),
+                    });
+                }
+                Step::End(index) => inner.push(AssistantMessageEvent::ToolcallEnd {
+                    content_index: index,
+                    tool_call: read_call(index),
+                    partial: message(content.clone(), StopReason::Pending),
+                }),
+                Step::TextStart(index) => {
+                    content.push(ContentBlock::Text(TextContent::default()));
+                    inner.push(AssistantMessageEvent::TextStart {
+                        content_index: index,
+                        partial: message(content.clone(), StopReason::Pending),
+                    });
+                }
+            }
+        }
+        content
+    }
+
+    fn replay_recovery(inner: &AssistantMessageEventStream) -> AssistantMessageEventStream {
+        wrap_stream_with_invoke_recovery(
+            inner.clone(),
+            vec![tool("read")],
+            InvokeRecoveryOptions {
+                create_parser: Some(Arc::new(|tools| {
+                    crate::tool_call_middleware::replay_recovery::create_replay_recovery_parser(
+                        tools,
+                        std::collections::HashSet::new(),
+                        None,
+                    )
+                })),
+                protocol: RecoveryProtocol::Replay,
+            },
+        )
+    }
+
+    /// The forwarded native steps and the terminal event.
+    async fn drain(outer: &AssistantMessageEventStream) -> (Vec<Step>, AssistantMessageEvent) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut steps = Vec::new();
+            while let Ok(Some(event)) = outer.next().await {
+                match event {
+                    AssistantMessageEvent::ToolcallStart { content_index, .. } => {
+                        steps.push(Step::Start(content_index));
+                    }
+                    AssistantMessageEvent::ToolcallDelta { content_index, .. } => {
+                        steps.push(Step::Delta(content_index));
+                    }
+                    AssistantMessageEvent::ToolcallEnd { content_index, .. } => {
+                        steps.push(Step::End(content_index));
+                    }
+                    AssistantMessageEvent::Done { .. } | AssistantMessageEvent::Error { .. } => {
+                        return (steps, event);
+                    }
+                    _ => {}
+                }
+            }
+            panic!("stream ended without a terminal event")
+        })
+        .await
+        .expect("terminal deadline")
+    }
+
+    #[tokio::test]
+    async fn parallel_native_calls_may_overlap() {
+        use Step::{Delta, End, Start};
+        // The proxy closes every call of a Chat Completions turn at finish_reason, so a parallel
+        // turn arrives as start 0, start 1, end 0, end 1.
+        for steps in [
+            vec![Start(0), Delta(0), Start(1), Delta(1), End(0), End(1)],
+            vec![Start(0), Start(1), Delta(1), Delta(0), End(1), End(0)],
+            vec![
+                Start(0),
+                Delta(0),
+                Start(1),
+                Delta(1),
+                End(0),
+                Start(2),
+                Delta(2),
+                End(2),
+                End(1),
+            ],
+        ] {
+            let inner = AssistantMessageEventStream::assistant();
+            let outer = replay_recovery(&inner);
+            inner.push(AssistantMessageEvent::Start {
+                partial: message(vec![], StopReason::Pending),
+            });
+            let content = push_steps(&inner, vec![], &steps);
+            inner.push(AssistantMessageEvent::Done {
+                reason: DoneReason::ToolUse,
+                message: message(content.clone(), StopReason::ToolUse),
+            });
+            inner.end(None);
+
+            let (forwarded, terminal) = drain(&outer).await;
+            let AssistantMessageEvent::Done { reason, message } = terminal else {
+                panic!("expected done for {steps:?}, got {terminal:?}")
+            };
+            assert_eq!(forwarded, steps);
+            assert_eq!(reason, DoneReason::ToolUse);
+            assert_eq!(message.content, content, "{steps:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn overlapping_native_calls_follow_a_call_recovered_from_text() {
+        use Step::{Delta, End, Start};
+        let inner = AssistantMessageEventStream::assistant();
+        let outer = wrap_stream_with_invoke_recovery(
+            inner.clone(),
+            vec![schema_tool(
+                "read",
+                "Read a file",
+                json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+            )],
+            InvokeRecoveryOptions::default(),
+        );
+        let leaked =
+            r#"before <invoke name="read"><parameter name="path">leaked</parameter></invoke>"#;
+        let text = vec![ContentBlock::text(leaked)];
+        let partial = message(text.clone(), StopReason::Pending);
+        inner.push(AssistantMessageEvent::Start {
+            partial: message(vec![], StopReason::Pending),
+        });
+        inner.push(AssistantMessageEvent::TextStart {
+            content_index: 0,
+            partial: message(vec![ContentBlock::text("")], StopReason::Pending),
+        });
+        inner.push(AssistantMessageEvent::TextDelta {
+            content_index: 0,
+            delta: leaked.into(),
+            partial: partial.clone(),
+        });
+        inner.push(AssistantMessageEvent::TextEnd {
+            content_index: 0,
+            content: leaked.into(),
+            partial,
+        });
+        let content = push_steps(
+            &inner,
+            text,
+            &[Start(1), Delta(1), Start(2), Delta(2), End(1), End(2)],
+        );
+        inner.push(AssistantMessageEvent::Done {
+            reason: DoneReason::ToolUse,
+            message: message(content, StopReason::ToolUse),
+        });
+        inner.end(None);
+
+        let (_, terminal) = drain(&outer).await;
+        let AssistantMessageEvent::Done { message, .. } = terminal else {
+            panic!("expected done, got {terminal:?}")
+        };
+        let paths: Vec<_> = call_blocks(&message)
+            .iter()
+            .map(|call| call.arguments["path"].clone())
+            .collect();
+        assert_eq!(paths, [json!("leaked"), json!(1), json!(2)]);
+    }
+
+    #[tokio::test]
+    async fn overlap_still_refuses_broken_native_order() {
+        use Step::{Delta, End, Start, TextStart};
+        for (steps, error) in [
+            (
+                vec![Start(0), Start(1), Start(0)],
+                "Invalid native tool call event order",
+            ),
+            (
+                vec![Start(0), Start(1), End(0), Delta(0)],
+                "Invalid native tool call event order",
+            ),
+            (
+                vec![Start(0), Start(1), End(1), End(1)],
+                "Invalid native tool call event order",
+            ),
+            (
+                vec![Start(0), Start(1), End(0), TextStart(2)],
+                "Invalid assistant content event order",
+            ),
+        ] {
+            let inner = AssistantMessageEventStream::assistant();
+            let outer = replay_recovery(&inner);
+            inner.push(AssistantMessageEvent::Start {
+                partial: message(vec![], StopReason::Pending),
+            });
+            push_steps(&inner, vec![], &steps);
+
+            let (forwarded, terminal) = drain(&outer).await;
+            let AssistantMessageEvent::Error { error: failed, .. } = terminal else {
+                panic!("expected error for {steps:?}, got {terminal:?}")
+            };
+            assert_eq!(forwarded, steps[..steps.len() - 1]);
+            assert_eq!(failed.error_message.as_deref(), Some(error), "{steps:?}");
+            assert!(call_blocks(&failed).is_empty(), "{steps:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_overlapping_native_calls_leaves_no_call_to_run() {
+        use Step::{Delta, Start};
+        let inner = AssistantMessageEventStream::assistant();
+        let outer = replay_recovery(&inner);
+        inner.push(AssistantMessageEvent::Start {
+            partial: message(vec![], StopReason::Pending),
+        });
+        push_steps(&inner, vec![], &[Start(0), Delta(0), Start(1)]);
+        let bound = std::time::Duration::from_secs(5);
+        loop {
+            let event = tokio::time::timeout(bound, outer.next())
+                .await
+                .expect("start deadline")
+                .expect("event")
+                .expect("some");
+            assert!(!matches!(event, AssistantMessageEvent::Error { .. }));
+            if matches!(
+                event,
+                AssistantMessageEvent::ToolcallStart {
+                    content_index: 1,
+                    ..
+                }
+            ) {
+                break;
+            }
+        }
+        tokio::time::timeout(bound, outer.cancel())
+            .await
+            .expect("cancel deadline")
+            .expect("cancel");
+        let result = outer
+            .result_if_ready()
+            .expect("terminal result")
+            .expect("message");
+        assert_eq!(result.stop_reason, StopReason::Error);
+        assert!(call_blocks(&result).is_empty());
     }
 
     #[tokio::test]

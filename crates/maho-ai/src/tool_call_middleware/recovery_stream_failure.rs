@@ -103,7 +103,7 @@ pub fn terminate_recovery_stream_for_failure(
                 "blocks": event.blocks,
                 "activeIndex": event.lifecycle.active_index,
                 "activeKind": event.lifecycle.active_kind.map(RecoveryContentKind::as_str),
-                "lastEndedIndex": event.lifecycle.last_ended_index,
+                "lastStartedIndex": event.lifecycle.last_started_index,
             }),
         );
     }
