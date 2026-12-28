@@ -256,8 +256,8 @@ pub(super) fn scoped_leader_exited(groups: &mut ScopedGroups, group: u32) {
     }
 }
 
-/// Live leaders go through the parent-checked tree sweep. Only a leaderless scoped
-/// group can escape it: its members have already been reparented outside the worker.
+/// The parent-checked tree sweep misses members of a scoped group whose leader has
+/// exited: they have already been reparented outside the worker.
 #[cfg(unix)]
 pub(super) async fn retire_scoped_groups(groups: ScopedGroups, worker: Option<u32>) {
     use rustix::process::{Pid, Signal, getpgrp, kill_process_group, test_kill_process};
@@ -279,6 +279,13 @@ pub(super) async fn retire_scoped_groups(groups: ScopedGroups, worker: Option<u3
         };
         witnesses.insert(group, members);
     }
+    // A blocked worker leaves an exited leader unreaped. While the leader is still the
+    // worker's child, its PID and so the PGID cannot have been reused.
+    let leaders: Vec<u32> = witnesses.keys().copied().collect();
+    let unreaped = match worker {
+        Some(owner) => owned_roots(&read_process_table().await, owner, &leaders),
+        None => Vec::new(),
+    };
     let mut signalled = Vec::new();
     for (group, pids) in group_members(|id| witnesses.contains_key(&id)).await {
         if let Some(Some(original)) = witnesses.get(&group)
@@ -291,13 +298,14 @@ pub(super) async fn retire_scoped_groups(groups: ScopedGroups, worker: Option<u3
         let Some(pgid) = i32::try_from(group).ok().and_then(Pid::from_raw) else {
             continue;
         };
-        // A live PID (including EPERM) could be a new leader. Require ESRCH right
+        // Any other live PID (including EPERM) could be a new leader. Require ESRCH right
         // before signalling, and never signal individual PIDs from the snapshot.
         if group > 1
             && Some(group) != worker
             && pgid != getpgrp()
-            && !pids.contains_key(&group)
-            && test_kill_process(pgid) == Err(rustix::io::Errno::SRCH)
+            && (unreaped.contains(&group)
+                || (!pids.contains_key(&group)
+                    && test_kill_process(pgid) == Err(rustix::io::Errno::SRCH)))
         {
             match kill_process_group(pgid, Signal::KILL) {
                 Ok(()) => signalled.extend(pids.into_keys()),

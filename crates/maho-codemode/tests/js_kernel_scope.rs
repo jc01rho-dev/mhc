@@ -602,3 +602,39 @@ return leader.exitCode;"#
     kernel.close().await.expect("close");
     assert_eq!(closed.expect("descendant socket closed").unwrap(), 0);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn discarding_a_worker_retires_a_group_whose_leader_exited_while_it_was_blocked() {
+    use std::time::Duration;
+    use tokio::io::AsyncReadExt;
+
+    let kernel = scope_kernel("scope-unreaped-leader").await;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    // Both reads block the worker: the first ends when the leader exits, the second once the
+    // grandchild is connected. The worker never returns to its event loop to reap the leader.
+    let code = format!(
+        r#"const left = dir + '/left', joined = dir + '/joined';
+Bun.spawnSync(['mkfifo', left, joined]);
+const script = `const socket = require('node:net').connect({port}, '127.0.0.1', () => require('node:fs').writeFileSync(${{JSON.stringify(joined)}}, 'x'));
+socket.on('end', () => process.exit(0));
+socket.resume();`;
+s.spawn(['sh', '-c', 'exec 3>"$3"; "$1" -e "$2" 3>&- &', 'sh', process.execPath, script, left], {{stdout:'ignore', stderr:'ignore'}});
+const fs = require('node:fs');
+fs.readFileSync(left);
+fs.readFileSync(joined);
+ready();
+while (true) {{}}"#
+    );
+    assert!(!stop_with_directory(&kernel, &code).await);
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        socket.read(&mut [0]).await.unwrap()
+    })
+    .await;
+    kernel.close().await.expect("close");
+    assert_eq!(closed.expect("descendant socket closed"), 0);
+}
