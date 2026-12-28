@@ -17,11 +17,9 @@ pub fn is_billing_error_message(message: Option<&str>) -> bool {
     {
         return true;
     }
-    static PATTERN: OnceLock<Result<Regex, regex::Error>> = OnceLock::new();
-    if !PATTERN
-        .get_or_init(|| {
-            Regex::new(r"(?i)credit[- ]balance|insufficient[_ -]quota|\bbilling\b|purchase credits|credits[-_ ]required|credits are required|usage_limit_reached|usage_not_included|usage limit has been reached")
-        })
+    static BILLING_PATTERN: OnceLock<Result<Regex, regex::Error>> = OnceLock::new();
+    if !BILLING_PATTERN
+        .get_or_init(|| Regex::new(r"(?i)\bbilling\b"))
         .as_ref()
         .is_ok_and(|pattern| pattern.is_match(&message))
     {
