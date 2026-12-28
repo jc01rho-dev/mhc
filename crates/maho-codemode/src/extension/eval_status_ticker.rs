@@ -53,7 +53,12 @@ impl EvalStatusTicker {
         self.interval.is_some()
     }
 
-    pub fn sync(&mut self, entries: Vec<EvalDetachedCellStatusEntry>) {
+    /// Point the ticker at the current detached-cell set, render once immediately,
+    /// and start the interval while cells are live (or stop it when none remain).
+    /// With `live` false (the `statusTicker` setting off) only the cell-set changes
+    /// render: the elapsed label never advances between them, so no event depends on
+    /// how many wall-clock seconds a cell ran.
+    pub fn sync(&mut self, entries: Vec<EvalDetachedCellStatusEntry>, live: bool) {
         let empty = entries.is_empty();
         if self.retired.load(Ordering::SeqCst) {
             self.stop_interval();
@@ -67,7 +72,7 @@ impl EvalStatusTicker {
         if tick(&self.state, &self.render, &self.now, &self.retired) {
             self.stop_interval();
         }
-        if empty {
+        if empty || !live {
             self.stop_interval();
             return;
         }

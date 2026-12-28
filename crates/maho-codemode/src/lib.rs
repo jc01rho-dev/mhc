@@ -521,6 +521,7 @@ fn create_extension_cells(
     let notify_state = Arc::downgrade(state);
     let notifier = notifier.clone();
     let ticker = ticker.clone();
+    let live_status_ticker = settings.status_ticker;
     Arc::new(Mutex::new(EvalDetachedCellManager::new(
         DetachedCellManagerOptions {
             artifacts_dir,
@@ -536,7 +537,10 @@ fn create_extension_cells(
                 &maho_ext_api::process_env::vars().into_iter().collect(),
             ),
             on_status_change: Some(Arc::new(move |entries| {
-                ticker.lock().expect("ticker").sync(entries)
+                ticker
+                    .lock()
+                    .expect("ticker")
+                    .sync(entries, live_status_ticker)
             })),
             on_wake_source_state: Some(Arc::new(move |wake| {
                 if let Some(host) = wake_host.upgrade()
@@ -1034,6 +1038,100 @@ mod host_line_tests {
         });
         assert!(line.contains(" cores"), "{line}");
         assert!(line.ends_with(" \u{00b7} bun 1.4.0"), "{line}");
+    }
+}
+
+#[cfg(test)]
+mod status_ticker_wiring_tests {
+    use super::*;
+    use maho_ext_api::{
+        EventBus, ExtensionApi, ExtensionRuntime, ExtensionSessionProfile, LoadedExtension,
+        SourceInfo,
+    };
+    use tool::types::{EvalLanguage, EvalToolInput};
+
+    fn cells_for_status_ticker(
+        status_ticker: bool,
+        rendered: Arc<Mutex<Vec<Option<String>>>>,
+    ) -> (
+        Arc<Mutex<EvalDetachedCellManager>>,
+        Arc<Mutex<extension::eval_status_ticker::EvalStatusTicker>>,
+    ) {
+        let host = Arc::new(Mutex::new(ExtensionApi::new(
+            LoadedExtension::new("codemode", "/fixture".into(), SourceInfo::default()),
+            ExtensionSessionProfile::default(),
+            EventBus::default(),
+            ExtensionRuntime::default(),
+        )));
+        let state = Arc::new(Mutex::new(ExtensionState {
+            runtime: None,
+            cells: Arc::new(Mutex::new(EvalDetachedCellManager::new(Default::default()))),
+            context: None,
+            model_id: None,
+            generation: 0,
+            completion_handles: Arc::new(Default::default()),
+            recovery: None,
+            eval_execute: None,
+        }));
+        let ticker = Arc::new(Mutex::new(
+            extension::eval_status_ticker::EvalStatusTicker::new_with_try_render(
+                Arc::new(move |status| {
+                    rendered.lock().expect("rendered statuses").push(status);
+                    Ok(())
+                }),
+                Arc::new(|| 1_000_000.0),
+            ),
+        ));
+        let notifier = Arc::new(Mutex::new(extension::eval_notifier::EvalNotifier::default()));
+        let settings = config::settings::CodemodeSettings {
+            status_ticker,
+            ..Default::default()
+        };
+        let cells = create_extension_cells(&host, &state, &ticker, &notifier, &settings, None);
+        (cells, ticker)
+    }
+
+    #[tokio::test]
+    async fn status_ticker_setting_gates_the_footer_ticker() {
+        for (setting, expected_running) in [(false, false), (true, true)] {
+            let rendered = Arc::new(Mutex::new(Vec::new()));
+            let (cells, ticker) = cells_for_status_ticker(setting, Arc::clone(&rendered));
+            let input = EvalToolInput {
+                language: EvalLanguage::Js,
+                code: "1".into(),
+                summary: "ticker probe".into(),
+                action: None,
+                timeout: None,
+                on_timeout: None,
+                reset: None,
+                isolate: None,
+            };
+            let cell = {
+                let mut manager = cells.lock().expect("cell manager");
+                let cell = manager.create("cell-1".into(), input).expect("create cell");
+                manager.bind_kernel(
+                    &cell,
+                    Arc::new(|| maho_ext_api::AgentToolResult::text("")),
+                    Arc::new(|| (None, vec![])),
+                );
+                assert!(manager.detach(&cell));
+                cell
+            };
+            assert_eq!(ticker.lock().expect("ticker").running(), expected_running);
+            assert_eq!(
+                rendered.lock().expect("rendered statuses").as_slice(),
+                [Some("↗ js · ticker probe (0s)".to_owned())]
+            );
+            assert!(
+                cells
+                    .lock()
+                    .expect("cell manager")
+                    .cancel_without_interrupt(&cell)
+            );
+            EvalDetachedCellManager::dispose(&cells)
+                .await
+                .expect("dispose cells");
+        }
     }
 }
 

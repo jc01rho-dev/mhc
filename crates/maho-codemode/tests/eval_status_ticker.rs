@@ -39,7 +39,7 @@ fn fixture() -> (
 async fn interval_lifetime_owned_by_ticker() {
     assert_eq!(EVAL_STATUS_TICK_INTERVAL_MS, 1000);
     let (mut ticker, mut receive, _) = fixture();
-    ticker.sync(vec![entry(1_000_000.0)]);
+    ticker.sync(vec![entry(1_000_000.0)], true);
     assert!(ticker.running());
     assert!(receive.recv().await.unwrap().is_some());
     drop(ticker);
@@ -50,7 +50,7 @@ async fn interval_lifetime_owned_by_ticker() {
 #[tokio::test(start_paused = true)]
 async fn immediate_render_and_one_second_refresh() {
     let (mut ticker, mut receive, clock) = fixture();
-    ticker.sync(vec![entry(1_000_000.0)]);
+    ticker.sync(vec![entry(1_000_000.0)], true);
     assert_eq!(
         receive.recv().await.unwrap().unwrap(),
         "↗ js · long running cell (0s)"
@@ -65,9 +65,35 @@ async fn immediate_render_and_one_second_refresh() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn ticker_off_renders_on_each_cell_set_change_without_ticking_elapsed_label() {
+    let (mut ticker, mut receive, clock) = fixture();
+    ticker.sync(vec![entry(1_000_000.0)], false);
+    assert_eq!(
+        receive.recv().await.unwrap().unwrap(),
+        "↗ js · long running cell (0s)"
+    );
+    assert!(!ticker.running());
+    clock.store(1_005_000, Ordering::SeqCst);
+    tokio::time::advance(std::time::Duration::from_secs(5)).await;
+    tokio::task::yield_now().await;
+    assert!(receive.try_recv().is_err());
+
+    let mut second = entry(1_000_000.0);
+    second.cell_id = "cell-2".into();
+    second.summary = Some("second".into());
+    ticker.sync(vec![entry(1_000_000.0), second], false);
+    ticker.sync(vec![], false);
+    assert_eq!(
+        receive.recv().await.unwrap().unwrap(),
+        "↗ eval 2: long running cell, second (5s)"
+    );
+    assert_eq!(receive.recv().await.unwrap(), None);
+}
+
+#[tokio::test(start_paused = true)]
 async fn unchanged_label_suppresses_refresh() {
     let (mut ticker, mut receive, clock) = fixture();
-    ticker.sync(vec![entry(940_000.0)]);
+    ticker.sync(vec![entry(940_000.0)], true);
     assert!(receive.recv().await.unwrap().unwrap().ends_with("(1m)"));
     tokio::task::yield_now().await;
     clock.store(1_059_000, Ordering::SeqCst);
@@ -82,9 +108,9 @@ async fn unchanged_label_suppresses_refresh() {
 #[tokio::test(start_paused = true)]
 async fn settlement_clears_and_stops_interval() {
     let (mut ticker, mut receive, _) = fixture();
-    ticker.sync(vec![entry(1_000_000.0)]);
+    ticker.sync(vec![entry(1_000_000.0)], true);
     assert!(receive.recv().await.unwrap().is_some());
-    ticker.sync(vec![]);
+    ticker.sync(vec![], true);
     assert_eq!(receive.recv().await.unwrap(), None);
     assert!(!ticker.running());
     tokio::time::advance(std::time::Duration::from_secs(5)).await;
@@ -94,7 +120,7 @@ async fn settlement_clears_and_stops_interval() {
 #[tokio::test(start_paused = true)]
 async fn explicit_stop_drops_entries_without_rendering() {
     let (mut ticker, mut receive, _) = fixture();
-    ticker.sync(vec![entry(1_000_000.0)]);
+    ticker.sync(vec![entry(1_000_000.0)], true);
     assert!(receive.recv().await.unwrap().is_some());
     ticker.stop();
     assert!(!ticker.running());
