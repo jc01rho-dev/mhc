@@ -1,6 +1,7 @@
 //! Port of omo-nyang `src/fleet-tool.ts`: the `fleet_task` tool runs a prompt on another idle
 //! worker machine through the hub's `fleet-run.ts` and returns the answer as the tool result.
 
+use crate::dots_tool::{PieceCall, run_piece};
 use maho_agent::types::{AgentToolResult, AgentToolUpdateCallback};
 use maho_ai::utils::abort::AbortSignal;
 use maho_ext_api::{ExtensionApi, ExtensionFailure};
@@ -13,6 +14,10 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 pub const TOOL_NAME: &str = "fleet_task";
+
+/// What the work needs beyond the project's pushed code. Only the caller knows, so it must say so: "code" (nothing more) is
+/// offered to a free Dots worker before a machine of the fleet is taken (owner, 2026-12-29).
+const NEEDS: [&str; 6] = ["code", "network", "secret", "machine", "unpushed", "other"];
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct FleetRecord {
@@ -134,6 +139,7 @@ pub fn request(params: &Value, from: Option<&str>) -> Result<Value, String> {
     let object = params.as_object().ok_or("parameters must be an object")?;
     let allowed = [
         "prompt",
+        "needs",
         "project",
         "machine",
         "model",
@@ -150,6 +156,13 @@ pub fn request(params: &Value, from: Option<&str>) -> Result<Value, String> {
         .unwrap_or("");
     if prompt.is_empty() {
         return Err("prompt must be a non-empty string".into());
+    }
+    if !object
+        .get("needs")
+        .and_then(Value::as_str)
+        .is_some_and(|needs| NEEDS.contains(&needs))
+    {
+        return Err(format!("needs must be one of {}", NEEDS.join(", ")));
     }
     let mut request = Map::new();
     request.insert("prompt".into(), json!(prompt));
@@ -174,6 +187,25 @@ pub fn request(params: &Value, from: Option<&str>) -> Result<Value, String> {
         request.insert("from".into(), json!(from));
     }
     Ok(Value::Object(request))
+}
+
+/// The `dots-tool.ts run` input for work that needs only pushed code. A pinned machine, model or thinking level is the caller's
+/// choice of a fleet session, so it stays there.
+pub fn code_piece(params: &Value, request: &Value) -> Option<Value> {
+    let project = request.get("project").and_then(Value::as_str)?;
+    if params.get("needs").and_then(Value::as_str) != Some("code")
+        || !Path::new(project).is_absolute()
+        || ["machine", "model", "thinking"]
+            .iter()
+            .any(|key| request.get(key).is_some())
+    {
+        return None;
+    }
+    let mut piece = json!({ "prompt": request["prompt"], "project": project });
+    if let Some(minutes) = request.get("timeoutMinutes") {
+        piece["timeout_minutes"] = minutes.clone();
+    }
+    Some(piece)
 }
 
 /// Starts a run and waits for it in rounds short enough for a forwarded hub tool; an aborted call
@@ -221,13 +253,14 @@ fn parameters() -> Value {
         "type": "object",
         "properties": {
             "prompt": { "type": "string", "description": "Complete instructions for the other session" },
+            "needs": { "type": "string", "enum": NEEDS, "description": "What the work needs beyond the project's pushed code: \"code\" for nothing more (write, fix, review or test code offline), else network, secret, machine (a certain host, browser or service), unpushed (commits or files not on origin) or other" },
             "project": { "type": "string", "description": "Absolute project path; mapped to the same path under the other machine's home" },
             "machine": { "type": "string", "description": "Fleet machine name to pin; omit to let the hub choose an idle one" },
             "model": { "type": "string", "description": "provider/model for the fleet session; omit for the default" },
             "thinking": { "type": "string", "description": "Thinking level for the fleet session" },
             "timeout_minutes": { "type": "integer", "minimum": 1, "maximum": 240, "description": "Turn limit, default 40" }
         },
-        "required": ["prompt"],
+        "required": ["prompt", "needs"],
         "additionalProperties": false
     })
 }
@@ -237,6 +270,7 @@ pub fn definition() -> ToolDefinition {
         TOOL_NAME,
         "Run a prompt on another, idle worker machine of the OmOMeow fleet in a fresh omo session and return its final answer. \
 Use it instead of task/agent for independent, self-contained work that would crowd this machine (builds, test suites, large investigations). \
+With needs \"code\" and a project, a free Dots worker takes it first and its commits come back as a ref to review. \
 The other session has no access to this conversation: put everything it needs in the prompt. For four or more independent pieces, distribute them here from the start. Runs spread over the least busy machines and may wait for a per-machine or fleet-wide slot.",
         parameters(),
         Arc::new(|_call| {
@@ -260,6 +294,7 @@ The other session has no access to this conversation: put everything it needs in
 
 pub async fn execute(
     call: FleetCall,
+    piece: PieceCall,
     params: Value,
     signal: Option<AbortSignal>,
     update: Option<AgentToolUpdateCallback>,
@@ -268,6 +303,9 @@ pub async fn execute(
         .ok()
         .filter(|id| !id.is_empty());
     let request = request(&params, from.as_deref()).map_err(ExtensionFailure::new)?;
+    if let Some(input) = code_piece(&params, &request) {
+        return run_piece(&piece, input, signal).await;
+    }
     let progress = move |record: &FleetRecord| {
         if let Some(update) = &update {
             update(AgentToolResult::text(progress_text(record)));
@@ -297,6 +335,7 @@ pub fn script_directory(extension_path: &str) -> Option<PathBuf> {
 pub fn register_fleet_tool(
     api: &mut ExtensionApi,
     call: FleetCall,
+    piece: PieceCall,
 ) -> Result<(), ExtensionFailure> {
     // A fleet session never hands its own work on again.
     if std::env::var_os("OMOMEOW_FLEET_RUN").is_some_and(|v| !v.is_empty()) {
@@ -305,8 +344,8 @@ pub fn register_fleet_tool(
     api.register_tool_with_extension_context(
         definition(),
         Arc::new(move |_, params, signal, update, _| {
-            let call = Arc::clone(&call);
-            Box::pin(execute(call, params, signal, update))
+            let (call, piece) = (Arc::clone(&call), Arc::clone(&piece));
+            Box::pin(execute(call, piece, params, signal, update))
         }),
     )
 }
@@ -338,7 +377,7 @@ mod tests {
     #[test]
     fn request_validates_and_renames_fields() {
         let built = request(
-            &json!({"prompt": "  go ", "machine": "linux8", "timeout_minutes": 30, "model": ""}),
+            &json!({"prompt": "  go ", "needs": "network", "machine": "linux8", "timeout_minutes": 30, "model": ""}),
             Some("t1"),
         )
         .unwrap();
@@ -346,9 +385,34 @@ mod tests {
             built,
             json!({"prompt": "go", "machine": "linux8", "timeoutMinutes": 30, "from": "t1"})
         );
-        assert!(request(&json!({"prompt": " "}), None).is_err());
-        assert!(request(&json!({"prompt": "x", "timeout_minutes": 0}), None).is_err());
-        assert!(request(&json!({"prompt": "x", "extra": 1}), None).is_err());
+        for bad in [
+            json!({"prompt": " ", "needs": "code"}),
+            json!({"prompt": "x", "needs": "code", "timeout_minutes": 0}),
+            json!({"prompt": "x", "needs": "code", "extra": 1}),
+            json!({"prompt": "x"}),
+            json!({"prompt": "x", "needs": "speed"}),
+        ] {
+            assert!(request(&bad, None).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_unpinned_work_on_pushed_code_is_offered_to_the_dots() {
+        let piece = |params: Value| code_piece(&params, &request(&params, Some("t1")).unwrap());
+        assert_eq!(
+            piece(
+                json!({"prompt": "p", "needs": "code", "project": "/p", "model": "", "timeout_minutes": 5})
+            ),
+            Some(json!({"prompt": "p", "project": "/p", "timeout_minutes": 5}))
+        );
+        for fleet in [
+            json!({"prompt": "p", "needs": "network", "project": "/p"}),
+            json!({"prompt": "p", "needs": "code"}),
+            json!({"prompt": "p", "needs": "code", "project": "/p", "machine": "linux8"}),
+            json!({"prompt": "p", "needs": "code", "project": "/p", "model": "m"}),
+        ] {
+            assert_eq!(piece(fleet.clone()), None, "{fleet}");
+        }
     }
 
     #[tokio::test]
