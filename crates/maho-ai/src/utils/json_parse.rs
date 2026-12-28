@@ -525,6 +525,9 @@ impl StreamingJsonAccumulator {
     }
 
     fn open(&mut self, container: Value, phase: Phase) -> Option<()> {
+        if self.stack.len() >= MAX_DEPTH {
+            return None;
+        }
         self.attach(container)?;
         self.stack.push(Frame {
             phase,
@@ -622,13 +625,19 @@ pub fn partial_parse(json: &str) -> Result<Value, PartialJsonError> {
     let mut parser = PartialParser {
         s: trimmed.chars().collect(),
         index: 0,
+        depth: 0,
     };
     parser.parse_any()
 }
 
+/// `serde_json` refuses deeper documents, so a complete one never parses past this either; the limit
+/// keeps a run of opening brackets from exhausting the stack.
+const MAX_DEPTH: usize = 128;
+
 struct PartialParser {
     s: Vec<char>,
     index: usize,
+    depth: usize,
 }
 
 impl PartialParser {
@@ -691,8 +700,21 @@ impl PartialParser {
         match self.at(self.index) {
             None => Err(self.partial("Unexpected end of input")),
             Some('"') => self.parse_str(),
-            Some('{') => self.parse_obj(),
-            Some('[') => self.parse_arr(),
+            Some('{' | '[') if self.depth >= MAX_DEPTH => {
+                // Nothing past this point is read, so every open container ends with what it has.
+                self.index = self.len();
+                Err(self.partial("Nesting too deep"))
+            }
+            Some(open @ ('{' | '[')) => {
+                self.depth += 1;
+                let container = if open == '{' {
+                    self.parse_obj()
+                } else {
+                    self.parse_arr()
+                };
+                self.depth -= 1;
+                container
+            }
             Some(_) => {
                 if self.literal("null") {
                     return Ok(Value::Null);
@@ -837,6 +859,23 @@ impl PartialParser {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn endless_nesting_stops_at_the_depth_limit() {
+        fn depth(mut value: &Value) -> usize {
+            let mut depth = 0;
+            while let Value::Array(items) = value {
+                depth += 1;
+                let Some(first) = items.first() else { break };
+                value = first;
+            }
+            depth
+        }
+        let open = "[".repeat(200_000);
+        assert_eq!(depth(&parse_streaming_json(Some(&open))), MAX_DEPTH);
+        let mut accumulator = StreamingJsonAccumulator::new();
+        assert_eq!(depth(accumulator.append(&open)), MAX_DEPTH);
+    }
 
     #[test]
     fn repairs_control_characters_and_bad_escapes() {
