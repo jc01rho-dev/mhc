@@ -20,7 +20,9 @@ use crate::utils::event_stream::AssistantMessageEventStream;
 #[cfg(test)]
 use crate::utils::event_stream::create_assistant_message_event_stream;
 use crate::utils::headers::{headers_to_record, provider_headers_to_record};
-use crate::utils::json_parse::{parse_streaming_json, should_reparse_streaming_json};
+use crate::utils::json_parse::{
+    StreamingJsonAccumulator, parse_streaming_json, should_reparse_streaming_json,
+};
 use crate::utils::provider_env::get_provider_env_value;
 
 /// Serialized assistant-message event as sent by a pi-messages backend.
@@ -299,8 +301,8 @@ fn ensure_slot(content: &mut Vec<ContentBlock>, index: usize) {
 struct EventConverter {
     model: Model,
     partial: AssistantMessage,
-    tool_json: std::collections::HashMap<usize, String>,
-    tool_json_parsed_len: std::collections::HashMap<usize, usize>,
+    argument_parsers: std::collections::HashMap<usize, StreamingJsonAccumulator>,
+    argument_parsers_parsed_len: std::collections::HashMap<usize, usize>,
 }
 
 impl EventConverter {
@@ -334,8 +336,18 @@ impl EventConverter {
                 end_turn: None,
                 timestamp: now_ms(),
             },
-            tool_json: std::collections::HashMap::new(),
-            tool_json_parsed_len: std::collections::HashMap::new(),
+            argument_parsers: std::collections::HashMap::new(),
+            argument_parsers_parsed_len: std::collections::HashMap::new(),
+        }
+    }
+
+    fn settle_open_tool_calls(&mut self) {
+        for (content_index, parser) in &self.argument_parsers {
+            let arguments = parse_streaming_json(Some(parser.raw()));
+            if let Some(ContentBlock::ToolCall(call)) = self.partial.content.get_mut(*content_index)
+            {
+                call.arguments = arguments.as_object().cloned().unwrap_or_default();
+            }
         }
     }
 
@@ -349,6 +361,7 @@ impl EventConverter {
                 provider_thinking_level,
                 rewrite,
             } => {
+                self.settle_open_tool_calls();
                 self.partial.stop_reason = parse_stop_reason(reason);
                 self.partial.usage = *usage;
                 self.partial.response_id = response_id.clone();
@@ -374,6 +387,7 @@ impl EventConverter {
                 provider_thinking_level,
                 rewrite,
             } => {
+                self.settle_open_tool_calls();
                 self.partial.stop_reason = parse_stop_reason(reason);
                 self.partial.usage = *usage;
                 self.partial.error_message = error_message.clone();
@@ -498,8 +512,9 @@ impl EventConverter {
                     thought_signature: None,
                     namespace: None,
                 });
-                self.tool_json.insert(*content_index, String::new());
-                self.tool_json_parsed_len.remove(content_index);
+                self.argument_parsers
+                    .insert(*content_index, StreamingJsonAccumulator::new());
+                self.argument_parsers_parsed_len.remove(content_index);
                 partial_event(&self.partial, |partial| {
                     AssistantMessageEvent::ToolcallStart {
                         content_index: *content_index,
@@ -511,18 +526,21 @@ impl EventConverter {
                 content_index,
                 delta,
             } => {
-                let json = self.tool_json.entry(*content_index).or_default();
-                json.push_str(delta);
-                let total_len = json.len();
-                let parsed_len = self.tool_json_parsed_len.entry(*content_index).or_default();
-                // PERF-DIVERGENCE(senpi packages/ai/src/api/pi-messages.ts): upstream re-parses the whole argument buffer on every delta; this port re-parses small buffers every delta and large ones at geometric intervals, and always at block end. Final arguments are identical.
+                let parser = self.argument_parsers.entry(*content_index).or_default();
+                let value = parser.append(delta);
+                let total_len = parser.raw().len();
+                let parsed_len = self
+                    .argument_parsers_parsed_len
+                    .entry(*content_index)
+                    .or_default();
+                // PERF-DIVERGENCE(senpi packages/ai/src/api/pi-messages.ts): upstream publishes a new argument snapshot on every delta; this port updates the accumulator on every delta but clones the value only at the same throttled intervals as before, and settles the final value when the call ends. Final arguments are identical.
                 if should_reparse_streaming_json(total_len, *parsed_len) {
                     *parsed_len = total_len;
-                    let parsed = parse_streaming_json(Some(json.as_str()));
+                    let parsed = value.as_object().cloned().unwrap_or_default();
                     if let Some(ContentBlock::ToolCall(call)) =
                         self.partial.content.get_mut(*content_index)
                     {
-                        call.arguments = parsed.as_object().cloned().unwrap_or_default();
+                        call.arguments = parsed;
                     }
                 }
                 partial_event(&self.partial, |partial| {
@@ -537,8 +555,8 @@ impl EventConverter {
                 content_index,
                 tool_call,
             } => {
-                self.tool_json.remove(content_index);
-                self.tool_json_parsed_len.remove(content_index);
+                self.argument_parsers.remove(content_index);
+                self.argument_parsers_parsed_len.remove(content_index);
                 if let Some(ContentBlock::ToolCall(call)) =
                     self.partial.content.get_mut(*content_index)
                 {
@@ -1162,6 +1180,57 @@ mod tests {
             panic!("toolcall_end")
         };
         assert_eq!(tool_call.arguments.get("a"), Some(&Value::from(1)));
+    }
+
+    #[test]
+    fn tool_call_arguments_accumulate_split_nested_deltas_and_settle_on_done() {
+        let model = converter_model();
+        let mut converter = EventConverter::new(&model);
+        converter.convert(&PiMessagesEvent::ToolcallStart {
+            content_index: 0,
+            id: "call".into(),
+            tool_name: "edit".into(),
+        });
+        let long_text = "x".repeat(9000);
+        let raw = json!({
+            "path": "src/a.rs",
+            "edit": { "old": "hello", "text": long_text, "meta": { "count": 2, "ok": true } },
+        })
+        .to_string();
+        let split = raw.len() / 3;
+        for delta in [&raw[..split], &raw[split..split * 2], &raw[split * 2..]] {
+            let event = converter.convert(&PiMessagesEvent::ToolcallDelta {
+                content_index: 0,
+                delta: delta.into(),
+            });
+            assert!(matches!(
+                event,
+                AssistantMessageEvent::ToolcallDelta {
+                    content_index: 0,
+                    ..
+                }
+            ));
+        }
+        let event = converter.convert(&PiMessagesEvent::Done {
+            reason: "toolUse".into(),
+            usage: Usage::default(),
+            response_id: None,
+            provider_thinking_level: None,
+            rewrite: None,
+        });
+        let AssistantMessageEvent::Done { message, .. } = event else {
+            panic!("done")
+        };
+        let ContentBlock::ToolCall(call) = &message.content[0] else {
+            panic!("tool call")
+        };
+        assert_eq!(
+            Value::Object(call.arguments.clone()),
+            json!({
+                "path": "src/a.rs",
+                "edit": { "old": "hello", "text": "x".repeat(9000), "meta": { "count": 2, "ok": true } },
+            })
+        );
     }
 
     #[test]
