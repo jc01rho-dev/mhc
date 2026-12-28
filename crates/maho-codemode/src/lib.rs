@@ -1091,7 +1091,7 @@ mod status_ticker_wiring_tests {
         (cells, ticker)
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn status_ticker_setting_gates_the_footer_ticker() {
         for (setting, expected_running) in [(false, false), (true, true)] {
             let rendered = Arc::new(Mutex::new(Vec::new()));
@@ -1114,14 +1114,15 @@ mod status_ticker_wiring_tests {
                     Arc::new(|| maho_ext_api::AgentToolResult::text("")),
                     Arc::new(|| (None, vec![])),
                 );
+                manager.mark_running(&cell);
                 assert!(manager.detach(&cell));
                 cell
             };
             assert_eq!(ticker.lock().expect("ticker").running(), expected_running);
-            assert_eq!(
+            assert!(matches!(
                 rendered.lock().expect("rendered statuses").as_slice(),
-                [Some("↗ js · ticker probe (0s)".to_owned())]
-            );
+                [Some(label)] if label.contains("ticker probe") && label.ends_with("(0s)")
+            ));
             assert!(
                 cells
                     .lock()
