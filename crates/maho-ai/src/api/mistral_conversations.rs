@@ -21,7 +21,7 @@ use crate::utils::event_stream::{
 use crate::utils::hash::short_hash;
 use crate::utils::headers::headers_to_record;
 use crate::utils::json_parse::{
-    StreamingJsonAccumulator, parse_streaming_json, should_reparse_streaming_json,
+    StreamingJsonAccumulator, finalize_tool_arguments, should_reparse_streaming_json,
 };
 use crate::utils::pi_user_agent::get_pi_user_agent;
 use crate::utils::sanitize_unicode::sanitize_surrogates;
@@ -741,25 +741,18 @@ fn finish_current_block(
 fn settle_open_tool_calls(state: &mut StreamState) {
     let argument_parsers = std::mem::take(&mut state.argument_parsers);
     for (index, parser) in argument_parsers {
-        let parsed = parse_streaming_json(Some(parser.raw()));
         if let Some(ContentBlock::ToolCall(call)) = state.output.content.get_mut(index) {
-            call.arguments = parsed.as_object().cloned().unwrap_or_default();
+            finalize_tool_arguments(call, parser.raw());
         }
     }
     state.partial_args_parsed_len.clear();
 }
 
 fn finish_tool_calls(state: &mut StreamState, sink: &AssistantMessageEventStream) {
+    settle_open_tool_calls(state);
     let mut tool_indices: Vec<usize> = state.tool_blocks_by_key.values().copied().collect();
     tool_indices.sort_unstable();
     for index in tool_indices {
-        if let Some(argument_parser) = state.argument_parsers.remove(&index) {
-            let parsed = parse_streaming_json(Some(argument_parser.raw()));
-            if let Some(ContentBlock::ToolCall(call)) = state.output.content.get_mut(index) {
-                call.arguments = parsed.as_object().cloned().unwrap_or_default();
-            }
-        }
-        state.partial_args_parsed_len.remove(&index);
         let Some(ContentBlock::ToolCall(call)) = state.output.content.get(index).cloned() else {
             continue;
         };
@@ -1746,6 +1739,64 @@ mod tests {
             panic!("the streamed tool call is kept");
         };
         assert_eq!(call.arguments.get("path"), Some(&json!("a.rs")));
+    }
+
+    #[tokio::test]
+    async fn overdeep_tool_arguments_are_incomplete_on_finish_error_and_abort() {
+        use crate::utils::abort::AbortController;
+        use crate::utils::capture_test_server::{FixtureServer, fixture_context, sse_data};
+
+        let arguments = format!(
+            r#"{{"items":{}0{},"dryRun":true}}"#,
+            "[".repeat(160),
+            "]".repeat(160)
+        );
+        let chunks = [
+            json!({"choices": [{"delta": {"tool_calls": [
+                {"id": "call", "index": 0, "function": {"name": "edit", "arguments": arguments}}
+            ]}}]}),
+            json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+        ];
+        let server = FixtureServer::start("text/event-stream", sse_data(&chunks, true)).await;
+        let mut model = model();
+        model.base_url = server.origin.clone();
+        for reason in [StopReason::ToolUse, StopReason::Error, StopReason::Aborted] {
+            let mut options = StreamOptions::default();
+            options.request.api_key = Some("fixture".into());
+            if reason != StopReason::ToolUse {
+                let controller = AbortController::new();
+                options.request.signal = Some(controller.signal());
+                options.async_on_provider_stream_event =
+                    Some(std::sync::Arc::new(move |event, _| {
+                        if event["choices"][0]["finish_reason"].is_null() {
+                            return Box::pin(std::future::ready(Ok(())));
+                        }
+                        if reason == StopReason::Aborted {
+                            controller.abort(None);
+                            return Box::pin(std::future::pending());
+                        }
+                        Box::pin(std::future::ready(Err("stream interrupted".into())))
+                    }));
+            }
+            let response = stream(&model, &fixture_context(), Some(options));
+            let message =
+                tokio::time::timeout(std::time::Duration::from_secs(10), response.result())
+                    .await
+                    .expect("bounded wait")
+                    .expect("stream result");
+            assert_eq!(message.stop_reason, reason);
+            let [ContentBlock::ToolCall(call)] = message.content.as_slice() else {
+                panic!("expected one tool call");
+            };
+            assert!(call.arguments.is_empty());
+            assert_eq!(call.incomplete, Some(true));
+            assert!(call.error_message.is_some());
+            if reason == StopReason::ToolUse {
+                assert!(response.queue().iter().any(|event| matches!(
+                    event, AssistantMessageEvent::ToolcallEnd { tool_call, .. } if tool_call == call
+                )));
+            }
+        }
     }
 
     #[test]
