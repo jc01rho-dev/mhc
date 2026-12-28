@@ -29,7 +29,7 @@ use crate::api::devin_agent::request::{
     build_devin_chat_request, build_devin_router_prompt, chat_request_payload,
 };
 use crate::api::devin_agent::stream_state::{
-    DevinStreamState, apply_devin_response, create_devin_stream_state, finalize_blocks,
+    DevinStreamState, apply_devin_response_with_parsers, create_devin_stream_state, finalize_blocks,
 };
 use crate::api::devin_agent::types::DevinAgentOptions;
 use crate::api::devin_agent::unary::{DevinUnaryInput, post_devin_unary};
@@ -296,9 +296,12 @@ async fn drive(
         }
         chunk
     });
+    let mut parsers = std::collections::HashMap::new();
     decode_devin_frames::<GetChatMessageResponse, _, _>(body, |frame| {
         match frame {
-            DevinFrame::Message(message) => apply_devin_response(&message, output, events, state),
+            DevinFrame::Message(message) => {
+                apply_devin_response_with_parsers(&message, output, events, state, &mut parsers)
+            }
             // senpi throws out of the frame loop on a rejection trailer, so the turn terminates as
             // an error instead of settling into a done event; the decode is aborted here for the
             // same reason.

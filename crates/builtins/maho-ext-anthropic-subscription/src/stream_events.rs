@@ -4,6 +4,7 @@ use maho_ai::{
         AssistantMessage, AssistantMessageEvent as Event, ContentBlock, TextContent,
         ThinkingContent, ToolCall,
     },
+    utils::json_parse::{StreamingJsonAccumulator, finalize_tool_arguments},
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -16,7 +17,7 @@ pub struct StreamEventContext {
     pub output: AssistantMessage,
     pub custom_tool_name_to_pi: BTreeMap<String, String>,
     indices: Vec<Option<u64>>,
-    partial_json: BTreeMap<usize, String>,
+    tool_arguments: BTreeMap<usize, StreamingJsonAccumulator>,
     /// The Anthropic responses this query streamed (senpi `SdkResponseTracker`). Claude Code runs a second response
     /// inside the same query when the first stops at its output cap (its output-limit recovery appends a nudge and
     /// queries again) and when it retries a request; each response numbers its blocks from zero and reports usage
@@ -30,7 +31,7 @@ impl StreamEventContext {
             model,
             custom_tool_name_to_pi: custom,
             indices: Vec::new(),
-            partial_json: BTreeMap::new(),
+            tool_arguments: BTreeMap::new(),
             responses: 0,
         }
     }
@@ -46,7 +47,7 @@ impl StreamEventContext {
         self.output.response_id = None;
         self.output.usage = maho_ai::types::Usage::default();
         self.indices.clear();
-        self.partial_json.clear();
+        self.tool_arguments.clear();
     }
     /// Ends every block the SDK left open, oldest first, appending their end events, and returns how many. The
     /// provider's own event protocol must stay sequential (one open block, indices that only grow): the text-tool-call
@@ -124,6 +125,16 @@ impl StreamEventContext {
         }
         events
     }
+    /// Gives the calls a cut query left open the arguments a full parse of their text gives, and returns the content
+    /// indices of those calls (senpi `settleOpenToolArguments`).
+    pub fn settle_open_tool_arguments(&mut self) -> Vec<usize> {
+        for (position, arguments) in &self.tool_arguments {
+            if let Some(ContentBlock::ToolCall(block)) = self.output.content.get_mut(*position) {
+                finalize_tool_arguments(block, arguments.raw());
+            }
+        }
+        self.tool_arguments.keys().copied().collect()
+    }
     /// The position of the open block an SDK event's `index` names.
     fn open_position(&self, event: &Value) -> Option<usize> {
         self.indices
@@ -139,18 +150,15 @@ impl StreamEventContext {
                 thinking_signature: Some(String::new()),
                 ..Default::default()
             }),
-            Some("tool_use") => {
-                self.partial_json.insert(index, String::new());
-                ContentBlock::ToolCall(ToolCall {
-                    id: block["id"].as_str()?.into(),
-                    name: crate::tools::map_sdk_tool_name(
-                        block["name"].as_str()?,
-                        &self.custom_tool_name_to_pi,
-                    ),
-                    arguments: block["input"].as_object().cloned().unwrap_or_default(),
-                    ..Default::default()
-                })
-            }
+            Some("tool_use") => ContentBlock::ToolCall(ToolCall {
+                id: block["id"].as_str()?.into(),
+                name: crate::tools::map_sdk_tool_name(
+                    block["name"].as_str()?,
+                    &self.custom_tool_name_to_pi,
+                ),
+                arguments: block["input"].as_object().cloned().unwrap_or_default(),
+                ..Default::default()
+            }),
             _ => return None,
         };
         let kind = content.type_name();
@@ -202,9 +210,9 @@ impl StreamEventContext {
             }
             (Some("input_json_delta"), ContentBlock::ToolCall(block)) => {
                 let text = delta["partial_json"].as_str()?;
-                let partial = self.partial_json.entry(index).or_default();
-                partial.push_str(text);
-                block.arguments = maho_ai::utils::json_parse::parse_streaming_json(Some(partial))
+                let arguments = self.tool_arguments.entry(index).or_default();
+                block.arguments = arguments
+                    .append(text)
                     .as_object()
                     .cloned()
                     .unwrap_or_default();
@@ -231,11 +239,13 @@ impl StreamEventContext {
                 partial: self.output.clone(),
             }),
             ContentBlock::ToolCall(block) => {
-                let partial = self.partial_json.remove(&position).unwrap_or_default();
-                block.arguments = crate::tools::map_tool_args(
-                    &block.name,
-                    maho_ai::utils::json_parse::parse_streaming_json(Some(&partial)).as_object(),
-                );
+                if let Some(arguments) = self.tool_arguments.remove(&position) {
+                    finalize_tool_arguments(block, arguments.raw());
+                }
+                if block.incomplete != Some(true) {
+                    block.arguments =
+                        crate::tools::map_tool_args(&block.name, Some(&block.arguments));
+                }
                 Some(Event::ToolcallEnd {
                     content_index: position,
                     tool_call: block.clone(),
@@ -254,6 +264,7 @@ impl StreamEventContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use maho_ai::utils::json_parse::parse_streaming_json;
     use serde_json::json;
     fn context() -> StreamEventContext {
         StreamEventContext::new(
@@ -326,6 +337,88 @@ mod tests {
         };
         assert_eq!(tool_call.name, "read");
         assert_eq!(tool_call.arguments["path"], "src");
+    }
+    #[test]
+    fn every_tool_delta_publishes_its_raw_text_and_latest_large_snapshot() {
+        let mut context = context();
+        single(context.apply_stream_event(&json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call","name":"Read","input":{}}})));
+        let prefix = "{\"file_path\":\"";
+        let path = "x".repeat(8192 - prefix.len());
+        let first = format!("{prefix}{path}");
+        let mut expected = path;
+        for (chunk, suffix) in [(first.as_str(), ""), ("a", "a"), ("b\"}", "b")] {
+            expected.push_str(suffix);
+            let event = single(context.apply_stream_event(&json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":chunk}})));
+            let Event::ToolcallDelta { delta, partial, .. } = event else {
+                panic!("tool delta");
+            };
+            assert_eq!(delta, chunk);
+            let ContentBlock::ToolCall(call) = &partial.content[0] else {
+                panic!("tool call");
+            };
+            assert_eq!(call.arguments["file_path"], expected);
+        }
+    }
+    #[test]
+    fn structured_tool_input_is_mapped_on_close_without_deltas() {
+        let mut context = context();
+        single(context.apply_stream_event(&json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call","name":"Read","input":{"file_path":"src"}}})));
+        let event =
+            single(context.apply_stream_event(&json!({"type":"content_block_stop","index":0})));
+        let Event::ToolcallEnd { tool_call, .. } = event else {
+            panic!("tool end");
+        };
+        assert_eq!(tool_call.arguments["path"], "src");
+        assert_eq!(tool_call.incomplete, None);
+        assert_eq!(tool_call.error_message, None);
+    }
+    #[test]
+    fn split_tool_json_deltas_accumulate_nested_arguments_and_final_value() {
+        let payload = r#"{"title":"a","body":"x\n\t\"q\"\u00e9한😀","count":42,"ok":true,"tags":["a",{"b":null}]}"#;
+        let expected: Value = serde_json::from_str(payload).expect("expected json");
+        let mut context = context();
+        single(context.apply_stream_event(&json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call","name":"publish","input":{}}})));
+        let chars: Vec<char> = payload.chars().collect();
+        let mut raw = String::new();
+        for chunk in chars.chunks(3) {
+            let delta: String = chunk.iter().collect();
+            raw.push_str(&delta);
+            let event = single(context.apply_stream_event(&json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":delta}})));
+            let Event::ToolcallDelta { partial, .. } = event else {
+                panic!("tool delta");
+            };
+            let ContentBlock::ToolCall(block) = &partial.content[0] else {
+                panic!("tool call");
+            };
+            assert_eq!(
+                Value::Object(block.arguments.clone()),
+                parse_streaming_json(Some(&raw)),
+                "{raw}"
+            );
+        }
+        let event =
+            single(context.apply_stream_event(&json!({"type":"content_block_stop","index":0})));
+        let Event::ToolcallEnd { tool_call, .. } = event else {
+            panic!("tool end");
+        };
+        assert_eq!(Value::Object(tool_call.arguments.clone()), expected);
+        assert_eq!(
+            serde_json::to_value(&tool_call).expect("block"),
+            json!({"id": "call", "name": "publish", "arguments": expected})
+        );
+        assert!(context.settle_open_tool_arguments().is_empty());
+        single(context.apply_stream_event(&json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"call2","name":"publish","input":{}}})));
+        for partial in ["{\"title\":\"a\",\"body\":\"cut", "\\u12"] {
+            single(context.apply_stream_event(&json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":partial}})));
+        }
+        assert_eq!(context.settle_open_tool_arguments(), vec![1]);
+        let ContentBlock::ToolCall(block) = &context.output.content[1] else {
+            panic!("open tool call");
+        };
+        assert_eq!(
+            Value::Object(block.arguments.clone()),
+            parse_streaming_json(Some("{\"title\":\"a\",\"body\":\"cut\\u12"))
+        );
     }
     #[test]
     fn a_block_restarted_without_its_stop_is_ended_before_the_next_starts() {

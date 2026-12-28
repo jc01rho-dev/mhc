@@ -65,7 +65,8 @@ use crate::utils::diagnostics::{
 use crate::utils::event_stream::AssistantMessageEventStream;
 use crate::utils::headers::{headers_to_record, provider_headers_to_record};
 use crate::utils::json_parse::{
-    parse_json_with_repair, parse_streaming_json, should_reparse_streaming_json,
+    StreamingJsonAccumulator, finalize_tool_arguments, parse_json_with_repair,
+    parse_streaming_json, should_reparse_streaming_json,
 };
 use crate::utils::pi_user_agent::get_pi_user_agent;
 use crate::utils::prompt_cache_ttl::{allows_anthropic_long_cache_retention, get_anthropic_compat};
@@ -2933,8 +2934,9 @@ fn anthropic_event_commits_stream(sse: &ServerSentEvent) -> Result<bool, ForcedC
 struct StreamState {
     output: AssistantMessage,
     indices: Vec<Option<usize>>,
-    partial_json: Vec<Option<String>>,
+    native_partial_json: Vec<Option<String>>,
     partial_json_parsed_len: Vec<usize>,
+    argument_parsers: Vec<Option<StreamingJsonAccumulator>>,
     input_transformations: Option<Vec<Value>>,
     usage_model: Model,
     server_fallback_receipt: Option<ServerFallbackReceipt>,
@@ -2953,8 +2955,9 @@ impl StreamState {
     fn push_block(&mut self, block: ContentBlock, index: usize) -> usize {
         self.output.content.push(block);
         self.indices.push(Some(index));
-        self.partial_json.push(None);
+        self.native_partial_json.push(None);
         self.partial_json_parsed_len.push(0);
+        self.argument_parsers.push(None);
         self.output.content.len() - 1
     }
 }
@@ -3256,24 +3259,19 @@ fn handle_content_block_delta(
             let Some(content_index) = state.find_block(index) else {
                 return;
             };
-            if matches!(
-                state.output.content.get(content_index),
-                Some(ContentBlock::ToolCall(_))
-            ) {
-                let scratch = state.partial_json[content_index].get_or_insert_with(String::new);
-                scratch.push_str(&partial);
-                let total_len = scratch.len();
-                // PERF-DIVERGENCE(senpi packages/ai/src/api/anthropic-messages.ts): upstream re-parses the whole argument buffer on every delta; this port re-parses small buffers every delta and large ones at geometric intervals, and always at block end. Final arguments are identical.
-                if should_reparse_streaming_json(
-                    total_len,
-                    state.partial_json_parsed_len[content_index],
-                ) {
-                    let parsed = parse_streaming_json(Some(scratch));
-                    state.partial_json_parsed_len[content_index] = total_len;
-                    if let Some(ContentBlock::ToolCall(call)) =
-                        state.output.content.get_mut(content_index)
-                    {
-                        call.arguments = parsed.as_object().cloned().unwrap_or_default();
+            if let Some(ContentBlock::ToolCall(call)) = state.output.content.get_mut(content_index)
+            {
+                if !partial.is_empty() {
+                    let parser = state.argument_parsers[content_index].get_or_insert_default();
+                    parser.append(&partial);
+                    let total_len = parser.raw().len();
+                    // PERF-DIVERGENCE(senpi packages/ai/src/api/anthropic-messages.ts): throttle preview clones, not accumulation or finalization.
+                    if should_reparse_streaming_json(
+                        total_len,
+                        state.partial_json_parsed_len[content_index],
+                    ) {
+                        state.partial_json_parsed_len[content_index] = total_len;
+                        call.arguments = parser.value().as_object().cloned().unwrap_or_default();
                     }
                 }
                 sink.push(AssistantMessageEvent::ToolcallDelta {
@@ -3285,7 +3283,8 @@ fn handle_content_block_delta(
                 state.output.content.get(content_index)
                 && is_provider_native_tool_use_block(&native.raw)
             {
-                let scratch = state.partial_json[content_index].get_or_insert_with(String::new);
+                let scratch =
+                    state.native_partial_json[content_index].get_or_insert_with(String::new);
                 scratch.push_str(&partial);
             }
         }
@@ -3328,7 +3327,7 @@ fn handle_content_block_stop(
         return;
     };
     state.indices[content_index] = None;
-    match state.output.content.get(content_index) {
+    match state.output.content.get_mut(content_index) {
         Some(ContentBlock::Text(block)) => {
             let content = block.text.clone();
             sink.push(AssistantMessageEvent::TextEnd {
@@ -3345,28 +3344,18 @@ fn handle_content_block_stop(
                 partial: state.output.clone(),
             });
         }
-        Some(ContentBlock::ToolCall(_)) => {
-            let partial_json = state.partial_json[content_index].take().unwrap_or_default();
-            let parsed = parse_streaming_json(Some(&partial_json));
-            if let Some(ContentBlock::ToolCall(call)) = state.output.content.get_mut(content_index)
-            {
-                call.arguments = parsed.as_object().cloned().unwrap_or_default();
+        Some(ContentBlock::ToolCall(call)) => {
+            if let Some(parser) = state.argument_parsers[content_index].take() {
+                finalize_tool_arguments(call, parser.raw());
             }
-            let Some(ContentBlock::ToolCall(call)) = state.output.content.get(content_index) else {
-                return;
-            };
             sink.push(AssistantMessageEvent::ToolcallEnd {
                 content_index,
                 tool_call: call.clone(),
                 partial: state.output.clone(),
             });
         }
-        Some(ContentBlock::ProviderNative(_)) => {
-            let partial_json = state.partial_json[content_index].take();
-            if let Some(partial_json) = partial_json
-                && let Some(ContentBlock::ProviderNative(native)) =
-                    state.output.content.get_mut(content_index)
-            {
+        Some(ContentBlock::ProviderNative(native)) => {
+            if let Some(partial_json) = state.native_partial_json[content_index].take() {
                 native.raw = merge_provider_native_input(&native.raw, &partial_json);
             }
             crate::utils::assistant_capture::push_assistant_progress(
@@ -3463,19 +3452,14 @@ fn merge_provider_native_input(raw: &Value, partial_json: &str) -> Value {
 
 fn strip_streaming_scratch(state: &mut StreamState) {
     state.indices.iter_mut().for_each(|index| *index = None);
-    for content_index in 0..state.output.content.len() {
-        let Some(partial_json) = state.partial_json[content_index].take() else {
-            continue;
-        };
-        match state.output.content.get_mut(content_index) {
-            Some(ContentBlock::ProviderNative(native)) => {
-                native.raw = merge_provider_native_input(&native.raw, &partial_json);
-            }
-            Some(ContentBlock::ToolCall(call)) => {
-                let parsed = parse_streaming_json(Some(&partial_json));
-                call.arguments = parsed.as_object().cloned().unwrap_or_default();
-            }
-            _ => {}
+    for (block, parser) in state
+        .output
+        .content
+        .iter_mut()
+        .zip(&mut state.argument_parsers)
+    {
+        if let (ContentBlock::ToolCall(call), Some(parser)) = (block, parser.take()) {
+            finalize_tool_arguments(call, parser.raw());
         }
     }
 }
@@ -4185,6 +4169,8 @@ fn finish_stream(
         );
     }
     let _ = options;
+    // A message can end without a content_block_stop for every tool.
+    strip_streaming_scratch(state);
     sink.push(AssistantMessageEvent::Done {
         reason: done_reason(state.output.stop_reason),
         message: state.output.clone(),
@@ -4217,8 +4203,9 @@ async fn run_stream(
     let mut state = StreamState {
         output,
         indices: Vec::new(),
-        partial_json: Vec::new(),
+        native_partial_json: Vec::new(),
         partial_json_parsed_len: Vec::new(),
+        argument_parsers: Vec::new(),
         input_transformations: None,
         usage_model: model.clone(),
         server_fallback_receipt: None,
@@ -4246,6 +4233,16 @@ async fn run_stream(
     }
     if let Err(error) = outcome {
         strip_streaming_scratch(&mut state);
+        for (block, partial_json) in state
+            .output
+            .content
+            .iter_mut()
+            .zip(state.native_partial_json)
+        {
+            if let (ContentBlock::ProviderNative(native), Some(raw)) = (block, partial_json) {
+                native.raw = merge_provider_native_input(&native.raw, &raw);
+            }
+        }
         let aborted = options
             .request
             .signal
@@ -4766,6 +4763,78 @@ mod forced_choice_tests {
     }
 
     #[tokio::test]
+    async fn overdeep_tool_arguments_are_incomplete_at_block_end_message_end_and_eof()
+    -> anyhow::Result<()> {
+        let raw = format!(
+            r#"{{"items":{}0{},"dryRun":true}}"#,
+            "[".repeat(160),
+            "]".repeat(160)
+        );
+        for (block_stop, expected_reason) in [
+            (true, StopReason::ToolUse),
+            (false, StopReason::ToolUse),
+            (false, StopReason::Error),
+        ] {
+            let mut script = message_start_frame();
+            script.push_str(&sse_frame("content_block_start", json!({
+                "type": "content_block_start", "index": 0,
+                "content_block": {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {}}
+            })));
+            script.push_str(&sse_frame(
+                "content_block_delta",
+                json!({
+                    "type": "content_block_delta", "index": 0,
+                    "delta": {"type": "input_json_delta", "partial_json": raw}
+                }),
+            ));
+            if block_stop {
+                script.push_str(&sse_frame(
+                    "content_block_stop",
+                    json!({"type": "content_block_stop", "index": 0}),
+                ));
+            }
+            if expected_reason == StopReason::ToolUse {
+                script.push_str(&sse_frame(
+                    "message_delta",
+                    json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}}),
+                ));
+                script.push_str(&sse_frame("message_stop", json!({"type": "message_stop"})));
+            }
+            let gateway = ScriptedGateway::start(vec![script]).await?;
+            let model = gateway.model("overdeep-tool-arguments");
+            let mut options = StreamOptions::default();
+            options.request.api_key = Some("fake-key".into());
+            options.request.max_retries = Some(0);
+            let events = stream(&model, &tool_choice_context(), Some(options));
+            let message = tokio::time::timeout(std::time::Duration::from_secs(5), events.result())
+                .await?
+                .expect("terminal message");
+
+            assert_eq!(message.stop_reason, expected_reason);
+            let [ContentBlock::ToolCall(call)] = message.content.as_slice() else {
+                panic!("expected one tool call");
+            };
+            assert!(call.arguments.is_empty());
+            assert_eq!(call.incomplete, Some(true));
+            assert!(call.error_message.is_some());
+            if block_stop {
+                let queued = events.queue();
+                let Some(AssistantMessageEvent::ToolcallEnd {
+                    tool_call, partial, ..
+                }) = queued
+                    .iter()
+                    .find(|event| matches!(event, AssistantMessageEvent::ToolcallEnd { .. }))
+                else {
+                    panic!("expected toolcall_end");
+                };
+                assert_eq!(tool_call, call);
+                assert_eq!(partial.content, message.content);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn ping_and_in_band_refusal_of_forced_choice_retries_without_tool_choice()
     -> anyhow::Result<()> {
         // Given
@@ -5074,6 +5143,132 @@ mod cache_checkpoint_tests {
         assert!(mark_assistant_message_cache_checkpoint(&mut blocks, &cache));
         assert_eq!(blocks[0]["cache_control"], cache);
         assert!(blocks[1].get("cache_control").is_none());
+    }
+}
+
+#[cfg(test)]
+mod streaming_json_tests {
+    use super::*;
+
+    fn stream_state(model: &Model) -> StreamState {
+        StreamState {
+            output: create_output(model, &StreamOptions::default()),
+            indices: Vec::new(),
+            native_partial_json: Vec::new(),
+            partial_json_parsed_len: Vec::new(),
+            argument_parsers: Vec::new(),
+            input_transformations: None,
+            usage_model: model.clone(),
+            server_fallback_receipt: None,
+            abort_controller: AbortController::new(),
+            abort_server_side_fallback: false,
+            sent_preferred_strict_tools: false,
+        }
+    }
+
+    #[test]
+    fn empty_delta_preserves_structured_tool_input_at_block_end() {
+        let model =
+            crate::models_generated::get_builtin_provider_models("anthropic").expect("models")[0];
+        let mut state = stream_state(model);
+        let sink = AssistantMessageEventStream::assistant();
+        handle_content_block_start(
+            &mut state,
+            model,
+            &json!({
+                "index": 0,
+                "content_block": {"type": "tool_use", "id": "toolu_1", "name": "edit", "input": {"dryRun": true}}
+            }),
+            &sink,
+        );
+        handle_content_block_delta(
+            &mut state,
+            &json!({
+                "index": 0, "delta": {"type": "input_json_delta", "partial_json": ""}
+            }),
+            &sink,
+        );
+        handle_content_block_stop(&mut state, &json!({"index": 0}), &sink);
+
+        let Some(AssistantMessageEvent::ToolcallEnd { tool_call, .. }) = sink.queue().pop() else {
+            panic!("expected toolcall_end");
+        };
+        assert_eq!(tool_call.arguments["dryRun"], json!(true));
+        assert_eq!(tool_call.incomplete, None);
+        assert_eq!(tool_call.error_message, None);
+    }
+
+    #[test]
+    fn tool_call_arguments_accumulate_split_nested_deltas_and_finalize_complete() {
+        // Given: a tool_use block whose nested object argument arrives split across deltas
+        let model = crate::models_generated::get_builtin_provider_models("anthropic")
+            .expect("models")[0]
+            .clone();
+        let mut state = stream_state(&model);
+        let sink = AssistantMessageEventStream::assistant();
+        handle_content_block_start(
+            &mut state,
+            &model,
+            &json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "tool_use", "id": "toolu_1", "name": "edit", "input": {}},
+            }),
+            &sink,
+        );
+
+        // When: partial JSON arrives in fragments split inside keys, values and nested objects
+        let fragments = [
+            r#"{"path":"src/a.ts","meta":{"count":"#,
+            r#"42,"tags":["x","#,
+            r#""y"]},"tail":"done""#,
+            "}",
+        ];
+        let mut accumulated = String::new();
+        for fragment in fragments {
+            accumulated.push_str(fragment);
+            handle_content_block_delta(
+                &mut state,
+                &json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "input_json_delta", "partial_json": fragment},
+                }),
+                &sink,
+            );
+            let Some(ContentBlock::ToolCall(call)) = state.output.content.first() else {
+                panic!("expected tool call block");
+            };
+            assert_eq!(
+                call.arguments,
+                parse_streaming_json(Some(&accumulated))
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default()
+            );
+        }
+
+        // Then: block end publishes the final complete value and drops the scratch state
+        handle_content_block_stop(
+            &mut state,
+            &json!({"type": "content_block_stop", "index": 0}),
+            &sink,
+        );
+        let Some(ContentBlock::ToolCall(call)) = state.output.content.first() else {
+            panic!("expected tool call block");
+        };
+        assert_eq!(
+            Value::Object(call.arguments.clone()),
+            json!({
+                "path": "src/a.ts",
+                "meta": {"count": 42, "tags": ["x", "y"]},
+                "tail": "done",
+            })
+        );
+        assert_eq!(call.incomplete, None);
+        assert_eq!(call.error_message, None);
+        assert!(state.native_partial_json[0].is_none());
+        assert!(state.argument_parsers[0].is_none());
     }
 }
 

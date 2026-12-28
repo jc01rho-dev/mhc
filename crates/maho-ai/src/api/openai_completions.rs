@@ -46,7 +46,9 @@ use crate::utils::error_body::{
 };
 use crate::utils::hash::short_hash;
 use crate::utils::headers::headers_to_record;
-use crate::utils::json_parse::{parse_streaming_json, should_reparse_streaming_json};
+use crate::utils::json_parse::{
+    StreamingJsonAccumulator, finalize_tool_arguments, should_reparse_streaming_json,
+};
 use crate::utils::pi_user_agent::get_pi_user_agent;
 use crate::utils::provider_env::get_provider_env_value;
 use crate::utils::provider_retry::{
@@ -2163,7 +2165,7 @@ fn build_params(
 enum StreamBlock {
     Text(TextContent),
     Thinking(ThinkingContent),
-    ToolCall(StreamingToolCall),
+    ToolCall(Box<StreamingToolCall>),
 }
 
 impl StreamBlock {
@@ -2171,15 +2173,7 @@ impl StreamBlock {
         match self {
             StreamBlock::Text(text) => ContentBlock::Text(text.clone()),
             StreamBlock::Thinking(thinking) => ContentBlock::Thinking(thinking.clone()),
-            StreamBlock::ToolCall(block) => ContentBlock::ToolCall(ToolCall {
-                id: block.id.clone(),
-                name: block.name.clone(),
-                arguments: block.arguments.clone(),
-                incomplete: None,
-                error_message: None,
-                thought_signature: block.thought_signature.clone(),
-                namespace: None,
-            }),
+            StreamBlock::ToolCall(block) => ContentBlock::ToolCall(block.call.clone()),
         }
     }
 }
@@ -2190,14 +2184,12 @@ struct CustomToolInput {
 }
 
 struct StreamingToolCall {
-    id: String,
-    name: String,
-    arguments: Map<String, Value>,
-    partial_args: Option<String>,
-    partial_args_parsed_len: usize,
+    call: ToolCall,
+    argument_parser: Option<StreamingJsonAccumulator>,
+    arguments_parsed_len: usize,
+    arguments_pending: bool,
     custom_input: Option<CustomToolInput>,
     stream_index: Option<usize>,
-    thought_signature: Option<String>,
 }
 
 fn get_custom_tool_call_input(block: &StreamingToolCall) -> String {
@@ -2209,6 +2201,7 @@ fn get_custom_tool_call_input(block: &StreamingToolCall) -> String {
         return String::new();
     };
     block
+        .call
         .arguments
         .get(property)
         .and_then(Value::as_str)
@@ -2233,7 +2226,7 @@ fn append_custom_tool_call_input(
     )?;
     let mut arguments = Map::new();
     arguments.insert(property, Value::String(next_input.to_owned()));
-    block.arguments = arguments;
+    block.call.arguments = arguments;
     Ok(delta)
 }
 
@@ -2276,24 +2269,16 @@ impl StreamState {
                     let next_input = get_custom_tool_call_input(block);
                     tool_delta =
                         append_custom_tool_call_input(block, &next_input, true).unwrap_or(None);
-                } else {
-                    block.arguments = parse_streaming_json(block.partial_args.as_deref())
-                        .as_object()
-                        .cloned()
-                        .unwrap_or_default();
+                    block.argument_parser = None;
+                } else if let Some(parser) = &block.argument_parser {
+                    finalize_tool_arguments(&mut block.call, parser.raw());
                 }
-                block.partial_args = None;
+                // A later delta for this index still needs the entire JSON prefix.
+                block.arguments_pending = false;
+                block.arguments_parsed_len = 0;
                 block.custom_input = None;
                 block.stream_index = None;
-                tool_end = Some(ToolCall {
-                    id: block.id.clone(),
-                    name: block.name.clone(),
-                    arguments: block.arguments.clone(),
-                    incomplete: None,
-                    error_message: None,
-                    thought_signature: block.thought_signature.clone(),
-                    namespace: None,
-                });
+                tool_end = Some(block.call.clone());
             }
             None => return,
         }
@@ -2456,20 +2441,25 @@ impl StreamState {
                     arguments.insert(property.clone(), Value::String(String::new()));
                 }
                 let block = StreamingToolCall {
-                    id: tool_call_id.unwrap_or_default().to_owned(),
-                    name: name.to_owned(),
-                    arguments,
-                    partial_args: custom_input_property.is_none().then(String::new),
-                    partial_args_parsed_len: 0,
+                    call: ToolCall {
+                        id: tool_call_id.unwrap_or_default().to_owned(),
+                        name: name.to_owned(),
+                        arguments,
+                        ..Default::default()
+                    },
+                    argument_parser: custom_input_property
+                        .is_none()
+                        .then(StreamingJsonAccumulator::new),
+                    arguments_parsed_len: 0,
+                    arguments_pending: false,
                     custom_input: custom_input_property.map(|property| CustomToolInput {
                         property,
                         json_buffer: GrammarToolInputJsonBuffer::default(),
                     }),
                     stream_index,
-                    thought_signature: None,
                 };
                 let new_index = self.blocks.len();
-                self.blocks.push(StreamBlock::ToolCall(block));
+                self.blocks.push(StreamBlock::ToolCall(Box::new(block)));
                 if let Some(stream_index) = stream_index {
                     self.tool_call_blocks_by_index
                         .insert(stream_index, new_index);
@@ -2501,10 +2491,10 @@ impl StreamState {
             self.tool_call_blocks_by_id.insert(id.to_owned(), index);
         }
         if let Some(StreamBlock::ToolCall(block)) = self.blocks.get_mut(index)
-            && block.name.is_empty()
+            && block.call.name.is_empty()
             && !name.is_empty()
         {
-            block.name = name.to_owned();
+            block.call.name = name.to_owned();
         }
         if tool_call.get("custom").is_some() && tool_call.get("function").is_none() {
             let missing_custom_input = matches!(self.blocks.get(index), Some(StreamBlock::ToolCall(block)) if block.custom_input.is_none());
@@ -2512,17 +2502,19 @@ impl StreamState {
                 && let Some(StreamBlock::ToolCall(block)) = self.blocks.get_mut(index)
             {
                 let property = grammar_tool_input_properties
-                    .get(&block.name)
+                    .get(&block.call.name)
                     .cloned()
                     .unwrap_or_else(|| "input".to_owned());
                 let mut arguments = Map::new();
                 arguments.insert(property.clone(), Value::String(String::new()));
-                block.arguments = arguments;
+                block.call.arguments = arguments;
                 block.custom_input = Some(CustomToolInput {
                     property,
                     json_buffer: GrammarToolInputJsonBuffer::default(),
                 });
-                block.partial_args = None;
+                block.argument_parser = None;
+                block.arguments_pending = false;
+                block.arguments_parsed_len = 0;
             }
         }
         index
@@ -3020,28 +3012,35 @@ async fn run_stream_inner(
     // `fetch`, which aborts the body read too): an abort while the provider holds the stream open
     // returns at once, and dropping `chunks` drops the response, so the connection is closed
     // instead of left waiting for bytes the aborted turn will never read.
-    while let Some(chunk) = next_chunk_or_abort(&mut chunks, signal.as_ref()).await? {
-        let chunk = chunk.inspect_err(|error| {
-            tracking.provider_stream_error = error.transport_diagnostic.is_none();
-        })?;
+    let stream_result = loop {
+        let chunk = match next_chunk_or_abort(&mut chunks, signal.as_ref()).await {
+            Ok(Some(Ok(chunk))) => chunk,
+            Ok(None) => break Ok(()),
+            Ok(Some(Err(error))) => {
+                tracking.provider_stream_error = error.transport_diagnostic.is_none();
+                break Err(error);
+            }
+            Err(error) => break Err(error),
+        };
         // `ChatTransport` is a public trait, so a transport that decodes SSE elsewhere returns
         // chunks its own way and never reaches the wire-level counter in `sse_chunks`. Counting
         // here as well keeps the idle bound re-armed for those; re-arming only needs movement, so
         // counting the same bytes twice where both apply is harmless.
         stream.note_provider_chunk();
-        if let Some(options) = options {
-            options
+        if let Some(options) = options
+            && let Err(error) = options
                 .stream
                 .observe_provider_stream_event(&chunk, model)
                 .await
-                .map_err(OpenAiCompletionsError::protocol)?;
+        {
+            break Err(OpenAiCompletionsError::protocol(error));
         }
         if !chunk.is_object() {
             continue;
         }
         if let Some(error) = chunk.get("error").filter(|error| !error.is_null()) {
             tracking.provider_stream_error = true;
-            return Err(stream_error_chunk(error));
+            break Err(stream_error_chunk(error));
         }
 
         if output.response_id.as_deref().unwrap_or_default().is_empty()
@@ -3160,10 +3159,10 @@ async fn run_stream_inner(
                     );
                     let tool_call_id = tool_call.get("id").and_then(Value::as_str);
                     if let Some(StreamBlock::ToolCall(block)) = state.blocks.get_mut(index) {
-                        if block.id.is_empty()
+                        if block.call.id.is_empty()
                             && let Some(id) = tool_call_id
                         {
-                            block.id = id.to_owned();
+                            block.call.id = id.to_owned();
                         }
                         let name = tool_call
                             .get("function")
@@ -3175,10 +3174,10 @@ async fn run_stream_inner(
                                     .and_then(|custom| custom.get("name"))
                                     .and_then(Value::as_str)
                             });
-                        if block.name.is_empty()
+                        if block.call.name.is_empty()
                             && let Some(name) = name
                         {
-                            block.name = name.to_owned();
+                            block.call.name = name.to_owned();
                         }
                         let thought_signature = tool_call
                             .get("provider_specific_fields")
@@ -3186,7 +3185,7 @@ async fn run_stream_inner(
                             .and_then(Value::as_str)
                             .filter(|signature| !signature.is_empty());
                         if let Some(signature) = thought_signature {
-                            block.thought_signature = Some(signature.to_owned());
+                            block.call.thought_signature = Some(signature.to_owned());
                         }
                     }
                     if let Some(id) = tool_call_id.filter(|id| !id.is_empty()) {
@@ -3202,20 +3201,22 @@ async fn run_stream_inner(
                     {
                         delta_text = arguments.to_owned();
                         if let Some(StreamBlock::ToolCall(block)) = state.blocks.get_mut(index) {
-                            let partial = block.partial_args.get_or_insert_with(String::new);
-                            partial.push_str(arguments);
-                            let total_len = partial.len();
-                            // PERF-DIVERGENCE(senpi packages/ai/src/api/openai-completions.ts): upstream re-parses the whole argument buffer on every delta; this port re-parses small buffers every delta and large ones at geometric intervals, and always at block end. Final arguments are identical.
-                            if should_reparse_streaming_json(
-                                total_len,
-                                block.partial_args_parsed_len,
-                            ) {
-                                block.arguments =
-                                    parse_streaming_json(block.partial_args.as_deref())
-                                        .as_object()
-                                        .cloned()
-                                        .unwrap_or_default();
-                                block.partial_args_parsed_len = total_len;
+                            block.arguments_pending = true;
+                            let total_len = {
+                                let parser = block.argument_parser.get_or_insert_default();
+                                parser.append(arguments);
+                                parser.raw().len()
+                            };
+                            // PERF-DIVERGENCE(senpi packages/ai/src/api/openai-completions.ts): upstream accumulates arguments incrementally and publishes the parsed value on every delta; this port also accumulates incrementally, but clones the accumulated value only at the same throttled intervals as before (small buffers every delta, large ones after 1/8 growth) and always at block end. Final arguments are identical.
+                            if should_reparse_streaming_json(total_len, block.arguments_parsed_len)
+                            {
+                                let parsed = block
+                                    .argument_parser
+                                    .as_ref()
+                                    .and_then(|parser| parser.value().as_object().cloned())
+                                    .unwrap_or_default();
+                                block.call.arguments = parsed;
+                                block.arguments_parsed_len = total_len;
                             }
                         }
                     } else if let Some(custom_input) = tool_call
@@ -3266,13 +3267,31 @@ async fn run_stream_inner(
                 }
             }
         }
-    }
+    };
 
-    if state.defer_mixed_events {
-        state.flush_deferred_blocks(output, stream);
-    } else {
-        state.finish_active_block(output, stream);
+    if stream_result.is_ok() {
+        if state.defer_mixed_events {
+            state.flush_deferred_blocks(output, stream);
+        } else {
+            state.finish_active_block(output, stream);
+        }
     }
+    // A cut stream skips block-end events. Late deltas can also reopen an inactive call.
+    let mut needs_sync = false;
+    for block in &mut state.blocks {
+        if let StreamBlock::ToolCall(block) = block
+            && block.arguments_pending
+            && block.custom_input.is_none()
+            && let Some(parser) = &block.argument_parser
+        {
+            finalize_tool_arguments(&mut block.call, parser.raw());
+            needs_sync = true;
+        }
+    }
+    if needs_sync {
+        state.sync(output);
+    }
+    stream_result?;
     if signal.as_ref().is_some_and(AbortSignal::aborted) {
         return Err(OpenAiCompletionsError::protocol("Request was aborted"));
     }
@@ -3676,6 +3695,118 @@ mod audit_compat_tests {
         assert_eq!(requests[0]["tool_choice"], "required");
         assert!(requests[1].get("tool_choice").is_none());
         assert!(requests[2].get("tool_choice").is_none());
+    }
+
+    #[tokio::test]
+    async fn streamed_tool_call_arguments_accumulate_across_split_deltas() {
+        // Given
+        let mut model = crate::models_generated::get_builtin_provider_models("openai")
+            .expect("models")[0]
+            .clone();
+        model.id = "completions-split-tool-arguments".into();
+        let transport = Arc::new(ScriptedTransport {
+            requests: Default::default(),
+            responses: std::sync::Mutex::new(std::collections::VecDeque::from([Ok(
+                scripted_response(vec![
+                    json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"write","arguments":"{\"path\":\"a"}}]}}]}),
+                    json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\",\"nested\":{\"items\":[1,"}}]}}]}),
+                    json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"2]}}"}}]}}]}),
+                    json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+                ]),
+            )])),
+        });
+        let mut options = OpenAiCompletionsOptions::default();
+        options.stream.request.api_key = Some("key".into());
+
+        // When
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            stream_with_transport(&model, &Context::default(), Some(options), transport).result(),
+        )
+        .await
+        .expect("bounded stream")
+        .expect("message");
+
+        // Then
+        assert_eq!(output.stop_reason, StopReason::ToolUse);
+        assert_eq!(output.content.len(), 1);
+        let ContentBlock::ToolCall(call) = &output.content[0] else {
+            panic!("expected a tool call block");
+        };
+        assert_eq!(call.name, "write");
+        assert_eq!(
+            Value::Object(call.arguments.clone()),
+            json!({"path":"a","nested":{"items":[1,2]}})
+        );
+    }
+
+    #[tokio::test]
+    async fn overdeep_tool_arguments_are_incomplete_on_finish_and_stream_error() {
+        let model = routed_model(
+            "openai",
+            "https://unused.test",
+            "completions-deep-arguments",
+        );
+        let raw = format!(
+            r#"{{"items":{}0{},"dryRun":true}}"#,
+            "[".repeat(160),
+            "]".repeat(160)
+        );
+        let (prefix, suffix) = raw.split_at(r#"{"items":"#.len() + 80);
+        let finished = json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]});
+        let interrupted = json!({"error":{"message":"stream interrupted"}});
+        for (last_chunk, reason, interleaved) in [
+            (finished.clone(), StopReason::ToolUse, false),
+            (interrupted, StopReason::Error, false),
+            (finished, StopReason::ToolUse, true),
+        ] {
+            let mut chunks = vec![json!({"choices":[{"delta":{"tool_calls":[{
+                "index":0,"id":"call_1","type":"function",
+                "function":{"name":"write","arguments":prefix}
+            }]}}]})];
+            if interleaved {
+                chunks.push(json!({"choices":[{"delta":{"content":"text"}}]}));
+            }
+            chunks.push(json!({"choices":[{"delta":{"tool_calls":[{
+                "index":0,"function":{"arguments":suffix}
+            }]}}]}));
+            chunks.push(last_chunk);
+            let response = scripted_response(chunks);
+            let transport = Arc::new(ScriptedTransport {
+                requests: Default::default(),
+                responses: std::sync::Mutex::new(std::collections::VecDeque::from([Ok(response)])),
+            });
+            let mut options = OpenAiCompletionsOptions::default();
+            options.stream.request.api_key = Some("key".into());
+            let stream =
+                stream_with_transport(&model, &Context::default(), Some(options), transport);
+            let output = tokio::time::timeout(std::time::Duration::from_secs(5), stream.result())
+                .await
+                .expect("bounded stream")
+                .expect("message");
+
+            assert_eq!(output.stop_reason, reason);
+            let Some(ContentBlock::ToolCall(call)) = output.content.first() else {
+                panic!("expected a tool call");
+            };
+            assert!(call.arguments.is_empty());
+            assert_eq!(call.incomplete, Some(true));
+            assert!(call.error_message.is_some());
+            if interleaved {
+                // The first block ended before the second half of the JSON arrived.
+                continue;
+            }
+            let mut ended = None;
+            while let Some(event) = stream.next().await.expect("stream event") {
+                if let AssistantMessageEvent::ToolcallEnd { tool_call, .. } = event {
+                    ended = Some(tool_call);
+                }
+            }
+            assert_eq!(
+                ended.as_ref(),
+                (reason == StopReason::ToolUse).then_some(call)
+            );
+        }
     }
 
     #[tokio::test]

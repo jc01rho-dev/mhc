@@ -20,7 +20,9 @@ use crate::utils::event_stream::{
 };
 use crate::utils::hash::short_hash;
 use crate::utils::headers::headers_to_record;
-use crate::utils::json_parse::{parse_streaming_json, should_reparse_streaming_json};
+use crate::utils::json_parse::{
+    StreamingJsonAccumulator, finalize_tool_arguments, should_reparse_streaming_json,
+};
 use crate::utils::pi_user_agent::get_pi_user_agent;
 use crate::utils::sanitize_unicode::sanitize_surrogates;
 
@@ -706,7 +708,7 @@ struct StreamState {
     output: AssistantMessage,
     current_block: Option<usize>,
     tool_blocks_by_key: std::collections::HashMap<String, usize>,
-    partial_args: std::collections::HashMap<usize, String>,
+    argument_parsers: std::collections::HashMap<usize, StreamingJsonAccumulator>,
     partial_args_parsed_len: std::collections::HashMap<usize, usize>,
 }
 
@@ -733,6 +735,32 @@ fn finish_current_block(
             });
         }
         _ => {}
+    }
+}
+
+fn settle_open_tool_calls(state: &mut StreamState) {
+    let argument_parsers = std::mem::take(&mut state.argument_parsers);
+    for (index, parser) in argument_parsers {
+        if let Some(ContentBlock::ToolCall(call)) = state.output.content.get_mut(index) {
+            finalize_tool_arguments(call, parser.raw());
+        }
+    }
+    state.partial_args_parsed_len.clear();
+}
+
+fn finish_tool_calls(state: &mut StreamState, sink: &AssistantMessageEventStream) {
+    settle_open_tool_calls(state);
+    let mut tool_indices: Vec<usize> = state.tool_blocks_by_key.values().copied().collect();
+    tool_indices.sort_unstable();
+    for index in tool_indices {
+        let Some(ContentBlock::ToolCall(call)) = state.output.content.get(index).cloned() else {
+            continue;
+        };
+        sink.push(AssistantMessageEvent::ToolcallEnd {
+            content_index: index,
+            tool_call: call,
+            partial: state.output.clone(),
+        });
     }
 }
 
@@ -895,7 +923,6 @@ fn consume_chunk(
                 }));
             let index = state.output.content.len() - 1;
             state.tool_blocks_by_key.insert(key.clone(), index);
-            state.partial_args.insert(index, String::new());
             sink.push(AssistantMessageEvent::ToolcallStart {
                 content_index: index,
                 partial: state.output.clone(),
@@ -914,17 +941,29 @@ fn consume_chunk(
             Some(other) => other.to_string(),
             None => "{}".to_owned(),
         };
-        let accumulated = state.partial_args.entry(index).or_default();
-        accumulated.push_str(&args_delta);
-        let total_len = accumulated.len();
-        let parsed_len = state.partial_args_parsed_len.entry(index).or_default();
-        // PERF-DIVERGENCE(senpi packages/ai/src/api/mistral-conversations.ts): upstream re-parses the whole argument buffer on every delta; this port re-parses small buffers every delta and large ones at geometric intervals, and always at block end. Final arguments are identical.
-        if should_reparse_streaming_json(total_len, *parsed_len) {
-            *parsed_len = total_len;
-            let parsed = parse_streaming_json(Some(accumulated));
-            if let Some(ContentBlock::ToolCall(call)) = state.output.content.get_mut(index) {
-                call.arguments = parsed.as_object().cloned().unwrap_or_default();
+        let parsed_arguments = {
+            let argument_parser = state.argument_parsers.entry(index).or_default();
+            argument_parser.append(&args_delta);
+            let total_len = argument_parser.raw().len();
+            let parsed_len = state.partial_args_parsed_len.entry(index).or_default();
+            // PERF-DIVERGENCE(senpi packages/ai/src/api/mistral-conversations.ts): upstream shares the accumulator's live value on every delta; this port clones the parsed value into emitted partials only when the reparse budget allows (small buffers every delta, large ones at geometric intervals) and always parses the final buffer at block end. Final arguments are identical.
+            if should_reparse_streaming_json(total_len, *parsed_len) {
+                *parsed_len = total_len;
+                Some(
+                    argument_parser
+                        .value()
+                        .as_object()
+                        .cloned()
+                        .unwrap_or_default(),
+                )
+            } else {
+                None
             }
+        };
+        if let Some(arguments) = parsed_arguments
+            && let Some(ContentBlock::ToolCall(call)) = state.output.content.get_mut(index)
+        {
+            call.arguments = arguments;
         }
         sink.push(AssistantMessageEvent::ToolcallDelta {
             content_index: index,
@@ -1043,7 +1082,7 @@ async fn run_stream(
         output: output.clone(),
         current_block: None,
         tool_blocks_by_key: std::collections::HashMap::new(),
-        partial_args: std::collections::HashMap::new(),
+        argument_parsers: std::collections::HashMap::new(),
         partial_args_parsed_len: std::collections::HashMap::new(),
     };
     let operation = drive(&model, &context, &options, &mut output, &mut state, &sink);
@@ -1057,13 +1096,15 @@ async fn run_stream(
         operation.await
     };
     if let Err(error) = outcome {
+        settle_open_tool_calls(&mut state);
+        // A cut stream keeps what already arrived, whatever cut it.
+        output = state.output;
         output.stop_reason = if options
             .request
             .signal
             .as_ref()
             .is_some_and(|signal| signal.aborted())
         {
-            output = state.output;
             StopReason::Aborted
         } else {
             StopReason::Error
@@ -1244,27 +1285,7 @@ async fn drive(
     if let Some(index) = state.current_block.take() {
         finish_current_block(state, sink, Some(index));
     }
-    let mut tool_indices: Vec<usize> = state.tool_blocks_by_key.values().copied().collect();
-    tool_indices.sort_unstable();
-    for index in tool_indices {
-        let accumulated = state.partial_args.remove(&index);
-        let parsed_len = state.partial_args_parsed_len.remove(&index);
-        if let Some(accumulated) = accumulated
-            && parsed_len != Some(accumulated.len())
-            && let Some(ContentBlock::ToolCall(call)) = state.output.content.get_mut(index)
-        {
-            let parsed = parse_streaming_json(Some(&accumulated));
-            call.arguments = parsed.as_object().cloned().unwrap_or_default();
-        }
-        let Some(ContentBlock::ToolCall(call)) = state.output.content.get(index).cloned() else {
-            continue;
-        };
-        sink.push(AssistantMessageEvent::ToolcallEnd {
-            content_index: index,
-            tool_call: call,
-            partial: state.output.clone(),
-        });
-    }
+    finish_tool_calls(state, sink);
 
     *output = state.output.clone();
 
@@ -1631,7 +1652,7 @@ mod tests {
             output: create_output(&model()),
             current_block: None,
             tool_blocks_by_key: std::collections::HashMap::new(),
-            partial_args: std::collections::HashMap::new(),
+            argument_parsers: std::collections::HashMap::new(),
             partial_args_parsed_len: std::collections::HashMap::new(),
         };
         let chunk = json!({
@@ -1668,7 +1689,7 @@ mod tests {
             output: create_output(&model()),
             current_block: None,
             tool_blocks_by_key: std::collections::HashMap::new(),
-            partial_args: std::collections::HashMap::new(),
+            argument_parsers: std::collections::HashMap::new(),
             partial_args_parsed_len: std::collections::HashMap::new(),
         };
         let chunk = json!({
@@ -1688,9 +1709,139 @@ mod tests {
         };
         assert_eq!(call.arguments.get("a"), Some(&json!(1)));
         assert_eq!(
-            state.partial_args.get(&0).map(String::as_str),
+            state.argument_parsers.get(&0).map(|parser| parser.raw()),
             Some("{\"a\":1}")
         );
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_fails_midway_keeps_the_content_that_arrived() {
+        use crate::utils::capture_test_server::fixture_context;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fixture");
+        let mut model = model();
+        model.base_url = format!("http://{}", listener.local_addr().expect("fixture address"));
+        let chunk = json!({"choices": [{"delta": {"tool_calls": [
+            {"id": "call", "index": 0, "function": {"name": "edit", "arguments": "{\"path\":\"a.rs"}}
+        ]}}]});
+        let body = format!("data: {chunk}\n\ndata: {{broken\n\n");
+        let app = axum::Router::new()
+            .fallback(move || async move { ([("content-type", "text/event-stream")], body) });
+        let mut options = StreamOptions::default();
+        options.request.api_key = Some("test".into());
+        let response = stream(&model, &fixture_context(), Some(options));
+        let message = tokio::select! {
+            result = async { axum::serve(listener, app).await } => panic!("fixture stopped: {result:?}"),
+            result = tokio::time::timeout(std::time::Duration::from_secs(10), response.result()) => {
+                result.expect("bounded wait").expect("stream result")
+            }
+        };
+        assert_eq!(message.stop_reason, StopReason::Error);
+        let Some(ContentBlock::ToolCall(call)) = message.content.first() else {
+            panic!("the streamed tool call is kept");
+        };
+        assert_eq!(call.arguments.get("path"), Some(&json!("a.rs")));
+    }
+
+    #[tokio::test]
+    async fn overdeep_tool_arguments_are_incomplete_on_finish_error_and_abort() {
+        use crate::utils::abort::AbortController;
+        use crate::utils::capture_test_server::{FixtureServer, fixture_context, sse_data};
+
+        let arguments = format!(
+            r#"{{"items":{}0{},"dryRun":true}}"#,
+            "[".repeat(160),
+            "]".repeat(160)
+        );
+        let chunks = [
+            json!({"choices": [{"delta": {"tool_calls": [
+                {"id": "call", "index": 0, "function": {"name": "edit", "arguments": arguments}}
+            ]}}]}),
+            json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+        ];
+        let server = FixtureServer::start("text/event-stream", sse_data(&chunks, true)).await;
+        let mut model = model();
+        model.base_url = server.origin.clone();
+        for reason in [StopReason::ToolUse, StopReason::Error, StopReason::Aborted] {
+            let mut options = StreamOptions::default();
+            options.request.api_key = Some("fixture".into());
+            if reason != StopReason::ToolUse {
+                let controller = AbortController::new();
+                options.request.signal = Some(controller.signal());
+                options.async_on_provider_stream_event =
+                    Some(std::sync::Arc::new(move |event, _| {
+                        if event["choices"][0]["finish_reason"].is_null() {
+                            return Box::pin(std::future::ready(Ok(())));
+                        }
+                        if reason == StopReason::Aborted {
+                            controller.abort(None);
+                            return Box::pin(std::future::pending());
+                        }
+                        Box::pin(std::future::ready(Err("stream interrupted".into())))
+                    }));
+            }
+            let response = stream(&model, &fixture_context(), Some(options));
+            let message =
+                tokio::time::timeout(std::time::Duration::from_secs(10), response.result())
+                    .await
+                    .expect("bounded wait")
+                    .expect("stream result");
+            assert_eq!(message.stop_reason, reason);
+            let [ContentBlock::ToolCall(call)] = message.content.as_slice() else {
+                panic!("expected one tool call");
+            };
+            assert!(call.arguments.is_empty());
+            assert_eq!(call.incomplete, Some(true));
+            assert!(call.error_message.is_some());
+            if reason == StopReason::ToolUse {
+                assert!(response.queue().iter().any(|event| matches!(
+                    event, AssistantMessageEvent::ToolcallEnd { tool_call, .. } if tool_call == call
+                )));
+            }
+        }
+    }
+
+    #[test]
+    fn tool_call_arguments_parse_incrementally_and_publish_the_final_value() {
+        let stream = create_assistant_message_event_stream();
+        let mut state = StreamState {
+            output: create_output(&model()),
+            current_block: None,
+            tool_blocks_by_key: std::collections::HashMap::new(),
+            argument_parsers: std::collections::HashMap::new(),
+            partial_args_parsed_len: std::collections::HashMap::new(),
+        };
+        let note = "x".repeat(9_000);
+        let expected = json!({
+            "path": "src/lib.rs",
+            "edit": {
+                "old": note,
+                "meta": { "tags": ["a", { "deep": true }] }
+            }
+        });
+        let payload = expected.to_string();
+        let split = payload.len() - 12;
+        for arguments in [&payload[..split], &payload[split..]] {
+            let chunk = json!({
+                "choices": [{ "delta": { "tool_calls": [
+                    { "id": "call", "index": 0, "function": { "name": "edit", "arguments": arguments } }
+                ] } }]
+            });
+            consume_chunk(&mut state, &model(), &chunk, &stream);
+        }
+        finish_tool_calls(&mut state, &stream);
+        let ContentBlock::ToolCall(call) = &state.output.content[0] else {
+            panic!("tool call")
+        };
+        assert_eq!(Value::Object(call.arguments.clone()), expected);
+        assert!(state.argument_parsers.is_empty());
+        let events = stream.queue();
+        let Some(AssistantMessageEvent::ToolcallEnd { tool_call, .. }) = events.last() else {
+            panic!("toolcall end")
+        };
+        assert_eq!(Value::Object(tool_call.arguments.clone()), expected);
     }
 
     #[test]

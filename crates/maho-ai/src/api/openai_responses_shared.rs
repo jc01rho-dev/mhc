@@ -40,7 +40,9 @@ use crate::types::{
 };
 use crate::utils::event_stream::AssistantMessageEventStream;
 use crate::utils::hash::short_hash;
-use crate::utils::json_parse::{parse_streaming_json, should_reparse_streaming_json};
+use crate::utils::json_parse::{
+    StreamingJsonAccumulator, finalize_tool_arguments, should_reparse_streaming_json,
+};
 use crate::utils::sanitize_unicode::sanitize_surrogates;
 use crate::utils::tool_schema_compat::normalize_tool_parameters_for_object_root;
 
@@ -1020,7 +1022,7 @@ struct Slot {
     output_index: usize,
     item_id: Option<String>,
     call_id: Option<String>,
-    partial_json: Option<String>,
+    argument_parser: Option<StreamingJsonAccumulator>,
     partial_json_parsed_len: usize,
     custom_input: Option<CustomToolInput>,
 }
@@ -1052,7 +1054,7 @@ impl Slot {
             output_index,
             item_id,
             call_id,
-            partial_json: None,
+            argument_parser: None,
             partial_json_parsed_len: 0,
             custom_input: None,
         }
@@ -1533,7 +1535,7 @@ pub async fn process_responses_stream(
 
 fn finish(
     state: &StreamState,
-    output: &AssistantMessage,
+    output: &mut AssistantMessage,
     model: &Model,
 ) -> Result<(), ResponsesStreamError> {
     let has_finalized_tool_call = output.content.iter().enumerate().any(|(index, block)| {
@@ -1552,16 +1554,23 @@ fn finish(
                 continue;
             };
             let unfinished = state.partial_json_blocks.contains(&index)
-                || state
-                    .slots
-                    .get(&index)
-                    .is_some_and(|slot| slot.partial_json.is_some() || slot.custom_input.is_some());
+                || state.slots.get(&index).is_some_and(|slot| {
+                    slot.argument_parser.is_some() || slot.custom_input.is_some()
+                });
             if unfinished {
                 return Err(ResponsesStreamError::new(format!(
                     "OpenAI Responses stream completed with an unfinished tool call: {} ({})",
                     tool_call.name, tool_call.id
                 )));
             }
+        }
+    }
+    // A length-limited response can retain an open call without an output_item.done.
+    for slot in state.slots.values() {
+        if let Some(parser) = &slot.argument_parser
+            && let Some(ContentBlock::ToolCall(call)) = output.content.get_mut(slot.content_index)
+        {
+            finalize_tool_arguments(call, parser.raw());
         }
     }
     Ok(())
@@ -1757,10 +1766,12 @@ fn create_slot(
         "function_call" => {
             let call_id = field_str(item, "call_id").unwrap_or_default();
             let item_id = field_str(item, "id").unwrap_or_default();
+            let mut argument_parser = StreamingJsonAccumulator::new();
+            let initial = argument_parser.replace(field_str(item, "arguments").unwrap_or_default());
             let tool_call = ToolCall {
                 id: format!("{call_id}|{item_id}"),
                 name: field_str(item, "name").unwrap_or_default().to_owned(),
-                arguments: Map::new(),
+                arguments: initial.as_object().cloned().unwrap_or_default(),
                 incomplete: None,
                 error_message: None,
                 thought_signature: None,
@@ -1775,7 +1786,8 @@ fn create_slot(
                 tracked_item_id,
                 tracked_call_id,
             );
-            slot.partial_json = Some(field_str(item, "arguments").unwrap_or_default().to_owned());
+            slot.partial_json_parsed_len = argument_parser.raw().len();
+            slot.argument_parser = Some(argument_parser);
             state.register_slot(slot);
             state.partial_json_blocks.insert(content_index);
             stream.push_with_hint(
@@ -2049,17 +2061,28 @@ fn handle_event(
             let Some(slot) = state.slots.get_mut(&content_index) else {
                 return Ok(());
             };
-            let Some(partial_json) = slot.partial_json.as_mut() else {
-                return Ok(());
+            let last_parsed_len = slot.partial_json_parsed_len;
+            let published = {
+                let Some(parser) = slot.argument_parser.as_mut() else {
+                    return Ok(());
+                };
+                parser.append(&delta);
+                let total_len = parser.raw().len();
+                if should_reparse_streaming_json(total_len, last_parsed_len) {
+                    Some((
+                        total_len,
+                        parser.value().as_object().cloned().unwrap_or_default(),
+                    ))
+                } else {
+                    None
+                }
             };
-            partial_json.push_str(&delta);
-            let total_len = partial_json.len();
-            // PERF-DIVERGENCE(senpi packages/ai/src/api/openai-responses-shared.ts): upstream re-parses the whole argument buffer on every delta; this port re-parses small buffers every delta and large ones at geometric intervals, and always at block end. Final arguments are identical.
-            if should_reparse_streaming_json(total_len, slot.partial_json_parsed_len) {
-                let parsed = parse_streaming_json(slot.partial_json.as_deref());
+            // PERF-DIVERGENCE(senpi packages/ai/src/api/openai-responses-shared.ts): throttle
+            // preview snapshots; the final call is parsed from the authoritative raw arguments.
+            if let Some((total_len, parsed)) = published {
                 slot.partial_json_parsed_len = total_len;
                 if let Some(ContentBlock::ToolCall(block)) = output.content.get_mut(content_index) {
-                    block.arguments = parsed.as_object().cloned().unwrap_or_default();
+                    block.arguments = parsed;
                 }
             }
             push_tool_call_delta(content_index, Some(delta), output, stream);
@@ -2076,22 +2099,24 @@ fn handle_event(
             }) else {
                 return Ok(());
             };
-            let previous_partial_json = {
+            // Still a preview: output_item.done or response.completed can correct this raw JSON.
+            let (previous_partial_json, parsed) = {
                 let Some(slot) = state.slots.get_mut(&content_index) else {
                     return Ok(());
                 };
-                if slot.partial_json.is_none() {
+                let Some(parser) = slot.argument_parser.as_mut() else {
                     return Ok(());
-                }
-                let previous = slot.partial_json.clone().unwrap_or_default();
-                slot.partial_json = Some(arguments.clone());
-                previous
-            };
-            if let Some(ContentBlock::ToolCall(block)) = output.content.get_mut(content_index) {
-                block.arguments = parse_streaming_json(Some(&arguments))
+                };
+                let previous = parser.raw().to_owned();
+                let parsed = parser
+                    .replace(&arguments)
                     .as_object()
                     .cloned()
                     .unwrap_or_default();
+                (previous, parsed)
+            };
+            if let Some(ContentBlock::ToolCall(block)) = output.content.get_mut(content_index) {
+                block.arguments = parsed;
             }
             if let Some(delta) = arguments.strip_prefix(previous_partial_json.as_str()) {
                 if !delta.is_empty() {
@@ -2260,30 +2285,16 @@ fn handle_event(
                 state.remove_slot(content_index);
             } else if item_type == "function_call"
                 && kind == Some(SlotKind::ToolCall)
-                && state
+                && let Some(parser) = state
                     .slots
                     .get(&content_index)
-                    .is_some_and(|slot| slot.partial_json.is_some())
+                    .and_then(|slot| slot.argument_parser.as_ref())
             {
-                let slot_partial_json = state
-                    .slots
-                    .get(&content_index)
-                    .and_then(|slot| slot.partial_json.clone())
-                    .unwrap_or_default();
-                let arguments = field_str(&item, "arguments")
-                    .filter(|arguments| !arguments.is_empty())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| {
-                        if slot_partial_json.is_empty() {
-                            String::from("{}")
-                        } else {
-                            slot_partial_json
-                        }
-                    });
-                let parsed = parse_streaming_json(Some(&arguments));
+                let arguments =
+                    non_empty_field_str(&item, "arguments").unwrap_or_else(|| parser.raw());
                 let namespace = field_str(&item, "namespace").map(str::to_owned);
                 if let Some(ContentBlock::ToolCall(block)) = output.content.get_mut(content_index) {
-                    block.arguments = parsed.as_object().cloned().unwrap_or_default();
+                    finalize_tool_arguments(block, arguments);
                     if let Some(namespace) = namespace {
                         block.namespace = Some(namespace);
                     }
@@ -2657,7 +2668,8 @@ fn backfill_completed_function_calls(
         let Some(previous_partial_json) = state
             .slots
             .get(&content_index)
-            .and_then(|slot| slot.partial_json.clone())
+            .and_then(|slot| slot.argument_parser.as_ref())
+            .map(|parser| parser.raw().to_owned())
         else {
             continue;
         };
@@ -3141,6 +3153,160 @@ mod tests {
             ContentBlock::ToolCall(tc) if tc.id == "call_1|fc_1" && tc.name == "eval" && tc.arguments == json!({"code": "1+1"}).as_object().cloned().unwrap_or_default()
         ));
         assert!(matches!(&output.content[2], ContentBlock::Text(t) if t.text == "running eval"));
+    }
+
+    #[test]
+    fn function_call_arguments_accumulate_split_nested_deltas_and_publish_final_value() {
+        let model = test_model("openai-responses", "test", None);
+        let mut output: AssistantMessage = serde_json::from_value(json!({
+            "content": [], "api": model.api, "provider": model.provider, "model": model.id,
+            "usage": Usage::default(), "stopReason": "pending", "timestamp": 0,
+        }))
+        .expect("output fixture");
+        let stream = AssistantMessageEventStream::assistant();
+        let expected = json!({
+            "path": "src/app.ts",
+            "edits": [{"oldText": "a", "newText": "b"}],
+        });
+        let events = [
+            json!({"type": "response.output_item.added", "output_index": 0, "item": {
+                "type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "edit",
+                "arguments": "{\"path\":\"src"
+            }}),
+            json!({"type": "response.function_call_arguments.delta", "output_index": 0,
+                "item_id": "fc_1", "delta": "/"}),
+            json!({"type": "response.function_call_arguments.delta", "output_index": 0,
+                "item_id": "fc_1", "delta": "app.ts\",\"edits\":[{\"oldText\":\"a\","}),
+            json!({"type": "response.function_call_arguments.delta", "output_index": 0,
+                "item_id": "fc_1", "delta": "\"newText\":\"b\"}]}"}),
+            // The done item carries no arguments, so finalization must use the accumulated deltas.
+            json!({"type": "response.output_item.done", "output_index": 0, "item": {
+                "type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "edit",
+                "arguments": ""
+            }}),
+            json!({"type": "response.completed", "response": {"id": "resp_1", "status": "completed"}}),
+        ];
+        process_responses_events(events, &mut output, &stream, &model, &Default::default())
+            .expect("responses stream");
+
+        assert!(stream.queue().iter().any(|event| matches!(
+            event,
+            AssistantMessageEvent::ToolcallStart { partial, .. }
+                if matches!(partial.content.first(), Some(ContentBlock::ToolCall(call))
+                    if call.arguments.get("path") == Some(&json!("src")))
+        )));
+        let published: Vec<Value> = stream
+            .queue()
+            .into_iter()
+            .filter_map(|event| match event {
+                AssistantMessageEvent::ToolcallDelta { partial, .. } => partial
+                    .content
+                    .into_iter()
+                    .next()
+                    .and_then(|block| match block {
+                        ContentBlock::ToolCall(tool_call) => {
+                            Some(Value::Object(tool_call.arguments))
+                        }
+                        _ => None,
+                    }),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            published.iter().any(|arguments| {
+                arguments["path"] == "src/app.ts"
+                    && arguments["edits"][0]["oldText"] == "a"
+                    && arguments["edits"][0].get("newText").is_none()
+            }),
+            "incremental deltas publish nested partial arguments: {published:?}"
+        );
+        assert_eq!(output.stop_reason, StopReason::ToolUse);
+        assert_eq!(output.content.len(), 1);
+        assert!(matches!(
+            &output.content[0],
+            ContentBlock::ToolCall(tool_call)
+                if tool_call.id == "call_1|fc_1"
+                    && tool_call.name == "edit"
+                    && Value::Object(tool_call.arguments.clone()) == expected
+        ));
+    }
+
+    #[test]
+    fn function_call_depth_limit_applies_only_to_the_final_arguments() {
+        let model = test_model("openai-responses", "test", None);
+        let deep = format!(
+            r#"{{"items":{}0{},"dryRun":true}}"#,
+            "[".repeat(160),
+            "]".repeat(160)
+        );
+        let valid = r#"{"dryRun":true}"#;
+        let item = json!({"type":"function_call", "id":"fc_1", "call_id":"call_1", "name":"run"});
+        let stale = r#"{"dryRun":false}"#;
+        let completed = json!({"type":"response.completed", "response":{"status":"completed"}});
+        let backfill = json!({"type":"response.completed", "response":{"status":"completed", "output":[{
+            "type":"function_call", "id":"fc_1", "call_id":"call_1", "name":"run",
+            "status":"completed", "arguments":valid
+        }]}});
+        let limited = json!({"type":"response.incomplete", "response":{
+            "status":"incomplete", "incomplete_details":{"reason":"max_output_tokens"}
+        }});
+        let deep = deep.as_str();
+        for (delta, correction, item_args, terminal, too_deep) in [
+            (deep, None, Some(""), &completed, true),
+            (valid, None, Some(deep), &completed, true),
+            (deep, Some(valid), Some(""), &completed, false),
+            (stale, Some(deep), Some(valid), &completed, false),
+            (stale, Some(deep), None, &backfill, false),
+            (deep, None, None, &limited, true),
+        ] {
+            let mut output: AssistantMessage = serde_json::from_value(json!({
+                "content": [], "api": model.api, "provider": model.provider, "model": model.id,
+                "usage": Usage::default(), "stopReason": "pending", "timestamp": 0,
+            }))
+            .expect("output fixture");
+            let stream = AssistantMessageEventStream::assistant();
+            let mut events = vec![
+                json!({"type":"response.output_item.added", "item":item}),
+                json!({"type":"response.function_call_arguments.delta", "delta":delta}),
+            ];
+            if let Some(arguments) = correction {
+                events.push(
+                    json!({"type":"response.function_call_arguments.done", "arguments":arguments}),
+                );
+            }
+            if let Some(arguments) = item_args {
+                let mut done = item.clone();
+                done["arguments"] = json!(arguments);
+                events.push(json!({"type":"response.output_item.done", "item":done}));
+            }
+            events.push(terminal.clone());
+            process_responses_events(events, &mut output, &stream, &model, &Default::default())
+                .expect("responses stream");
+            let [ContentBlock::ToolCall(call)] = output.content.as_slice() else {
+                panic!("expected one function call");
+            };
+            if too_deep {
+                assert!(call.arguments.is_empty());
+                assert_eq!(call.incomplete, Some(true));
+                assert!(call.error_message.is_some());
+            } else {
+                assert_eq!(
+                    Value::Object(call.arguments.clone()),
+                    json!({"dryRun":true})
+                );
+                assert_eq!(call.incomplete, None);
+                assert_eq!(call.error_message, None);
+            }
+            if terminal == &limited {
+                assert_eq!(output.stop_reason, StopReason::Length);
+            } else {
+                assert_eq!(output.stop_reason, StopReason::ToolUse);
+                assert!(matches!(
+                    stream.queue().last(),
+                    Some(AssistantMessageEvent::ToolcallEnd { tool_call, .. }) if tool_call == call
+                ));
+            }
+        }
     }
 
     #[test]

@@ -780,6 +780,15 @@ pub fn stream_anthropic_subscription(
             );
             retry_account = Some(next);
         };
+        // The commit boundary compares the last update with the message that ends the turn, and the recovery middleware
+        // projects from updates only, so both have to see these.
+        for content_index in mapper.settle_open_tool_arguments() {
+            events.push(Event::ToolcallDelta {
+                content_index,
+                delta: String::new(),
+                partial: mapper.output.clone(),
+            });
+        }
         match outcome {
             Ok(()) => events.push(Event::Done {
                 reason: match mapper.output.stop_reason {

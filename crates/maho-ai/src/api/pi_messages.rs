@@ -20,7 +20,9 @@ use crate::utils::event_stream::AssistantMessageEventStream;
 #[cfg(test)]
 use crate::utils::event_stream::create_assistant_message_event_stream;
 use crate::utils::headers::{headers_to_record, provider_headers_to_record};
-use crate::utils::json_parse::{parse_streaming_json, should_reparse_streaming_json};
+use crate::utils::json_parse::{
+    StreamingJsonAccumulator, finalize_tool_arguments, should_reparse_streaming_json,
+};
 use crate::utils::provider_env::get_provider_env_value;
 
 /// Serialized assistant-message event as sent by a pi-messages backend.
@@ -299,8 +301,8 @@ fn ensure_slot(content: &mut Vec<ContentBlock>, index: usize) {
 struct EventConverter {
     model: Model,
     partial: AssistantMessage,
-    tool_json: std::collections::HashMap<usize, String>,
-    tool_json_parsed_len: std::collections::HashMap<usize, usize>,
+    argument_parsers: std::collections::HashMap<usize, StreamingJsonAccumulator>,
+    argument_parsers_parsed_len: std::collections::HashMap<usize, usize>,
 }
 
 impl EventConverter {
@@ -334,8 +336,17 @@ impl EventConverter {
                 end_turn: None,
                 timestamp: now_ms(),
             },
-            tool_json: std::collections::HashMap::new(),
-            tool_json_parsed_len: std::collections::HashMap::new(),
+            argument_parsers: std::collections::HashMap::new(),
+            argument_parsers_parsed_len: std::collections::HashMap::new(),
+        }
+    }
+
+    fn settle_open_tool_calls(&mut self) {
+        for (content_index, parser) in &self.argument_parsers {
+            if let Some(ContentBlock::ToolCall(call)) = self.partial.content.get_mut(*content_index)
+            {
+                finalize_tool_arguments(call, parser.raw());
+            }
         }
     }
 
@@ -349,6 +360,7 @@ impl EventConverter {
                 provider_thinking_level,
                 rewrite,
             } => {
+                self.settle_open_tool_calls();
                 self.partial.stop_reason = parse_stop_reason(reason);
                 self.partial.usage = *usage;
                 self.partial.response_id = response_id.clone();
@@ -374,6 +386,7 @@ impl EventConverter {
                 provider_thinking_level,
                 rewrite,
             } => {
+                self.settle_open_tool_calls();
                 self.partial.stop_reason = parse_stop_reason(reason);
                 self.partial.usage = *usage;
                 self.partial.error_message = error_message.clone();
@@ -498,8 +511,9 @@ impl EventConverter {
                     thought_signature: None,
                     namespace: None,
                 });
-                self.tool_json.insert(*content_index, String::new());
-                self.tool_json_parsed_len.remove(content_index);
+                self.argument_parsers
+                    .insert(*content_index, StreamingJsonAccumulator::new());
+                self.argument_parsers_parsed_len.remove(content_index);
                 partial_event(&self.partial, |partial| {
                     AssistantMessageEvent::ToolcallStart {
                         content_index: *content_index,
@@ -511,18 +525,21 @@ impl EventConverter {
                 content_index,
                 delta,
             } => {
-                let json = self.tool_json.entry(*content_index).or_default();
-                json.push_str(delta);
-                let total_len = json.len();
-                let parsed_len = self.tool_json_parsed_len.entry(*content_index).or_default();
-                // PERF-DIVERGENCE(senpi packages/ai/src/api/pi-messages.ts): upstream re-parses the whole argument buffer on every delta; this port re-parses small buffers every delta and large ones at geometric intervals, and always at block end. Final arguments are identical.
+                let parser = self.argument_parsers.entry(*content_index).or_default();
+                parser.append(delta);
+                let total_len = parser.raw().len();
+                let parsed_len = self
+                    .argument_parsers_parsed_len
+                    .entry(*content_index)
+                    .or_default();
+                // PERF-DIVERGENCE(senpi packages/ai/src/api/pi-messages.ts): upstream publishes a new argument snapshot on every delta; this port updates the accumulator on every delta but clones the value only at the same throttled intervals as before, and settles the final value when the call ends. Final arguments are identical.
                 if should_reparse_streaming_json(total_len, *parsed_len) {
                     *parsed_len = total_len;
-                    let parsed = parse_streaming_json(Some(json.as_str()));
+                    let parsed = parser.value().as_object().cloned().unwrap_or_default();
                     if let Some(ContentBlock::ToolCall(call)) =
                         self.partial.content.get_mut(*content_index)
                     {
-                        call.arguments = parsed.as_object().cloned().unwrap_or_default();
+                        call.arguments = parsed;
                     }
                 }
                 partial_event(&self.partial, |partial| {
@@ -537,8 +554,8 @@ impl EventConverter {
                 content_index,
                 tool_call,
             } => {
-                self.tool_json.remove(content_index);
-                self.tool_json_parsed_len.remove(content_index);
+                self.argument_parsers.remove(content_index);
+                self.argument_parsers_parsed_len.remove(content_index);
                 if let Some(ContentBlock::ToolCall(call)) =
                     self.partial.content.get_mut(*content_index)
                 {
@@ -591,42 +608,18 @@ fn parse_pi_messages_event(raw: &str) -> Result<Option<Value>, PiMessagesError> 
 }
 
 fn create_error_event(
-    model: &Model,
+    mut converter: EventConverter,
     error: &PiMessagesError,
     aborted: bool,
 ) -> AssistantMessageEvent {
-    let reason = if aborted {
+    converter.settle_open_tool_calls();
+    let mut assistant_message = converter.partial;
+    assistant_message.stop_reason = if aborted {
         StopReason::Aborted
     } else {
         StopReason::Error
     };
-    let mut assistant_message = AssistantMessage {
-        failure_source: None,
-        credential_served_recently: None,
-        timing: None,
-        error_cause: None,
-        prompt_cache_breakpoint: None,
-        prompt_cache_diagnostics: None,
-        thinking_level: None,
-        provider_diagnostic: None,
-        content: Vec::new(),
-        api: model.api.clone(),
-        provider: model.provider.clone(),
-        model: model.id.clone(),
-        response_model: None,
-        response_id: None,
-        provider_thinking_level: None,
-        diagnostics: None,
-        usage: create_empty_usage(),
-        stop_reason: reason,
-        stop_details: None,
-        deferred: None,
-        error_message: Some(error.message()),
-        abort_source: None,
-        raw_stop_reason: None,
-        end_turn: None,
-        timestamp: now_ms(),
-    };
+    assistant_message.error_message = Some(error.message());
 
     if !aborted && let PiMessagesError::Response(response) = error {
         {
@@ -799,7 +792,7 @@ async fn run_stream(
             .signal
             .as_ref()
             .is_some_and(|signal| signal.aborted());
-        sink.push(create_error_event(&model, &error, aborted));
+        sink.push(create_error_event(converter, &error, aborted));
     }
 }
 
@@ -1162,6 +1155,167 @@ mod tests {
             panic!("toolcall_end")
         };
         assert_eq!(tool_call.arguments.get("a"), Some(&Value::from(1)));
+    }
+
+    #[test]
+    fn tool_call_arguments_accumulate_split_nested_deltas_and_settle_on_done() {
+        let model = converter_model();
+        let mut converter = EventConverter::new(&model);
+        converter.convert(&PiMessagesEvent::ToolcallStart {
+            content_index: 0,
+            id: "call".into(),
+            tool_name: "edit".into(),
+        });
+        let long_text = "x".repeat(9000);
+        let raw = json!({
+            "path": "src/a.rs",
+            "edit": { "old": "hello", "text": long_text, "meta": { "count": 2, "ok": true } },
+        })
+        .to_string();
+        let split = raw.len() / 3;
+        for delta in [&raw[..split], &raw[split..split * 2], &raw[split * 2..]] {
+            let event = converter.convert(&PiMessagesEvent::ToolcallDelta {
+                content_index: 0,
+                delta: delta.into(),
+            });
+            assert!(matches!(
+                event,
+                AssistantMessageEvent::ToolcallDelta {
+                    content_index: 0,
+                    ..
+                }
+            ));
+        }
+        let event = converter.convert(&PiMessagesEvent::Done {
+            reason: "toolUse".into(),
+            usage: Usage::default(),
+            response_id: None,
+            provider_thinking_level: None,
+            rewrite: None,
+        });
+        let AssistantMessageEvent::Done { message, .. } = event else {
+            panic!("done")
+        };
+        let ContentBlock::ToolCall(call) = &message.content[0] else {
+            panic!("tool call")
+        };
+        assert_eq!(
+            Value::Object(call.arguments.clone()),
+            json!({
+                "path": "src/a.rs",
+                "edit": { "old": "hello", "text": "x".repeat(9000), "meta": { "count": 2, "ok": true } },
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn done_error_and_eof_settle_the_unpublished_last_tool_delta() {
+        use crate::utils::capture_test_server::{FixtureServer, sse_data};
+
+        let text = "x".repeat(9000);
+        let first = format!(r#"{{"text":"{text}""#);
+        let last = r#", "dryRun":true}"#;
+        for terminal in [Some("done"), Some("error"), None] {
+            let mut frames = vec![
+                json!({"type":"toolcall_start", "contentIndex":0, "id":"call", "toolName":"edit"}),
+                json!({"type":"toolcall_delta", "contentIndex":0, "delta":first}),
+                json!({"type":"toolcall_delta", "contentIndex":0, "delta":last}),
+            ];
+            if let Some(kind) = terminal {
+                frames.push(json!({
+                    "type": kind, "responseId": kind, "usage": Usage::default(),
+                    "reason": if kind == "done" { "toolUse" } else { "error" },
+                }));
+            }
+            let server = FixtureServer::start("text/event-stream", sse_data(&frames, false)).await;
+            let mut model = converter_model();
+            model.base_url = server.origin.clone();
+            let mut options = StreamOptions::default();
+            options.request.api_key = Some("fixture".into());
+            let sink = stream(&model, &Context::default(), Some(options));
+            let events = tokio::time::timeout(std::time::Duration::from_secs(5), sink.collect())
+                .await
+                .expect("bounded stream")
+                .expect("events");
+            let [
+                ..,
+                AssistantMessageEvent::ToolcallDelta { delta, partial, .. },
+                end,
+            ] = events.as_slice()
+            else {
+                panic!("expected last delta before {terminal:?}")
+            };
+            assert_eq!(delta, last);
+            let ContentBlock::ToolCall(before) = &partial.content[0] else {
+                panic!("partial tool call")
+            };
+            assert_eq!(before.arguments["text"], text);
+            assert!(!before.arguments.contains_key("dryRun"));
+
+            let message = match (terminal, end) {
+                (Some("done"), AssistantMessageEvent::Done { message, .. }) => message,
+                (Some("error") | None, AssistantMessageEvent::Error { error, .. }) => error,
+                _ => panic!("unexpected terminal event for {terminal:?}"),
+            };
+            assert_eq!(message.response_id.as_deref(), terminal);
+            let ContentBlock::ToolCall(call) = &message.content[0] else {
+                panic!("final tool call")
+            };
+            assert_eq!(call.arguments["text"], text);
+            assert_eq!(call.arguments["dryRun"], true);
+            assert_eq!(call.incomplete, None);
+            assert_eq!(call.error_message, None);
+        }
+    }
+
+    #[test]
+    fn depth_overflow_invalidates_only_open_calls_not_structured_toolcall_end() {
+        let mut converter = EventConverter::new(&converter_model());
+        let raw = format!(
+            r#"{{"items":{}0{},"dryRun":true}}"#,
+            "[".repeat(160),
+            "]".repeat(160)
+        );
+        for content_index in 0..2 {
+            converter.convert(&PiMessagesEvent::ToolcallStart {
+                content_index,
+                id: format!("call_{content_index}"),
+                tool_name: "edit".into(),
+            });
+            converter.convert(&PiMessagesEvent::ToolcallDelta {
+                content_index,
+                delta: raw.clone(),
+            });
+        }
+        let authoritative = ToolCall {
+            id: "call_1".into(),
+            name: "edit".into(),
+            arguments: [("dryRun".into(), Value::Bool(true))].into_iter().collect(),
+            incomplete: Some(false),
+            namespace: Some("tools".into()),
+            ..ToolCall::default()
+        };
+        converter.convert(&PiMessagesEvent::ToolcallEnd {
+            content_index: 1,
+            tool_call: authoritative.clone(),
+        });
+        let event = converter.convert(&PiMessagesEvent::Done {
+            reason: "toolUse".into(),
+            usage: Usage::default(),
+            response_id: None,
+            provider_thinking_level: None,
+            rewrite: None,
+        });
+        let AssistantMessageEvent::Done { message, .. } = event else {
+            panic!("done")
+        };
+        let ContentBlock::ToolCall(call) = &message.content[0] else {
+            panic!("open tool call")
+        };
+        assert!(call.arguments.is_empty());
+        assert_eq!(call.incomplete, Some(true));
+        assert!(call.error_message.is_some());
+        assert_eq!(message.content[1], ContentBlock::ToolCall(authoritative));
     }
 
     #[test]

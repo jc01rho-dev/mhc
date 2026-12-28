@@ -7,7 +7,7 @@ use serde_json::{Map, Value};
 use crate::types::{AssistantMessage, AssistantMessageEvent, ContentBlock, TextContent, ToolCall};
 use crate::utils::diagnostics::AssistantMessageDiagnostic;
 use crate::utils::event_stream::AssistantMessageEventStream;
-use crate::utils::json_parse::parse_streaming_json;
+use crate::utils::json_parse::{StreamingJsonAccumulator, parse_streaming_json};
 
 use super::stream_message_metadata::{
     clone_assistant_message_metadata, clone_message_with_content, sync_assistant_message_metadata,
@@ -15,12 +15,12 @@ use super::stream_message_metadata::{
 use super::stream_thinking_projection::StreamThinkingProjection;
 use super::types::StreamParserEvent;
 
-/// `ToolCall & { partialJson: string }`. Content-index-keyed side state for a tool call still
-/// accumulating raw JSON; the canonical `ContentBlock::ToolCall` in `message.content` carries the
-/// best-effort parsed snapshot while this map carries the raw source for further parsing.
+/// Content-index-keyed side state for a tool call still accumulating raw JSON; the canonical
+/// `ContentBlock::ToolCall` in `message.content` carries the best-effort parsed snapshot while
+/// this map carries the incremental parser for further deltas.
 #[derive(Debug, Clone, Default)]
 struct PartialToolCallState {
-    partial_json: String,
+    argument_parser: StreamingJsonAccumulator,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -247,6 +247,10 @@ impl StreamMessageProjection {
             })
             .collect();
         for content_index in dangling {
+            let Some(state) = self.partial_tool_calls.get(&content_index) else {
+                continue;
+            };
+            let arguments = parse_streaming_json(Some(state.argument_parser.raw()));
             let Some(ContentBlock::ToolCall(existing)) =
                 self.message.content.get(content_index).cloned()
             else {
@@ -255,7 +259,7 @@ impl StreamMessageProjection {
             let final_tool_call = ToolCall {
                 id: existing.id,
                 name: existing.name,
-                arguments: existing.arguments,
+                arguments: arguments.as_object().cloned().unwrap_or_default(),
                 incomplete: Some(true),
                 error_message: Some("Tool call stream ended before completion".into()),
                 thought_signature: None,
@@ -396,12 +400,8 @@ impl StreamMessageProjection {
         let Some(state) = self.partial_tool_calls.get_mut(&content_index) else {
             return;
         };
-        state.partial_json.push_str(delta);
-        let arguments = parse_streaming_json(Some(&state.partial_json));
-        let arguments_map = match arguments {
-            Value::Object(map) => map,
-            _ => Map::new(),
-        };
+        let arguments = state.argument_parser.append(delta);
+        let arguments_map = arguments.as_object().cloned().unwrap_or_default();
         if let Some(ContentBlock::ToolCall(tool_call)) = self.message.content.get_mut(content_index)
         {
             tool_call.arguments = arguments_map;
@@ -556,6 +556,45 @@ mod tests {
         let _ = stream.next().await;
         let _ = stream.next().await;
         let _ = stream.next().await;
+    }
+
+    #[tokio::test]
+    async fn tool_call_arguments_accumulate_split_nested_deltas_and_finalize_dangling() {
+        let stream = AssistantMessageEventStream::assistant();
+        let mut projection = StreamMessageProjection::new(
+            stream,
+            message(),
+            StreamMessageProjectionOptions::default(),
+        );
+        projection.project_parser_events(&[StreamParserEvent::ToolcallStart {
+            index: 0,
+            name: "edit".into(),
+            id: "id-1".into(),
+        }]);
+        for delta in [
+            r#"{"path":"src/a.rs","edit":{"old":"hel"#,
+            r#"lo","count":2,"#,
+            r#""ok":true}}"#,
+        ] {
+            projection.project_parser_events(&[StreamParserEvent::ToolcallDelta {
+                index: 0,
+                arguments_delta: delta.into(),
+            }]);
+        }
+        let expected = json!({
+            "path": "src/a.rs",
+            "edit": { "old": "hello", "count": 2, "ok": true },
+        });
+        let ContentBlock::ToolCall(call) = &projection.message.content[0] else {
+            panic!("tool call")
+        };
+        assert_eq!(Value::Object(call.arguments.clone()), expected);
+        projection.finalize_dangling_tool_calls();
+        let ContentBlock::ToolCall(call) = &projection.message.content[0] else {
+            panic!("tool call")
+        };
+        assert_eq!(Value::Object(call.arguments.clone()), expected);
+        assert_eq!(call.incomplete, Some(true));
     }
 
     #[tokio::test]
