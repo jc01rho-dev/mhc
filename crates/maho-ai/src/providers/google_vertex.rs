@@ -135,6 +135,9 @@ impl ApiKeyAuth for VertexAuth {
             },
         )
         .await?;
+        if project.trim().is_empty() {
+            anyhow::bail!("Google Cloud project ID is required.");
+        }
         let location = prompt(
             interaction,
             AuthPromptKind::Text {
@@ -143,6 +146,9 @@ impl ApiKeyAuth for VertexAuth {
             },
         )
         .await?;
+        if location.trim().is_empty() {
+            anyhow::bail!("Google Cloud location is required.");
+        }
         let credentials_path = if method == "service-account" {
             Some(
                 prompt(
@@ -398,5 +404,75 @@ mod tests {
             .await
             .expect("resolve");
         assert!(resolved.is_some());
+    }
+
+    struct LoginInteraction {
+        responses: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl crate::auth::types::AuthInteraction for LoginInteraction {
+        fn signal(&self) -> Option<AbortSignal> {
+            None
+        }
+        async fn prompt(&self, _prompt: AuthPrompt) -> anyhow::Result<String> {
+            let mut guard = self.responses.lock().expect("responses lock");
+            if guard.is_empty() {
+                anyhow::bail!("login asked more questions than the test answers");
+            }
+            Ok(guard.remove(0))
+        }
+        fn notify(&self, _event: AuthEvent) {}
+    }
+
+    #[tokio::test]
+    async fn login_rejects_blank_project_id_or_location() {
+        for (method, project, location, expected) in [
+            (
+                "adc",
+                "",
+                "us-central1",
+                "Google Cloud project ID is required.",
+            ),
+            (
+                "adc",
+                "project-id",
+                " \t",
+                "Google Cloud location is required.",
+            ),
+            (
+                "service-account",
+                " \t",
+                "us-central1",
+                "Google Cloud project ID is required.",
+            ),
+            (
+                "service-account",
+                "project-id",
+                "",
+                "Google Cloud location is required.",
+            ),
+        ] {
+            let interaction = ProviderAuthInteraction::new(
+                crate::utils::abort::AbortController::new().signal(),
+                Arc::new(LoginInteraction {
+                    responses: std::sync::Mutex::new(vec![
+                        method.into(),
+                        project.into(),
+                        location.into(),
+                        "/test/credentials.json".into(),
+                    ]),
+                }),
+            );
+            let error = VertexAuth
+                .login(&interaction)
+                .await
+                .expect_err("blank field must fail login");
+            assert_eq!(
+                error.to_string(),
+                expected,
+                "{method} {project:?} {location:?}"
+            );
+        }
     }
 }
