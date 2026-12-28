@@ -1,4 +1,4 @@
-import { captureLastExpression, hasTopLevelReturn } from "./last-expression.js";
+import { captureLastExpression } from "./last-expression.js";
 import { persistTopLevelDeclarations } from "./persist-declarations.js";
 
 export function indirectEval(source, filename) {
@@ -15,10 +15,9 @@ export async function awaitMaybePromise(value) {
 
 export function wrapUserCode(code) {
 	const persistentCode = persistTopLevelDeclarations(code);
-	const explicitReturn = hasTopLevelReturn(persistentCode);
-	const body = explicitReturn ? persistentCode : captureLastExpression(persistentCode);
+	const body = captureLastExpression(persistentCode);
 	// Only an expression the kernel returned on the user's behalf is auto-displayed, and only that value is bounded:
 	// an explicit `return` is what the cell asked for, and a bare assignment displays nothing (senpi#8077).
-	const autoDisplay = !explicitReturn && body !== persistentCode;
+	const autoDisplay = body !== persistentCode;
 	return { source: `(async () => {\n${body}\n})()`, autoDisplay };
 }

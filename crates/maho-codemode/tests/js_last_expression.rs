@@ -6,6 +6,14 @@ use serde_json::Value;
 use std::path::Path;
 
 async fn values(session: &str, cells: &[&str]) -> Vec<Option<Value>> {
+    value_reprs(session, cells)
+        .await
+        .into_iter()
+        .map(|repr| repr.map(|text| serde_json::from_str(&text).expect("JSON value")))
+        .collect()
+}
+
+async fn value_reprs(session: &str, cells: &[&str]) -> Vec<Option<String>> {
     let kernel = JavaScriptKernel::start(Path::new(env!("CARGO_MANIFEST_DIR")), session, 2, None)
         .await
         .expect("kernel");
@@ -18,11 +26,7 @@ async fn values(session: &str, cells: &[&str]) -> Vec<Option<Value>> {
         };
         let result = kernel.run(input, |_| {}).await.expect("result");
         assert_eq!(result["ok"], true, "{code}: {result}");
-        values.push(
-            result["valueRepr"]
-                .as_str()
-                .and_then(|repr| serde_json::from_str(repr).ok()),
-        );
+        values.push(result["valueRepr"].as_str().map(str::to_owned));
     }
     kernel.close().await.expect("close");
     values
@@ -80,6 +84,58 @@ async fn a_decimal_can_start_after_a_block() {
         values("decimal", &["{ using x = null; } .5"]).await,
         [Some(serde_json::json!(0.5))]
     );
+}
+
+#[tokio::test]
+async fn operators_continue_objects_but_can_start_expressions_after_blocks() {
+    let results = values(
+        "object-operators",
+        &[
+            "{ a: 1 } + 2",
+            "{ a: 1, b: 2 } instanceof Object",
+            "{ valueOf() { return 12; } } / 3",
+            "{ a: 1 } !== null",
+            "{ using x = null; } -2",
+            "if (true) {} +3",
+            "{} /ok/.test('ok')",
+        ],
+    )
+    .await;
+    assert_eq!(
+        results,
+        [
+            Some(serde_json::json!("[object Object]2")),
+            Some(serde_json::json!(true)),
+            Some(serde_json::json!(4)),
+            Some(serde_json::json!(true)),
+            Some(serde_json::json!(-2)),
+            Some(serde_json::json!(3)),
+            Some(serde_json::json!(true)),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn only_cell_returns_bypass_the_auto_display_limit() {
+    let results = value_reprs(
+        "block-returns",
+        &[
+            r#"if (true) { return "x".repeat(10000); } 0"#,
+            r#"try { if (true) { return "x".repeat(10000); } } finally {} 0"#,
+            r#"function f() { if (true) { return "x".repeat(10000); } } f()"#,
+            "if (true) { const f = () => { return 1; }; } 42",
+            "{ return() { return 42; } }.return()",
+        ],
+    )
+    .await;
+    let full = serde_json::to_string(&"x".repeat(10_000)).expect("JSON string");
+    assert_eq!(results[0].as_deref(), Some(full.as_str()));
+    assert_eq!(results[1].as_deref(), Some(full.as_str()));
+    let capped = results[2].as_deref().expect("auto-displayed call");
+    assert_eq!(capped.len(), 8_192);
+    assert!(capped.starts_with(&full[..8_000]));
+    assert_eq!(results[3].as_deref(), Some("42"));
+    assert_eq!(results[4].as_deref(), Some("42"));
 }
 
 /// mhc keeps showing a bare object literal, which upstream runs as a block since senpi#7489.

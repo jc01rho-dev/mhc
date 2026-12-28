@@ -2,21 +2,22 @@ import { isAssignmentExpression } from "./assignment-expression.js";
 import { compilesAsJavaScript } from "./cell-compiles.js";
 import { REGEX_PREFIX_KEYWORDS, isDecimalDigit, isDeclarationContinuation, isExpressionOperator, isIdentifierStart, isLineTerminator, nextSignificantIndex, readIdentifier, skipBlockComment, skipLineComment, skipNumberLiteral, skipQuotedLiteral, skipRegexLiteral, skipTemplateLiteral } from "./js-source-scan.js";
 
-/** True when the cell has a `return` outside any nested function: the cell's own return value wins. */
-export function hasTopLevelReturn(code) {
-	return scanTopLevelStatements(code).hasTopLevelReturn;
-}
-
-/** Returns the cell's last statement as its value when that statement is an expression. */
+/** Capture only an expression tail in a cell without its own explicit return. */
 export function captureLastExpression(code) {
-	const { lastStatementStart: start, lastStatementIsBlock } = scanTopLevelStatements(code);
-	const head = code.slice(0, start);
+	const { lastStatementStart, bareBlockStart, firstReturn } = scanTopLevelStatements(code);
+	let start = lastStatementStart;
+	// Try the entire object expression before accepting a split at `}`: `{} + 2` is one expression,
+	// but `{ using x = null; } + 2` ends a block and `{} /re/.test(s)` starts a regex.
+	if (bareBlockStart !== undefined) {
+		const candidate = code.slice(bareBlockStart).trim().replace(/;+$/u, "");
+		if (compilesAsJavaScript(`return (${candidate}\n);`)) start = bareBlockStart;
+		else if (start === bareBlockStart) return code;
+	}
+	// In a confirmed object expression `return` can be a property name, not a cell return.
+	if (firstReturn !== undefined && (start !== bareBlockStart || firstReturn < start)) return code;
 	const tail = code.slice(start).trim();
 	if (!tail || isStatementOnly(tail) || isAssignmentExpression(tail)) return code;
-	const expression = tail.replace(/;+$/u, "");
-	// A bare `{ a: 1 }` cell keeps displaying its object; only a block that is no object literal runs as a statement.
-	if (lastStatementIsBlock && !compilesAsJavaScript(`return (${expression}\n);`)) return code;
-	return `${head}return ${expression};`;
+	return `${code.slice(0, start)}return ${tail.replace(/;+$/u, "")};`;
 }
 
 // oxlint-disable-next-line eslint/no-misleading-character-class -- ECMAScript identifiers permit ZWNJ and ZWJ as individual continuation characters.
@@ -38,7 +39,7 @@ const CONTROL_PAREN_KEYWORDS = new Set(["catch", "for", "if", "switch", "while",
 // A `{` right after one of these opens a block statement, never an object literal.
 const BLOCK_KEYWORDS = new Set(["catch", "do", "else", "finally", "try"]);
 const STATEMENT_CONTINUATION_KEYWORDS = new Set(["catch", "else", "finally"]);
-// After a `}`, one of these continues the statement: `{ a: 1 }.a` stays one expression.
+// These tokens cannot begin a new statement after a block.
 const NEVER_STARTS_STATEMENT_RE = /[;?,=*%&|^<>]/u;
 
 /**
@@ -59,11 +60,12 @@ function scanTopLevelStatements(code) {
 	let declarationHead = false;
 	let asyncAtStatementStart = false;
 	let topBlock = null;
+	let bareBlockStart;
 	let pendingStatementEnd = false;
 	let pendingDoWhile = false;
-	let hasTopLevelReturn = false;
+	let firstReturn;
+	let cellBlockDepth = 0;
 	const controlParens = [];
-	const blockStarts = new Set();
 	const atStatementStart = (index) => nextSignificantIndex(code, start) === index;
 	for (let index = 0; index < code.length; index += 1) {
 		const char = code[index];
@@ -95,9 +97,7 @@ function scanTopLevelStatements(code) {
 			pendingStatementEnd = false;
 			const token = isIdentifierStart(char) ? code.slice(index, readIdentifier(code, index)) : "";
 			const continues = STATEMENT_CONTINUATION_KEYWORDS.has(token) || (pendingDoWhile && token === "while");
-			const member = (char === "." && !isDecimalDigit(next)) ||
-				(char === "[" && blockStarts.has(nextSignificantIndex(code, start)) && compilesAsJavaScript(`return (${code.slice(start, index)}\n);`));
-			if (!continues && !member && !NEVER_STARTS_STATEMENT_RE.test(char)) start = index;
+			if (!continues && !NEVER_STARTS_STATEMENT_RE.test(char)) start = index;
 		}
 		if (char === "'" || char === '"' || char === "`") {
 			index = (char === "`" ? skipTemplateLiteral(code, index) : skipQuotedLiteral(code, index)) - 1;
@@ -118,7 +118,9 @@ function scanTopLevelStatements(code) {
 			const token = code.slice(index, end);
 			const isPropertyName = lastSignificant === ".";
 			const atTopLevel = round === 0 && square === 0 && curly === 0;
-			if (token === "return" && atTopLevel && !isPropertyName) hasTopLevelReturn = true;
+			if (token === "return" && !isPropertyName && round === 0 && square === 0 && curly === cellBlockDepth) {
+				firstReturn ??= index;
+			}
 			if (atTopLevel && !isPropertyName) {
 				if (token === "async") asyncAtStatementStart = atStatementStart(index);
 				if (token === "function" || token === "class") {
@@ -151,15 +153,21 @@ function scanTopLevelStatements(code) {
 			round = Math.max(0, round - 1);
 			const closesControl = controlParens.pop() === true;
 			canStartRegex = closesControl;
-			afterControlParen = closesControl && round === 0 && square === 0 && curly === 0;
+			afterControlParen = closesControl;
 			lastSignificant = char;
 			continue;
 		}
-		if (char === "{" && round === 0 && square === 0 && curly === 0) {
-			const block = declarationHead || previousControlClose || BLOCK_KEYWORDS.has(previousToken) || atStatementStart(index);
-			if (block && atStatementStart(index)) blockStarts.add(index);
-			topBlock = block ? { doWhile: previousToken === "do" } : null;
-			declarationHead = false;
+		if (char === "{" && round === 0 && square === 0 && curly === cellBlockDepth) {
+			// Only statement blocks inherit the cell's return scope. Once inside a function,
+			// arrow, class or object, even a nested control block belongs to that scope.
+			const bare = curly === 0 ? atStatementStart(index) : /[{};:]/u.test(lastSignificant);
+			const statement = bare || previousControlClose || BLOCK_KEYWORDS.has(previousToken);
+			if (statement) cellBlockDepth += 1;
+			if (curly === 0) {
+				if (bare) bareBlockStart = start;
+				topBlock = declarationHead || statement ? { doWhile: previousToken === "do" } : null;
+				declarationHead = false;
+			}
 		}
 		if (char === "[" || char === "{") {
 			if (char === "[") square += 1;
@@ -171,7 +179,10 @@ function scanTopLevelStatements(code) {
 		}
 		if (char === "]" || char === "}") {
 			if (char === "]") square = Math.max(0, square - 1);
-			else curly = Math.max(0, curly - 1);
+			else {
+				curly = Math.max(0, curly - 1);
+				cellBlockDepth = Math.min(cellBlockDepth, curly);
+			}
 			const closesBlock = char === "}" && topBlock !== null && round === 0 && square === 0 && curly === 0;
 			if (closesBlock) {
 				pendingStatementEnd = true;
@@ -197,8 +208,8 @@ function scanTopLevelStatements(code) {
 	}
 	return {
 		lastStatementStart: start,
-		lastStatementIsBlock: blockStarts.has(nextSignificantIndex(code, start)),
-		hasTopLevelReturn,
+		bareBlockStart,
+		firstReturn,
 	};
 }
 
