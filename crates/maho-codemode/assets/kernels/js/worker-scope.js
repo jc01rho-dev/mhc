@@ -1,9 +1,12 @@
+import { randomUUID } from "node:crypto";
 import { rmSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { assertCellLive, onCellRelease, runOutsideCell } from "./cell-run-context.js";
 import { terminateProcessGroups, terminateProcessTrees } from "./process-tree.js";
+
+export const scopedChild = Symbol("senpi.scope.child");
 
 // Mirrors SCOPE_MONITOR_OP in src/bridge/reserved.rs.
 const SCOPE_MONITOR_OP = "scope-monitor";
@@ -55,6 +58,7 @@ export function installScopeHelper({ callTool, emitStatus, moveChild, releaseGro
 			this.#assertOpen();
 			// Bun only creates a separate POSIX group with detached:true. Share its one-shot
 			// closer with the runtime until a successful move hands it to the stack alone.
+			const scopeId = process.platform === "win32" ? undefined : randomUUID();
 			let stopping;
 			let released = false;
 			const releaseIfEmpty = () => {
@@ -65,18 +69,20 @@ export function installScopeHelper({ callTool, emitStatus, moveChild, releaseGro
 					// Only ESRCH proves the group is gone. Never revisit a freed PGID on later disposal.
 					if (error?.code !== "ESRCH") return;
 					released = true;
-					releaseGroup(child.pid);
+					releaseGroup(child.pid, scopeId);
 				}
 			};
 			const stop = () => stopping ??= runOutsideCell(async () => {
 				if (!released) await stopChild(child);
 				releaseIfEmpty();
 			});
-			const owned = { [Symbol.for("senpi.scope.stopChild")]: stop };
-			if (process.platform !== "win32") owned.detached = true;
-			const child = Array.isArray(command)
-				? Bun.spawn(command, { ...options, ...owned })
-				: Bun.spawn({ ...command, ...owned });
+			const owned = { ...(Array.isArray(command) ? options : command), [scopedChild]: { stop, scopeId } };
+			if (scopeId) {
+				owned.detached = true;
+				// Descendants inherit the worker's host-assigned scope and this spawn's identity.
+				owned.env = { ...(owned.env ?? process.env), __SENPI_SCOPE_GROUP: `${basename(scopeRoot)}:${scopeId}` };
+			}
+			const child = Array.isArray(command) ? Bun.spawn(command, owned) : Bun.spawn(owned);
 			child.exited.then(releaseIfEmpty, releaseIfEmpty);
 			try {
 				super.defer(stop);

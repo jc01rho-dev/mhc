@@ -10,7 +10,7 @@ import { createWorkerMemory } from "./worker-memory.js";
 import { compilesAsJavaScript } from "./cell-compiles.js";
 import { assertCellLive, cellGlobals, cellPromise, currentCell, releasedCellError, runOutsideCell } from "./cell-run-context.js";
 import { awaitMaybePromise, indirectEval, wrapUserCode } from "./worker-indirect-eval.js";
-import { installScopeHelper } from "./worker-scope.js";
+import { installScopeHelper, scopedChild } from "./worker-scope.js";
 import { installShellCapture } from "./worker-shell-capture.js";
 import { createWorkpool } from "./workpool.js";
 import { bindKernelBun } from "./worker-webview.js";
@@ -81,7 +81,7 @@ export class JsWorkerRuntime {
 			callTool: (name, args) => this.#callTool(name, args, true),
 			emitStatus: (event) => this.#emitStatus(event),
 			moveChild: (child) => this.#movedChildren.add(child),
-			releaseGroup: (pid) => this.#onChildEvent?.({ pid, state: "group-released" }),
+			releaseGroup: (pid, scopeId) => this.#onChildEvent?.({ pid, scopeId, state: "group-released" }),
 			scopeRoot: options.scopeRoot,
 		});
 	}
@@ -175,15 +175,14 @@ export class JsWorkerRuntime {
 	#trackChild(child, spawnOptions) {
 		if (child === null || typeof child !== "object" || typeof child.kill !== "function") return;
 		// Only an ordinary detached spawn opts out. A scope owns the group beyond the leader's exit.
-		const stop = spawnOptions?.[Symbol.for("senpi.scope.stopChild")];
+		const { stop, scopeId } = spawnOptions?.[scopedChild] ?? {};
 		if (!stop && spawnOptions?.detached === true) return;
 		this.#children.set(child, stop);
 		const pid = Number.isInteger(child.pid) && child.pid > 0 ? child.pid : null;
 		if (!stop && pid !== null && process.platform !== "win32" && spawnOptions?.detached !== false) this.#ownedGroups.set(pid, child);
 		// A blocked worker cannot run the stack's closer. Register the group before the
 		// leader can exit; its exit only retires the PID, not the group.
-		const scopedGroup = stop && process.platform !== "win32";
-		if (pid !== null) this.#onChildEvent?.({ pid, state: "spawned", ...(scopedGroup && { scopedGroup: true }) });
+		if (pid !== null) this.#onChildEvent?.({ pid, state: "spawned", ...(scopeId && { scopedGroup: true, scopeId }) });
 		const forget = () => {
 			if (!stop) this.#children.delete(child);
 			if (pid !== null && this.#ownedGroups.get(pid) === child) this.#ownedGroups.delete(pid);

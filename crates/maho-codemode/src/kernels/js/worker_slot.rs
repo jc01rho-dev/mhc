@@ -138,23 +138,28 @@ impl WorkerSlot {
                 .and_then(|pid| u32::try_from(pid).ok())
                 .filter(|pid| *pid > 0)
         {
+            #[cfg(unix)]
+            let scope_id = message["event"]["scopeId"]
+                .as_str()
+                .and_then(|id| uuid::Uuid::try_parse(id).ok())
+                .filter(|id| id.get_version_num() == 4);
             match message["event"]["state"].as_str() {
                 Some("spawned") => {
                     self.child_pids.insert(pid);
                     #[cfg(unix)]
-                    if message["event"]["scopedGroup"] == true {
-                        self.scoped_groups.insert(pid, None);
+                    if message["event"]["scopedGroup"] == true
+                        && let Some(id) = scope_id
+                    {
+                        self.scoped_groups.insert(pid, id);
                     } else {
                         self.scoped_groups.remove(&pid);
                     }
                 }
                 Some("exited") => {
                     self.child_pids.remove(&pid);
-                    #[cfg(unix)]
-                    super::process_tree_host::scoped_leader_exited(&mut self.scoped_groups, pid);
                 }
                 #[cfg(unix)]
-                Some("group-released") => {
+                Some("group-released") if self.scoped_groups.get(&pid).copied() == scope_id => {
                     self.scoped_groups.remove(&pid);
                 }
                 _ => {}
@@ -190,6 +195,7 @@ impl WorkerSlot {
         super::process_tree_host::retire_scoped_groups(
             std::mem::take(&mut self.scoped_groups),
             worker.group_pid(),
+            worker.scope_root.as_ref().map(|root| root.path()),
         )
         .await;
         // A worker blocked in a synchronous call is abandoned at the deadline; its termination keeps running detached.

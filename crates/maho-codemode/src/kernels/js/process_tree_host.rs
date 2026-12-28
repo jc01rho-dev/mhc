@@ -209,111 +209,99 @@ async fn wait_for_exit(pids: &[u32], grace_ms: u64) -> Vec<u32> {
 }
 
 #[cfg(unix)]
-type GroupMembers = HashMap<u32, String>;
+pub(super) type ScopedGroups = HashMap<u32, uuid::Uuid>;
 
 #[cfg(unix)]
-pub(super) type ScopedGroups = HashMap<u32, Option<tokio::task::JoinHandle<GroupMembers>>>;
-
-#[cfg(unix)]
-async fn group_members(include: impl Fn(u32) -> bool) -> HashMap<u32, GroupMembers> {
-    let mut members = HashMap::<u32, GroupMembers>::new();
-    for line in ps(&["-axo", "pid=,pgid=,lstart="]).await.lines() {
-        let mut fields = line.split_whitespace();
-        if let (Some(Ok(pid)), Some(Ok(group))) =
-            (fields.next().map(str::parse), fields.next().map(str::parse))
-            && include(group)
+async fn group_members(groups: &ScopedGroups) -> HashMap<u32, HashMap<u32, u32>> {
+    let mut members = HashMap::<u32, HashMap<u32, u32>>::new();
+    for line in ps(&["-axo", "pid=,pgid=,ppid="]).await.lines() {
+        let mut fields = line.split_whitespace().map(str::parse::<u32>);
+        if let (Some(Ok(pid)), Some(Ok(group)), Some(Ok(parent))) =
+            (fields.next(), fields.next(), fields.next())
+            && groups.contains_key(&group)
         {
-            let start = fields.collect::<Vec<_>>().join(" ");
-            if !start.is_empty() {
-                members.entry(group).or_default().insert(pid, start);
-            }
+            members.entry(group).or_default().insert(pid, parent);
         }
     }
     members
 }
 
-/// Never await `ps` inside the cancellation-sensitive worker message read. Only
-/// surviving groups need a witness: a recycled PGID can itself become leaderless.
-#[cfg(unix)]
-pub(super) fn scoped_leader_exited(groups: &mut ScopedGroups, group: u32) {
-    use rustix::process::{Pid, test_kill_process_group};
+#[cfg(target_os = "linux")]
+async fn has_scope_marker(pid: u32, marker: &str) -> bool {
+    std::fs::read(format!("/proc/{pid}/environ")).is_ok_and(|env| {
+        env.split(|byte| *byte == 0)
+            .any(|entry| entry == marker.as_bytes())
+    })
+}
 
-    if let Some(snapshot) = groups.get_mut(&group) {
-        if i32::try_from(group)
-            .ok()
-            .and_then(Pid::from_raw)
-            .is_some_and(|pgid| test_kill_process_group(pgid).is_ok())
-        {
-            *snapshot = Some(tokio::spawn(async move {
-                group_members(|id| id == group)
-                    .await
-                    .remove(&group)
-                    .unwrap_or_default()
-            }));
-        } else {
-            groups.remove(&group);
-        }
-    }
+#[cfg(target_os = "macos")]
+async fn has_scope_marker(pid: u32, marker: &str) -> bool {
+    // Darwin's -E appends the environment to argv. Never accept an argument as evidence.
+    let pid = pid.to_string();
+    let argv = ps(&["-ww", "-p", &pid, "-o", "command="]).await;
+    let argv = argv.trim_end();
+    !argv.is_empty()
+        && ps(&["-Eww", "-p", &pid, "-o", "command="])
+            .await
+            .strip_prefix(argv)
+            .and_then(|tail| tail.strip_prefix(' '))
+            .is_some_and(|env| env.split_whitespace().any(|entry| entry == marker))
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+async fn has_scope_marker(_pid: u32, _marker: &str) -> bool {
+    // Only the parent-checked tree sweep is safe without an environment probe.
+    false
 }
 
 /// The parent-checked tree sweep misses members of a scoped group whose leader has
 /// exited: they have already been reparented outside the worker.
 #[cfg(unix)]
-pub(super) async fn retire_scoped_groups(groups: ScopedGroups, worker: Option<u32>) {
-    use rustix::process::{Pid, Signal, getpgrp, kill_process_group, test_kill_process};
+pub(super) async fn retire_scoped_groups(
+    groups: ScopedGroups,
+    worker: Option<u32>,
+    scope_root: Option<&std::path::Path>,
+) {
+    use rustix::process::{Pid, Signal, getpgid, getpgrp, kill_process_group, test_kill_process};
 
+    let Some(root) = scope_root.and_then(|path| path.file_name()?.to_str()) else {
+        return;
+    };
     if groups.is_empty() {
         return;
     }
-    let mut witnesses = HashMap::new();
-    for (group, snapshot) in groups {
-        let members = match snapshot {
-            Some(task) => match task.await {
-                Ok(members) => Some(members),
-                Err(error) => {
-                    maho_ext_api::diagnostic(&format!("scoped group snapshot failed: {error}"));
-                    continue;
-                }
-            },
-            None => None, // The worker was blocked before it could report the exit.
-        };
-        witnesses.insert(group, members);
-    }
-    // A blocked worker leaves an exited leader unreaped. While the leader is still the
-    // worker's child, its PID and so the PGID cannot have been reused.
-    let leaders: Vec<u32> = witnesses.keys().copied().collect();
-    let unreaped = match worker {
-        Some(owner) => owned_roots(&read_process_table().await, owner, &leaders),
-        None => Vec::new(),
-    };
     let mut signalled = Vec::new();
-    for (group, pids) in group_members(|id| witnesses.contains_key(&id)).await {
-        if let Some(Some(original)) = witnesses.get(&group)
-            && !pids
-                .iter()
-                .any(|(pid, start)| original.get(pid) == Some(start))
-        {
-            continue;
-        }
+    for (group, members) in group_members(&groups).await {
         let Some(pgid) = i32::try_from(group).ok().and_then(Pid::from_raw) else {
             continue;
         };
-        // Any other live PID (including EPERM) could be a new leader. Require ESRCH right
-        // before signalling, and never signal individual PIDs from the snapshot.
-        if group > 1
-            && Some(group) != worker
-            && pgid != getpgrp()
-            && (unreaped.contains(&group)
-                || (!pids.contains_key(&group)
-                    && test_kill_process(pgid) == Err(rustix::io::Errno::SRCH)))
-        {
+        if group <= 1 || Some(group) == worker || pgid == getpgrp() {
+            continue;
+        }
+        // The event supplies only a candidate. Bind it to the host's worker-specific
+        // root and require a current member, even when the leader was never reaped.
+        let marker = format!("__SENPI_SCOPE_GROUP={root}:{}", groups[&group]);
+        for &pid in members.keys() {
+            let Some(member) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
+                continue;
+            };
+            if !has_scope_marker(pid, &marker).await || getpgid(Some(member)) != Ok(pgid) {
+                continue;
+            }
+            // A live leader must still be the worker's child. Absence alone is never proof.
+            match members.get(&group) {
+                Some(&parent) if Some(parent) == worker => (),
+                None if test_kill_process(pgid) == Err(rustix::io::Errno::SRCH) => (),
+                _ => break,
+            }
             match kill_process_group(pgid, Signal::KILL) {
-                Ok(()) => signalled.extend(pids.into_keys()),
+                Ok(()) => signalled.extend(members.keys().copied()),
                 Err(rustix::io::Errno::SRCH) => (),
                 Err(error) => maho_ext_api::diagnostic(&format!(
                     "scoped group {group} retirement failed: {error}"
                 )),
             }
+            break;
         }
     }
     if !signalled.is_empty() {
@@ -395,6 +383,69 @@ pub async fn terminate_process_trees(roots: &[u32], options: TerminateProcessTre
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Keep each member alive on its own input pipe. Spawning them as siblings lets
+    // the test reap each generation before retirement, without relying on init.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn member(group: u32, marker: &str) -> tokio::process::Child {
+        tokio::process::Command::new("cat")
+            .process_group(i32::try_from(group).unwrap())
+            .env("__SENPI_SCOPE_GROUP", marker)
+            .stdin(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn leader_absence_does_not_authorize_another_workers_group() {
+        let id = uuid::Uuid::new_v4();
+        let mut leader = member(0, "other");
+        let group = leader.id().unwrap();
+        let mut survivor = member(group, &format!("other:{id}"));
+        leader.kill().await.unwrap();
+
+        retire_scoped_groups(
+            ScopedGroups::from([(group, id)]),
+            Some(std::process::id()),
+            Some(std::path::Path::new("ours")),
+        )
+        .await;
+        assert!(survivor.try_wait().unwrap().is_none());
+        survivor.kill().await.unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn only_the_matching_spawn_retires_a_group_after_member_turnover() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let id = uuid::Uuid::new_v4();
+        let marker = format!("ours:{id}");
+        let mut leader = member(0, &marker);
+        let group = leader.id().unwrap();
+        let mut original = member(group, &marker);
+        leader.kill().await.unwrap();
+        let mut replacement = member(group, &marker);
+        original.kill().await.unwrap();
+
+        let worker = Some(std::process::id());
+        let root = Some(std::path::Path::new("ours"));
+        retire_scoped_groups(
+            ScopedGroups::from([(group, uuid::Uuid::new_v4())]),
+            worker,
+            root,
+        )
+        .await;
+        assert!(replacement.try_wait().unwrap().is_none());
+        retire_scoped_groups(ScopedGroups::from([(group, id)]), worker, root).await;
+        let status = tokio::time::timeout(Duration::from_secs(3), replacement.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.signal(), Some(9));
+    }
 
     #[tokio::test]
     async fn process_output_is_bounded_and_preserves_nonzero_partial_output() {
