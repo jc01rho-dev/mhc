@@ -1,6 +1,8 @@
 //! Port of senpi packages/ai/src/utils/json-parse.ts, including the `partial-json` 0.1.7
 //! parser it calls (with its default `Allow.ALL`).
 
+use std::mem;
+
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
@@ -159,6 +161,449 @@ pub fn parse_streaming_json(partial_json: Option<&str>) -> Value {
     }
     parse_json_with_repair::<Value>(partial_json)
         .unwrap_or_else(|_| parse_partial_json(partial_json))
+}
+
+/// What the innermost open container accepts next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    KeyOrClose,
+    Key,
+    Colon,
+    MemberValue,
+    AfterMember,
+    ItemOrClose,
+    Item,
+    AfterItem,
+}
+
+/// An open container. `key` is the object member being read; while a child container is open it
+/// names that child.
+#[derive(Debug, Clone)]
+struct Frame {
+    phase: Phase,
+    key: String,
+}
+
+#[derive(Debug, Clone)]
+enum Escape {
+    None,
+    Slash,
+    /// The hex digits read so far.
+    Unicode(String),
+}
+
+#[derive(Debug, Clone)]
+struct StringToken {
+    for_key: bool,
+    value: String,
+    escape: Escape,
+    /// A `\uD800`-`\uDBFF` escape waiting for its low half.
+    high_surrogate: Option<u16>,
+}
+
+impl StringToken {
+    fn new(for_key: bool) -> Self {
+        Self {
+            for_key,
+            value: String::new(),
+            escape: Escape::None,
+            high_surrogate: None,
+        }
+    }
+
+    /// `None` when `text` would leave a lone surrogate behind, which a Rust string cannot hold.
+    fn push_str(&mut self, text: &str) -> Option<()> {
+        if !text.is_empty() {
+            if self.high_surrogate.is_some() {
+                return None;
+            }
+            self.value.push_str(text);
+        }
+        Some(())
+    }
+
+    /// Appends one `\uXXXX` code unit; `None` for a lone surrogate.
+    fn push_unit(&mut self, unit: u16) -> Option<()> {
+        let decoded = match self.high_surrogate.take() {
+            Some(high) => char::decode_utf16([high, unit]).next()?.ok()?,
+            None if (0xd800..=0xdbff).contains(&unit) => {
+                self.high_surrogate = Some(unit);
+                return Some(());
+            }
+            None => char::from_u32(u32::from(unit))?,
+        };
+        self.value.push(decoded);
+        Some(())
+    }
+}
+
+#[derive(Debug, Clone)]
+enum ActiveToken {
+    String(StringToken),
+    /// The text of a number, `true`, `false` or `null`.
+    Primitive(String),
+}
+
+/// Work done by a [`StreamingJsonAccumulator`], counted in UTF-8 bytes like `raw().len()`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StreamingJsonStats {
+    pub scanned_chars: usize,
+    pub fallback_calls: usize,
+    pub fallback_chars: usize,
+}
+
+/// The value of an unfinished primitive: a literal prefix counts as the literal, and a dangling
+/// exponent is ignored.
+fn decode_partial_primitive(raw: &str) -> Option<Value> {
+    let literals = [
+        ("true", Value::Bool(true)),
+        ("false", Value::Bool(false)),
+        ("null", Value::Null),
+    ];
+    if let Some((_, value)) = literals
+        .into_iter()
+        .find(|(literal, _)| literal.starts_with(raw))
+    {
+        return Some(value);
+    }
+    if let Ok(value) = serde_json::from_str(raw) {
+        return Some(value);
+    }
+    let mantissa = raw
+        .strip_suffix(['+', '-'])
+        .unwrap_or(raw)
+        .strip_suffix(['e', 'E'])?;
+    if mantissa.contains(|c: char| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    serde_json::from_str(mantissa).ok()
+}
+
+/// The container of the innermost frame, reached through the open child of each of its
+/// `ancestors`.
+fn open_container<'a>(root: &'a mut Value, ancestors: &[Frame]) -> Option<&'a mut Value> {
+    let mut container = root;
+    for frame in ancestors {
+        container = match container {
+            Value::Object(object) => object.get_mut(&frame.key)?,
+            Value::Array(items) => items.last_mut()?,
+            _ => return None,
+        };
+    }
+    Some(container)
+}
+
+/// Incrementally parses streamed JSON tool-call arguments, scanning each incoming byte once
+/// instead of reparsing the accumulated prefix.
+///
+/// Handles general JSON: multiple keys, nested containers, every string escape (also when split
+/// across deltas), raw control characters, numbers, booleans and `null`. Only malformed syntax
+/// and lone surrogate escapes fall back to [`parse_streaming_json`] over the whole buffer.
+///
+/// senpi publishes a new snapshot per delta that shares its finished children. A [`Value`] cannot
+/// share them, so the tree is updated in place and lent out; clone it to keep a snapshot.
+#[derive(Debug, Clone)]
+pub struct StreamingJsonAccumulator {
+    raw: String,
+    value: Value,
+    stack: Vec<Frame>,
+    token: Option<ActiveToken>,
+    /// Whether `value` holds the active token's partial value.
+    leaf_shown: bool,
+    /// The earlier value of a duplicate key that the last placed member replaced.
+    displaced: Option<Value>,
+    done: bool,
+    fallback: bool,
+    stats: StreamingJsonStats,
+}
+
+impl Default for StreamingJsonAccumulator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StreamingJsonAccumulator {
+    pub fn new() -> Self {
+        Self {
+            raw: String::new(),
+            value: Value::Object(Map::new()),
+            stack: Vec::new(),
+            token: None,
+            leaf_shown: false,
+            displaced: None,
+            done: false,
+            fallback: false,
+            stats: StreamingJsonStats::default(),
+        }
+    }
+
+    /// All text received since the last [`replace`](Self::replace).
+    pub fn raw(&self) -> &str {
+        &self.raw
+    }
+
+    /// The value parsed so far; `{}` before any input.
+    pub fn value(&self) -> &Value {
+        &self.value
+    }
+
+    pub fn stats(&self) -> StreamingJsonStats {
+        self.stats
+    }
+
+    /// Adds the next streamed fragment and returns the value parsed so far.
+    pub fn append(&mut self, delta: &str) -> &Value {
+        if !delta.is_empty() {
+            self.raw.push_str(delta);
+            if self.fallback || self.consume(delta).is_none() {
+                self.fallback = true;
+                self.run_fallback();
+            }
+        }
+        &self.value
+    }
+
+    /// Discards everything received so far and starts over from `raw`.
+    pub fn replace(&mut self, raw: &str) -> &Value {
+        *self = Self::new();
+        self.append(raw)
+    }
+
+    fn run_fallback(&mut self) {
+        self.stats.fallback_calls += 1;
+        self.stats.fallback_chars += self.raw.len();
+        self.stats.scanned_chars += self.raw.len();
+        self.value = parse_streaming_json(Some(&self.raw));
+    }
+
+    /// `None`, here and in the methods below, means the input needs the fallback parser.
+    fn consume(&mut self, delta: &str) -> Option<()> {
+        self.retract_leaf()?;
+        let mut rest = delta;
+        while !rest.is_empty() {
+            let used = self.step(rest)?;
+            self.stats.scanned_chars += used;
+            rest = &rest[used..];
+        }
+        self.publish_leaf()
+    }
+
+    /// Advances by one token part and returns how many bytes of `rest` it used.
+    fn step(&mut self, rest: &str) -> Option<usize> {
+        match self.token.take() {
+            Some(ActiveToken::String(token)) => self.step_string(token, rest),
+            Some(ActiveToken::Primitive(raw)) => self.step_primitive(raw, rest),
+            None => self.step_structure(*rest.as_bytes().first()?),
+        }
+    }
+
+    fn step_string(&mut self, mut token: StringToken, rest: &str) -> Option<usize> {
+        let used = match mem::replace(&mut token.escape, Escape::None) {
+            Escape::None => {
+                let run = rest.find(['"', '\\']).unwrap_or(rest.len());
+                token.push_str(&rest[..run])?;
+                match rest.as_bytes().get(run) {
+                    None => run,
+                    Some(b'\\') => {
+                        token.escape = Escape::Slash;
+                        run + 1
+                    }
+                    Some(_) => {
+                        self.finish_string(token)?;
+                        return Some(run + 1);
+                    }
+                }
+            }
+            Escape::Slash => {
+                let c = rest.chars().next()?;
+                match c {
+                    'u' => token.escape = Escape::Unicode(String::new()),
+                    '"' => token.push_str("\"")?,
+                    '\\' => token.push_str("\\")?,
+                    '/' => token.push_str("/")?,
+                    'b' => token.push_str("\u{8}")?,
+                    'f' => token.push_str("\u{c}")?,
+                    'n' => token.push_str("\n")?,
+                    'r' => token.push_str("\r")?,
+                    't' => token.push_str("\t")?,
+                    other => token.push_str(&format!("\\{other}"))?,
+                }
+                c.len_utf8()
+            }
+            Escape::Unicode(mut hex) => {
+                let c = rest.chars().next()?;
+                if c.is_ascii_hexdigit() {
+                    hex.push(c);
+                    if hex.len() == 4 {
+                        token.push_unit(u16::from_str_radix(&hex, 16).ok()?)?;
+                    } else {
+                        token.escape = Escape::Unicode(hex);
+                    }
+                    1
+                } else {
+                    // Not a unicode escape: keep it as text, like `repair_json`, and read `c` again.
+                    token.push_str(&format!("\\u{hex}"))?;
+                    0
+                }
+            }
+        };
+        self.token = Some(ActiveToken::String(token));
+        Some(used)
+    }
+
+    fn finish_string(&mut self, token: StringToken) -> Option<()> {
+        if token.high_surrogate.is_some() {
+            return None;
+        }
+        if token.for_key {
+            let top = self.stack.last_mut()?;
+            top.key = token.value;
+            top.phase = Phase::Colon;
+            return Some(());
+        }
+        self.attach_completed(Value::String(token.value))
+    }
+
+    fn step_primitive(&mut self, mut raw: String, rest: &str) -> Option<usize> {
+        let run = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+            .unwrap_or(rest.len());
+        raw.push_str(&rest[..run]);
+        match rest.as_bytes().get(run) {
+            None => self.token = Some(ActiveToken::Primitive(raw)),
+            Some(b' ' | b'\t' | b'\n' | b'\r' | b',' | b'}' | b']') => {
+                self.attach_completed(serde_json::from_str(&raw).ok()?)?;
+            }
+            Some(_) => return None,
+        }
+        Some(run)
+    }
+
+    fn step_structure(&mut self, byte: u8) -> Option<usize> {
+        if matches!(byte, b' ' | b'\t' | b'\n' | b'\r') {
+            return Some(1);
+        }
+        if self.done {
+            return None;
+        }
+        let Some(top) = self.stack.last_mut() else {
+            return self.start_value(byte);
+        };
+        match (top.phase, byte) {
+            (Phase::KeyOrClose | Phase::AfterMember, b'}')
+            | (Phase::ItemOrClose | Phase::AfterItem, b']') => {
+                self.stack.pop();
+                self.done = self.stack.is_empty();
+            }
+            (Phase::KeyOrClose | Phase::Key, b'"') => {
+                self.token = Some(ActiveToken::String(StringToken::new(true)));
+            }
+            (Phase::Colon, b':') => top.phase = Phase::MemberValue,
+            (Phase::AfterMember, b',') => top.phase = Phase::Key,
+            (Phase::AfterItem, b',') => top.phase = Phase::Item,
+            (Phase::MemberValue | Phase::ItemOrClose | Phase::Item, _) => {
+                return self.start_value(byte);
+            }
+            _ => return None,
+        }
+        Some(1)
+    }
+
+    fn start_value(&mut self, byte: u8) -> Option<usize> {
+        match byte {
+            b'"' => self.token = Some(ActiveToken::String(StringToken::new(false))),
+            b'{' => self.open(Value::Object(Map::new()), Phase::KeyOrClose)?,
+            b'[' => self.open(Value::Array(Vec::new()), Phase::ItemOrClose)?,
+            b't' | b'f' | b'n' | b'-' | b'0'..=b'9' => {
+                self.token = Some(ActiveToken::Primitive(String::new()));
+                return Some(0);
+            }
+            _ => return None,
+        }
+        Some(1)
+    }
+
+    fn open(&mut self, container: Value, phase: Phase) -> Option<()> {
+        self.attach(container)?;
+        self.stack.push(Frame {
+            phase,
+            key: String::new(),
+        });
+        Some(())
+    }
+
+    fn attach_completed(&mut self, value: Value) -> Option<()> {
+        self.attach(value)?;
+        self.done = self.stack.is_empty();
+        Some(())
+    }
+
+    fn attach(&mut self, value: Value) -> Option<()> {
+        self.place(value)?;
+        if let Some(top) = self.stack.last_mut() {
+            top.phase = if top.phase == Phase::MemberValue {
+                Phase::AfterMember
+            } else {
+                Phase::AfterItem
+            };
+        }
+        Some(())
+    }
+
+    /// Writes `value` where the innermost container expects its next value.
+    fn place(&mut self, value: Value) -> Option<()> {
+        let Some((top, ancestors)) = self.stack.split_last() else {
+            self.value = value;
+            return Some(());
+        };
+        match open_container(&mut self.value, ancestors)? {
+            Value::Object(object) => self.displaced = object.insert(top.key.clone(), value),
+            Value::Array(items) => items.push(value),
+            _ => return None,
+        }
+        Some(())
+    }
+
+    /// Shows the active token's partial value in `value` until the next delta. String text is
+    /// moved, not copied, so a long string costs nothing extra per delta.
+    fn publish_leaf(&mut self) -> Option<()> {
+        let leaf = match &mut self.token {
+            Some(ActiveToken::String(token)) if !token.for_key => {
+                Some(Value::String(mem::take(&mut token.value)))
+            }
+            Some(ActiveToken::Primitive(raw)) => decode_partial_primitive(raw),
+            _ => None,
+        };
+        if let Some(leaf) = leaf {
+            self.place(leaf)?;
+            self.leaf_shown = true;
+        }
+        Some(())
+    }
+
+    /// Undoes [`publish_leaf`](Self::publish_leaf).
+    fn retract_leaf(&mut self) -> Option<()> {
+        if !mem::take(&mut self.leaf_shown) {
+            return Some(());
+        }
+        let leaf = match self.stack.split_last() {
+            None => mem::replace(&mut self.value, Value::Object(Map::new())),
+            Some((top, ancestors)) => match open_container(&mut self.value, ancestors)? {
+                Value::Object(object) => match self.displaced.take() {
+                    Some(earlier) => object.insert(top.key.clone(), earlier)?,
+                    // A key that displaced nothing is the last one, so key order is unaffected.
+                    None => object.remove(&top.key)?,
+                },
+                Value::Array(items) => items.pop()?,
+                _ => return None,
+            },
+        };
+        if let (Some(ActiveToken::String(token)), Value::String(text)) = (&mut self.token, leaf) {
+            token.value = text;
+        }
+        Some(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -514,6 +959,226 @@ mod tests {
         assert_eq!(parse_streaming_json(None), json!({}));
         assert_eq!(parse_streaming_json(Some("")), json!({}));
         assert_eq!(parse_streaming_json(Some(" \n\t")), json!({}));
+    }
+
+    /// Splits `json` into fragments of `size` characters.
+    fn deltas(json: &str, size: usize) -> Vec<String> {
+        let chars: Vec<char> = json.chars().collect();
+        chars
+            .chunks(size)
+            .map(|chunk| chunk.iter().collect())
+            .collect()
+    }
+
+    fn scanned_once(accumulator: &StreamingJsonAccumulator) -> bool {
+        accumulator.stats()
+            == StreamingJsonStats {
+                scanned_chars: accumulator.raw().len(),
+                fallback_calls: 0,
+                fallback_chars: 0,
+            }
+    }
+
+    #[test]
+    fn accumulator_publishes_plain_string_prefixes_without_reparsing() {
+        let mut accumulator = StreamingJsonAccumulator::new();
+        assert_eq!(*accumulator.value(), json!({}));
+        for (fragment, expected) in [
+            ("{\"input\":\"", ""),
+            ("hel", "hel"),
+            ("lo", "hello"),
+            ("\"", "hello"),
+            ("}", "hello"),
+        ] {
+            assert_eq!(*accumulator.append(fragment), json!({ "input": expected }));
+        }
+        assert_eq!(accumulator.raw(), r#"{"input":"hello"}"#);
+        assert!(scanned_once(&accumulator), "{:?}", accumulator.stats());
+    }
+
+    #[test]
+    fn accumulator_supports_whitespace_and_an_initial_partial_seed() {
+        let mut accumulator = StreamingJsonAccumulator::new();
+        assert_eq!(
+            *accumulator.replace(r#"  { "message" : "hi"#),
+            json!({"message": "hi"})
+        );
+        assert_eq!(
+            *accumulator.append(r#" there" }"#),
+            json!({"message": "hi there"})
+        );
+        assert_eq!(accumulator.stats().fallback_calls, 0);
+    }
+
+    #[test]
+    fn accumulator_parses_escapes_split_across_deltas_without_fallback() {
+        let mut accumulator = StreamingJsonAccumulator::new();
+        for (fragment, expected) in [
+            (r#"{"message":"line\"#, "line"),
+            (r"ntwo\u00", "line\ntwo"),
+            (r#"41\"ok\""#, "line\ntwoA\"ok\""),
+            (r"\ud83d", "line\ntwoA\"ok\""),
+            (r"\ude", "line\ntwoA\"ok\""),
+            (r#"00"}"#, "line\ntwoA\"ok\"😀"),
+        ] {
+            assert_eq!(
+                *accumulator.append(fragment),
+                json!({ "message": expected })
+            );
+        }
+        assert!(scanned_once(&accumulator), "{:?}", accumulator.stats());
+    }
+
+    #[test]
+    fn accumulator_repairs_control_characters_and_bad_escapes_without_fallback() {
+        let mut accumulator = StreamingJsonAccumulator::new();
+        assert_eq!(
+            *accumulator.append("{\"p\":\"C:\\Users\\"),
+            json!({"p": "C:\\Users"})
+        );
+        assert_eq!(
+            *accumulator.append("u12zz\nnext\"}"),
+            json!({"p": "C:\\Users\\u12zz\nnext"})
+        );
+        assert!(scanned_once(&accumulator), "{:?}", accumulator.stats());
+    }
+
+    #[test]
+    fn accumulator_parses_multi_key_and_nested_payloads_in_order_without_fallback() {
+        let payload = json!({
+            "path": "src/app.ts",
+            "oldText": "const a = \"x\";\nreturn a;",
+            "newText": "const a = \"y\";\nreturn a + 1;",
+            "meta": { "count": 42, "ok": true, "tags": ["a", "b"] },
+        })
+        .to_string();
+        let mut accumulator = StreamingJsonAccumulator::new();
+        for delta in deltas(&payload, 5) {
+            accumulator.append(&delta);
+        }
+        // Compared as text: `Value` equality ignores key order.
+        assert_eq!(accumulator.append("").to_string(), payload);
+        assert!(scanned_once(&accumulator), "{:?}", accumulator.stats());
+    }
+
+    #[test]
+    fn accumulator_matches_parse_streaming_json_for_nested_numeric_and_array_prefixes() {
+        for raw in [r#"{"nested":{"ok":true"#, r#"{"count":42"#, "[1,2"] {
+            let mut accumulator = StreamingJsonAccumulator::new();
+            assert_eq!(*accumulator.append(raw), parse_streaming_json(Some(raw)));
+            let closed = format!("{raw}}}");
+            assert_eq!(
+                *accumulator.append("}"),
+                parse_streaming_json(Some(&closed))
+            );
+        }
+    }
+
+    #[test]
+    fn accumulator_updates_nested_values_under_integer_like_and_duplicate_keys() {
+        for (first, first_value, second, second_value) in [
+            (
+                r#"{"path":"a.ts","0":{"x":"hel"#,
+                r#"{"path":"a.ts","0":{"x":"hel"}}"#,
+                r#"lo"}}"#,
+                r#"{"path":"a.ts","0":{"x":"hello"}}"#,
+            ),
+            (
+                r#"{"10":{"a":1},"2":{"b":"hi"#,
+                r#"{"10":{"a":1},"2":{"b":"hi"}}"#,
+                r#"!"}}"#,
+                r#"{"10":{"a":1},"2":{"b":"hi!"}}"#,
+            ),
+            (
+                r#"{"a":1,"b":2,"a":{"y":"hi"#,
+                r#"{"a":{"y":"hi"},"b":2}"#,
+                r#" there"}}"#,
+                r#"{"a":{"y":"hi there"},"b":2}"#,
+            ),
+        ] {
+            let mut accumulator = StreamingJsonAccumulator::new();
+            assert_eq!(accumulator.append(first).to_string(), first_value);
+            assert_eq!(accumulator.append(second).to_string(), second_value);
+            assert_eq!(accumulator.stats().fallback_calls, 0);
+        }
+    }
+
+    #[test]
+    fn accumulator_hides_an_undecodable_number_until_it_parses_again() {
+        let mut accumulator = StreamingJsonAccumulator::new();
+        for (fragment, expected) in [
+            (r#"{"a":5,"b":[tr"#, r#"{"a":5,"b":[true]}"#),
+            (r#"ue,-"#, r#"{"a":5,"b":[true]}"#),
+            (r#"1e+"#, r#"{"a":5,"b":[true,-1]}"#),
+            (r#"2],"a":1"#, r#"{"a":1,"b":[true,-100.0]}"#),
+            // `1.` has no value yet, so the earlier value of the duplicate key shows again.
+            (".", r#"{"a":5,"b":[true,-100.0]}"#),
+            ("5}", r#"{"a":1.5,"b":[true,-100.0]}"#),
+        ] {
+            assert_eq!(accumulator.append(fragment).to_string(), expected);
+        }
+        assert!(scanned_once(&accumulator), "{:?}", accumulator.stats());
+    }
+
+    #[test]
+    fn accumulator_replaces_corrections_and_falls_back_on_trailing_malformed_syntax() {
+        let mut accumulator = StreamingJsonAccumulator::new();
+        accumulator.append(r#"{"input":"old""#);
+        assert_eq!(
+            *accumulator.replace(r#"{"input":"new"}"#),
+            json!({"input": "new"})
+        );
+        assert_eq!(*accumulator.append(""), json!({"input": "new"}));
+        assert_eq!(*accumulator.replace(r#"{"count":1}"#), json!({"count": 1}));
+        assert_eq!(
+            *accumulator.append("{"),
+            parse_streaming_json(Some(r#"{"count":1}{"#))
+        );
+        assert_eq!(accumulator.stats().fallback_calls, 1);
+        assert_eq!(*accumulator.replace(""), json!({}));
+        assert_eq!(accumulator.raw(), "");
+        assert_eq!(accumulator.stats(), StreamingJsonStats::default());
+    }
+
+    #[test]
+    fn accumulator_answers_the_same_for_any_split_and_ends_like_parse_streaming_json() {
+        for (label, json) in streams() {
+            let mut incremental = StreamingJsonAccumulator::new();
+            let mut whole = StreamingJsonAccumulator::new();
+            for prefix in prefixes(&json) {
+                let delta = &prefix[incremental.raw().len()..];
+                assert_eq!(
+                    incremental.append(delta).to_string(),
+                    whole.replace(prefix).to_string(),
+                    "{label}: {prefix}"
+                );
+            }
+            assert_eq!(
+                incremental.value().to_string(),
+                parse_streaming_json(Some(&json)).to_string(),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn accumulator_scans_large_payloads_once() {
+        for payload in [
+            json!({ "content": "const x = \"hi\";\n".repeat(1024) }),
+            json!({
+                "path": "packages/ai/src/utils/json-parse.ts",
+                "oldText": "function oldLine() {\n\treturn 1;\n}\n".repeat(256),
+                "newText": "function newLine() {\n\treturn 2;\n}\n".repeat(256),
+            }),
+            json!({ "input": "x".repeat(16_384) }),
+        ] {
+            let mut accumulator = StreamingJsonAccumulator::new();
+            for delta in deltas(&payload.to_string(), 32) {
+                accumulator.append(&delta);
+            }
+            assert_eq!(*accumulator.value(), payload);
+            assert!(scanned_once(&accumulator), "{:?}", accumulator.stats());
+        }
     }
 
     fn streams() -> Vec<(&'static str, String)> {
