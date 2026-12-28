@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { rmSync } from "node:fs";
+import { closeSync, constants, openSync, rmSync, writeSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { assertCellLive, onCellRelease, runOutsideCell } from "./cell-run-context.js";
-import { terminateProcessGroups, terminateProcessTrees } from "./process-tree.js";
+import { terminateProcessTrees } from "./process-tree.js";
 
 export const scopedChild = Symbol("senpi.scope.child");
 
@@ -56,34 +56,26 @@ export function installScopeHelper({ callTool, emitStatus, moveChild, releaseGro
 
 		spawn(command, options) {
 			this.#assertOpen();
-			// Bun only creates a separate POSIX group with detached:true. Share its one-shot
-			// closer with the runtime until a successful move hands it to the stack alone.
+			const owned = Array.isArray(command) ? { ...options, cmd: command } : { ...command };
 			const scopeId = process.platform === "win32" ? undefined : randomUUID();
 			let stopping;
-			let released = false;
-			const releaseIfEmpty = () => {
-				if (released || process.platform === "win32") return;
-				try {
-					process.kill(-child.pid, 0);
-				} catch (error) {
-					// Only ESRCH proves the group is gone. Never revisit a freed PGID on later disposal.
-					if (error?.code !== "ESRCH") return;
-					released = true;
-					releaseGroup(child.pid, scopeId);
-				}
-			};
 			const stop = () => stopping ??= runOutsideCell(async () => {
-				if (!released) await stopChild(child);
-				releaseIfEmpty();
+				if (lease) {
+					await lease.stop(child);
+					releaseGroup(child.pid, scopeId);
+				} else {
+					await stopChild(child);
+				}
 			});
-			const owned = { ...(Array.isArray(command) ? options : command), [scopedChild]: { stop, scopeId } };
-			if (scopeId) {
-				owned.detached = true;
-				// Descendants inherit the worker's host-assigned scope and this spawn's identity.
-				owned.env = { ...(owned.env ?? process.env), __SENPI_SCOPE_GROUP: `${basename(scopeRoot)}:${scopeId}` };
+			owned[scopedChild] = { stop, scopeId };
+			const lease = scopeId && groupLease(owned, scopeRoot, scopeId);
+			let child;
+			try {
+				child = Bun.spawn(owned);
+			} catch (error) {
+				lease?.close();
+				throw error;
 			}
-			const child = Array.isArray(command) ? Bun.spawn(command, owned) : Bun.spawn(owned);
-			child.exited.then(releaseIfEmpty, releaseIfEmpty);
 			try {
 				super.defer(stop);
 				this.#children.push(child);
@@ -142,14 +134,87 @@ export function installScopeHelper({ callTool, emitStatus, moveChild, releaseGro
 	globalThis.scope = () => new CellScope();
 }
 
+// The detached shell execs the payload in place: Bun still owns the real PID, pipes and exit
+// status. Its background reader stays in that session even after every payload process exits.
+// Open fd 9 before forking so the reader cannot block opening the FIFO if the worker dies
+// during startup. Only the worker keeps a writer; EOF is also a forced retirement request.
+const LAUNCH = `
+{
+	/bin/sh -c '
+		trap "" HUP TERM
+		while IFS= read -r request; do
+			case "$request" in
+				"TERM:$1:$__SENPI_SCOPE_GROUP") kill -TERM 0 ;;
+				"KILL:$1:$__SENPI_SCOPE_GROUP") break ;;
+			esac
+		done
+		kill -KILL 0
+	' scope-anchor "$$" <"$1" >/dev/null 2>&1 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- &
+} 9<>"$1" || exit 1
+shift
+exec "$@"`;
+
+function groupLease(owned, root, id) {
+	const [file, ...args] = owned.cmd;
+	const executable = Bun.which(file, { cwd: owned.cwd, PATH: owned.env?.PATH });
+	if (!executable) throw Object.assign(new Error(`Executable not found in $PATH: "${file}"`), { code: "ENOENT" });
+	const path = join(root, id);
+	const marker = `${basename(root)}:${id}`;
+	owned.env = { ...(owned.env ?? process.env), __SENPI_SCOPE_GROUP: marker };
+	owned.detached = true;
+	owned.cmd = ["/bin/sh", "-c", LAUNCH, "sh", path, executable, ...args];
+	const fifo = Bun.spawnSync(["/usr/bin/mkfifo", "-m", "600", path]);
+	if (!fifo.success) throw new Error(`Cannot create scope FIFO: ${fifo.stderr.toString()}`);
+	let fd;
+	try {
+		fd = openSync(path, constants.O_RDWR | constants.O_NONBLOCK);
+	} catch (error) {
+		rmSync(path, { force: true });
+		throw error;
+	}
+	const close = () => {
+		closeSync(fd);
+		rmSync(path, { force: true });
+	};
+	return {
+		close,
+		async stop(child) {
+			try {
+				writeSync(fd, `TERM:${child.pid}:${marker}\n`);
+				await waitForGroup(child.pid, 1);
+				writeSync(fd, `KILL:${child.pid}:${marker}\n`);
+				await waitForGroup(child.pid, 0);
+				await child.exited;
+			} finally {
+				close();
+			}
+		},
+	};
+}
+
+// A snapshot only shortens the grace period. Never address a signal by a remembered PGID.
+async function waitForGroup(group, remaining) {
+	const deadline = Date.now() + CHILD_STOP_GRACE_MS;
+	do {
+		const ps = Bun.spawn(["/bin/ps", "-axo", "pgid=,stat="], {
+			stdout: "pipe", stderr: "ignore", timeout: CHILD_STOP_GRACE_MS,
+		});
+		const rows = (await ps.stdout.text()).split("\n");
+		if (await ps.exited !== 0) return;
+		const live = rows.filter(row => {
+			const [pgid, state] = row.trim().split(/\s+/u);
+			return Number(pgid) === group && state && !state.startsWith("Z");
+		});
+		if (live.length <= remaining) return;
+		await Bun.sleep(25);
+	} while (Date.now() < deadline);
+}
+
 async function stopChild(child) {
-	const leaderExited = child.exitCode !== null || child.signalCode !== null;
-	const options = { graceMs: CHILD_STOP_GRACE_MS, settled: child.exited };
-	await Promise.all([
-		terminateProcessGroups([{ pgid: child.pid, leaderExited }], options),
-		leaderExited ? undefined : terminateProcessTrees([child.pid], options),
-		child.exited,
-	]);
+	if (child.exitCode === null && child.signalCode === null) {
+		await terminateProcessTrees([child.pid], { graceMs: CHILD_STOP_GRACE_MS, settled: child.exited });
+	}
+	await child.exited;
 }
 
 function isToolError(result) {

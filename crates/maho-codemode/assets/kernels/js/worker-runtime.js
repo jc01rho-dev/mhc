@@ -180,13 +180,12 @@ export class JsWorkerRuntime {
 		this.#children.set(child, stop);
 		const pid = Number.isInteger(child.pid) && child.pid > 0 ? child.pid : null;
 		if (!stop && pid !== null && process.platform !== "win32" && spawnOptions?.detached !== false) this.#ownedGroups.set(pid, child);
-		// A blocked worker cannot run the stack's closer. Register the group before the
-		// leader can exit; its exit only retires the PID, not the group.
+		// A scoped POSIX leader belongs exclusively to the lease, not the ordinary PID sweep.
 		if (pid !== null) this.#onChildEvent?.({ pid, state: "spawned", ...(scopeId && { scopedGroup: true, scopeId }) });
 		const forget = () => {
 			if (!stop) this.#children.delete(child);
 			if (pid !== null && this.#ownedGroups.get(pid) === child) this.#ownedGroups.delete(pid);
-			if (pid !== null) this.#onChildEvent?.({ pid, state: "exited" });
+			if (pid !== null && !scopeId) this.#onChildEvent?.({ pid, state: "exited" });
 		};
 		if (child.exited instanceof Promise) child.exited.then(forget, forget);
 	}

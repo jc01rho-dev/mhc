@@ -250,7 +250,7 @@ async fn has_scope_marker(pid: u32, marker: &str) -> bool {
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 async fn has_scope_marker(_pid: u32, _marker: &str) -> bool {
-    // Only the parent-checked tree sweep is safe without an environment probe.
+    // Without an environment probe, leave retirement to EOF on worker exit.
     false
 }
 
@@ -262,9 +262,13 @@ pub(super) async fn retire_scoped_groups(
     worker: Option<u32>,
     scope_root: Option<&std::path::Path>,
 ) {
-    use rustix::process::{Pid, Signal, getpgid, getpgrp, kill_process_group, test_kill_process};
+    use rustix::process::{Pid, getpgid, getpgrp, test_kill_process};
+    use tokio::{io::AsyncWriteExt, net::unix::pipe};
 
-    let Some(root) = scope_root.and_then(|path| path.file_name()?.to_str()) else {
+    let Some(scope_root) = scope_root else {
+        return;
+    };
+    let Some(root) = scope_root.file_name().and_then(|name| name.to_str()) else {
         return;
     };
     if groups.is_empty() {
@@ -280,7 +284,8 @@ pub(super) async fn retire_scoped_groups(
         }
         // The event supplies only a candidate. Bind it to the host's worker-specific
         // root and require a current member, even when the leader was never reaped.
-        let marker = format!("__SENPI_SCOPE_GROUP={root}:{}", groups[&group]);
+        let identity = format!("{root}:{}", groups[&group]);
+        let marker = format!("__SENPI_SCOPE_GROUP={identity}");
         for &pid in members.keys() {
             let Some(member) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
                 continue;
@@ -294,12 +299,24 @@ pub(super) async fn retire_scoped_groups(
                 None if test_kill_process(pgid) == Err(rustix::io::Errno::SRCH) => (),
                 _ => break,
             }
-            match kill_process_group(pgid, Signal::KILL) {
-                Ok(()) => signalled.extend(members.keys().copied()),
-                Err(rustix::io::Errno::SRCH) => (),
-                Err(error) => maho_ext_api::diagnostic(&format!(
+            // A final getpgid check cannot exclude recycling between check and killpg.
+            // Address the spawn's private FIFO instead. Only its reader signals group 0,
+            // so even concurrent disposal cannot redirect the signal to another group.
+            let path = scope_root.join(groups[&group].to_string());
+            let request = async {
+                let mut sender = pipe::OpenOptions::new().open_sender(path)?;
+                let message = format!("KILL:{group}:{identity}\n");
+                sender.write_all(message.as_bytes()).await
+            };
+            match tokio::time::timeout(Duration::from_secs(1), request).await {
+                Ok(Ok(())) => signalled.extend(members.keys().copied()),
+                Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => (),
+                Ok(Err(error)) => maho_ext_api::diagnostic(&format!(
                     "scoped group {group} retirement failed: {error}"
                 )),
+                Err(_) => {
+                    maho_ext_api::diagnostic(&format!("scoped group {group} retirement timed out"))
+                }
             }
             break;
         }
@@ -398,18 +415,59 @@ mod tests {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn anchor(
+        group: u32,
+        root: &std::path::Path,
+        id: uuid::Uuid,
+        marker: &str,
+    ) -> (tokio::process::Child, std::fs::File) {
+        let fifo = root.join(id.to_string());
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let lease = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&fifo)
+            .unwrap();
+        let reader = std::fs::File::open(fifo).unwrap();
+        let child = tokio::process::Command::new("sh")
+            .args([
+                "-c",
+                r#"read -r request && [ "$request" = "$1" ] && kill -KILL 0"#,
+                "anchor",
+            ])
+            .arg(format!(
+                "KILL:{group}:{}:{id}",
+                root.file_name().unwrap().to_str().unwrap()
+            ))
+            .process_group(i32::try_from(group).unwrap())
+            .env("__SENPI_SCOPE_GROUP", marker)
+            .stdin(reader)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        (child, lease)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn leader_absence_does_not_authorize_another_workers_group() {
         let id = uuid::Uuid::new_v4();
         let mut leader = member(0, "other");
         let group = leader.id().unwrap();
-        let mut survivor = member(group, &format!("other:{id}"));
+        let dir = tempfile::tempdir().unwrap();
+        let (mut survivor, _lease) = anchor(group, dir.path(), id, &format!("other:{id}"));
         leader.kill().await.unwrap();
 
         retire_scoped_groups(
             ScopedGroups::from([(group, id)]),
             Some(std::process::id()),
-            Some(std::path::Path::new("ours")),
+            Some(dir.path()),
         )
         .await;
         assert!(survivor.try_wait().unwrap().is_none());
@@ -422,16 +480,17 @@ mod tests {
         use std::os::unix::process::ExitStatusExt;
 
         let id = uuid::Uuid::new_v4();
-        let marker = format!("ours:{id}");
+        let dir = tempfile::tempdir().unwrap();
+        let marker = format!("{}:{id}", dir.path().file_name().unwrap().to_str().unwrap());
         let mut leader = member(0, &marker);
         let group = leader.id().unwrap();
         let mut original = member(group, &marker);
         leader.kill().await.unwrap();
-        let mut replacement = member(group, &marker);
+        let (mut replacement, _lease) = anchor(group, dir.path(), id, &marker);
         original.kill().await.unwrap();
 
         let worker = Some(std::process::id());
-        let root = Some(std::path::Path::new("ours"));
+        let root = Some(dir.path());
         retire_scoped_groups(
             ScopedGroups::from([(group, uuid::Uuid::new_v4())]),
             worker,
@@ -445,6 +504,47 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(status.signal(), Some(9));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn anchor_retires_an_unmarked_successor_but_a_stale_group_cannot_be_signalled() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let id = uuid::Uuid::new_v4();
+        let marker = format!("{}:{id}", dir.path().file_name().unwrap().to_str().unwrap());
+        let mut leader = member(0, &marker);
+        let group = leader.id().unwrap();
+        let (mut guard, _lease) = anchor(group, dir.path(), id, &marker);
+        let mut original = member(group, &marker);
+        leader.kill().await.unwrap();
+        let mut successor = tokio::process::Command::new("cat")
+            .env_clear()
+            .process_group(i32::try_from(group).unwrap())
+            .stdin(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        original.kill().await.unwrap();
+        let worker = Some(std::process::id());
+        let root = Some(dir.path());
+        retire_scoped_groups(ScopedGroups::from([(group, id)]), worker, root).await;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            assert_eq!(guard.wait().await.unwrap().signal(), Some(9));
+            assert_eq!(successor.wait().await.unwrap().signal(), Some(9));
+        })
+        .await
+        .unwrap();
+
+        // Simulate a stale registration even with a copied marker. No live reader can
+        // redirect the request to the new group, and there is no numeric fallback.
+        drop(_lease);
+        let mut unrelated = member(0, &marker);
+        let recycled = unrelated.id().unwrap();
+        retire_scoped_groups(ScopedGroups::from([(recycled, id)]), worker, root).await;
+        assert!(unrelated.try_wait().unwrap().is_none());
+        unrelated.kill().await.unwrap();
     }
 
     #[tokio::test]

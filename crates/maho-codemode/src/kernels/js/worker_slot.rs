@@ -144,16 +144,19 @@ impl WorkerSlot {
                 .and_then(|id| uuid::Uuid::try_parse(id).ok())
                 .filter(|id| id.get_version_num() == 4);
             match message["event"]["state"].as_str() {
+                #[cfg(unix)]
+                Some("spawned") if message["event"]["scopedGroup"] == true => {
+                    // A tree sweep would kill the anchor before it could retire its group.
+                    // Never downgrade a malformed lease to an ordinary PID target.
+                    self.child_pids.remove(&pid);
+                    if let Some(id) = scope_id {
+                        self.scoped_groups.insert(pid, id);
+                    }
+                }
                 Some("spawned") => {
                     self.child_pids.insert(pid);
                     #[cfg(unix)]
-                    if message["event"]["scopedGroup"] == true
-                        && let Some(id) = scope_id
-                    {
-                        self.scoped_groups.insert(pid, id);
-                    } else {
-                        self.scoped_groups.remove(&pid);
-                    }
+                    self.scoped_groups.remove(&pid);
                 }
                 Some("exited") => {
                     self.child_pids.remove(&pid);
