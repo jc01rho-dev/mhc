@@ -6,10 +6,21 @@ use serde_json::{Map, Value};
 
 const BASE_URL: &str = "https://api.kimi.com/coding";
 
-fn compat(allow_empty_signature: bool) -> ModelCompat {
+pub(crate) fn is_kimi_k31_pro(id: &str) -> bool {
+    let name = id.rsplit('/').next().unwrap_or(id).to_ascii_lowercase();
+    matches!(
+        name.strip_prefix("kimi-").unwrap_or(&name),
+        "k3.1-pro" | "k3.1-pro-highspeed"
+    )
+}
+
+fn compat(id: &str, allow_empty_signature: bool) -> ModelCompat {
     let mut compat = Map::new();
     if allow_empty_signature {
         compat.insert("allowEmptySignature".to_owned(), Value::Bool(true));
+    }
+    if is_kimi_k31_pro(id) {
+        compat.insert("supportsDisabledThinking".to_owned(), Value::Bool(false));
     }
     compat.insert("forceAdaptiveThinking".to_owned(), Value::Bool(true));
     ModelCompat(compat)
@@ -69,7 +80,7 @@ fn model(
         upstream_model_id: None,
         service_tier: None,
         recover_text_tool_calls: None,
-        compat: Some(compat(allow_empty_signature)),
+        compat: Some(compat(id, allow_empty_signature)),
         input_limits: None,
         deprecated: None,
     }

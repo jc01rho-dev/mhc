@@ -8,13 +8,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use maho_ai::api::cursor_agent::types::CursorToolResultHandler;
+use maho_ai::models::clamp_thinking_level;
 use maho_ai::types::transcript::{
     create_initial_system_message, get_current_tools, get_tool_state_changes, normalize_context,
 };
 use maho_ai::types::{
     AssistantMessage, AssistantMessageEvent, AssistantMessageEventStream, ContentBlock, Context,
-    ErrorReason, Message, StopReason, StreamKind, SystemMessage, Tool, ToolCall, ToolResultMessage,
-    Usage, UserContent,
+    ErrorReason, Message, ModelThinkingLevel, StopReason, StreamKind, SystemMessage, Tool,
+    ToolCall, ToolResultMessage, Usage, UserContent,
 };
 use maho_ai::utils::abort::{AbortController, AbortReason, AbortSignal};
 use maho_ai::utils::assistant_capture::{
@@ -1098,6 +1099,15 @@ async fn stream_assistant_response(
             exec_handlers: None,
             on_tool_result: None,
         };
+        // A carried-over off may be unsupported after a model switch. Only raise it for this request.
+        let thinking_level = match config.options.reasoning {
+            Some(level) => ModelThinkingLevel::from(level),
+            None if config.model.reasoning => {
+                clamp_thinking_level(&config.model, ModelThinkingLevel::Off)
+            }
+            None => ModelThinkingLevel::Off,
+        };
+        request_options.simple.reasoning = model_thinking_level_to_reasoning(thinking_level);
         request_options.simple.stream.request.stream_kind = Some(StreamKind::Main);
         request_options.simple.stream.request.api_key = resolved_api_key;
         request_options.simple.stream.request.signal = Some(request_abort_controller.signal());
@@ -1157,13 +1167,7 @@ async fn stream_assistant_response(
         let consumed = async {
             let result = || async {
                 let mut message = response.result().await.map_err(stream_error)?;
-                message.thinking_level = Some(
-                    config
-                        .options
-                        .reasoning
-                        .map(Into::into)
-                        .unwrap_or(maho_ai::types::ModelThinkingLevel::Off),
-                );
+                message.thinking_level = Some(thinking_level);
                 Ok::<_, AgentStreamError>(message)
             };
 
@@ -3363,6 +3367,64 @@ mod audit_gap_tests {
                 .any(|diagnostic| diagnostic.kind
                     == maho_ai::utils::retry::OAUTH_REFRESH_UNAVAILABLE_DIAGNOSTIC)
         );
+    }
+
+    #[tokio::test]
+    async fn sends_and_records_the_model_floor_only_for_unsupported_off() {
+        use maho_ai::types::{ModelThinkingLevel as L, ThinkingLevel as T};
+
+        for (map, requested, sent, recorded) in [
+            (
+                serde_json::json!({"off": null, "minimal": null, "low": "low", "medium": null, "high": "high"}),
+                None,
+                Some(T::Low),
+                L::Low,
+            ),
+            (
+                serde_json::json!({"off": null, "minimal": null, "low": null}),
+                None,
+                Some(T::Medium),
+                L::Medium,
+            ),
+            (serde_json::json!({"off": "none"}), None, None, L::Off),
+            (serde_json::Value::Null, None, None, L::Off),
+            (
+                serde_json::json!({"off": null}),
+                Some(T::High),
+                Some(T::High),
+                L::High,
+            ),
+        ] {
+            let mut model = crate::agent::default_model();
+            model.reasoning = true;
+            model.thinking_level_map = serde_json::from_value(map).expect("thinking level map");
+            let mut config = AgentLoopConfig::new(model, crate::types::identity_convert_to_llm());
+            config.options.reasoning = requested;
+            let stream: StreamFn = Arc::new(move |_, _, options| {
+                assert_eq!(options.expect("main request").simple.reasoning, sent);
+                let stream = AssistantMessageEventStream::assistant();
+                stream.end(Some(response(StopReason::Stop)));
+                stream
+            });
+            let messages = tokio::time::timeout(
+                Duration::from_secs(1),
+                run_agent_loop(
+                    vec![user()],
+                    AgentContext::default(),
+                    config,
+                    sink(Arc::new(Mutex::new(Vec::new()))),
+                    None,
+                    Some(stream),
+                ),
+            )
+            .await
+            .expect("bounded response");
+            let message = messages
+                .last()
+                .and_then(AgentMessage::as_assistant)
+                .expect("assistant response");
+            assert_eq!(message.thinking_level, Some(recorded));
+        }
     }
 
     #[tokio::test]

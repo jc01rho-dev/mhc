@@ -48,6 +48,7 @@ use crate::api::transform_messages::{
     TransformMessagesOptions, transform_messages, transform_messages_with_sources,
 };
 use crate::models::calculate_cost;
+use crate::providers::kimi_coding_models::is_kimi_k31_pro;
 use crate::session_resources::register_session_resource_cleanup;
 use crate::types::{
     AllowedFallbackModel, AssistantMessage, AssistantMessageEvent, AssistantStopDetails,
@@ -277,10 +278,9 @@ fn supports_native_xhigh_effort(model: &Model) -> bool {
 
 /// True when the model cannot accept `thinking: {type: "disabled"}` on the wire.
 fn cannot_disable_thinking(model: &Model, supports_disabled_thinking: bool) -> bool {
-    if !supports_disabled_thinking {
-        return true;
-    }
-    matches_model_marker(model, &DISABLED_THINKING_REJECTING_MODEL_MARKERS)
+    !supports_disabled_thinking
+        || is_kimi_k31_pro(&model.id)
+        || matches_model_marker(model, &DISABLED_THINKING_REJECTING_MODEL_MARKERS)
 }
 
 fn disable_thinking_for_request(
@@ -2175,7 +2175,10 @@ fn build_params(
     } else if model.reasoning {
         if thinking_enabled(options) == Some(true) {
             let display = thinking_display(options).unwrap_or_else(|| "summarized".to_owned());
-            if supports_adaptive_thinking(model) {
+            if active_effort == "low" && is_kimi_k31_pro(&model.id) {
+                // K3.1 Pro accepts its floor as effort alone, without a thinking block.
+                params.insert("output_config".into(), json!({ "effort": "low" }));
+            } else if supports_adaptive_thinking(model) {
                 params.insert(
                     "thinking".into(),
                     json!({ "type": "adaptive", "display": display }),

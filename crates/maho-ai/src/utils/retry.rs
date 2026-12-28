@@ -132,6 +132,9 @@ const NON_QUOTA_NON_RETRYABLE_PATTERNS: &[&str] = &[
     r"tools\.[^ ]*function\.parameters",
     r"tools\.\d+\.function\.parameters",
     "invalid tool schema",
+    // An unsupported thinking mode is terminal even when a gateway reports a 500.
+    "does not support disabled thinking",
+    r"thinking\.type\.disabled\W{0,3}is not supported",
 ];
 
 static NON_QUOTA_NON_RETRYABLE_PATTERN: LazyLock<Regex> =
@@ -1426,6 +1429,20 @@ mod tests {
         assert!(!is_retryable_assistant_error(&error_message(
             MOONSHOT_TOOL_SCHEMA_REJECTION_MESSAGE
         )));
+    }
+
+    #[test]
+    fn disabled_thinking_rejections_are_terminal_even_through_a_gateway() {
+        let kimi = r#"400 {"error":{"type":"invalid_request_error","message":"K3.1 Pro does not support disabled thinking mode. Please enable thinking and try again, or choose another model."},"type":"error"}"#;
+        let anthropic = r#"400 {"type":"error","error":{"type":"invalid_request_error","message":"\"thinking.type.disabled\" is not supported for this model"}}"#;
+        let wrapped = format!("500 server_error: upstream said {kimi}");
+        for text in [kimi, anthropic, &wrapped] {
+            assert_eq!(
+                classify_error_message(text),
+                ErrorMessageClass::NonRetryable
+            );
+            assert!(!is_retryable_assistant_error(&error_message(text)));
+        }
     }
 
     /// "keeps genuine transient server errors retryable alongside schema rejections"
