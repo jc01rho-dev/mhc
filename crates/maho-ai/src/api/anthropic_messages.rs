@@ -2573,7 +2573,9 @@ fn create_client(
         if let Some(beta_header) = &beta_header {
             base.insert("anthropic-beta".into(), Some(beta_header.clone()));
         }
-        if let Some(affinity_key) = affinity_key.filter(|_| compat.send_session_affinity_headers) {
+        if let Some(affinity_key) =
+            affinity_key.filter(|key| compat.send_session_affinity_headers && !key.is_empty())
+        {
             let header = if compat.session_affinity_format
                 == Some(crate::types::AnthropicSessionAffinityFormat::Openrouter)
             {

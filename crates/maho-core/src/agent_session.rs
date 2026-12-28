@@ -20028,6 +20028,7 @@ impl AgentSession {
                                 api_key: auth.api_key,
                                 env: auth.env,
                                 signal: Some(stream_signal),
+                                affinity_session_id: Some(self.session_id()),
                                 headers: auth.headers.map(|headers| {
                                     headers
                                         .into_iter()

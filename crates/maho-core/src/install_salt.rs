@@ -33,28 +33,28 @@ fn private_file(path: &Path, salt: &[u8]) -> std::io::Result<()> {
     options.open(path)?.write_all(salt)
 }
 
+/// The stored salt, or `None` after removing a file of the wrong length. A file another process has
+/// already replaced is read again instead of removed.
+fn read_stored_salt(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    #[cfg(unix)]
+    let inode = std::os::unix::fs::MetadataExt::ino(&fs::metadata(path)?);
+    let stored = fs::read(path)?;
+    if stored.len() == SALT_BYTES {
+        return Ok(Some(stored));
+    }
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::ino(&fs::metadata(path)?) != inode {
+        return fs::read(path).map(Some);
+    }
+    fs::remove_file(path)?;
+    Ok(None)
+}
+
 fn read_or_create_salt(path: &Path) -> std::io::Result<Vec<u8>> {
-    match fs::metadata(path) {
-        Ok(metadata) => {
-            let stored = fs::read(path)?;
-            if stored.len() == SALT_BYTES {
-                return Ok(stored);
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                if fs::metadata(path)?.ino() != metadata.ino() {
-                    return fs::read(path);
-                }
-            }
-            #[cfg(not(unix))]
-            let _ = metadata;
-            match fs::remove_file(path) {
-                Ok(()) => (),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-                Err(error) => return Err(error),
-            }
-        }
+    match read_stored_salt(path) {
+        Ok(Some(stored)) => return Ok(stored),
+        Ok(None) => (),
+        // Absent from the start, or removed by a process repairing it at the same moment.
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
         Err(error) => return Err(error),
     }
