@@ -4,13 +4,14 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fs::{self, OpenOptions},
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 const SALT_BYTES: usize = 32;
-static SALTS: OnceLock<Mutex<HashMap<PathBuf, [u8; SALT_BYTES]>>> = OnceLock::new();
+type SaltSlot = Arc<OnceLock<[u8; SALT_BYTES]>>;
+static SALTS: OnceLock<Mutex<HashMap<PathBuf, SaltSlot>>> = OnceLock::new();
 
 fn random_salt() -> [u8; SALT_BYTES] {
     // UUID v4 uses the operating system CSPRNG. Hashing three UUIDs restores
@@ -33,18 +34,35 @@ fn private_file(path: &Path, salt: &[u8]) -> std::io::Result<()> {
     options.open(path)?.write_all(salt)
 }
 
+fn read_salt(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("expected a regular salt file"));
+    }
+    let mut bytes = Vec::with_capacity(SALT_BYTES + 1);
+    file.take((SALT_BYTES + 1) as u64).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 /// The stored salt, or `None` after removing a file of the wrong length. A file another process has
 /// already replaced is read again instead of removed.
 fn read_stored_salt(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
     #[cfg(unix)]
     let inode = std::os::unix::fs::MetadataExt::ino(&fs::metadata(path)?);
-    let stored = fs::read(path)?;
+    let stored = read_salt(path)?;
     if stored.len() == SALT_BYTES {
         return Ok(Some(stored));
     }
     #[cfg(unix)]
     if std::os::unix::fs::MetadataExt::ino(&fs::metadata(path)?) != inode {
-        return fs::read(path).map(Some);
+        return read_salt(path).map(Some);
     }
     fs::remove_file(path)?;
     Ok(None)
@@ -86,8 +104,8 @@ fn read_or_create_salt(path: &Path) -> std::io::Result<Vec<u8>> {
     // Cleanup is best effort; the final salt is already atomically published.
     let _ = fs::remove_file(staged);
     match result {
-        Ok(()) => fs::read(path),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => fs::read(path),
+        Ok(()) => Ok(salt.to_vec()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => read_salt(path),
         Err(error) => Err(error),
     }
 }
@@ -98,12 +116,15 @@ fn read_or_create_salt(path: &Path) -> std::io::Result<Vec<u8>> {
 /// unguessable and merely stop matching across restarts.
 pub fn install_salt(agent_dir: &Path, relative_path: &str) -> [u8; SALT_BYTES] {
     let path = agent_dir.join(relative_path);
-    let mut salts = SALTS
+    let slot = SALTS
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
-        .expect("install salts");
-    *salts.entry(path).or_insert_with_key(|path| {
-        read_or_create_salt(path)
+        .expect("install salts")
+        .entry(path.clone())
+        .or_default()
+        .clone();
+    *slot.get_or_init(|| {
+        read_or_create_salt(&path)
             .ok()
             .and_then(|stored| stored.try_into().ok())
             .unwrap_or_else(random_salt)
@@ -159,6 +180,32 @@ mod tests {
         assert_eq!(
             install_salt(&blocked, SALT_FILE),
             install_salt(&blocked, SALT_FILE)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_is_neither_read_nor_removed_as_a_damaged_salt() {
+        use std::os::unix::fs::FileTypeExt;
+        let directory = tempfile::tempdir().expect("directory");
+        let path = directory.path().join("salt");
+        nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRUSR).expect("fifo");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker_path = path.clone();
+        let worker = std::thread::spawn(move || {
+            tx.send(read_or_create_salt(&worker_path)).expect("reader");
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("bounded read")
+                .is_err()
+        );
+        worker.join().expect("worker");
+        assert!(
+            fs::symlink_metadata(path)
+                .expect("metadata")
+                .file_type()
+                .is_fifo()
         );
     }
 
