@@ -1,4 +1,4 @@
-import { assertCellLive, hasPendingContinuation, releaseCell, releasedCellError, runInCell } from "./cell-run-context.js";
+import { assertCellLive, hasPendingContinuation, releaseCell, releasedCellError, runInCell, setCellPromiseTracking } from "./cell-run-context.js";
 import { kernelToolCallContext } from "./kernel-tools-context.js";
 import { kernelToolError } from "./kernel-tools-errors.js";
 import { createKernelToolPump } from "./kernel-tools-pump.js";
@@ -61,7 +61,7 @@ export function createWorkerCore(transport, options) {
 			return;
 		}
 		const startedAtMs = performance.now();
-		const cell = { cellId: message.cellId, interruption: null, pendingInputs: 0, continuations: [] };
+		const cell = { cellId: message.cellId, interruption: null, pendingInputs: 0 };
 		const finish = result => {
 			// Even an error result authorizes reuse. Let stop_active retire the worker if a
 			// sibling or a callback inside it can still mutate objects in the next cell.
@@ -152,7 +152,9 @@ export function createWorkerCore(transport, options) {
 			applySessionEnvironment(message.sessionEnv);
 			installKernelWebView(requestWebViewPort);
 			installSecretResolverHook(callTool);
-			releasesCells = message.scopeHelper === true;
+			const scoped = message.scopeHelper === true;
+			if (scoped !== releasesCells) setCellPromiseTracking(scoped);
+			releasesCells = scoped;
 			runtime = new JsWorkerRuntime({
 				cwd: options.cwd,
 				parallelPoolWidth: options.parallelPoolWidth,
@@ -210,6 +212,7 @@ export function createWorkerCore(transport, options) {
 	return {
 		dispose() {
 			unsubscribe();
+			if (releasesCells) setCellPromiseTracking(false);
 			globalThis.__senpi_restore_console__?.();
 		},
 	};

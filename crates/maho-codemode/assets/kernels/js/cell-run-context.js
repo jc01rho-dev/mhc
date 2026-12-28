@@ -6,8 +6,12 @@ import { AsyncLocalStorage } from "node:async_hooks";
 const cellRuns = new AsyncLocalStorage();
 const releasedInterruptions = new WeakMap();
 const MAX_CAUSE_DEPTH = 8;
+const MIN_SWEEP = 1024;
 
 export function runInCell(cell, run) {
+	cell.pendingCallbacks = 0;
+	cell.continuations = [];
+	cell.nextSweep = MIN_SWEEP;
 	return cellRuns.run(cell, run);
 }
 
@@ -77,39 +81,66 @@ export function cellOfRejection(reason) {
 	return cellRuns.getStore();
 }
 
-// A callback belongs to the cell attaching it, not the one that created the promise.
-// Rejecting an enclosing new Promise cannot cancel that callback. Observe its chain
-// without installing a rejection handler or retaining completed values until stop.
-function then(onFulfilled, onRejected) {
-	const chain = Promise.prototype.then.call(this, onFulfilled, onRejected);
-	const cell = currentCell();
-	if (cell?.continuations) cell.continuations.push(new WeakRef(chain));
-	// A custom Symbol.species can return a frozen object or supply its own then.
-	if (Object.getPrototypeOf(chain) !== Promise.prototype || !Object.isExtensible(chain) || Object.hasOwn(chain, "then")) return chain;
-	return withCellThen(chain);
+const nativeThen = Promise.prototype.then;
+
+function pending(ref) {
+	const chain = ref.deref();
+	return chain !== undefined && Bun.peek.status(chain) === "pending";
 }
 
-// Only decorate fresh promises from the cell facade, never the worker's prototype
-// or an existing promise passed through Promise.resolve by identity.
-function withCellThen(promise) {
-	return Object.defineProperty(promise, "then", { value: then, configurable: true, writable: true });
+// An async callback can outlive its reaction. For a plain thenable, observe the
+// adopting chain instead of reading .then a second time or consuming a rejection.
+function trackAsyncResult(cell, result, chain) {
+	if (result === null || (typeof result !== "object" && typeof result !== "function")) return;
+	const work = Bun.peek.status(result) === "pending" ? result : chain;
+	if (Bun.peek.status(work) !== "pending") return;
+	cell.continuations.push(new WeakRef(work));
+	// Amortize pruning across long runs, including batches of mostly pending work.
+	if (cell.continuations.length >= cell.nextSweep) {
+		cell.continuations = cell.continuations.filter(pending);
+		cell.nextSweep = Math.max(MIN_SWEEP, cell.continuations.length * 2);
+	}
+}
+
+function ignore() {}
+
+// Async functions and I/O bypass the cell's Promise constructor. Count reactions
+// at attachment, not via the chain returned by then (species can return any object).
+const scopedThen = new Proxy(nativeThen, {
+	apply(target, promise, args) {
+		const cell = currentCell();
+		// A late resource can still carry the stopped run's context after finish.
+		if (!cell?.continuations) return Reflect.apply(target, promise, cell?.released ? [ignore, ignore] : args);
+		const react = (callback, rejected) => value => {
+			cell.pendingCallbacks--;
+			if (cell.released && !cell.continuations) return;
+			if (typeof callback !== "function") {
+				if (rejected) throw value;
+				return value;
+			}
+			const result = callback(value);
+			if (cell.continuations) trackAsyncResult(cell, result, chain);
+			return result;
+		};
+		const chain = Reflect.apply(target, promise, [react(args[0], false), react(args[1], true)]);
+		cell.pendingCallbacks++;
+		return chain;
+	},
+});
+
+export function setCellPromiseTracking(enabled) {
+	Promise.prototype.then = enabled ? scopedThen : nativeThen;
 }
 
 export function hasPendingContinuation(cell) {
-	return cell.continuations.some(ref => {
-		const chain = ref.deref();
-		return chain !== undefined && Bun.peek.status(chain) === "pending";
-	});
+	return cell.pendingCallbacks > 0 || cell.continuations.some(pending);
 }
 
 // Only new Promise and Promise.withResolvers create a resolver pair owned by the cell.
 const nativeMethods = new Map();
 for (const name of ["resolve", "reject", "try"]) {
 	const method = Promise[name]?.bind(Promise);
-	if (method) nativeMethods.set(name, (...args) => {
-		const result = method(...args);
-		return result === args[0] ? result : withCellThen(result);
-	});
+	if (method) nativeMethods.set(name, method);
 }
 
 // A combinator can settle before its inputs. Track the actual input (including a .then chain
@@ -119,7 +150,7 @@ function* trackInputs(cell, inputs) {
 	for (const input of inputs) {
 		const promise = Promise.resolve(input);
 		cell.pendingInputs++;
-		Promise.prototype.then.call(promise, settled, settled);
+		nativeThen.call(promise, settled, settled);
 		yield promise;
 	}
 }
@@ -128,7 +159,7 @@ for (const name of ["all", "allSettled", "race", "any"]) {
 	const combine = Promise[name].bind(Promise);
 	nativeMethods.set(name, inputs => {
 		const cell = currentCell();
-		return withCellThen(combine(cell ? trackInputs(cell, inputs) : inputs));
+		return combine(cell ? trackInputs(cell, inputs) : inputs);
 	});
 }
 
@@ -157,7 +188,7 @@ export const cellPromise = new Proxy(Promise, {
 				throw error;
 			}
 		});
-		return withCellThen(promise);
+		return promise;
 	},
 });
 
