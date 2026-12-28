@@ -9,8 +9,13 @@ export function captureLastExpression(code) {
 	// Try the entire object expression before accepting a split at `}`: `{} + 2` is one expression,
 	// but `{ using x = null; } + 2` ends a block and `{} /re/.test(s)` starts a regex.
 	if (bareBlockStart !== undefined) {
-		const candidate = code.slice(bareBlockStart, expressionEnd).trim().replace(/;+$/u, "");
-		if (compilesAsJavaScript(`return (${candidate}\n);`)) start = bareBlockStart;
+		const candidateCompiles = (end) => {
+			const candidate = code.slice(bareBlockStart, end).trim().replace(/;+$/u, "");
+			return compilesAsJavaScript(`return (${candidate}\n);`);
+		};
+		// A tentative block close makes a following `/` look like a regex start and can swallow the
+		// expression terminator through a trailing comment; retry with the bare braces as an object literal.
+		if (candidateCompiles(expressionEnd) || candidateCompiles(scanTopLevelStatements(code, true).expressionEnd)) start = bareBlockStart;
 		else if (start === bareBlockStart) return code;
 	}
 	// In a confirmed object expression `return` can be a property name, not a cell return.
@@ -47,7 +52,7 @@ const NEVER_STARTS_STATEMENT_RE = /[;?,=*%&|^<>]/u;
  * control statement's body, a function or class declaration's body) is a block statement: its `}` ends the statement,
  * so whatever follows on the same line starts the next one.
  */
-function scanTopLevelStatements(code) {
+function scanTopLevelStatements(code, bareBlockIsObject = false) {
 	let start = 0;
 	let round = 0;
 	let square = 0;
@@ -162,11 +167,12 @@ function scanTopLevelStatements(code) {
 			// Only statement blocks inherit the cell's return scope. Once inside a function,
 			// arrow, class or object, even a nested control block belongs to that scope.
 			const bare = curly === 0 ? atStatementStart(index) : /[{};:]/u.test(lastSignificant);
-			const statement = bare || previousControlClose || BLOCK_KEYWORDS.has(previousToken);
+			const bareObject = bareBlockIsObject && curly === 0 && bare;
+			const statement = !bareObject && (bare || previousControlClose || BLOCK_KEYWORDS.has(previousToken));
 			if (statement) cellBlockDepth += 1;
 			if (curly === 0) {
 				if (bare) bareBlockStart = start;
-				topBlock = declarationHead || statement ? { doWhile: previousToken === "do" } : null;
+				topBlock = !bareObject && (declarationHead || statement) ? { doWhile: previousToken === "do" } : null;
 				declarationHead = false;
 			}
 		}
