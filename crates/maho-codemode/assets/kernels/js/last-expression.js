@@ -71,7 +71,13 @@ function scanTopLevelStatements(code, bareBlockIsObject = false) {
 	let pendingDoWhile = false;
 	let firstReturn;
 	let cellBlockDepth = 0;
+	// A function or class body never inherits the cell's return scope, even after a line break.
+	let bodyHead = false;
+	let nestedStatementStart;
+	// Track pending ternary `?`s by nesting depth so an expression colon is not mistaken for a block boundary.
+	let expressionColon = false;
 	const controlParens = [];
+	const pendingQuestions = [];
 	const atStatementStart = (index) => nextSignificantIndex(code, start) === index;
 	for (let index = 0; index < code.length; index += 1) {
 		const char = code[index];
@@ -85,20 +91,25 @@ function scanTopLevelStatements(code, bareBlockIsObject = false) {
 			continue;
 		}
 		if (isLineTerminator(char)) {
-			if (round === 0 && square === 0 && curly === 0) {
+			if (round === 0 && square === 0 && (curly === 0 || curly === cellBlockDepth)) {
 				if (!canStartRegex) {
 					const nextIndex = nextSignificantIndex(code, index + 1);
-					if (nextIndex < code.length && !isStatementContinuation(code, nextIndex, lastSignificant)) start = nextIndex;
+					if (nextIndex < code.length && !isStatementContinuation(code, nextIndex, lastSignificant)) {
+						if (curly === 0) start = nextIndex;
+						else nestedStatementStart = nextIndex;
+					}
 				}
-				canStartRegex = true;
+				if (curly === 0) canStartRegex = true;
 			}
 			continue;
 		}
 		if (/\s/u.test(char)) continue;
 		const previousToken = lastToken;
 		const previousControlClose = afterControlParen;
+		const previousExpressionColon = expressionColon;
 		lastToken = "";
 		afterControlParen = false;
+		expressionColon = false;
 		if (pendingStatementEnd) {
 			pendingStatementEnd = false;
 			const token = isIdentifierStart(char) ? code.slice(index, readIdentifier(code, index)) : "";
@@ -126,6 +137,9 @@ function scanTopLevelStatements(code, bareBlockIsObject = false) {
 			const atTopLevel = round === 0 && square === 0 && curly === 0;
 			if (token === "return" && !isPropertyName && round === 0 && square === 0 && curly === cellBlockDepth) {
 				firstReturn ??= index;
+			}
+			if (round === 0 && square === 0 && curly === cellBlockDepth && !isPropertyName && (token === "function" || token === "class")) {
+				bodyHead = true;
 			}
 			if (atTopLevel && !isPropertyName) {
 				if (token === "async") asyncAtStatementStart = atStatementStart(index);
@@ -166,9 +180,14 @@ function scanTopLevelStatements(code, bareBlockIsObject = false) {
 		if (char === "{" && round === 0 && square === 0 && curly === cellBlockDepth) {
 			// Only statement blocks inherit the cell's return scope. Once inside a function,
 			// arrow, class or object, even a nested control block belongs to that scope.
-			const bare = curly === 0 ? atStatementStart(index) : /[{};:]/u.test(lastSignificant);
+			const bare = curly === 0
+				? atStatementStart(index)
+				: /[{};]/u.test(lastSignificant) ||
+					(lastSignificant === ":" && !previousExpressionColon) ||
+					(!bodyHead && nestedStatementStart === index);
 			const bareObject = bareBlockIsObject && curly === 0 && bare;
 			const statement = !bareObject && (bare || previousControlClose || BLOCK_KEYWORDS.has(previousToken));
+			bodyHead = false;
 			if (statement) cellBlockDepth += 1;
 			if (curly === 0) {
 				if (bare) bareBlockStart = start;
@@ -210,6 +229,13 @@ function scanTopLevelStatements(code, bareBlockIsObject = false) {
 			lastSignificant = char;
 			pendingControlParen = false;
 			continue;
+		}
+		if (char === "?") {
+			if (next !== "?" && next !== "." && code[index - 1] !== "?") pendingQuestions.push(`${round}:${square}:${curly}`);
+		} else if (char === ":") {
+			const depth = `${round}:${square}:${curly}`;
+			expressionColon = pendingQuestions.at(-1) === depth;
+			if (expressionColon) pendingQuestions.pop();
 		}
 		canStartRegex = isExpressionOperator(char) || char === ",";
 		lastSignificant = char;
