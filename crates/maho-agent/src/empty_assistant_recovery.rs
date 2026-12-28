@@ -7,7 +7,7 @@ use maho_ai::tool_call_middleware::{
     get_tool_call_format, has_kimi_text_tool_call_recovery, should_recover_text_tool_calls,
 };
 use maho_ai::types::{
-    AssistantMessage, AssistantMessageEvent, AssistantMessageEventStream, ErrorReason,
+    AssistantMessage, AssistantMessageEvent, AssistantMessageEventStream, ErrorReason, Message,
 };
 use maho_ai::utils::assistant_capture::{
     CaptureHint, CapturedEvent, FrozenProgress, assistant_events, carry_assistant_capture,
@@ -49,9 +49,30 @@ fn replaced(source: &CapturedEvent, error: AssistantMessage) -> CapturedEvent {
     )
 }
 
-fn is_empty_stop(message: &AssistantMessage) -> bool {
-    message.stop_reason == maho_ai::types::StopReason::Stop
-        && !has_visible_assistant_content(message)
+fn is_empty_stop(message: &AssistantMessage, policy: CommitPolicy) -> bool {
+    if message.stop_reason != maho_ai::types::StopReason::Stop
+        || has_visible_assistant_content(message)
+    {
+        return false;
+    }
+    // Only an explicit native end_turn can acknowledge an already delivered reply.
+    !(policy.delivered
+        && message.api == "anthropic-messages"
+        && message.raw_stop_reason.as_deref() == Some("end_turn"))
+}
+
+fn follows_delivered_message(messages: &[Message]) -> bool {
+    let Some(Message::ToolResult(last)) = messages.last() else {
+        return false;
+    };
+    if last.is_error || last.tool_name != "send_message" {
+        return false;
+    }
+    let Some(details) = last.details.as_ref().and_then(serde_json::Value::as_object) else {
+        return false;
+    };
+    details.get("kind").and_then(serde_json::Value::as_str) == Some("send_result")
+        && details.get("status").and_then(serde_json::Value::as_str) == Some("done")
 }
 
 fn is_empty_tool_use(message: &AssistantMessage) -> bool {
@@ -70,6 +91,7 @@ fn is_empty_tool_use(message: &AssistantMessage) -> bool {
 /// leaked protocol fragment forwarded live could never be retracted (#759).
 #[derive(Debug, Clone, Copy)]
 struct CommitPolicy {
+    delivered: bool,
     thinking_commits: bool,
 }
 
@@ -218,7 +240,7 @@ async fn run_retrying_stream(
                 } => {
                     let done_reason = *reason;
                     let empty_tool_use = is_empty_tool_use(message);
-                    if is_empty_stop(message) || empty_tool_use {
+                    if is_empty_stop(message, policy) || empty_tool_use {
                         if forwarding {
                             outer_stream.push_captured(
                                 replaced(
@@ -342,10 +364,12 @@ pub fn with_empty_assistant_recovery(model: &Model, stream_function: StreamFn) -
     {
         return stream_function;
     }
-    let policy = CommitPolicy {
-        thinking_commits: !has_kimi_text_tool_call_recovery(model),
-    };
+    let thinking_commits = !has_kimi_text_tool_call_recovery(model);
     Arc::new(move |requested_model, context, options| {
+        let policy = CommitPolicy {
+            delivered: follows_delivered_message(&context.messages),
+            thinking_commits,
+        };
         let stream_function = stream_function.clone();
         let create_stream = {
             let stream_function = stream_function.clone();
@@ -455,6 +479,7 @@ mod cancellation_tests {
             first,
             create,
             CommitPolicy {
+                delivered: false,
                 thinking_commits: true,
             },
             active,
