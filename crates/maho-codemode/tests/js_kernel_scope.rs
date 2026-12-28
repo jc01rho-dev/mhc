@@ -405,16 +405,19 @@ const { value: guarded } = await new Promise(() => ready()).catch(() => ({ value
     assert_eq!(value(&after), json!(42));
 }
 
-async fn assert_pending_callback_retires_worker(session: &str, code: &str) {
+const PENDING_GATE: &str =
+    "globalThis.gate = new Promise(resolve => { globalThis.resumeOld = resolve; }); return 1;";
+const NATIVE_ASYNC_GATE: &str = r#"globalThis.gate = (async () => {
+  await new Promise(resolve => {
+    globalThis.resumeOld = resolve;
+  });
+})();
+return 1;"#;
+
+async fn assert_pending_callback_retires_worker(session: &str, gate: &str, code: &str) {
     let kernel = scope_kernel(session).await;
     let before = kernel
-        .run(
-            input(
-                "before",
-                "globalThis.gate = new Promise(resolve => { globalThis.resumeOld = resolve; }); return 1;",
-            ),
-            |_| {},
-        )
+        .run(input("before", gate), |_| {})
         .await
         .expect("before");
     assert_eq!(value(&before), json!(1));
@@ -425,6 +428,7 @@ async fn assert_pending_callback_retires_worker(session: &str, code: &str) {
                 "after",
                 r#"globalThis.state = { value: 42 };
 globalThis.resumeOld?.();
+if (typeof gate !== "undefined") await gate;
 await Promise.resolve();
 return state.value;"#,
             ),
@@ -441,6 +445,7 @@ return state.value;"#,
 async fn a_rejected_all_cannot_leave_a_callback_to_mutate_the_next_cell() {
     assert_pending_callback_retires_worker(
         "scope-pending-sibling",
+        PENDING_GATE,
         r#"await Promise.all([
   gate.then(() => { globalThis.state.value = 0; }),
   new Promise(() => ready())
@@ -453,12 +458,29 @@ async fn a_rejected_all_cannot_leave_a_callback_to_mutate_the_next_cell() {
 async fn rejecting_a_wrapper_does_not_cancel_its_callback_on_an_earlier_promise() {
     assert_pending_callback_retires_worker(
         "scope-pending-callback",
+        PENDING_GATE,
         r#"await Promise.all([
   new Promise(resolve => {
     gate.then(() => { globalThis.state.value = 0; resolve(); });
   }),
   new Promise(() => ready())
 ]);"#,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_native_async_promise_callback_cannot_mutate_the_next_cell() {
+    assert_pending_callback_retires_worker(
+        "scope-pending-native-async",
+        NATIVE_ASYNC_GATE,
+        r#"await new Promise(resolve => {
+  gate.then(() => {
+    globalThis.state.value = 0;
+    resolve();
+  });
+  ready();
+});"#,
     )
     .await;
 }
