@@ -8893,7 +8893,7 @@ async fn deliver_next_queued(session: &AgentSession) {
         .into_iter()
         .next()
         .expect("a queued message");
-    assert!(session.agent.remove_queued_message(&message));
+    assert!(session.agent.remove_queued_message(&message, None));
     session
         .process_agent_event(
             maho_agent::types::AgentEvent::MessageStart {
@@ -24735,6 +24735,48 @@ async fn pending_post_compaction_prompt_defers_agent_queue_ownership() {
     assert!(!session.state().prompt_start_pending);
     assert!(!session.work_barrier.has_active_work());
     assert!(!session.agent.has_queued_messages());
+}
+
+#[tokio::test]
+async fn spending_the_exemption_restores_steers_in_order_without_reclaiming_a_follow_up() {
+    let session = test_session();
+    {
+        let mut state = session.state();
+        state.prompt_start_pending = true;
+        state.post_compaction_assistant_generation = Some(state.assistant_generation);
+    }
+    session
+        .steer("parked", None, Default::default())
+        .await
+        .expect("parked steer");
+    session.state().prompt_start_pending = false;
+
+    // A kept run can move a person's steer to follow-up while its record still says steer.
+    session
+        .steer("moved", None, Default::default())
+        .await
+        .expect("person steer");
+    let (_, _, moved) = session
+        .agent
+        .take_queued_message(|_| true)
+        .expect("native steer");
+    session.agent.follow_up(moved.clone());
+    session
+        .steer("newer", None, Default::default())
+        .await
+        .expect("newer steer");
+    assert_eq!(native_queued_texts(&session), ["newer", "moved"]);
+
+    session.state().assistant_generation += 1;
+    session.persist_message_end(&usage_assistant("stop", 10, None), None);
+    assert!(session.consume_post_compaction_usage_exemption());
+    assert_eq!(native_queued_texts(&session), ["parked", "newer", "moved"]);
+    assert_eq!(
+        session
+            .agent
+            .queued_messages(maho_agent::types::PendingQueue::FollowUp),
+        [moved]
+    );
 }
 
 #[tokio::test]

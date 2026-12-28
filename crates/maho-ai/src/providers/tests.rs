@@ -362,6 +362,106 @@ fn registers_kimi_coding_k3_1_pro_rows_with_the_documented_limits() {
         let compat = model.compat.expect("compat");
         assert_eq!(compat.get("forceAdaptiveThinking"), Some(&json!(true)));
         assert_eq!(compat.get("allowEmptySignature"), Some(&json!(true)));
+        assert_eq!(compat.get("supportsDisabledThinking"), Some(&json!(false)));
+    }
+}
+
+#[test]
+fn thinking_only_catalog_rows_clamp_off_to_their_first_supported_level() {
+    use crate::models::{
+        clamp_thinking_level, get_supported_thinking_levels, infer_thinking_level_map,
+    };
+    use ModelThinkingLevel::Off;
+
+    let mut kimi_ids = BTreeSet::new();
+    for model in get_builtin_providers()
+        .into_iter()
+        .flat_map(get_builtin_models)
+        .filter(|model| {
+            model.reasoning
+                && infer_thinking_level_map(model).is_some_and(|map| map.get(&Off) == Some(&None))
+        })
+    {
+        let levels = get_supported_thinking_levels(&model);
+        assert!(!levels.contains(&Off), "{}/{}", model.provider, model.id);
+        assert_eq!(
+            levels.first(),
+            Some(&clamp_thinking_level(&model, Off)),
+            "{}/{}",
+            model.provider,
+            model.id
+        );
+        if model.provider == "kimi-coding" {
+            kimi_ids.insert(model.id);
+        }
+    }
+    assert!(kimi_ids.contains("k3.1-pro"));
+    assert!(kimi_ids.contains("k3.1-pro-highspeed"));
+}
+
+async fn kimi_payload(
+    mut model: Model,
+    reasoning: Option<crate::types::ThinkingLevel>,
+) -> serde_json::Value {
+    let (send, received) = std::sync::mpsc::channel();
+    model.base_url = "http://127.0.0.1:0".into();
+    let mut options = SimpleStreamOptions {
+        reasoning,
+        ..Default::default()
+    };
+    options.stream.request.api_key = Some("fake-key".into());
+    options.stream.request.max_retries = Some(0);
+    options.stream.request.async_on_payload = Some(Arc::new(move |payload, _, _| {
+        send.send(payload).expect("capture payload");
+        Box::pin(async { Err("fixture complete".into()) })
+    }));
+    let stream =
+        crate::api::anthropic_messages::stream_simple(&model, &simple_context(), Some(options));
+    tokio::time::timeout(std::time::Duration::from_secs(5), stream.result())
+        .await
+        .expect("bounded request")
+        .expect("assistant message");
+    received.try_recv().expect("Kimi request payload")
+}
+
+#[tokio::test]
+async fn kimi_pro_sends_only_low_effort_for_off_and_the_clamped_floor() {
+    for id in ["k3.1-pro", "k3.1-pro-highspeed"] {
+        let model = get_builtin_model("kimi-coding", id).expect("Kimi Pro");
+        let level = crate::models::clamp_thinking_level(&model, ModelThinkingLevel::Off);
+        assert_eq!(level, ModelThinkingLevel::Low);
+        for reasoning in [None, Some(crate::types::ThinkingLevel::Low)] {
+            let body = kimi_payload(model.clone(), reasoning).await;
+            assert!(body.get("thinking").is_none(), "{id}: {body}");
+            assert_eq!(body["output_config"], json!({"effort": "low"}), "{id}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn kimi_pro_without_catalog_metadata_never_sends_disabled_thinking() {
+    for id in ["k3.1-pro", "gateway/Kimi-K3.1-Pro-Highspeed"] {
+        let mut model = get_builtin_model("kimi-coding", "k3.1-pro").expect("Kimi Pro");
+        model.id = id.into();
+        model.provider = "some-gateway".into();
+        model.compat = None;
+        model.thinking_level_map = None;
+        let body = kimi_payload(model, None).await;
+        assert_ne!(body["thinking"]["type"], "disabled", "{id}");
+    }
+}
+
+#[tokio::test]
+async fn kimi_k3_clamps_off_to_low_but_keeps_disabled_for_direct_requests() {
+    for id in ["k3", "k3-256k"] {
+        let model = get_builtin_model("kimi-coding", id).expect("Kimi K3");
+        assert_eq!(
+            crate::models::clamp_thinking_level(&model, ModelThinkingLevel::Off),
+            ModelThinkingLevel::Low
+        );
+        let body = kimi_payload(model, None).await;
+        assert_eq!(body["thinking"], json!({"type": "disabled"}), "{id}");
+        assert!(body.get("output_config").is_none(), "{id}");
     }
 }
 

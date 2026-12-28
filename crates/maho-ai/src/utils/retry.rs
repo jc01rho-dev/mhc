@@ -1,6 +1,8 @@
 //! Port of senpi packages/ai/src/utils/retry.ts.
 
-use crate::types::{AbortSource, AssistantMessage, AssistantStopDetails, StopReason};
+use crate::types::{
+    AbortSource, AssistantMessage, AssistantStopDetails, StopReason, UsageLimitScope,
+};
 use crate::utils::abort::AbortSignal;
 use crate::utils::empty_response_errors::{
     FORWARDED_EMPTY_RESPONSE_ERROR, FORWARDED_EMPTY_TOOL_USE_ERROR,
@@ -76,7 +78,8 @@ fn owned(patterns: &[&str]) -> Vec<String> {
     patterns.iter().map(|p| (*p).to_owned()).collect()
 }
 
-static NON_RETRYABLE_PROVIDER_ERROR_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+/// senpi ai `QUOTA_EXHAUSTION_PATTERNS`: account quota, budget, credit, and billing exhaustion.
+fn quota_exhaustion_patterns() -> Vec<String> {
     let mut patterns = owned(&[
         "GoUsageLimitError",
         "FreeUsageLimitError",
@@ -92,16 +95,71 @@ static NON_RETRYABLE_PROVIDER_ERROR_PATTERN: LazyLock<Regex> = LazyLock::new(|| 
     patterns.extend(owned(USAGE_LIMIT_EXHAUSTION.markers));
     patterns.push(regex::escape(ANTHROPIC_THIRD_PARTY_BILLING_MARKER));
     patterns.push(regex::escape(GOOGLE_PLAN_ALLOWANCE_MARKER));
-    patterns.extend(owned(&[
-        r"(?:is not|are not) (?:supported|available) on the Google AI Ultra plan",
-        r"\b401\b[^\n]*run /login to sign in again",
-        r"invalid request: tools\.",
-        r"invalid request: functions\.",
-        r"tools\.[^ ]*function\.parameters",
-        r"tools\.\d+\.function\.parameters",
-        "invalid tool schema",
-    ]));
+    patterns
+}
+
+/// Quota markers that prove a spent account on their own. The bare `billing` substring is
+/// deliberately excluded: senpi#4632 shows a gateway 503 whose body merely mentions a billing
+/// lookup ("resolve Billing Scope: ... dial tcp: i/o timeout") — a dependency failure, not a
+/// spent account — and the substring also matches inside the code token
+/// `workspace_billing_scope_unavailable`.
+static STRONG_QUOTA_EXHAUSTION_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    let patterns: Vec<String> = quota_exhaustion_patterns()
+        .into_iter()
+        .filter(|pattern| pattern != "billing")
+        .collect();
     provider_error_pattern(&patterns)
+});
+
+/// Transient server-side evidence that gates bare billing prose (senpi#4632): a 5xx status token
+/// in the message, or the OpenAI-envelope `server_error` type. A genuine quota refusal carries an
+/// explicit code (insufficient_quota, usage_limit_reached, credits_required, ...) and keeps its
+/// verdict via the strong pattern above, whatever status wraps it.
+static TRANSIENT_SERVER_SIGNAL_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    RegexBuilder::new(
+        r#"(?:^|[^0-9])(?:500|502|503|504|520|522|524)(?:[^0-9]|$)|"type"\s*:\s*"server_error""#,
+    )
+    .case_insensitive(true)
+    .build()
+    .unwrap_or_else(|e| panic!("transient server signal pattern: {e}"))
+});
+
+const NON_QUOTA_NON_RETRYABLE_PATTERNS: &[&str] = &[
+    r"(?:is not|are not) (?:supported|available) on the Google AI Ultra plan",
+    r"\b401\b[^\n]*run /login to sign in again",
+    r"invalid request: tools\.",
+    r"invalid request: functions\.",
+    r"tools\.[^ ]*function\.parameters",
+    r"tools\.\d+\.function\.parameters",
+    "invalid tool schema",
+    // An unsupported thinking mode is terminal even when a gateway reports a 500.
+    "does not support disabled thinking",
+    r"thinking\.type\.disabled\W{0,3}is not supported",
+];
+
+static NON_QUOTA_NON_RETRYABLE_PATTERN: LazyLock<Regex> =
+    LazyLock::new(|| provider_error_pattern(&owned(NON_QUOTA_NON_RETRYABLE_PATTERNS)));
+
+// Legacy status text includes SDK status prefixes and the empty-body gateway's "returned 408".
+static MISTRAL_HTTP_STATUS_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
+    RegexBuilder::new(r"^(?:Error:\s*)?Mistral API error \(([45][0-9]{2})\):")
+        .case_insensitive(true)
+        .build()
+        .unwrap_or_else(|e| panic!("mistral status pattern: {e}"))
+});
+static HTTP_STATUS_IN_MESSAGE: LazyLock<Regex> = LazyLock::new(|| {
+    RegexBuilder::new(
+        r"(?:^(?:Error:\s*)?|\b(?:HTTP|status|returned)\s+)([45][0-9]{2})(?:[\s),:]|$)",
+    )
+    .case_insensitive(true)
+    .build()
+    .unwrap_or_else(|e| panic!("status pattern: {e}"))
+});
+static HTTP_408_REASON_PHRASE: LazyLock<Regex> = LazyLock::new(|| {
+    RegexBuilder::new(r"\b408\s+Request\s+Timeout\b")
+        .case_insensitive(true)
+        .build()
+        .unwrap_or_else(|e| panic!("408 reason pattern: {e}"))
 });
 
 static RETRYABLE_PROVIDER_ERROR_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
@@ -148,6 +206,7 @@ static RETRYABLE_PROVIDER_ERROR_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
         "timed? out",
         "timeout",
         "terminated",
+        "ECONNRESET",
         "websocket.?closed",
         "websocket.?error",
         "ended without",
@@ -407,10 +466,15 @@ pub fn is_retryable_assistant_error(message: &AssistantMessage) -> bool {
     {
         return false;
     }
-    match message.error_message.as_deref() {
-        Some(error) if !error.is_empty() => is_retryable_error_message(error),
-        _ => false,
-    }
+    let http_status = message
+        .provider_diagnostic
+        .as_ref()
+        .and_then(|diagnostic| diagnostic.http_status);
+    message.error_message.as_deref().is_some_and(|error| {
+        !error.is_empty()
+            && classify_error_message_with_status(error, http_status)
+                == ErrorMessageClass::Retryable
+    })
 }
 
 static PROVIDER_STREAM_STALL_ERROR_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
@@ -498,6 +562,10 @@ pub struct ProviderStallDescriptionOptions {
     pub attempts: Option<u32>,
     pub model: Option<String>,
     pub recovery: Option<StallRecovery>,
+    /// The usage-limit scope `describeProviderFailureForUser` words, when the failure is a limit.
+    pub usage_limit: Option<UsageLimitScope>,
+    /// The account limit's reset as the caller knows it, used when the provider text names none.
+    pub resets_at: Option<String>,
 }
 
 /// JS number-to-string for the rounded one-decimal values produced here.
@@ -611,15 +679,57 @@ impl ErrorMessageClass {
     }
 }
 
-pub fn classify_error_message(error_message: &str) -> ErrorMessageClass {
+static QUOTA_EXHAUSTION_PATTERN: LazyLock<Regex> =
+    LazyLock::new(|| provider_error_pattern(&quota_exhaustion_patterns()));
+
+fn is_quota_exhaustion_text(text: &str) -> bool {
+    QUOTA_EXHAUSTION_PATTERN.is_match(text)
+        // senpi#4632: bare "billing" prose on a transient 5xx is not a quota exhaustion unless a
+        // stronger quota marker is also present.
+        && (STRONG_QUOTA_EXHAUSTION_PATTERN.is_match(text)
+            || !TRANSIENT_SERVER_SIGNAL_PATTERN.is_match(text))
+}
+
+/// senpi ai `isQuotaExhaustionMessage`.
+pub fn is_quota_exhaustion_message(error_message: Option<&str>) -> bool {
+    let Some(error_message) = error_message else {
+        return false;
+    };
     let text = strip_provider_request_ids(error_message);
-    if error_message.is_empty() {
-        ErrorMessageClass::Unknown
-    } else if text.contains(GOOGLE_PLAN_RATE_LIMIT_MARKER) {
-        ErrorMessageClass::Retryable
-    } else if NON_RETRYABLE_PROVIDER_ERROR_PATTERN.is_match(&text) {
-        ErrorMessageClass::NonRetryable
-    } else if RETRYABLE_PROVIDER_ERROR_PATTERN.is_match(&text) {
+    is_quota_exhaustion_text(&text)
+}
+
+pub fn classify_error_message(error_message: &str) -> ErrorMessageClass {
+    classify_error_message_with_status(error_message, None)
+}
+
+fn http_status_in_message(text: &str) -> Option<u16> {
+    let captures = MISTRAL_HTTP_STATUS_PREFIX
+        .captures(text)
+        .or_else(|| HTTP_STATUS_IN_MESSAGE.captures(text))?;
+    captures.get(1)?.as_str().parse().ok()
+}
+
+/// Structured status takes precedence over legacy text for the 408 signal only.
+pub(super) fn classify_error_message_with_status(
+    error_message: &str,
+    http_status: Option<u16>,
+) -> ErrorMessageClass {
+    let text = strip_provider_request_ids(error_message);
+    if text.contains(GOOGLE_PLAN_RATE_LIMIT_MARKER) {
+        return ErrorMessageClass::Retryable;
+    }
+    if is_quota_exhaustion_text(&text) || NON_QUOTA_NON_RETRYABLE_PATTERN.is_match(&text) {
+        return ErrorMessageClass::NonRetryable;
+    }
+    // The Mistral prefix is the HTTP status; anything after it is free-form response text.
+    let status = http_status.or_else(|| http_status_in_message(&text));
+    // A reason phrase quoted in a non-408 body must not re-enter via the generic "timeout" pattern.
+    let without_408_reason = HTTP_408_REASON_PHRASE.replace_all(&text, "");
+    if status == Some(408)
+        || (status.is_none() && without_408_reason != text)
+        || RETRYABLE_PROVIDER_ERROR_PATTERN.is_match(&without_408_reason)
+    {
         ErrorMessageClass::Retryable
     } else {
         ErrorMessageClass::Unknown
@@ -753,6 +863,83 @@ mod tests {
         "500 server_error: Invalid request: tools.0.function.parameters: invalid tool schema";
     const GATEWAY_MODEL_REQUEST_REJECTED_MESSAGE: &str =
         "Error: The model request was rejected. Check the request and try again.";
+
+    /// "classifies legacy 408 text by its status wording"
+    #[test]
+    fn classifies_legacy_408_text_by_its_status_wording() {
+        for (message, retryable) in [
+            ("408 upstream request did not complete", true),
+            ("Provider failed with status 408", true),
+            ("Gateway error: 408 Request Timeout", true),
+            (
+                "Mistral API error (408): The gateway did not complete the request",
+                true,
+            ),
+            (
+                "Mistral API error (400): Expected a status other than HTTP 408 Request Timeout",
+                false,
+            ),
+            ("Invalid parameter at position 408", false),
+            ("400 Bad Request: max_tokens must be <= 408", false),
+            (
+                "400 Bad Request: expected a status other than HTTP 408 Request Timeout",
+                false,
+            ),
+        ] {
+            assert_eq!(is_retryable_error_message(message), retryable, "{message}");
+        }
+    }
+
+    /// "prefers structured HTTP $httpStatus to the body"
+    #[test]
+    fn prefers_structured_http_status_to_the_body() {
+        for (http_status, message, expected) in [
+            (408, "Request rejected by the gateway", true),
+            (408, "invalid tool schema", false),
+            (
+                400,
+                "Upstream provider gateway returned 408 with no response body",
+                false,
+            ),
+            (400, "HTTP 408 Request Timeout", false),
+        ] {
+            let mut assistant = error_message(message);
+            assistant.provider_diagnostic =
+                crate::utils::event_stream::StreamError::diagnostic_from_status(Some(http_status));
+            assert_eq!(
+                is_retryable_assistant_error(&assistant),
+                expected,
+                "{message}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retries_a_408_or_reset_connection_on_the_same_model_before_answering() {
+        for message in [
+            "Upstream provider gateway returned 408 with no response body",
+            "HTTP 408 Request Timeout",
+            "read ECONNRESET",
+        ] {
+            let mut calls = 0;
+            let response = retry_assistant_call(
+                || {
+                    calls += 1;
+                    std::future::ready(if calls < 3 {
+                        error_message(message)
+                    } else {
+                        ok_message()
+                    })
+                },
+                Some(&zero_delay_policy(true, 2)),
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(response.stop_reason, StopReason::Stop, "{message}");
+            assert_eq!(calls, 3, "{message}");
+        }
+    }
 
     /// "applies bounded injectable Codex-style jitter"
     #[test]
@@ -1242,6 +1429,20 @@ mod tests {
         assert!(!is_retryable_assistant_error(&error_message(
             MOONSHOT_TOOL_SCHEMA_REJECTION_MESSAGE
         )));
+    }
+
+    #[test]
+    fn disabled_thinking_rejections_are_terminal_even_through_a_gateway() {
+        let kimi = r#"400 {"error":{"type":"invalid_request_error","message":"K3.1 Pro does not support disabled thinking mode. Please enable thinking and try again, or choose another model."},"type":"error"}"#;
+        let anthropic = r#"400 {"type":"error","error":{"type":"invalid_request_error","message":"\"thinking.type.disabled\" is not supported for this model"}}"#;
+        let wrapped = format!("500 server_error: upstream said {kimi}");
+        for text in [kimi, anthropic, &wrapped] {
+            assert_eq!(
+                classify_error_message(text),
+                ErrorMessageClass::NonRetryable
+            );
+            assert!(!is_retryable_assistant_error(&error_message(text)));
+        }
     }
 
     /// "keeps genuine transient server errors retryable alongside schema rejections"
@@ -1873,6 +2074,50 @@ mod tests {
         assert_eq!(classify_error_message(""), ErrorMessageClass::Unknown);
     }
 
+    // senpi#4632: a custom OpenAI-compatible gateway answered 503 with a body whose message
+    // merely mentions a billing lookup ("resolve Billing Scope: ... dial tcp: i/o timeout").
+    const BILLING_SCOPE_503: &str = r#"opendesign API error (503): {"error":{"type":"server_error","code":"workspace_billing_scope_unavailable","message":"[code=workspace_billing_scope_unavailable] resolve Billing Scope: Get "https://amr-api.open-design.ai/api/internal/billing/scope/x": dial tcp: i/o timeout"}}"#;
+
+    #[test]
+    fn billing_scope_503_is_retryable_not_a_quota_exhaustion() {
+        assert_eq!(
+            classify_error_message(BILLING_SCOPE_503),
+            ErrorMessageClass::Retryable
+        );
+        assert!(!is_quota_exhaustion_message(Some(BILLING_SCOPE_503)));
+    }
+
+    #[test]
+    fn quota_refusal_stays_terminal_even_on_a_5xx_status() {
+        let quota_503 = r#"gateway API error (503): {"error":{"type":"server_error","code":"insufficient_quota","message":"insufficient_quota: you exceeded your current quota"}}"#;
+        assert_eq!(
+            classify_error_message(quota_503),
+            ErrorMessageClass::NonRetryable
+        );
+        assert!(is_quota_exhaustion_message(Some(quota_503)));
+    }
+
+    #[test]
+    fn genuine_429_quota_bodies_stay_terminal() {
+        let quota_429 = r#"openai API error (429): {"error":{"code":"insufficient_quota","message":"You exceeded your current quota"}}"#;
+        assert_eq!(
+            classify_error_message(quota_429),
+            ErrorMessageClass::NonRetryable
+        );
+        let credits_required = r#"anthropic API error (429): {"error":{"type":"rate_limit_error","message":"credits_required: Usage credits are required for this model."}}"#;
+        assert!(is_quota_exhaustion_message(Some(credits_required)));
+    }
+
+    #[test]
+    fn bare_billing_prose_without_a_transient_signal_stays_terminal() {
+        assert_eq!(
+            classify_error_message(
+                "The account billing is exhausted; purchase credits to continue."
+            ),
+            ErrorMessageClass::NonRetryable
+        );
+    }
+
     #[test]
     fn temporarily_busy_api_error_is_retryable_but_billing_is_not() {
         for message in [
@@ -1918,6 +2163,7 @@ mod tests {
             attempts: Some(2),
             model: Some("m1".into()),
             recovery: Some(StallRecovery::NoFallbackConfigured),
+            ..Default::default()
         };
         assert_eq!(
             describe_provider_stall_for_user(

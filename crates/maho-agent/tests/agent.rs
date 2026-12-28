@@ -359,11 +359,30 @@ async fn peek_and_remove_queued_messages() {
     assert!(agent.has_queued_messages());
 
     // remove_queued_message removes the target message
-    assert!(agent.remove_queued_message(&steering));
+    assert!(agent.remove_queued_message(&steering, None));
     assert_eq!(agent.peek_queued_messages(false), vec![follow_up.clone()]);
-    assert!(!agent.remove_queued_message(&steering));
-    assert!(agent.remove_queued_message(&follow_up));
+    assert!(!agent.remove_queued_message(&steering, None));
+    assert!(agent.remove_queued_message(&follow_up, None));
     assert_eq!(agent.peek_queued_messages(true), Vec::<AgentMessage>::new());
+    assert!(!agent.has_queued_messages());
+}
+
+#[test]
+fn removes_a_queued_message_only_from_the_named_queue() {
+    let agent = agent_with(unused_stream_fn());
+    let steer = user_message("steer");
+    let follow_up = user_message("follow-up");
+    agent.steer(steer.clone());
+    agent.follow_up(follow_up.clone());
+
+    assert!(!agent.remove_queued_message(&steer, Some(PendingQueue::FollowUp)));
+    assert!(!agent.remove_queued_message(&follow_up, Some(PendingQueue::Steering)));
+    assert_eq!(
+        agent.peek_queued_messages(true),
+        [steer.clone(), follow_up.clone()]
+    );
+    assert!(agent.remove_queued_message(&steer, Some(PendingQueue::Steering)));
+    assert!(agent.remove_queued_message(&follow_up, Some(PendingQueue::FollowUp)));
     assert!(!agent.has_queued_messages());
 }
 

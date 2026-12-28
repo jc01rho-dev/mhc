@@ -1,7 +1,9 @@
 //! Port of senpi packages/ai/src/utils/retry-profile/classifiers.ts.
 
 use super::types::{RetryClassification, RetryFailure, RetryFailureKind};
-use crate::utils::retry::{ErrorMessageClass, USAGE_LIMIT_EXHAUSTION, classify_error_message};
+use crate::utils::retry::{
+    ErrorMessageClass, USAGE_LIMIT_EXHAUSTION, classify_error_message_with_status,
+};
 
 const KIMI_RETRYABLE_STATUS_CODES: &[u16] = &[408, 409, 429, 500, 502, 503, 504, 529];
 
@@ -36,6 +38,7 @@ fn is_senpi_terminal_provider_code(code: &str) -> bool {
         || USAGE_LIMIT_EXHAUSTION.codes.contains(&code)
 }
 
+/// Structured status overrides quoted 408 text, but never a terminal failure or provider veto.
 pub fn classify_senpi_assistant_failure(failure: &RetryFailure) -> RetryClassification {
     use RetryFailureKind as K;
     if matches!(
@@ -44,7 +47,7 @@ pub fn classify_senpi_assistant_failure(failure: &RetryFailure) -> RetryClassifi
     ) {
         return RetryClassification::Terminal;
     }
-    let regex_verdict = classify_error_message(&failure.message);
+    let regex_verdict = classify_error_message_with_status(&failure.message, failure.status_code);
     if regex_verdict == ErrorMessageClass::NonRetryable
         || failure.should_retry == Some(false)
         || failure
@@ -481,6 +484,19 @@ mod tests {
         assert_eq!(
             classify_senpi_assistant_failure(&failure),
             RetryClassification::RateLimited
+        );
+    }
+
+    #[test]
+    fn does_not_treat_a_400_quoting_a_408_response_as_a_timeout() {
+        let failure = failure(
+            RetryFailureKind::HttpStatus,
+            "Expected a status other than HTTP 408 Request Timeout",
+            Some(400),
+        );
+        assert_eq!(
+            classify_senpi_assistant_failure(&failure),
+            RetryClassification::Terminal
         );
     }
 

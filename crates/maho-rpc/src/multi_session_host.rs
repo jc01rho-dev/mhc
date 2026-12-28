@@ -242,6 +242,7 @@ pub struct HostCore {
     /// The client each connection declared with `set_client_info { client_id }` (senpi#6443): two connections of one
     /// client share an id. A connection that named none is its own client, as it was without the capability.
     client_ids: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
+    remote_origins: crate::remote_origin_records::RemoteOrigins,
     bindings: std::sync::Arc<SessionBindings>,
     options: HostCoreOptions,
     /// Resolved `--tool-runtime` (senpi `MultiSessionHostOptions.toolRuntime`); absent means `in-process`.
@@ -509,6 +510,7 @@ impl HostCore {
                 maho_core::session_retirement::RetirementOpenQueue::default(),
             ),
             client_ids: Default::default(),
+            remote_origins: Default::default(),
             bindings: Default::default(),
             options,
             tool_runtime: crate::host_capabilities::ToolRuntimeKind::InProcess,
@@ -1574,6 +1576,10 @@ impl HostCore {
 
     /// Unregisters a connection's sink, its capabilities and its render widths.
     pub fn unregister_connection(&self, connection: &str) {
+        self.unregister_connection_sink(connection);
+        self.remote_origins.release(connection);
+    }
+    fn unregister_connection_sink(&self, connection: &str) {
         // senpi#7572: the connection is nobody's answerer any more; a reconnect presents the key.
         let sessions = self.answerers.forget_connection(connection);
         self.presenters.unregister_connection(connection);
@@ -2932,6 +2938,12 @@ impl HostCore {
             self.write_presenter_reply(connection, &reply);
             return Ok(());
         }
+        if let Some(refusal) =
+            connection.and_then(|id| self.remote_origins.refusal(id, &value, line))
+        {
+            self.respond(connection, &refusal);
+            return Ok(());
+        }
         // senpi `closeIdleDrainAdmission`: a conditional drain of this generation, settled before any await on the
         // verdict itself, so a busy or attached host refuses with its admission untouched (senpi#6819).
         if value["type"] == crate::host_conditional_drain::DRAIN_IF_IDLE_COMMAND
@@ -3445,6 +3457,9 @@ impl HostCore {
                     return Ok(());
                 }
                 if let Some(connection) = connection {
+                    if command.session_id.is_none() && value["remoteOrigin"].is_object() {
+                        self.remote_origins.declare(connection);
+                    }
                     // senpi#6443: the name is kept only now that the declaration was accepted; a refused one
                     // changed nothing, and a later declaration without a name keeps the one already declared.
                     if let Some(client_id) = client_id {
@@ -12787,6 +12802,126 @@ done"#
         core.fanout.lock().unwrap().attach("late", "s", 0.).unwrap();
         assert_eq!(next(&mut late).await["type"], "message_start");
     }
+    async fn remote_peer(
+        core: &std::sync::Arc<HostCore>,
+    ) -> tokio::io::BufReader<tokio::io::DuplexStream> {
+        let mut remote = peer(core, "remote");
+        declare(
+            core,
+            "remote",
+            serde_json::json!({"remoteOrigin":{"deviceId":"device-4324"}}),
+        )
+        .await;
+        assert_eq!(next(&mut remote).await["success"], true);
+        remote
+    }
+
+    #[tokio::test]
+    async fn remote_origin_refuses_invalid_and_unknown_records_only_on_that_connection() {
+        let core = idle_core();
+        let mut remote = remote_peer(&core).await;
+        let mut local = peer(&core, "local");
+        let prompt = r#"{"id":"p","type":"prompt","sessionId":"s"}"#;
+        core.handle(Some("remote"), prompt).await.unwrap();
+        let refusal = next(&mut remote).await;
+        assert_eq!(refusal["type"], "response");
+        assert_eq!(refusal["command"], "prompt");
+        assert_eq!(refusal["id"], "p");
+        assert_eq!(refusal["success"], false);
+        assert_eq!(refusal["errorCode"], "remote_record_invalid");
+        assert!(
+            refusal["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("remote_record_invalid: prompt: does not match its schema")
+        );
+
+        core.handle(Some("remote"), r#"{"type":"x4324_not_a_method"}"#)
+            .await
+            .unwrap();
+        let unknown = next(&mut remote).await;
+        assert_eq!(unknown["command"], "x4324_not_a_method");
+        assert_eq!(unknown["success"], false);
+        assert_eq!(unknown["errorCode"], "remote_record_invalid");
+        assert!(unknown.get("id").is_none());
+
+        core.handle(Some("local"), prompt).await.unwrap();
+        let answer = next(&mut local).await;
+        assert_eq!(answer["command"], "prompt");
+        assert_ne!(answer["errorCode"], "remote_record_invalid");
+    }
+
+    #[tokio::test]
+    async fn remote_origin_survives_client_updates_but_not_reconnection() {
+        let core = idle_core();
+        let mut remote = remote_peer(&core).await;
+        declare(&core, "remote", serde_json::json!({})).await;
+        assert_eq!(next(&mut remote).await["success"], true);
+        let invalid = r#"{"type":"get_protocol_info","id":42}"#;
+        core.handle(Some("remote"), invalid).await.unwrap();
+        let refusal = next(&mut remote).await;
+        assert_eq!(refusal["errorCode"], "remote_record_invalid");
+        assert!(refusal.get("id").is_none());
+
+        core.unregister_connection("remote");
+        let mut local = peer(&core, "remote");
+        core.handle(Some("remote"), invalid).await.unwrap();
+        let answer = next(&mut local).await;
+        assert_eq!(answer["command"], "get_protocol_info");
+        assert_ne!(answer["errorCode"], "remote_record_invalid");
+    }
+
+    #[tokio::test]
+    async fn remote_origin_dispatches_valid_get_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _gate, _calls, _disposed) = gated_core(temp.path());
+        let mut local = peer(&core, "c");
+        let handle = open_at(&core, &mut local, temp.path(), "local").await;
+        let mut remote = remote_peer(&core).await;
+        core.handle(
+            Some("remote"),
+            &serde_json::json!({"type":"get_state","id":"s","sessionId":handle}).to_string(),
+        )
+        .await
+        .unwrap();
+        let state = reply_to(&mut remote, "s").await;
+        assert_eq!(state["success"], true, "{state}");
+    }
+
+    #[tokio::test]
+    async fn remote_origin_rejects_invalid_drain_before_admission_closes() {
+        let core = idle_core();
+        let mut remote = remote_peer(&core).await;
+        let mut drain = serde_json::json!({"type":"drain_if_idle","instanceId":crate::protocol_identity::host_instance_id(),"admissionId":123});
+        core.handle(Some("remote"), &drain.to_string())
+            .await
+            .unwrap();
+        let answer = next(&mut remote).await;
+        assert_eq!(answer["command"], "drain_if_idle");
+        assert_eq!(answer["success"], false);
+        assert_eq!(answer["errorCode"], "remote_record_invalid");
+        assert!(!core.is_draining());
+
+        drain["admissionId"] = "valid".into();
+        core.handle(Some("remote"), &drain.to_string())
+            .await
+            .unwrap();
+        assert_eq!(next(&mut remote).await["data"]["action"], "drained");
+        assert!(core.is_draining());
+    }
+
+    #[tokio::test]
+    async fn remote_origin_leaves_begin_handover_to_the_gate() {
+        let core = idle_core();
+        let mut remote = remote_peer(&core).await;
+        core.handle(Some("remote"), r#"{"type":"begin_handover"}"#)
+            .await
+            .unwrap();
+        let answer = next(&mut remote).await;
+        assert_eq!(answer["command"], "begin_handover");
+        assert_eq!(answer["data"]["refused"], "handover_unsupported");
+    }
+
     #[tokio::test]
     async fn set_client_info_registers_connection_capabilities() {
         let core = idle_core();
@@ -13776,10 +13911,12 @@ async fn serve_socket_connection(
     // connection sent was started as `void handle(line)` and still settles (a `prompt` runs its whole
     // turn inside its command), and the connection's attachments are released only after that.
     drop(lines);
-    core.unregister_connection(&connection);
+    core.unregister_connection_sink(&connection);
+    // A queued line may first be polled after the socket closes. It still speaks for the same origin.
     while !commands.is_empty() {
         let _ = poll_host_commands(&mut commands).await;
     }
+    core.remote_origins.release(&connection);
     core.release_retained_attachments(&connection).await;
     // A socket that dies without close_session still owns its sessions' attachments and path
     // reservations (senpi `detach` -> `router.releaseConnection`).

@@ -1069,11 +1069,14 @@ async fn run_stream(
             StopReason::Error
         };
         output.error_message = Some(format_mistral_error(&error));
-        output.provider_diagnostic =
-            crate::utils::event_stream::StreamError::diagnostic_from_status(match &error {
-                MistralError::Http(error) => Some(error.status_code),
-                _ => None,
-            });
+        if output.stop_reason == StopReason::Error
+            && let MistralError::Http(http) = &error
+        {
+            output.provider_diagnostic =
+                crate::utils::event_stream::StreamError::diagnostic_from_status(Some(
+                    http.status_code,
+                ));
+        }
         sink.push(AssistantMessageEvent::Error {
             reason: if output.stop_reason == StopReason::Aborted {
                 ErrorReason::Aborted
@@ -1738,5 +1741,74 @@ mod tests {
         let formatted = format_mistral_error(&error);
         assert!(formatted.contains("Mistral API error (400):"));
         assert!(formatted.contains("[truncated"));
+    }
+
+    async fn error_reply(status: axum::http::StatusCode, body: &'static str) -> AssistantMessage {
+        use crate::utils::capture_test_server::fixture_context;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fixture");
+        let mut model = model();
+        model.base_url = format!("http://{}", listener.local_addr().expect("fixture address"));
+        let app = axum::Router::new().fallback(move || async move { (status, body) });
+        let mut options = StreamOptions::default();
+        options.request.api_key = Some("test".into());
+        let response = stream(&model, &fixture_context(), Some(options));
+        tokio::select! {
+            result = async { axum::serve(listener, app).await } => panic!("fixture stopped: {result:?}"),
+            result = tokio::time::timeout(std::time::Duration::from_secs(10), response.result()) => {
+                result.expect("bounded wait").expect("stream result")
+            }
+        }
+    }
+
+    /// mistral-http-transport.test.ts "preserves HTTP status and response bodies in errors"
+    #[tokio::test]
+    async fn preserves_http_status_and_response_bodies_in_errors() {
+        let message = error_reply(
+            axum::http::StatusCode::FORBIDDEN,
+            r#"{"message":"blocked by gateway"}"#,
+        )
+        .await;
+        assert_eq!(message.stop_reason, StopReason::Error);
+        assert_eq!(
+            message.error_message.as_deref(),
+            Some(r#"Mistral API error (403): {"message":"blocked by gateway"}"#)
+        );
+    }
+
+    /// mistral-http-transport.test.ts "classifies an actual Mistral HTTP $status for same-model retry"
+    #[tokio::test]
+    async fn classifies_an_actual_mistral_http_status_for_same_model_retry() {
+        use crate::utils::retry::is_retryable_assistant_error;
+        use axum::http::StatusCode;
+
+        for (status, body, retryable) in [
+            (
+                StatusCode::REQUEST_TIMEOUT,
+                "The gateway did not complete the request",
+                true,
+            ),
+            (
+                StatusCode::BAD_REQUEST,
+                r#"{"message":"Invalid parameter: expected a status other than HTTP 408 Request Timeout"}"#,
+                false,
+            ),
+        ] {
+            let message = error_reply(status, body).await;
+            assert_eq!(message.stop_reason, StopReason::Error, "{status}");
+            assert_eq!(
+                is_retryable_assistant_error(&message),
+                retryable,
+                "{status}"
+            );
+            let diagnostic = message.provider_diagnostic.expect("provider diagnostic");
+            assert_eq!(diagnostic.http_status, Some(status.as_u16()));
+            assert_eq!(
+                diagnostic.evidence,
+                crate::types::ProviderDiagnosticEvidence::StructuredStatus
+            );
+        }
     }
 }

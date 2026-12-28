@@ -432,6 +432,13 @@ struct ParkedQueued {
     message: AgentMessage,
 }
 
+fn pending_queue_for(mode: StreamingBehavior) -> maho_agent::types::PendingQueue {
+    match mode {
+        StreamingBehavior::Steer => maho_agent::types::PendingQueue::Steering,
+        StreamingBehavior::FollowUp => maho_agent::types::PendingQueue::FollowUp,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct QueuedInput {
     pub text: String,
@@ -10841,7 +10848,7 @@ impl AgentSession {
         for ticket in &tickets {
             for message in self.agent.peek_queued_messages(true) {
                 if message_ticket(&message).as_deref() == Some(ticket.as_str()) {
-                    self.agent.remove_queued_message(&message);
+                    self.agent.remove_queued_message(&message, None);
                 }
             }
             self.state()
@@ -13007,7 +13014,10 @@ impl AgentSession {
         for (_, entry) in queued {
             if person_ids.contains(&entry.queued_id) {
                 person.push(entry);
-            } else if self.agent.remove_queued_message(&entry.message) {
+            } else if self
+                .agent
+                .remove_queued_message(&entry.message, Some(pending_queue_for(entry.mode)))
+            {
                 parked.push(entry);
             }
         }
@@ -13017,7 +13027,10 @@ impl AgentSession {
         {
             let mut in_arrival_order = Vec::new();
             for entry in person {
-                if self.agent.remove_queued_message(&entry.message) {
+                if self
+                    .agent
+                    .remove_queued_message(&entry.message, Some(pending_queue_for(entry.mode)))
+                {
                     in_arrival_order.push(entry.message);
                 }
             }
@@ -15437,6 +15450,7 @@ impl AgentSession {
                 } else {
                     maho_ai::utils::retry::StallRecovery::NoFallbackConfigured
                 }),
+                ..Default::default()
             },
         )
         .or_else(|| {
@@ -15524,8 +15538,10 @@ impl AgentSession {
                 })
                 .collect()
         };
+        // Never pull an equal message from the other queue into this mode (senpi#4068).
+        let queue = pending_queue_for(mode);
         for msg in newer_messages {
-            if !parked.contains(&msg) && self.agent.remove_queued_message(&msg) {
+            if !parked.contains(&msg) && self.agent.remove_queued_message(&msg, Some(queue)) {
                 to_requeue.push(msg);
             }
         }
@@ -15538,7 +15554,7 @@ impl AgentSession {
         }
     }
 
-    fn flush_post_compaction_deferred_messages(&self) -> bool {
+    fn flush_post_compaction_deferred_messages(&self) {
         let (steering, follow_up) = {
             let mut state = self.state();
             (
@@ -15546,10 +15562,8 @@ impl AgentSession {
                 std::mem::take(&mut state.post_compaction_deferred_follow_up_messages),
             )
         };
-        let has_deferred = !steering.is_empty() || !follow_up.is_empty();
         self.requeue_at_original_place(&steering, StreamingBehavior::Steer);
         self.requeue_at_original_place(&follow_up, StreamingBehavior::FollowUp);
-        has_deferred
     }
 
     fn consume_post_compaction_usage_exemption(&self) -> bool {
@@ -15572,6 +15586,9 @@ impl AgentSession {
             if is_new {
                 state.post_compaction_assistant_generation = None;
                 state.post_compaction_usage_exempt_entries.insert(id);
+                // Release parked input once, when the exemption is first spent (senpi#4068).
+                drop(state);
+                self.flush_post_compaction_deferred_messages();
             }
             is_new
         })
@@ -16382,8 +16399,7 @@ impl AgentSession {
             if message.stop_reason == StopReason::Stop && !overflow_compacted {
                 let exempt = self.consume_post_compaction_usage_exemption();
                 if exempt {
-                    let has_deferred = self.flush_post_compaction_deferred_messages();
-                    if has_deferred && !self.state().user_aborted {
+                    if self.agent.has_queued_messages() && !self.state().user_aborted {
                         if let Err(error) = heap_future(|| {
                             self.flush_model_switch_markers();
                             self.agent.continue_with_queued_messages(Default::default())
@@ -16745,7 +16761,7 @@ impl AgentSession {
                     )
                     && self.consume_post_compaction_usage_exemption()
                 {
-                    if self.flush_post_compaction_deferred_messages() {
+                    if self.agent.has_queued_messages() {
                         {
                             // senpi `_scheduleContinuationAfterCurrentEvent({}, false, undefined, true)`:
                             // the recovery run repeats this turn, so its continuation reads as a retry.
@@ -29967,10 +29983,7 @@ impl AgentSession {
                     .nth(occurrence)
                     .map(|(position, _)| position)
             });
-            let queue = match record.mode {
-                StreamingBehavior::Steer => maho_agent::types::PendingQueue::Steering,
-                StreamingBehavior::FollowUp => maho_agent::types::PendingQueue::FollowUp,
-            };
+            let queue = pending_queue_for(record.mode);
             if expected_revision.is_some_and(|expected| expected != record.revision) {
                 // An input that already left the native queue answers already_delivered, as without a revision;
                 // replacing the message with itself is a read-only probe of that queue. A copy a failed claim
@@ -30445,7 +30458,7 @@ impl AgentSession {
         // Custody to release is exactly the handed-back carriers' tickets, computed before any removal.
         let tickets: Vec<String> = handed_back.iter().filter_map(message_ticket).collect();
         for message in &handed_back {
-            self.agent.remove_queued_message(message);
+            self.agent.remove_queued_message(message, None);
         }
         if interrupt {
             let release_reason = if refusal.is_some() {

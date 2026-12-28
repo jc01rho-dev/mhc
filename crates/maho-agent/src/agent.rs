@@ -961,8 +961,16 @@ impl Agent {
                 .any(|candidate| candidate == message)
     }
 
-    /// Remove this exact message from whichever queue holds it; false when it is no longer queued.
-    pub fn remove_queued_message(&self, message: &AgentMessage) -> bool {
+    /// Remove one message from the named queue only, or try steering then follow-up if unspecified.
+    /// Returns false once the message has been drained.
+    pub fn remove_queued_message(
+        &self,
+        message: &AgentMessage,
+        queue: Option<PendingQueue>,
+    ) -> bool {
+        if let Some(queue) = queue {
+            return lock(self.pending_queue(queue)).remove(message);
+        }
         lock(&self.inner.steering_queue).remove(message)
             || lock(&self.inner.follow_up_queue).remove(message)
     }

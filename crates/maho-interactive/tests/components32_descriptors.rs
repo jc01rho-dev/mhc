@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use maho_ai::types::{AssistantErrorCause, UsageLimitScope};
 use maho_interactive::components::assistant_render_descriptors::{
     AssistantRenderDescriptorOptions, DescriptorKind, create_assistant_render_descriptors,
 };
@@ -184,6 +185,41 @@ fn a_refused_account_pool_renders_a_calm_notice_and_an_invalid_pool_falls_back_t
         rendered
             .iter()
             .any(|(kind, _)| *kind == DescriptorKind::ErrorText)
+    );
+}
+
+/// senpi#5518 coding-agent regression: a model-scoped out-of-credit refusal keeps its diagnostic
+/// intact and renders as credit advice scoped to this model.
+#[test]
+fn a_model_scoped_out_of_credit_refusal_renders_credit_advice() {
+    let raw = r#"400 {"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to use the claude-opus-5 model. Please go to Plans & Billing to purchase credits."}}"#;
+    let mut message = maho_ai::providers::faux::faux_assistant_message(
+        "",
+        maho_ai::providers::faux::FauxAssistantMessageOptions {
+            stop_reason: Some(maho_ai::types::StopReason::Error),
+            error_message: Some(raw.into()),
+            ..Default::default()
+        },
+    );
+    message.provider = "anthropic".into();
+    message.model = "claude-opus-5".into();
+    let published = maho_core::retry_fallback::usage_limit::describe_usage_limit_message(&message);
+    assert_eq!(
+        published.error_cause,
+        Some(AssistantErrorCause::UsageLimit {
+            scope: UsageLimitScope::Model
+        })
+    );
+    assert_eq!(published.error_message.as_deref(), Some(raw));
+    let rendered = serde_json::to_value(&published).expect("assistant message");
+    let error = render_turn(&rendered)
+        .into_iter()
+        .find(|(kind, _)| *kind == DescriptorKind::ErrorText)
+        .map(|(_, text)| text)
+        .expect("error descriptor");
+    assert_eq!(
+        maho_tui::utils::strip_terminal_sequences(&error),
+        "The anthropic account is out of credit for this model. Add credit to it, or choose another configured provider."
     );
 }
 

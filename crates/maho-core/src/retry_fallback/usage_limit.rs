@@ -1,4 +1,7 @@
 use maho_ai::types::{AssistantErrorCause, AssistantMessage, UsageLimitScope};
+use maho_ai::utils::provider_failure_description::{
+    is_out_of_credit_message, specific_limit_advice, strip_turn_retry_suppression_prefix,
+};
 use serde_json::Value;
 
 pub fn usage_limit_scope(message: &AssistantMessage) -> Option<UsageLimitScope> {
@@ -49,11 +52,21 @@ pub fn usage_limit_scope_text(error_message: Option<&str>) -> Option<UsageLimitS
     if !limited {
         return None;
     }
-    Some(if pattern_matches(&MODEL_SCOPE_PATTERN, error_message) {
+    Some(limit_scope_for_text(error_message))
+}
+
+fn limit_scope_for_text(text: &str) -> UsageLimitScope {
+    if pattern_matches(&MODEL_SCOPE_PATTERN, text) {
         UsageLimitScope::Model
     } else {
         UsageLimitScope::Account
-    })
+    }
+}
+
+/// Infer scope only for credit refusals at presentation time, without changing retry routing.
+pub fn credit_refusal_scope(raw: Option<&str>) -> Option<UsageLimitScope> {
+    let text = super::classification_text::fallback_classification_text(raw)?;
+    is_out_of_credit_message(&text).then(|| limit_scope_for_text(&text))
 }
 
 /// The notice clause naming what hit the limit, or `None` when no usage limit caused the switch.
@@ -75,7 +88,13 @@ pub fn usage_limit_cause(from: &str, limit: Option<UsageLimitScope>) -> Option<S
 
 pub fn describe_usage_limit_message(message: &AssistantMessage) -> AssistantMessage {
     let mut projected = message.clone();
-    match usage_limit_scope(message) {
+    if message.error_cause.is_none()
+        && message.stop_reason == maho_ai::types::StopReason::Error
+        && let Some(scope) = credit_refusal_scope(message.error_message.as_deref())
+    {
+        projected.error_cause = Some(AssistantErrorCause::UsageLimit { scope });
+    }
+    match usage_limit_scope(&projected) {
         Some(UsageLimitScope::Account) => {
             if let Some(raw) = message
                 .error_message
@@ -92,16 +111,9 @@ pub fn describe_usage_limit_message(message: &AssistantMessage) -> AssistantMess
 
 /// The account-limit advice for `provider`, carrying the reset time named in `raw` when there is one.
 fn describe_account_limit(provider: &str, raw: &str) -> String {
-    let raw =
-        maho_ai::utils::provider_failure_description::strip_turn_retry_suppression_prefix(raw);
-    if raw.contains("To keep going now, ") {
-        raw.rsplit_once(" (retry-after-ms: ")
-            .filter(|(_, suffix)| {
-                suffix.strip_suffix(')').is_some_and(|millis| {
-                    !millis.is_empty() && millis.bytes().all(|byte| byte.is_ascii_digit())
-                })
-            })
-            .map_or_else(|| raw.clone(), |(message, _)| message.to_owned())
+    let raw = strip_turn_retry_suppression_prefix(raw);
+    if let Some(advice) = specific_limit_advice(raw.trim(), provider, UsageLimitScope::Account) {
+        advice
     } else {
         let reset = raw.split_whitespace().collect::<Vec<_>>();
         let reset = reset
@@ -146,10 +158,18 @@ impl AccountUsageLimitRefusal {
 /// A binding that only receives the failure as a string uses it to recover the refusal's code.
 pub fn account_advice_provider(text: &str) -> Option<String> {
     let rest = text.strip_prefix("The ")?;
-    let (provider, _) = rest.split_once(" account usage limit has been reached")?;
-    (!provider.is_empty())
-        .then(|| provider.to_owned())
-        .filter(|_| text.contains(". Switch to another provider with /model"))
+    let provider = if let Some(provider) = rest.strip_suffix(
+        " account is out of credit. Add credit to it, or choose another configured provider.",
+    ) {
+        provider
+    } else {
+        let (provider, suffix) = rest.split_once(" account usage limit has been reached")?;
+        if !suffix.contains(". Switch to another provider with /model") {
+            return None;
+        }
+        provider
+    };
+    (!provider.is_empty()).then(|| provider.to_owned())
 }
 
 /// senpi `AccountUsageLimitError`: a spent account with nowhere to route, phrased as the account advice.
@@ -308,8 +328,37 @@ mod tests {
             Some("anthropic-subscription")
         );
         assert_eq!(
+            account_advice_provider(
+                "The anthropic account is out of credit. Add credit to it, or choose another configured provider."
+            )
+            .as_deref(),
+            Some("anthropic")
+        );
+        assert_eq!(
             account_advice_provider("Authentication failed for \"faux\"."),
             None
+        );
+    }
+
+    /// senpi#5518: an out-of-credit refusal is not worded as an account usage limit.
+    #[test]
+    fn an_out_of_credit_refusal_is_not_worded_as_a_usage_limit() {
+        let mut message = maho_ai::providers::faux::faux_assistant_message("", Default::default());
+        message.provider = "anthropic".into();
+        message.model = "claude-opus-5".into();
+        message.error_message = Some(
+            r#"400 {"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits."}}"#
+                .into(),
+        );
+        message.error_cause = Some(AssistantErrorCause::UsageLimit {
+            scope: UsageLimitScope::Account,
+        });
+        let described = describe_usage_limit_message(&message);
+        assert_eq!(
+            described.error_message.as_deref(),
+            Some(
+                "The anthropic account is out of credit. Add credit to it, or choose another configured provider."
+            )
         );
     }
 
