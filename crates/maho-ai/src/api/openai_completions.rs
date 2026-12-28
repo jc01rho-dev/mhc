@@ -2165,7 +2165,7 @@ fn build_params(
 enum StreamBlock {
     Text(TextContent),
     Thinking(ThinkingContent),
-    ToolCall(StreamingToolCall),
+    ToolCall(Box<StreamingToolCall>),
 }
 
 impl StreamBlock {
@@ -2185,7 +2185,7 @@ struct CustomToolInput {
 
 struct StreamingToolCall {
     call: ToolCall,
-    argument_parser: Option<Box<StreamingJsonAccumulator>>,
+    argument_parser: Option<StreamingJsonAccumulator>,
     arguments_parsed_len: usize,
     arguments_pending: bool,
     custom_input: Option<CustomToolInput>,
@@ -2447,7 +2447,9 @@ impl StreamState {
                         arguments,
                         ..Default::default()
                     },
-                    argument_parser: custom_input_property.is_none().then(Box::default),
+                    argument_parser: custom_input_property
+                        .is_none()
+                        .then(StreamingJsonAccumulator::new),
                     arguments_parsed_len: 0,
                     arguments_pending: false,
                     custom_input: custom_input_property.map(|property| CustomToolInput {
@@ -2457,7 +2459,7 @@ impl StreamState {
                     stream_index,
                 };
                 let new_index = self.blocks.len();
-                self.blocks.push(StreamBlock::ToolCall(block));
+                self.blocks.push(StreamBlock::ToolCall(Box::new(block)));
                 if let Some(stream_index) = stream_index {
                     self.tool_call_blocks_by_index
                         .insert(stream_index, new_index);
@@ -3201,7 +3203,7 @@ async fn run_stream_inner(
                         if let Some(StreamBlock::ToolCall(block)) = state.blocks.get_mut(index) {
                             block.arguments_pending = true;
                             let total_len = {
-                                let parser = block.argument_parser.get_or_insert_with(Box::default);
+                                let parser = block.argument_parser.get_or_insert_default();
                                 parser.append(arguments);
                                 parser.raw().len()
                             };
