@@ -15,6 +15,9 @@ feature-depth = 1
 unmaintained = "workspace"
 yanked = "warn"
 ignore = [
+    # RUSTSEC-2026-0724 (zbus =5.19.1 pinned): 5.19.1 carries the fix, but the advisory still lists only >= 6.9.0 as patched. Remove once rustsec/advisory-db#3841 is merged.
+    { id = "RUSTSEC-2026-0724", reason = "fixed in the pinned zbus 5.19.1; the advisory lists only >= 6.9.0 until rustsec/advisory-db#3841 is merged" },
+
     # RUSTSEC-2023-0126 (im 15.1.0 via loro 1.16.2): upstream archived, no fixed version available; transitive dependency of loro.
     { id = "RUSTSEC-2023-0126", reason = "upstream archived, no fixed version available; transitive dependency of loro" },
 
