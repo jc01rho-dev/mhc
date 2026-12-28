@@ -3,10 +3,13 @@
 use crate::js_typescript_cells::kernel_with;
 use maho_codemode::{
     config::feature_settings::JsCellsSettings,
-    kernels::{js::context_manager::JavaScriptKernel, shared::subprocess_contract::KernelRunInput},
+    kernels::{
+        js::{context_manager::JavaScriptKernel, process_tree_host::is_process_alive},
+        shared::subprocess_contract::KernelRunInput,
+    },
 };
 use serde_json::{Value, json};
-use std::{path::Path, sync::Arc};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 async fn scope_kernel(session: &str) -> JavaScriptKernel {
     let js_cells = JsCellsSettings {
@@ -16,11 +19,13 @@ async fn scope_kernel(session: &str) -> JavaScriptKernel {
     kernel_with(session, js_cells).await
 }
 
+const CELL_TIMEOUT_MS: u64 = 20_000;
+
 fn input(id: &str, code: &str) -> KernelRunInput {
     KernelRunInput {
         cell_id: id.into(),
         code: code.into(),
-        timeout_ms: Some(20_000),
+        timeout_ms: Some(CELL_TIMEOUT_MS),
     }
 }
 
@@ -276,70 +281,91 @@ return await pending.catch(error => error.message);"#;
     assert_eq!(value(&result), json!("kill_bash late: denied"));
 }
 
-async fn stop_with_directory(kernel: &JavaScriptKernel, code: &str) -> bool {
-    let (sender, mut dirs) = tokio::sync::mpsc::unbounded_channel();
+#[derive(serde::Deserialize)]
+struct ScopeReady {
+    dir: PathBuf,
+    shell: Option<(u16, u32)>,
+}
+
+async fn stop_with_directory(kernel: &JavaScriptKernel, code: &str) -> ScopeReady {
+    let (sender, mut events) = tokio::sync::mpsc::channel(1);
     let run = kernel.run_with_callbacks(
         input(
             "stopped",
             &format!(
                 r#"const s = scope();
 const dir = await s.tempDir();
-const ready = () => print("DIR=" + dir);
+const ready = shell => print("READY=" + JSON.stringify({{ dir, shell }}));
 {code}"#
             ),
         ),
         Some(Arc::new(move |message: &Value| {
-            if let Some(dir) = message["data"]
+            if let Some(data) = message["data"]
                 .as_str()
-                .and_then(|data| data.trim_end().strip_prefix("DIR="))
+                .and_then(|s| s.strip_prefix("READY="))
             {
-                let _ = sender.send(dir.to_owned());
+                sender.try_send(data.to_owned()).expect("one ready event");
             }
         })),
         None,
     );
     let stop = async {
-        let dir = dirs.recv().await.expect("temp dir");
-        let existed = Path::new(&dir).is_dir();
+        let data = events.recv().await.expect("scope ready");
+        let ready: ScopeReady = serde_json::from_str(&data).expect("scope resources");
+        assert!(ready.dir.is_dir(), "{:?}", ready.dir);
+        if let Some((_, pid)) = ready.shell {
+            assert!(is_process_alive(pid).await, "child {pid} not running");
+        }
         let (retained, _) = kernel
             .interrupt("test stop", Some("stopped"))
             .await
             .expect("interrupt");
-        (dir, existed, retained)
+        (ready, retained)
     };
-    let (result, (dir, existed, retained)) =
-        tokio::time::timeout(std::time::Duration::from_secs(15), async {
-            tokio::join!(run, stop)
-        })
-        .await
-        .expect("bounded stop");
+    let (result, (ready, retained)) =
+        tokio::time::timeout(Duration::from_secs(15), async { tokio::join!(run, stop) })
+            .await
+            .expect("bounded stop");
     assert_eq!(result.expect("stopped result")["ok"], false);
-    assert!(existed, "{dir}");
-    assert!(!Path::new(&dir).exists(), "{dir}");
-    retained
+    assert!(!ready.dir.try_exists().unwrap(), "{:?}", ready.dir);
+    assert!(!retained, "an active scoped stop must retire the worker");
+    ready
+}
+
+async fn move_directory(kernel: &JavaScriptKernel) -> PathBuf {
+    let code = r#"await using owner = scope();
+const prior = 42;
+const keptDir = await owner.tempDir();
+globalThis.kept = owner.move();
+return keptDir;"#;
+    let before = kernel
+        .run(input("before", code), |_| {})
+        .await
+        .expect("move");
+    assert_eq!(before["ok"], true, "{before}");
+    let dir = PathBuf::from(value(&before).as_str().expect("moved directory"));
+    assert!(dir.is_dir(), "{dir:?}");
+    dir
 }
 
 #[tokio::test]
-async fn stopping_a_cell_removes_the_temp_dir_its_scope_holds() {
+async fn stopping_a_cell_removes_its_own_and_previously_moved_directories() {
     let kernel = scope_kernel("scope-stopped").await;
-    let before = kernel
-        .run(input("before", "const prior = 42;"), |_| {})
-        .await
-        .expect("before");
-    assert_eq!(before["ok"], true);
-    assert!(
-        stop_with_directory(
-            &kernel,
-            r#"ready(); await new Promise(resolve => globalThis.resumeOld = resolve);
-print('stale'); await tool.late({}).catch(() => {});"#
-        )
-        .await
-    );
+    let moved = move_directory(&kernel).await;
+    stop_with_directory(
+        &kernel,
+        r#"await new Promise(resolve => { globalThis.resumeOld = resolve; ready(); });
+print('stale'); await tool.late({}).catch(() => {});"#,
+    )
+    .await;
+    assert!(!moved.try_exists().unwrap(), "{moved:?}");
     let after = kernel
         .run(
             input(
                 "after",
-                "resumeOld(); await Promise.resolve(); return prior;",
+                r#"globalThis.resumeOld?.();
+await Promise.resolve();
+return [typeof prior, typeof resumeOld, typeof dir, typeof kept, typeof keptDir];"#,
             ),
             |message| {
                 assert_ne!(message["type"], "tool-call");
@@ -349,24 +375,22 @@ print('stale'); await tool.late({}).catch(() => {});"#
         .await
         .expect("after");
     kernel.close().await.expect("close");
-    assert_eq!(value(&after), json!(42));
+    assert_eq!(value(&after), json!(vec!["undefined"; 5]));
 }
 
 #[tokio::test]
 async fn a_stopped_await_cannot_overwrite_later_bindings() {
     let kernel = scope_kernel("scope-stale").await;
-    assert!(
-        stop_with_directory(
-            &kernel,
-            r#"const saved = await new Promise(resolve => {
+    stop_with_directory(
+        &kernel,
+        r#"const saved = await new Promise(resolve => {
   globalThis.resumeOld = resolve;
   ready();
 });
 globalThis.direct = 0;
-state.value = 0;"#
-        )
-        .await
-    );
+state.value = 0;"#,
+    )
+    .await;
     let after = kernel
         .run(
             input(
@@ -374,35 +398,33 @@ state.value = 0;"#
                 r#"globalThis.saved = 42;
 globalThis.direct = 43;
 const state = { value: 44 };
-resumeOld(0);
+globalThis.resumeOld?.(0);
 await Promise.resolve();
-return [saved, direct, state.value];"#,
+return [typeof resumeOld, saved, direct, state.value];"#,
             ),
             |_| {},
         )
         .await
         .expect("after");
     kernel.close().await.expect("close");
-    assert_eq!(value(&after), json!([42, 43, 44]));
+    assert_eq!(value(&after), json!(["undefined", 42, 43, 44]));
 }
 
 #[tokio::test]
 async fn catching_the_interruption_cannot_commit_a_declaration() {
     let kernel = scope_kernel("scope-caught").await;
-    assert!(
-        stop_with_directory(
-            &kernel,
-            r#"globalThis.guarded = 42;
-const { value: guarded } = await new Promise(() => ready()).catch(() => ({ value: 0 }));"#
-        )
-        .await
-    );
+    stop_with_directory(
+        &kernel,
+        r#"globalThis.guarded = 42;
+const { value: guarded } = await new Promise(() => ready()).catch(() => ({ value: 0 }));"#,
+    )
+    .await;
     let after = kernel
-        .run(input("after", "return guarded;"), |_| {})
+        .run(input("after", "return typeof guarded;"), |_| {})
         .await
         .expect("after");
     kernel.close().await.expect("close");
-    assert_eq!(value(&after), json!(42));
+    assert_eq!(value(&after), json!("undefined"));
 }
 
 const PENDING_GATE: &str =
@@ -421,7 +443,8 @@ async fn assert_pending_callback_retires_worker(session: &str, gate: &str, code:
         .await
         .expect("before");
     assert_eq!(value(&before), json!(1));
-    let retained = stop_with_directory(&kernel, code).await;
+    let pid = kernel.pid().expect("original worker");
+    stop_with_directory(&kernel, code).await;
     let after = kernel
         .run(
             input(
@@ -430,15 +453,15 @@ async fn assert_pending_callback_retires_worker(session: &str, gate: &str, code:
 globalThis.resumeOld?.();
 if (typeof gate !== "undefined") await gate;
 await Promise.resolve();
-return state.value;"#,
+return [typeof gate, typeof resumeOld, state.value];"#,
             ),
             |_| {},
         )
         .await
         .expect("after");
+    assert_ne!(kernel.pid().expect("next worker"), pid);
     kernel.close().await.expect("close");
-    assert_eq!(value(&after), json!(42));
-    assert!(!retained);
+    assert_eq!(value(&after), json!(["undefined", "undefined", 42]));
 }
 
 #[tokio::test]
@@ -486,33 +509,112 @@ async fn a_native_async_promise_callback_cannot_mutate_the_next_cell() {
 }
 
 #[tokio::test]
-async fn stopping_all_with_no_pending_siblings_keeps_the_worker() {
+async fn a_detached_native_await_cannot_mutate_the_next_cell() {
+    assert_pending_callback_retires_worker(
+        "scope-detached-native-await",
+        NATIVE_ASYNC_GATE,
+        r#"if (typeof gate === 'undefined' || typeof resumeOld !== 'function') throw new Error('missing gate');
+await new Promise(resolve => {
+  void (async () => { await gate; globalThis.state.value = 0; resolve(); })();
+  ready();
+});"#,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn stopping_all_with_no_pending_siblings_retires_the_worker() {
     let kernel = scope_kernel("scope-settled-siblings").await;
-    assert!(
-        stop_with_directory(
-            &kernel,
-            "await Promise.all([Promise.resolve(1), new Promise(() => ready())]);"
+    stop_with_directory(
+        &kernel,
+        "await Promise.all([Promise.resolve(1), new Promise(() => ready())]);",
+    )
+    .await;
+    let after = kernel
+        .run(input("after", "return typeof dir;"), |_| {})
+        .await
+        .expect("after");
+    kernel.close().await.expect("close");
+    assert_eq!(value(&after), json!("undefined"));
+}
+
+#[tokio::test]
+async fn a_scoped_timeout_retires_the_worker_and_removes_active_and_moved_directories() {
+    let kernel = scope_kernel("scope-timeout").await;
+    let moved = move_directory(&kernel).await;
+    let pid = kernel.pid().expect("original worker");
+    let thrown = kernel
+        .run(
+            input(
+                "throw",
+                r#"globalThis.shared = prior + 1;
+throw new Error('boom');"#,
+            ),
+            |_| {},
         )
         .await
-    );
+        .expect("throw");
+    assert_eq!(thrown["ok"], false);
+    assert_eq!(thrown["error"]["message"], "boom");
+
+    let code = r#"const activeDir = await scope().tempDir();
+await tool.started({shared, keptDir, activeDir});"#;
+    let run = kernel.run_with_callbacks(input("timeout", code), None, None);
+    let expire = async {
+        let call = tokio::time::timeout(Duration::from_secs(10), kernel.next_tool_call())
+            .await
+            .expect("active cell")
+            .expect("tool call");
+        assert_eq!(call["toolName"], "started");
+        // Both the successful move and the throwing cell must have shared their bindings.
+        assert_eq!(call["args"]["shared"], 43);
+        assert_eq!(call["args"]["keptDir"], json!(moved));
+        let active = PathBuf::from(
+            call["args"]["activeDir"]
+                .as_str()
+                .expect("active directory"),
+        );
+        assert!(moved.is_dir() && active.is_dir());
+        // Advance the kernel deadline only once the worker is parked in the bridge.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_millis(CELL_TIMEOUT_MS)).await;
+        tokio::time::resume();
+        active
+    };
+    let (result, active) =
+        tokio::time::timeout(Duration::from_secs(40), async { tokio::join!(run, expire) })
+            .await
+            .expect("bounded timeout");
+    let result = result.expect("timeout result");
+    assert_eq!(result["ok"], false);
+    assert_eq!(result["durationMs"], CELL_TIMEOUT_MS);
+    for dir in [active, moved] {
+        assert!(!dir.try_exists().unwrap(), "{dir:?}");
+    }
+    let check =
+        "return [typeof prior, typeof shared, typeof kept, typeof keptDir, typeof activeDir];";
+    let after = kernel
+        .run(input("after", check), |_| {})
+        .await
+        .expect("after");
+    assert_ne!(kernel.pid().expect("next worker"), pid);
     kernel.close().await.expect("close");
+    assert_eq!(value(&after), json!(vec!["undefined"; 5]));
 }
 
 #[tokio::test]
 async fn an_uninterruptible_await_does_not_authorize_worker_reuse() {
     let kernel = scope_kernel("scope-unsettled").await;
-    assert!(
-        !stop_with_directory(
-            &kernel,
-            r#"const events = await import('node:events');
+    stop_with_directory(
+        &kernel,
+        r#"const events = await import('node:events');
 const emitter = new events.EventEmitter();
 const pending = events.once(emitter, 'go');
 ready();
 await Promise.all([pending]);
-globalThis.saved = 0;"#
-        )
-        .await
-    );
+globalThis.saved = 0;"#,
+    )
+    .await;
     kernel.close().await.expect("close");
 }
 
@@ -522,29 +624,65 @@ async fn stopping_during_a_shell_wait_releases_the_server_and_directory() {
     // A move is not committed until cell success. The shell waits on the server, which waits on the child.
     let code = r#"const gate = s.spawn({cmd: [process.execPath, '-e', 'process.stdin.resume()'], stdin:'pipe'});
 const server = s.serve({hostname:'127.0.0.1', port:0, async fetch() {
-  ready();
+  ready([server.port, gate.pid]);
   await gate.exited;
   return new Response('ok');
 }});
 globalThis.moved = s.move();
 const script = 'fetch("http://127.0.0.1:' + server.port + '/").catch(() => {})';
 await Bun.$`${process.execPath} -e ${script}`;"#;
-    assert!(stop_with_directory(&kernel, code).await);
-    let check = r#"const ended = gate.exitCode !== null || gate.signalCode !== null;
-const served = await fetch(server.url).then(() => true, () => false);
-return [ended, served];"#;
+    let (port, pid) = stop_with_directory(&kernel, code)
+        .await
+        .shell
+        .expect("shell port and child PID");
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::TcpStream::connect(("127.0.0.1", port)),
+    )
+    .await
+    .expect("bounded server probe")
+    .expect_err("server still listening");
+    assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
+    #[cfg(unix)]
+    {
+        // A terminated child can still have a PID until its new parent reaps it.
+        let status = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .expect("bounded child probe")
+        .expect("ps");
+        let state = String::from_utf8_lossy(&status.stdout);
+        assert!(
+            (status.status.success() && state.trim().starts_with('Z'))
+                || (status.status.code() == Some(1)
+                    && state.trim().is_empty()
+                    && status.stderr.is_empty()),
+            "child {pid} not confirmed terminated: {status:?}"
+        );
+    }
+    #[cfg(not(unix))]
+    assert!(!is_process_alive(pid).await, "child {pid} still alive");
+    let check = "return [typeof gate, typeof server, typeof moved];";
     let after = kernel
         .run(input("after", check), |_| {})
         .await
         .expect("after");
     kernel.close().await.expect("close");
-    assert_eq!(value(&after), json!([true, false]));
+    assert_eq!(
+        value(&after),
+        json!(["undefined", "undefined", "undefined"])
+    );
 }
 
 #[tokio::test]
 async fn discarding_a_blocked_worker_removes_its_scope_directories() {
     let kernel = scope_kernel("scope-blocked").await;
-    assert!(!stop_with_directory(&kernel, "ready(); while (true) {}").await);
+    stop_with_directory(&kernel, "ready(); while (true) {}").await;
     kernel.close().await.expect("close");
 }
 
@@ -651,7 +789,7 @@ return leader.exitCode;"#
     .await
     .expect("successor alive after the successful move");
 
-    assert!(!stop_with_directory(&kernel, "ready(); while (true) {}").await);
+    stop_with_directory(&kernel, "ready(); while (true) {}").await;
     let closed = tokio::time::timeout(Duration::from_secs(5), socket.read(&mut [0])).await;
     kernel.close().await.expect("close");
     assert_eq!(closed.expect("descendant socket closed").unwrap(), 0);
@@ -683,7 +821,7 @@ fs.readFileSync(joined);
 ready();
 while (true) {{}}"#
     );
-    assert!(!stop_with_directory(&kernel, &code).await);
+    stop_with_directory(&kernel, &code).await;
     let closed = tokio::time::timeout(Duration::from_secs(5), async {
         let (mut socket, _) = listener.accept().await.unwrap();
         socket.read(&mut [0]).await.unwrap()
