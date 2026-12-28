@@ -21,6 +21,109 @@ fn sse_frames_support_multiline_data_and_ignore_keepalives_and_done() {
 }
 
 #[test]
+fn step_converter_accumulates_split_nested_arguments_and_settles_open_calls() {
+    let model =
+        crate::models_generated::get_builtin_model("google", "gemini-2.5-flash").expect("model");
+    let mut output = create_output(model);
+    let sink = AssistantMessageEventStream::with_capture_blocks(true);
+    let fragments = [
+        r#"{"path":"src/lib.rs","edits":[{"old":"hel"#,
+        r#"lo","new":"bye"}"#,
+        r#"],"nested":{"ok":true,"count":2}}"#,
+    ];
+    {
+        let mut converter = StepConverter::new(model, &mut output, &sink);
+        converter
+            .handle(&serde_json::json!({
+                "event_type": "step.start",
+                "index": 0,
+                "step": {"type": "function_call", "id": "call_1", "name": "edit"}
+            }))
+            .expect("start");
+        for arguments in fragments {
+            converter
+                .handle(&serde_json::json!({
+                    "event_type": "step.delta",
+                    "index": 0,
+                    "delta": {"type": "arguments_delta", "arguments": arguments}
+                }))
+                .expect("delta");
+        }
+        converter
+            .handle(&serde_json::json!({"event_type": "step.stop", "index": 0}))
+            .expect("stop");
+        // A call that never receives `step.stop` keeps its arguments and is settled at turn end.
+        converter
+            .handle(&serde_json::json!({
+                "event_type": "step.start",
+                "index": 1,
+                "step": {"type": "function_call", "id": "call_2", "name": "search"}
+            }))
+            .expect("open start");
+        for arguments in [r#"{"query":"ru"#, r#"st","filters":{"lang":"en"}}"#] {
+            converter
+                .handle(&serde_json::json!({
+                    "event_type": "step.delta",
+                    "index": 1,
+                    "delta": {"type": "arguments_delta", "arguments": arguments}
+                }))
+                .expect("open delta");
+        }
+        converter.settle_open_tool_calls();
+    }
+    let events = sink.queue();
+    let partial = events
+        .iter()
+        .filter_map(|event| match event {
+            AssistantMessageEvent::ToolcallDelta {
+                content_index: 0,
+                partial,
+                ..
+            } => Some(partial),
+            _ => None,
+        })
+        .nth(1)
+        .expect("second partial delta");
+    let Some(ContentBlock::ToolCall(call)) = partial.content.first() else {
+        panic!("expected tool call block in partial");
+    };
+    assert_eq!(
+        call.arguments,
+        crate::utils::json_parse::parse_streaming_json(Some(&format!(
+            "{}{}",
+            fragments[0], fragments[1]
+        )))
+        .as_object()
+        .cloned()
+        .unwrap_or_default()
+    );
+    let Some(ContentBlock::ToolCall(call)) = output.content.first() else {
+        panic!("expected first tool call block");
+    };
+    assert_eq!(
+        call.arguments,
+        serde_json::json!({
+            "path": "src/lib.rs",
+            "edits": [{"old": "hello", "new": "bye"}],
+            "nested": {"ok": true, "count": 2}
+        })
+        .as_object()
+        .cloned()
+        .unwrap_or_default()
+    );
+    let Some(ContentBlock::ToolCall(call)) = output.content.get(1) else {
+        panic!("expected second tool call block");
+    };
+    assert_eq!(
+        call.arguments,
+        serde_json::json!({"query": "rust", "filters": {"lang": "en"}})
+            .as_object()
+            .cloned()
+            .unwrap_or_default()
+    );
+}
+
+#[test]
 fn request_is_stateless_and_omits_empty_optional_fields() {
     let model =
         crate::models_generated::get_builtin_model("google", "gemini-2.5-flash").expect("model");

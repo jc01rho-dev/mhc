@@ -22,7 +22,7 @@ use crate::utils::error_body::{
 };
 use crate::utils::event_stream::AssistantMessageEventStream;
 use crate::utils::headers::{headers_to_record, merge_provider_headers_to_record};
-use crate::utils::json_parse::parse_streaming_json;
+use crate::utils::json_parse::{StreamingJsonAccumulator, should_reparse_streaming_json};
 use crate::utils::pi_user_agent::get_pi_user_agent;
 use crate::utils::provider_retry::{
     ProviderErrorStatus, ProviderRequestError, ProviderRetryError, ProviderRetryOptions,
@@ -337,78 +337,85 @@ async fn drive(
         partial: output.clone(),
     });
     let mut converter = StepConverter::new(model, output, sink);
-    let mut body = response.bytes_stream();
-    let mut decoder = crate::utils::utf8_stream::Utf8ChunkDecoder::default();
-    let mut buffer = String::new();
-    loop {
-        let chunk = match &options.request.signal {
-            Some(signal) => tokio::select! {
-                biased;
-                () = signal.cancelled() => return Err(InteractionError::Message("Request was aborted".into())),
-                chunk = body.next() => chunk,
-            },
-            None => body.next().await,
-        };
-        let Some(chunk) = chunk else { break };
-        let chunk = chunk.map_err(|error| InteractionError::Message(error.to_string()))?;
-        sink.note_provider_chunk();
-        decoder.push(&chunk, &mut buffer);
-        while let Some((index, length)) = find_sse_boundary(&buffer) {
-            let raw = buffer[..index].to_owned();
-            buffer.drain(..index + length);
-            if let Some(event) = parse_sse_event(&raw)? {
-                options
-                    .observe_provider_stream_event(&event, model)
-                    .await
-                    .map_err(InteractionError::Message)?;
-                converter.handle(&event)?;
-                if converter.status.is_some() {
-                    break;
+    let result: Result<(String, StopReason), InteractionError> = async {
+        let mut body = response.bytes_stream();
+        let mut decoder = crate::utils::utf8_stream::Utf8ChunkDecoder::default();
+        let mut buffer = String::new();
+        loop {
+            let chunk = match &options.request.signal {
+                Some(signal) => tokio::select! {
+                    biased;
+                    () = signal.cancelled() => return Err(InteractionError::Message("Request was aborted".into())),
+                    chunk = body.next() => chunk,
+                },
+                None => body.next().await,
+            };
+            let Some(chunk) = chunk else { break };
+            let chunk = chunk.map_err(|error| InteractionError::Message(error.to_string()))?;
+            sink.note_provider_chunk();
+            decoder.push(&chunk, &mut buffer);
+            while let Some((index, length)) = find_sse_boundary(&buffer) {
+                let raw = buffer[..index].to_owned();
+                buffer.drain(..index + length);
+                if let Some(event) = parse_sse_event(&raw)? {
+                    options
+                        .observe_provider_stream_event(&event, model)
+                        .await
+                        .map_err(InteractionError::Message)?;
+                    converter.handle(&event)?;
+                    if converter.status.is_some() {
+                        break;
+                    }
                 }
             }
+            if converter.status.is_some() {
+                break;
+            }
         }
-        if converter.status.is_some() {
-            break;
+        decoder.finish(&mut buffer);
+        if converter.status.is_none()
+            && !buffer.trim().is_empty()
+            && let Some(event) = parse_sse_event(&buffer)?
+        {
+            options
+                .observe_provider_stream_event(&event, model)
+                .await
+                .map_err(InteractionError::Message)?;
+            converter.handle(&event)?;
         }
+        if options
+            .request
+            .signal
+            .as_ref()
+            .is_some_and(|signal| signal.aborted())
+        {
+            return Err(InteractionError::Message("Request was aborted".into()));
+        }
+        let Some(status) = converter.status.clone() else {
+            return Err(InteractionError::Message(
+                "Google stream ended before interaction.completed".into(),
+            ));
+        };
+        let stop_reason = match status.as_str() {
+            "completed" => StopReason::Stop,
+            "requires_action" => StopReason::ToolUse,
+            "incomplete" => StopReason::Length,
+            _ => StopReason::Error,
+        };
+        if stop_reason == StopReason::Error {
+            return Err(InteractionError::Message(format!(
+                "Interaction ended with status {status}"
+            )));
+        }
+        Ok((status, stop_reason))
     }
-    decoder.finish(&mut buffer);
-    if converter.status.is_none()
-        && !buffer.trim().is_empty()
-        && let Some(event) = parse_sse_event(&buffer)?
-    {
-        options
-            .observe_provider_stream_event(&event, model)
-            .await
-            .map_err(InteractionError::Message)?;
-        converter.handle(&event)?;
-    }
-    if options
-        .request
-        .signal
-        .as_ref()
-        .is_some_and(|signal| signal.aborted())
-    {
-        return Err(InteractionError::Message("Request was aborted".into()));
-    }
-    let Some(status) = converter.status.clone() else {
-        return Err(InteractionError::Message(
-            "Google stream ended before interaction.completed".into(),
-        ));
-    };
-    output.raw_stop_reason = Some(status.clone());
-    output.stop_reason = match status.as_str() {
-        "completed" => StopReason::Stop,
-        "requires_action" => StopReason::ToolUse,
-        "incomplete" => StopReason::Length,
-        _ => StopReason::Error,
-    };
-    if output.stop_reason == StopReason::Error {
-        return Err(InteractionError::Message(format!(
-            "Interaction ended with status {status}"
-        )));
-    }
+    .await;
+    converter.settle_open_tool_calls();
+    let (status, stop_reason) = result?;
+    output.raw_stop_reason = Some(status);
+    output.stop_reason = stop_reason;
     sink.push(AssistantMessageEvent::Done {
-        reason: match output.stop_reason {
+        reason: match stop_reason {
             StopReason::ToolUse => DoneReason::ToolUse,
             StopReason::Length => DoneReason::Length,
             _ => DoneReason::Stop,
@@ -611,12 +618,39 @@ fn parse_sse_event(raw: &str) -> Result<Option<Value>, InteractionError> {
         .map_err(|error| InteractionError::Message(error.to_string()))
 }
 
+/// One streaming ToolCall's argument parser, keyed by its content slot: a step that never gets
+/// `step.stop` can lose its wire index to a later one, but its block keeps its slot.
+struct ToolArgumentStream {
+    accumulator: StreamingJsonAccumulator,
+    /// Length of the buffer last copied into the ToolCall block.
+    published_len: usize,
+}
+impl ToolArgumentStream {
+    /// Copies the parsed value into `output`'s block when the buffer is due a publish, or always
+    /// when `force` is set (the call ended).
+    fn publish(&mut self, output: &mut AssistantMessage, slot: usize, force: bool) {
+        let total_len = self.accumulator.raw().len();
+        if !force && !should_reparse_streaming_json(total_len, self.published_len) {
+            return;
+        }
+        self.published_len = total_len;
+        if let Some(ContentBlock::ToolCall(call)) = output.content.get_mut(slot) {
+            call.arguments = self
+                .accumulator
+                .value()
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+        }
+    }
+}
+
 struct StepConverter<'a> {
     model: &'a Model,
     output: &'a mut AssistantMessage,
     sink: &'a AssistantMessageEventStream,
     blocks: HashMap<usize, usize>,
-    args: HashMap<usize, String>,
+    tool_arguments: HashMap<usize, ToolArgumentStream>,
     status: Option<String>,
 }
 impl<'a> StepConverter<'a> {
@@ -630,8 +664,14 @@ impl<'a> StepConverter<'a> {
             output,
             sink,
             blocks: HashMap::new(),
-            args: HashMap::new(),
+            tool_arguments: HashMap::new(),
             status: None,
+        }
+    }
+    /// Gives the calls that never got `step.stop` the arguments a full parse of their text gives.
+    fn settle_open_tool_calls(&mut self) {
+        for (slot, mut stream) in self.tool_arguments.drain() {
+            stream.publish(self.output, slot, true);
         }
     }
     fn handle(&mut self, event: &Value) -> Result<(), InteractionError> {
@@ -694,7 +734,13 @@ impl<'a> StepConverter<'a> {
                     ..Default::default()
                 }));
                 self.blocks.insert(index, slot);
-                self.args.insert(index, String::new());
+                self.tool_arguments.insert(
+                    slot,
+                    ToolArgumentStream {
+                        accumulator: StreamingJsonAccumulator::new(),
+                        published_len: 0,
+                    },
+                );
             }
             _ => {}
         }
@@ -760,14 +806,11 @@ impl<'a> StepConverter<'a> {
         } else if kind == "arguments_delta"
             && let Some(arguments) = delta["arguments"].as_str()
         {
-            let buffer = self.args.entry(index).or_default();
-            buffer.push_str(arguments);
-            if let Some(ContentBlock::ToolCall(call)) = self.output.content.get_mut(slot) {
-                call.arguments = parse_streaming_json(Some(buffer))
-                    .as_object()
-                    .cloned()
-                    .unwrap_or_default();
-            }
+            let Some(stream) = self.tool_arguments.get_mut(&slot) else {
+                return;
+            };
+            stream.accumulator.append(arguments);
+            stream.publish(self.output, slot, false);
             emitted = Some(AssistantMessageEvent::ToolcallDelta {
                 content_index: slot,
                 delta: arguments.to_owned(),
@@ -782,7 +825,9 @@ impl<'a> StepConverter<'a> {
         let Some(slot) = self.blocks.remove(&index) else {
             return;
         };
-        self.args.remove(&index);
+        if let Some(mut stream) = self.tool_arguments.remove(&slot) {
+            stream.publish(self.output, slot, true);
+        }
         let event = match self.output.content.get(slot) {
             Some(ContentBlock::Text(block)) => Some(AssistantMessageEvent::TextEnd {
                 content_index: slot,
