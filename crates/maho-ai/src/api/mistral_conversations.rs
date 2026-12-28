@@ -1104,13 +1104,14 @@ async fn run_stream(
     };
     if let Err(error) = outcome {
         settle_open_tool_calls(&mut state);
+        // A cut stream keeps what already arrived, whatever cut it.
+        output = state.output;
         output.stop_reason = if options
             .request
             .signal
             .as_ref()
             .is_some_and(|signal| signal.aborted())
         {
-            output = state.output;
             StopReason::Aborted
         } else {
             StopReason::Error
@@ -1714,6 +1715,37 @@ mod tests {
             state.argument_parsers.get(&0).map(|parser| parser.raw()),
             Some("{\"a\":1}")
         );
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_fails_midway_keeps_the_content_that_arrived() {
+        use crate::utils::capture_test_server::fixture_context;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fixture");
+        let mut model = model();
+        model.base_url = format!("http://{}", listener.local_addr().expect("fixture address"));
+        let chunk = json!({"choices": [{"delta": {"tool_calls": [
+            {"id": "call", "index": 0, "function": {"name": "edit", "arguments": "{\"path\":\"a.rs"}}
+        ]}}]});
+        let body = format!("data: {chunk}\n\ndata: {{broken\n\n");
+        let app = axum::Router::new()
+            .fallback(move || async move { ([("content-type", "text/event-stream")], body) });
+        let mut options = StreamOptions::default();
+        options.request.api_key = Some("test".into());
+        let response = stream(&model, &fixture_context(), Some(options));
+        let message = tokio::select! {
+            result = async { axum::serve(listener, app).await } => panic!("fixture stopped: {result:?}"),
+            result = tokio::time::timeout(std::time::Duration::from_secs(10), response.result()) => {
+                result.expect("bounded wait").expect("stream result")
+            }
+        };
+        assert_eq!(message.stop_reason, StopReason::Error);
+        let Some(ContentBlock::ToolCall(call)) = message.content.first() else {
+            panic!("the streamed tool call is kept");
+        };
+        assert_eq!(call.arguments.get("path"), Some(&json!("a.rs")));
     }
 
     #[test]

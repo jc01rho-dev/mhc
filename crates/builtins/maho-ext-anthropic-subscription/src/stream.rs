@@ -780,28 +780,25 @@ pub fn stream_anthropic_subscription(
             );
             retry_account = Some(next);
         };
+        // The commit boundary compares the last update with the message that ends the turn, and the recovery middleware
+        // projects from updates only, so both have to see these.
+        for content_index in mapper.settle_open_tool_arguments() {
+            events.push(Event::ToolcallDelta {
+                content_index,
+                delta: String::new(),
+                partial: mapper.output.clone(),
+            });
+        }
         match outcome {
-            Ok(()) => {
-                let open_calls = mapper.settle_open_tool_arguments();
-                // The commit boundary compares the last update with the message that ends the turn, so it has to see these.
-                for content_index in open_calls {
-                    events.push(Event::ToolcallDelta {
-                        content_index,
-                        delta: String::new(),
-                        partial: mapper.output.clone(),
-                    });
-                }
-                events.push(Event::Done {
-                    reason: match mapper.output.stop_reason {
-                        StopReason::ToolUse => DoneReason::ToolUse,
-                        StopReason::Length => DoneReason::Length,
-                        _ => DoneReason::Stop,
-                    },
-                    message: mapper.output,
-                })
-            }
+            Ok(()) => events.push(Event::Done {
+                reason: match mapper.output.stop_reason {
+                    StopReason::ToolUse => DoneReason::ToolUse,
+                    StopReason::Length => DoneReason::Length,
+                    _ => DoneReason::Stop,
+                },
+                message: mapper.output,
+            }),
             Err(error) => {
-                mapper.settle_open_tool_arguments();
                 // Unwinding the stopped attempt kept a retry checkpoint on the Claude Code session that just compacted
                 // natively. Drop it, so the next turn rebuilds the resident session from senpi's own history.
                 if native_compaction_stopped
