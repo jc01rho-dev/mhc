@@ -2195,7 +2195,7 @@ struct StreamingToolCall {
     id: String,
     name: String,
     arguments: Map<String, Value>,
-    argument_parser: Option<StreamingJsonAccumulator>,
+    argument_parser: Option<Box<StreamingJsonAccumulator>>,
     arguments_parsed_len: usize,
     custom_input: Option<CustomToolInput>,
     stream_index: Option<usize>,
@@ -2257,28 +2257,6 @@ struct StreamState {
 impl StreamState {
     fn sync(&self, output: &mut AssistantMessage) {
         output.content = self.blocks.iter().map(StreamBlock::to_content).collect();
-    }
-
-    fn settle_tool_call_arguments(&mut self, output: &mut AssistantMessage) {
-        for block in &mut self.blocks {
-            let StreamBlock::ToolCall(block) = block else {
-                continue;
-            };
-            let settled = block.argument_parser.as_ref().map(|parser| {
-                (
-                    parse_streaming_json(Some(parser.raw()))
-                        .as_object()
-                        .cloned()
-                        .unwrap_or_default(),
-                    parser.raw().len(),
-                )
-            });
-            if let Some((arguments, raw_len)) = settled {
-                block.arguments = arguments;
-                block.arguments_parsed_len = raw_len;
-            }
-        }
-        self.sync(output);
     }
 
     fn finish_block(
@@ -2490,9 +2468,7 @@ impl StreamState {
                     id: tool_call_id.unwrap_or_default().to_owned(),
                     name: name.to_owned(),
                     arguments,
-                    argument_parser: custom_input_property
-                        .is_none()
-                        .then(StreamingJsonAccumulator::new),
+                    argument_parser: custom_input_property.is_none().then(Box::default),
                     arguments_parsed_len: 0,
                     custom_input: custom_input_property.map(|property| CustomToolInput {
                         property,
@@ -2708,7 +2684,6 @@ pub fn stream_with_transport(
     tokio::spawn(async move {
         let mut output = output;
         let mut tracking = ForcedToolChoiceStreamTracking::default();
-        let mut state = StreamState::default();
         match run_stream_inner(
             &model,
             &context,
@@ -2717,7 +2692,6 @@ pub fn stream_with_transport(
             &target,
             &mut output,
             &mut tracking,
-            &mut state,
         )
         .await
         {
@@ -2732,7 +2706,6 @@ pub fn stream_with_transport(
                 } else {
                     StopReason::Error
                 };
-                state.settle_tool_call_arguments(&mut output);
                 let normalized = normalize_provider_error(&error.as_thrown());
                 let mut message = format_provider_error(&normalized, None);
                 if let Some(raw_metadata) = get_openrouter_raw_metadata(&error)
@@ -2902,7 +2875,6 @@ async fn run_stream_inner(
     stream: &AssistantMessageEventStream,
     output: &mut AssistantMessage,
     tracking: &mut ForcedToolChoiceStreamTracking,
-    state: &mut StreamState,
 ) -> Result<(), OpenAiCompletionsError> {
     let request = options.map(|options| &options.stream.request);
     let signal = request.and_then(|request| request.signal.clone());
@@ -3052,6 +3024,7 @@ async fn run_stream_inner(
         partial: output.clone(),
     });
 
+    let mut state = StreamState::default();
     let mut chunks = chunk_stream;
     // The abort signal covers the body as well as the headers (openai-node hands the signal to
     // `fetch`, which aborts the body read too): an abort while the provider holds the stream open
@@ -3240,9 +3213,7 @@ async fn run_stream_inner(
                         delta_text = arguments.to_owned();
                         if let Some(StreamBlock::ToolCall(block)) = state.blocks.get_mut(index) {
                             let total_len = {
-                                let parser = block
-                                    .argument_parser
-                                    .get_or_insert_with(StreamingJsonAccumulator::new);
+                                let parser = block.argument_parser.get_or_insert_with(Box::default);
                                 parser.append(arguments);
                                 parser.raw().len()
                             };
