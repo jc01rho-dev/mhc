@@ -255,7 +255,7 @@ fn parameters() -> Value {
         "type": "object",
         "properties": {
             "prompt": { "type": "string", "description": "Complete instructions for the other session" },
-            "needs": { "type": "string", "enum": NEEDS, "description": "What the work needs beyond the project's pushed code: \"code\" for nothing more (write, fix, review or test code offline), else network, secret, machine (a certain host, browser or service), unpushed (commits or files not on origin) or other" },
+            "needs": { "type": "string", "enum": NEEDS, "description": "What the work needs beyond the newest pushed commit of the project's usual branch: \"code\" for nothing more (write, fix, review or test code offline), else network, secret, machine (a certain host, browser or service), unpushed (commits or files not on that branch; when they are on another pushed branch, use dots_task with `branch`) or other" },
             "project": { "type": "string", "description": "Absolute project path; mapped to the same path under the other machine's home" },
             "machine": { "type": "string", "description": "Fleet machine name to pin; omit to let the hub choose an idle one" },
             "model": { "type": "string", "description": "provider/model for the fleet session; omit for the default" },
