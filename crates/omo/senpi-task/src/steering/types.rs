@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use crate::host::HostError;
+use crate::lifecycle::admission_lease::SessionAdmissionLease;
 use crate::lifecycle::{DestroyCause, HostSessionCancelPort};
 use crate::manager::ManagedChildHandle;
 use crate::state::{DeliverAs, TaskRecord, TaskRunStats, TaskStatus};
@@ -54,8 +55,14 @@ pub type StopHookFn = dyn Fn(&str) + Send + Sync;
 pub type HeldSendFn =
     dyn Fn(&TaskRecord, &str) -> Option<Result<SendOutcome, SteeringError>> + Send + Sync;
 
+/// Admits a finished child that is about to run again. The returned lease covers the count until the
+/// revived record is saved; the error is the reason to tell the caller.
+pub type AdmitRevivalFn =
+    dyn Fn(&TaskRecord) -> Result<Option<Arc<dyn SessionAdmissionLease>>, String> + Send + Sync;
+
 #[derive(Clone)]
 pub struct SteeringPort {
+    pub admit_revival: Option<Arc<AdmitRevivalFn>>,
     pub store: TaskRecordStore,
     pub live_handle: Arc<LiveHandleFn>,
     pub send_while_run_held: Option<Arc<HeldSendFn>>,

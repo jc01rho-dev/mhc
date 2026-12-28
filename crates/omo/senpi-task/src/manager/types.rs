@@ -441,6 +441,8 @@ pub struct TaskManagerOptions {
     pub admit: Option<AdmitResident>,
     /// Host/lifecycle errors are failures, not capacity denials that DAGs may retry.
     pub fallible_admit: Option<FallibleAdmit>,
+    /// Unfinished children one parent may have in this process; `None` leaves it unlimited.
+    pub local_child_limit: Option<usize>,
     pub trusted_respawn_launch: Option<TrustedRespawnLaunchResolver>,
     pub host_pid: Option<i64>,
     pub rpc_respawn_runner: Option<Arc<dyn RpcRespawnRunner>>,
@@ -487,6 +489,7 @@ impl TaskManagerOptions {
             destruction: None,
             admit: None,
             fallible_admit: None,
+            local_child_limit: None,
             trusted_respawn_launch: None,
             host_pid: None,
             rpc_respawn_runner: None,

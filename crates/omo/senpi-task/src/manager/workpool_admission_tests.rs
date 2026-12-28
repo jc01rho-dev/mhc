@@ -95,6 +95,13 @@ struct Harness {
     admission: ManagerWorkpoolAdmission,
 }
 fn harness(limit: usize) -> Harness {
+    harness_with_admit(limit, None)
+}
+
+fn harness_with_admit(
+    limit: usize,
+    admit: Option<crate::manager::types::FallibleAdmit>,
+) -> Harness {
     let project = Project::new();
     let store = project.store();
     let runner = FakeRunner::new();
@@ -121,6 +128,7 @@ fn harness(limit: usize) -> Harness {
         },
         ..ManagerConfig::default()
     };
+    options.fallible_admit = admit;
     let manager = Arc::new(TaskManager::new(options));
     let admission = ManagerWorkpoolAdmission::new(manager.clone());
     Harness {
@@ -268,6 +276,50 @@ fn queued_cancel_removes_waiter_and_releasing_head_does_not_run_cancelled_reques
         h.manager.has_free_slot("test/model")
     });
     assert!(h.runner.specs().is_empty());
+}
+
+#[test]
+fn queued_launch_reports_admission_refusal_after_slot_is_released() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let full = Arc::new(AtomicBool::new(false));
+    let active_limit = full.clone();
+    let h = harness_with_admit(
+        1,
+        Some(Arc::new(move |_| {
+            Ok(if active_limit.load(Ordering::Acquire) {
+                crate::manager::types::SpawnAdmission::Rejected {
+                    message: "local limit reached".into(),
+                    max_children: None,
+                    residents: None,
+                }
+            } else {
+                crate::manager::types::SpawnAdmission::Admitted
+            })
+        })),
+    );
+    assert!(h.manager.reserve_slot("test/model", "st_00000001", 0));
+    let (mut pool, item) = pool(&h, "", None);
+    save_pool(&h, &mut pool);
+    let (request, _current, events, _binds, finished) = request(&h, pool, item, None);
+    let _handle = h.admission.request(request);
+    full.store(true, Ordering::Release);
+    h.manager
+        .release_reserved_slot("st_00000001", "test/model", 0);
+    finished
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("admission finished");
+    let events = events.lock().expect("events");
+    let refusal = events
+        .iter()
+        .find(|event| event.kind == crate::workpool::types::WorkpoolEventKind::AdmissionFailed)
+        .expect("admission failure");
+    assert_eq!(
+        refusal.error.as_ref().map(|error| error.code),
+        Some(crate::workpool::types::WorkpoolErrorCode::AdmissionRefused)
+    );
+    assert!(h.runner.specs().is_empty());
+    assert!(h.manager.has_free_slot("test/model"));
 }
 
 #[test]

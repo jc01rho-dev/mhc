@@ -276,6 +276,7 @@ fn port_for(
     let revive_calls = Arc::clone(revive_calls);
     let dequeue_calls = Arc::clone(dequeue_calls);
     SteeringPort {
+        admit_revival: None,
         send_while_run_held: None,
         store: store.clone(),
         live_handle: Arc::new(move |task_id| lock(&live).get(task_id).cloned()),

@@ -2,10 +2,13 @@
 
 use std::sync::Arc;
 
-use super::fakes::{HarnessOptions, base_spec, default_manager, make_manager, named, started};
+use super::fakes::{
+    HarnessOptions, base_spec, default_manager, make_manager, named, started, wait_terminal,
+};
 use crate::manager::types::{
     ManagerStartSpec, ResidencyDeniedCause, SpawnAdmission, StartResult, TaskManagerOptions,
 };
+use crate::steering::{SendInput, SendOutcome};
 
 fn background(spec: ManagerStartSpec, run_in_background: bool) -> ManagerStartSpec {
     ManagerStartSpec {
@@ -50,6 +53,79 @@ fn admission_bookkeeping_error_is_not_a_retryable_capacity_denial() {
             .list(&crate::manager::types::ListScope::All)
             .is_empty()
     );
+}
+
+fn with_local_limit(limit: usize) -> super::fakes::Harness {
+    make_manager(HarnessOptions {
+        customize: Some(Box::new(move |options: &mut TaskManagerOptions| {
+            options.local_child_limit = Some(limit);
+        })),
+        ..HarnessOptions::default()
+    })
+}
+
+#[test]
+fn local_child_limit_refuses_the_next_child_until_one_finishes() {
+    let harness = with_local_limit(2);
+    let first = started(harness.manager.start(&background(named("one"), true)));
+    started(harness.manager.start(&background(named("two"), true)));
+
+    let StartResult::ResidencyDenied { reason, cause } =
+        harness.manager.start(&background(named("three"), true))
+    else {
+        panic!("the third child must be refused");
+    };
+    assert!(reason.contains("fleet_task"), "{reason}");
+    let ResidencyDeniedCause::Residents { residents, .. } = cause else {
+        panic!("a DAG node can only wait for named children");
+    };
+    assert_eq!(residents.len(), 2);
+
+    let other_parent = ManagerStartSpec {
+        parent_session_id: "parent-2".into(),
+        ..background(named("other"), true)
+    };
+    started(harness.manager.start(&other_parent));
+
+    harness
+        .in_process
+        .wait_handle(&first.task_id)
+        .complete("done");
+    wait_terminal(&harness.manager, &first.task_id);
+    started(harness.manager.start(&background(named("three"), true)));
+}
+
+#[test]
+fn local_child_limit_refuses_to_rerun_a_finished_child_without_touching_it() {
+    let harness = with_local_limit(1);
+    let first = started(harness.manager.start(&background(named("one"), true)));
+    let handle = harness.in_process.wait_handle(&first.task_id);
+    handle.complete("done");
+    let finished = wait_terminal(&harness.manager, &first.task_id);
+    let second = started(harness.manager.start(&background(named("two"), true)));
+
+    let send = || {
+        harness
+            .manager
+            .send_to_task(&SendInput::new(first.task_id.clone(), "again"))
+            .expect("send")
+    };
+    let SendOutcome::NotContinuable { reason, .. } = send() else {
+        panic!("the finished child must not run past the limit");
+    };
+    assert!(reason.contains("fleet_task"), "{reason}");
+    assert!(handle.follow_up_calls().is_empty());
+    let kept = harness.manager.get(&first.task_id).expect("record");
+    assert_eq!(kept.status, finished.status);
+    assert_eq!(kept.notification.run_epoch, finished.notification.run_epoch);
+
+    harness
+        .in_process
+        .wait_handle(&second.task_id)
+        .complete("done");
+    wait_terminal(&harness.manager, &second.task_id);
+    assert!(matches!(send(), SendOutcome::Revived { .. }));
+    assert_eq!(handle.follow_up_calls(), ["again"]);
 }
 
 #[test]

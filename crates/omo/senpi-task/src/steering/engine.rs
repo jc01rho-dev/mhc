@@ -374,6 +374,17 @@ impl SteeringEngine {
             });
         }
         // Revive is a follow-up prompt on the SAME session, not a fresh child.
+        let admission = match self.port.admit_revival.as_ref().map(|admit| admit(&record)) {
+            Some(Err(reason)) => {
+                return Ok(SendOutcome::NotContinuable {
+                    task_id: record.task_id,
+                    reason,
+                    suggestion: "Nothing was sent; the finished task is unchanged.".to_string(),
+                });
+            }
+            Some(Ok(lease)) => lease,
+            None => None,
+        };
         let mut revived_record = None;
         let mut terminal_before_revival = None;
         let updated = self.port.store.mutate(&record.task_id, |fresh| {
@@ -388,7 +399,11 @@ impl SteeringEngine {
             revived_record = Some(next.clone());
             terminal_before_revival = Some(fresh.clone());
             next
-        })?;
+        });
+        if let Some(lease) = admission {
+            lease.release();
+        }
+        let updated = updated?;
         let Some(revived) = revived_record.filter(|_| updated.is_some()) else {
             let fresh = self.port.store.load(&record.task_id)?.ok_or_else(|| {
                 SteeringError::Store(crate::store::StoreError::NotFound(record.task_id.clone()))
