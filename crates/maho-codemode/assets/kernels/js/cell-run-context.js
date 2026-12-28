@@ -77,21 +77,58 @@ export function cellOfRejection(reason) {
 	return cellRuns.getStore();
 }
 
-// An operation already in flight when its cell is released rejects with the interruption at once, so the stopped
-// cell's continuation never runs again; a non-promise result is returned as it is.
-export function settleWithCell(cell, result) {
-	if (result === null || typeof result !== "object" || typeof result.then !== "function") return result;
-	return new Promise((resolve, reject) => {
-		const forget = onReleaseOf(cell, () => reject(cell.interruption));
-		result.then(
-			(value) => {
+// Combinators must still wait for their inputs, and Promise.resolve(p) must preserve a native p.
+// Only new Promise and Promise.withResolvers create a resolver pair owned by the cell.
+const nativeMethods = new Map(["resolve", "reject", "all", "allSettled", "race", "any", "try"]
+	.map(name => [name, Promise[name]?.bind(Promise)]));
+
+// Interrupt the actual promise the cell created, not the runtime's wait for the whole cell. A saved
+// resolver then cannot wake the old await. Leave the worker's own Promise and cleanup code alone.
+export const cellPromise = new Proxy(Promise, {
+	get(target, key, receiver) {
+		if (receiver === cellPromise && nativeMethods.has(key)) return nativeMethods.get(key);
+		return Reflect.get(target, key, receiver);
+	},
+	construct(target, args, newTarget) {
+		const cell = currentCell();
+		const [executor] = args;
+		if (!cell || newTarget !== cellPromise || typeof executor !== "function") return Reflect.construct(target, args, newTarget);
+		assertCellLive();
+		const promise = new target((resolve, reject) => {
+			const forget = onReleaseOf(cell, () => {
+				// The cell may have created a promise without ever awaiting it.
+				promise.catch(() => {});
+				reject(cell.interruption);
+			});
+			try {
+				executor(value => { forget(); resolve(value); }, error => { forget(); reject(error); });
+			} catch (error) {
 				forget();
-				resolve(value);
-			},
-			(error) => {
-				forget();
-				reject(error);
-			},
-		);
-	});
-}
+				throw error;
+			}
+		});
+		return promise;
+	},
+});
+
+// Check at the write, after evaluation of a possibly asynchronous RHS. This covers the generated
+// globalThis targets (including destructuring and defaults) and explicit writes in catch/finally.
+export const cellGlobals = new Proxy(globalThis, {
+	get(target, key, receiver) {
+		const value = Reflect.get(target, key);
+		if (value === target) return receiver;
+		return value === Promise ? cellPromise : value;
+	},
+	set(target, key, value) {
+		assertCellLive();
+		return Reflect.set(target, key, value);
+	},
+	defineProperty(target, key, descriptor) {
+		assertCellLive();
+		return Reflect.defineProperty(target, key, descriptor);
+	},
+	deleteProperty(target, key) {
+		assertCellLive();
+		return Reflect.deleteProperty(target, key);
+	},
+});

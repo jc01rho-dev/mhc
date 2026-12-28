@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { assertCellLive, onCellRelease, runOutsideCell } from "./cell-run-context.js";
-import { terminateProcessTrees } from "./process-tree.js";
+import { terminateProcessGroups, terminateProcessTrees } from "./process-tree.js";
 
 // Mirrors SCOPE_MONITOR_OP in src/bridge/reserved.rs.
 const SCOPE_MONITOR_OP = "scope-monitor";
@@ -51,12 +51,20 @@ export function installScopeHelper({ callTool, emitStatus, moveChild, scopeRoot 
 
 		spawn(command, options) {
 			this.#assertOpen();
-			const child = Bun.spawn(command, options);
+			// Bun only creates a separate POSIX group with detached:true. Share its one-shot
+			// closer with the runtime until a successful move hands it to the stack alone.
+			let stopping;
+			const stop = () => stopping ??= runOutsideCell(() => stopChild(child));
+			const owned = { [Symbol.for("senpi.scope.stopChild")]: stop };
+			if (process.platform !== "win32") owned.detached = true;
+			const child = Array.isArray(command)
+				? Bun.spawn(command, { ...options, ...owned })
+				: Bun.spawn({ ...command, ...owned });
 			try {
-				super.defer(() => runOutsideCell(() => stopChild(child)));
+				super.defer(stop);
 				this.#children.push(child);
 			} catch (error) {
-				child.kill();
+				void stop();
 				throw error;
 			}
 			return child;
@@ -108,9 +116,13 @@ export function installScopeHelper({ callTool, emitStatus, moveChild, scopeRoot 
 }
 
 async function stopChild(child) {
-	if (child.exitCode !== null || child.signalCode !== null) return;
-	await terminateProcessTrees([child.pid], { graceMs: CHILD_STOP_GRACE_MS, settled: child.exited });
-	await child.exited;
+	const leaderExited = child.exitCode !== null || child.signalCode !== null;
+	const options = { graceMs: CHILD_STOP_GRACE_MS, settled: child.exited };
+	await Promise.all([
+		terminateProcessGroups([{ pgid: child.pid, leaderExited }], options),
+		leaderExited ? undefined : terminateProcessTrees([child.pid], options),
+		child.exited,
+	]);
 }
 
 function isToolError(result) {

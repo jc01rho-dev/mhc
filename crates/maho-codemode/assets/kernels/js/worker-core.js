@@ -113,7 +113,7 @@ export function createWorkerCore(transport, options) {
 	}
 
 	function interruptCell(reason) {
-		if (!activeCell || !runtime) return;
+		if (!activeCell || activeCell.interruption || !runtime) return;
 		const interruption = cellInterruptedError(reason);
 		activeCell.interruption = interruption;
 		for (const [callId, pending] of pendingTools) {
@@ -122,9 +122,8 @@ export function createWorkerCore(transport, options) {
 		}
 		kernelTools.abortAll(kernelToolError("kernel_tool_stale", interruption.message));
 		emit({ type: "status", event: { op: INTERRUPT_ACK_OP, cellId: activeCell.cellId, shellWaitActive: runtime.shellWaitActive } });
-		if (!releasesCells || runtime.shellWaitActive) {
-			runtime.interrupt();
-		} else {
+		runtime.interrupt();
+		if (releasesCells) {
 			for (const error of releaseCell(activeCell)) emit({ type: "text", stream: "stderr", data: `[eval] a resource the stopped cell opened would not close: ${String(error)}\n` });
 		}
 	}

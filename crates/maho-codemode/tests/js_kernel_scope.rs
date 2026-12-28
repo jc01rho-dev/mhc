@@ -213,6 +213,41 @@ return [alive, child.exitCode !== null || child.signalCode !== null];"#,
     assert_eq!(value(&second), json!([true, true]));
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_moved_stack_owns_descendants_after_the_group_leader_exits() {
+    let kernel = scope_kernel("scope-group").await;
+    // The server inherits the shell's process group and announces readiness on its stdout.
+    let code = r#"await using s = scope();
+const script = `const server = Bun.serve({hostname: '127.0.0.1', port: 0, fetch(req) {
+  if (new URL(req.url).pathname === '/stop') server.stop();
+  return new Response();
+}});
+console.log(server.port);`;
+const leader = s.spawn(['sh', '-c', '"$1" -e "$2" &', 'sh', process.execPath, script], {stdout:'pipe'});
+let address = '';
+for await (const chunk of leader.stdout.pipeThrough(new TextDecoderStream())) {
+  address += chunk;
+  if (address.includes('\n')) break;
+}
+const url = 'http://127.0.0.1:' + address.trim();
+await leader.exited;
+globalThis.stack = s.move();
+return leader.exitCode;"#;
+    let first = kernel.run(input("move", code), |_| {}).await.expect("move");
+    assert_eq!(value(&first), json!(0));
+    let code = r#"const before = await fetch(url).then(r => r.ok);
+await stack.disposeAsync();
+const after = await fetch(url + '/stop').then(() => true, () => false);
+return [before, after];"#;
+    let second = kernel
+        .run(input("dispose", code), |_| {})
+        .await
+        .expect("dispose");
+    kernel.close().await.expect("close");
+    assert_eq!(value(&second), json!([true, false]));
+}
+
 #[tokio::test]
 async fn a_monitor_acquired_during_disposal_is_stopped_and_failed_kills_stay_held() {
     let kernel = scope_kernel("scope-monitor-disposal").await;
@@ -241,7 +276,7 @@ return await pending.catch(error => error.message);"#;
     assert_eq!(value(&result), json!("kill_bash late: denied"));
 }
 
-async fn stop_with_directory(kernel: &JavaScriptKernel, wait: &str) -> bool {
+async fn stop_with_directory(kernel: &JavaScriptKernel, code: &str) -> bool {
     let (sender, mut dirs) = tokio::sync::mpsc::unbounded_channel();
     let run = kernel.run_with_callbacks(
         input(
@@ -249,8 +284,8 @@ async fn stop_with_directory(kernel: &JavaScriptKernel, wait: &str) -> bool {
             &format!(
                 r#"const s = scope();
 const dir = await s.tempDir();
-print("DIR=" + dir);
-{wait}"#
+const ready = () => print("DIR=" + dir);
+{code}"#
             ),
         ),
         Some(Arc::new(move |message: &Value| {
@@ -295,7 +330,7 @@ async fn stopping_a_cell_removes_the_temp_dir_its_scope_holds() {
     assert!(
         stop_with_directory(
             &kernel,
-            r#"await new Promise(resolve => globalThis.resumeOld = resolve);
+            r#"ready(); await new Promise(resolve => globalThis.resumeOld = resolve);
 print('stale'); await tool.late({}).catch(() => {});"#
         )
         .await
@@ -318,10 +353,136 @@ print('stale'); await tool.late({}).catch(() => {});"#
 }
 
 #[tokio::test]
+async fn a_stopped_await_cannot_overwrite_later_bindings() {
+    let kernel = scope_kernel("scope-stale").await;
+    assert!(
+        stop_with_directory(
+            &kernel,
+            r#"const saved = await new Promise(resolve => {
+  globalThis.resumeOld = resolve;
+  ready();
+});
+globalThis.direct = 0;
+state.value = 0;"#
+        )
+        .await
+    );
+    let after = kernel
+        .run(
+            input(
+                "after",
+                r#"globalThis.saved = 42;
+globalThis.direct = 43;
+const state = { value: 44 };
+resumeOld(0);
+await Promise.resolve();
+return [saved, direct, state.value];"#,
+            ),
+            |_| {},
+        )
+        .await
+        .expect("after");
+    kernel.close().await.expect("close");
+    assert_eq!(value(&after), json!([42, 43, 44]));
+}
+
+#[tokio::test]
+async fn catching_the_interruption_cannot_commit_a_declaration() {
+    let kernel = scope_kernel("scope-caught").await;
+    assert!(
+        stop_with_directory(
+            &kernel,
+            r#"globalThis.guarded = 42;
+const { value: guarded } = await new Promise(() => ready()).catch(() => ({ value: 0 }));"#
+        )
+        .await
+    );
+    let after = kernel
+        .run(input("after", "return guarded;"), |_| {})
+        .await
+        .expect("after");
+    kernel.close().await.expect("close");
+    assert_eq!(value(&after), json!(42));
+}
+
+#[tokio::test]
+async fn an_uninterruptible_await_does_not_authorize_worker_reuse() {
+    let kernel = scope_kernel("scope-unsettled").await;
+    assert!(
+        !stop_with_directory(
+            &kernel,
+            r#"const events = await import('node:events');
+const emitter = new events.EventEmitter();
+const pending = events.once(emitter, 'go');
+ready();
+await Promise.all([pending]);
+globalThis.saved = 0;"#
+        )
+        .await
+    );
+    kernel.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn stopping_during_a_shell_wait_releases_the_server_and_directory() {
+    let kernel = scope_kernel("scope-shell").await;
+    // A move is not committed until cell success. The shell waits on the server, which waits on the child.
+    let code = r#"const gate = s.spawn({cmd: [process.execPath, '-e', 'process.stdin.resume()'], stdin:'pipe'});
+const server = s.serve({hostname:'127.0.0.1', port:0, async fetch() {
+  ready();
+  await gate.exited;
+  return new Response('ok');
+}});
+globalThis.moved = s.move();
+const script = 'fetch("http://127.0.0.1:' + server.port + '/").catch(() => {})';
+await Bun.$`${process.execPath} -e ${script}`;"#;
+    assert!(stop_with_directory(&kernel, code).await);
+    let check = r#"const ended = gate.exitCode !== null || gate.signalCode !== null;
+const served = await fetch(server.url).then(() => true, () => false);
+return [ended, served];"#;
+    let after = kernel
+        .run(input("after", check), |_| {})
+        .await
+        .expect("after");
+    kernel.close().await.expect("close");
+    assert_eq!(value(&after), json!([true, false]));
+}
+
+#[tokio::test]
 async fn discarding_a_blocked_worker_removes_its_scope_directories() {
     let kernel = scope_kernel("scope-blocked").await;
-    assert!(!stop_with_directory(&kernel, "while (true) {}").await);
+    assert!(!stop_with_directory(&kernel, "ready(); while (true) {}").await);
     kernel.close().await.expect("close");
+}
+
+const SCOPE_DECLARATIONS: [(&str, &str); 3] = [
+    ("simple", "const scope = 1;"),
+    ("object", "const { value: scope } = { value: 2 };"),
+    ("array", "const [scope] = [3];"),
+];
+
+#[tokio::test]
+async fn enabled_scope_rejects_shadowing_and_remains_callable() {
+    let kernel = scope_kernel("scope-protected").await;
+    for (id, code) in SCOPE_DECLARATIONS {
+        let result = kernel
+            .run(input(id, code), |_| {})
+            .await
+            .expect("declaration");
+        assert_eq!(result["ok"], false, "{id}: {result}");
+    }
+    let result = kernel
+        .run(
+            input(
+                "after",
+                "const s = scope(); await s.disposeAsync(); return s.disposed;",
+            ),
+            |_| {},
+        )
+        .await
+        .expect("after");
+    kernel.close().await.expect("close");
+    assert_eq!(value(&result), json!(true));
 }
 
 #[tokio::test]
@@ -331,6 +492,18 @@ async fn scope_is_not_installed_by_default() {
         .run(input("typeof", "typeof scope"), |_| {})
         .await
         .expect("result");
-    kernel.close().await.expect("close");
     assert_eq!(value(&result), json!("undefined"));
+    for (id, code) in SCOPE_DECLARATIONS {
+        let result = kernel
+            .run(input(id, code), |_| {})
+            .await
+            .expect("declaration");
+        assert_eq!(result["ok"], true, "{id}: {result}");
+    }
+    let after = kernel
+        .run(input("after", "return scope;"), |_| {})
+        .await
+        .expect("after");
+    kernel.close().await.expect("close");
+    assert_eq!(value(&after), json!(3));
 }
