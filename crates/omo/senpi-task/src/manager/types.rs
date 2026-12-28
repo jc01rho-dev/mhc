@@ -441,8 +441,8 @@ pub struct TaskManagerOptions {
     pub admit: Option<AdmitResident>,
     /// Host/lifecycle errors are failures, not capacity denials that DAGs may retry.
     pub fallible_admit: Option<FallibleAdmit>,
-    /// Unfinished children one parent may have, counted from the task store (session start settles
-    /// the records a crashed process left behind); `None` leaves it unlimited.
+    /// Unfinished children of this parent in the task store; `None` leaves it unlimited.
+    /// A crashed process's records still count until background recovery settles them.
     pub local_child_limit: Option<usize>,
     pub trusted_respawn_launch: Option<TrustedRespawnLaunchResolver>,
     pub host_pid: Option<i64>,
