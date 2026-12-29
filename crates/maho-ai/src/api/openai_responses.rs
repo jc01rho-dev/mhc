@@ -1810,6 +1810,9 @@ pub struct ParseWebSocketOptions {
     pub invalid_json_prefix: Option<&'static str>,
     /// The per-wait idle timeout (`0`/absent disables it).
     pub idle_timeout_ms: Option<u64>,
+    /// Where transport activity is counted. A message and a ping/pong frame both show a healthy
+    /// connection, so a long silent reasoning turn is not cancelled by the transport watchdog.
+    pub activity: Option<AssistantMessageEventStream>,
 }
 
 struct ParseWebSocketState {
@@ -1966,6 +1969,9 @@ async fn next_web_socket_frame(state: &mut ParseWebSocketState) -> Option<Bytes>
             }
             ParseWebSocketStep::Event(Some(WebSocketEvent::Message(text))) => {
                 state.liveness.note_activity();
+                if let Some(activity) = state.options.activity.as_ref() {
+                    activity.note_provider_chunk();
+                }
                 if text.is_empty() {
                     continue;
                 }
@@ -1994,6 +2000,9 @@ async fn next_web_socket_frame(state: &mut ParseWebSocketState) -> Option<Bytes>
             }
             ParseWebSocketStep::Event(Some(WebSocketEvent::Activity)) => {
                 state.liveness.note_activity();
+                if let Some(activity) = state.options.activity.as_ref() {
+                    activity.note_provider_chunk();
+                }
             }
             ParseWebSocketStep::Event(Some(WebSocketEvent::Error(message))) => {
                 state.transport_failure.on_error(&WebSocketErrorEvent {
@@ -2131,6 +2140,7 @@ async fn process_web_socket_stream(
                 completion_types: &["response.completed", "response.incomplete"],
                 invalid_json_prefix: None,
                 idle_timeout_ms: None,
+                activity: None,
             },
             failed.clone(),
         );
