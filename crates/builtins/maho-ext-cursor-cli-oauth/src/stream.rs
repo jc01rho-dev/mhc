@@ -175,13 +175,19 @@ pub fn stream_cursor_cli(
         );
         let result=async {
             if deps.settings.explicitly_disabled {return Err(json!({"message":"disabled by settings"}));}
-            let policy=crate::guardrails::resolve_execution_policy(&deps.settings,&mut Default::default(),&deps.settings.deny_commands).map_err(|e|json!({"message":e.to_string()}))?;
-            for warning in &policy.warnings {mapper.apply(&json!({"type":"cursor_chat_restarted","message":warning.message}),&model,0);}
+            crate::guardrails::validate_force_acknowledgement(&deps.settings).map_err(|e|json!({"message":e.to_string()}))?;
             let prompt=prompt.ok_or_else(||json!({"message":"cursor-cli-oauth needs a user message to prompt the Cursor CLI"}))?;
             let stored=deps.store.read(crate::oauth_login::PROVIDER_ID,None).await.map_err(|e|json!({"message":e.to_string()}))?;
             let slots=stored.as_ref().and_then(maho_ai::auth::types::Credential::as_oauth).map(crate::accounts::list_accounts).transpose().map_err(|e|json!({"message":e.to_string()}))?.unwrap_or_default();
             if !crate::oauth_login::lane_enabled(&deps.settings,slots.len()) {return Err(json!({"message":"disabled by settings"}));}
             if slots.is_empty() {return Err(json!({"message":"no accounts: run /login cursor-cli-oauth"}));}
+            let router = deps.router.lock().await;
+            if signal.as_ref().is_some_and(maho_ai::utils::abort::AbortSignal::aborted) {
+                return Err(json!({"kind":"aborted","message":"Cursor CLI turn aborted"}));
+            }
+            let policy = router.turn_execution_policy(&session, &deps.settings).map_err(|e|json!({"message":e.to_string()}))?;
+            for warning in &policy.warnings {mapper.apply(&json!({"type":"cursor_chat_restarted","message":warning.message}),&model,0);}
+            drop(router);
             let sent_tokens=std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));let emitted_tokens=sent_tokens.clone();
             let outcome=crate::failover::run_failover(crate::failover::FailoverOptions {store:deps.store.as_ref(),provider_id:crate::oauth_login::PROVIDER_ID,affinity:crate::affinity::CursorAffinityOptions {session_id:Some(&session),pinned_account:deps.settings.pinned_account.as_deref(),..Default::default()}},|slot,_| {
                 let (sender,receiver)=tokio::sync::mpsc::unbounded_channel();let router=deps.router.clone();let session=session.clone();let prompt=prompt.clone();let recent=recent.iter().map(|e|crate::session_router::RecapExchange {role:match e.role {crate::session_router::ExchangeRole::User=>crate::session_router::ExchangeRole::User,crate::session_router::ExchangeRole::Assistant=>crate::session_router::ExchangeRole::Assistant},text:e.text.clone()}).collect::<Vec<_>>();

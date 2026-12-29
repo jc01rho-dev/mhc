@@ -273,68 +273,94 @@ impl OAuthAuth for Flow {
         Ok(ModelAuth::default())
     }
 }
-#[tokio::test]
-async fn native_turn_runs_process_router_and_mapper() {
-    let directory = tempfile::tempdir().expect("directory");
-    let executable = directory.path().join("cursor-agent");
-    std::fs::write(&executable,r#"#!/bin/sh
+struct NativeTurnFixture {
+    directory: tempfile::TempDir,
+    model: Model,
+    store: Arc<maho_ai::auth::credential_store::InMemoryCredentialStore>,
+    router: Arc<tokio::sync::Mutex<maho_ext_cursor_cli_oauth::session_router::SessionRouter>>,
+}
+impl NativeTurnFixture {
+    async fn new() -> Self {
+        let directory = tempfile::tempdir().expect("directory");
+        let executable = directory.path().join("cursor-agent");
+        std::fs::write(&executable,r#"#!/bin/sh
 printf '%s\n' '{"type":"system","subtype":"init","session_id":"chat","model":"test","apiKeySource":"file","permissionMode":"plan","cwd":"test"}' '{"type":"assistant","message":{"content":[{"type":"text","text":"hello"}]}}' '{"type":"result","subtype":"success","result":"hello","usage":{"inputTokens":900000,"outputTokens":1,"cacheReadTokens":0,"cacheWriteTokens":0},"request_id":"r","duration_ms":1,"is_error":false}'
 "#).expect("script");
-    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))
-        .expect("permissions");
-    let store = Arc::new(maho_ai::auth::credential_store::InMemoryCredentialStore::new());
-    let credential = add_account(
-        &empty_credential(),
-        CursorCliAccountSlot {
-            name: "a".into(),
-            display_name: None,
-            access: "fake-access".into(),
-            refresh: "fake-refresh".into(),
-            expires: 10000.0,
-            source: AccountSource::Login,
-            blocked_until: None,
-            block_reason: None,
-        },
-    )
-    .expect("slot");
-    store
-        .modify(
-            "cursor-cli-oauth",
-            Box::new(move |_| Box::pin(async move { Ok(Some(Credential::OAuth(credential))) })),
-            None,
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))
+            .expect("permissions");
+        let store = Arc::new(maho_ai::auth::credential_store::InMemoryCredentialStore::new());
+        let credential = add_account(
+            &empty_credential(),
+            CursorCliAccountSlot {
+                name: "a".into(),
+                display_name: None,
+                access: "fake-access".into(),
+                refresh: "fake-refresh".into(),
+                expires: 10000.0,
+                source: AccountSource::Login,
+                blocked_until: None,
+                block_reason: None,
+            },
         )
-        .await
-        .expect("store");
-    let model:Model=serde_json::from_value(serde_json::json!({"id":"test","name":"Test","api":"cursor-agent","provider":"cursor-cli-oauth","baseUrl":"cursor-cli-oauth","reasoning":false,"input":["text"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":200000,"maxTokens":64000})).expect("model");
-    let router = Arc::new(tokio::sync::Mutex::new(Default::default()));
-    let stream = stream_cursor_cli(
-        model,
-        Context {
-            messages: vec![Message::User(UserMessage {
-                content: UserContent::Text("hello".into()),
-                timestamp: 1,
-                client_message_id: None,
-                client_turn_id: None,
-                details: None,
-                prompt_cache_breakpoint: None,
-            })],
+        .expect("slot");
+        store
+            .modify(
+                "cursor-cli-oauth",
+                Box::new(move |_| Box::pin(async move { Ok(Some(Credential::OAuth(credential))) })),
+                None,
+            )
+            .await
+            .expect("store");
+        let model:Model=serde_json::from_value(serde_json::json!({"id":"test","name":"Test","api":"cursor-agent","provider":"cursor-cli-oauth","baseUrl":"cursor-cli-oauth","reasoning":false,"input":["text"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":200000,"maxTokens":64000})).expect("model");
+        Self {
+            directory,
+            model,
+            store,
+            router: Default::default(),
+        }
+    }
+    fn turn(
+        &self,
+        settings: CursorCliOauthProviderSettings,
+        options: Option<maho_ai::types::SimpleStreamOptions>,
+    ) -> maho_ai::utils::event_stream::AssistantMessageEventStream {
+        stream_cursor_cli(
+            self.model.clone(),
+            Context {
+                messages: vec![Message::User(UserMessage {
+                    content: UserContent::Text("hello".into()),
+                    timestamp: 1,
+                    client_message_id: None,
+                    client_turn_id: None,
+                    details: None,
+                    prompt_cache_breakpoint: None,
+                })],
+                ..Default::default()
+            },
+            options,
+            StreamDeps {
+                cwd: self.directory.path().into(),
+                agent_dir: self.directory.path().join("agent"),
+                executable: self.directory.path().join("cursor-agent"),
+                store: self.store.clone(),
+                oauth: Arc::new(Flow),
+                settings,
+                router: self.router.clone(),
+                environment: BTreeMap::new(),
+                now: Arc::new(|| 1),
+            },
+        )
+    }
+}
+#[tokio::test]
+async fn native_turn_runs_process_router_and_mapper() {
+    let fixture = NativeTurnFixture::new().await;
+    let stream = fixture.turn(
+        CursorCliOauthProviderSettings {
+            execution_mode: maho_ext_cursor_cli_oauth::settings::ExecutionMode::Plan,
             ..Default::default()
         },
         None,
-        StreamDeps {
-            cwd: directory.path().into(),
-            agent_dir: directory.path().join("agent"),
-            executable,
-            store,
-            oauth: Arc::new(Flow),
-            settings: CursorCliOauthProviderSettings {
-                execution_mode: maho_ext_cursor_cli_oauth::settings::ExecutionMode::Plan,
-                ..Default::default()
-            },
-            router: router.clone(),
-            environment: BTreeMap::new(),
-            now: Arc::new(|| 1),
-        },
     );
     let output = tokio::time::timeout(std::time::Duration::from_secs(10), stream.result())
         .await
@@ -350,7 +376,8 @@ printf '%s\n' '{"type":"system","subtype":"init","session_id":"chat","model":"te
     assert_eq!(output.usage.output, 1);
     assert!(matches!(&output.content[0],maho_ai::types::ContentBlock::Text(t) if t.text=="hello"));
     assert_eq!(
-        router
+        fixture
+            .router
             .lock()
             .await
             .get_record("cursor-cli-oauth-default")
@@ -358,6 +385,102 @@ printf '%s\n' '{"type":"system","subtype":"init","session_id":"chat","model":"te
             .chat_id,
         "chat"
     );
+}
+
+#[tokio::test]
+async fn guardrail_notices_follow_session_identity_without_caching_permissions() {
+    use maho_ai::types::{ContentBlock, SimpleStreamOptions, StopReason};
+    use maho_ai::utils::abort::AbortController;
+    use maho_ext_cursor_cli_oauth::guardrails::FORCE_DISABLED_WARNING;
+    let fixture = NativeTurnFixture::new().await;
+    let settings = CursorCliOauthProviderSettings {
+        force_execution: false,
+        ..Default::default()
+    };
+    let options = |id: &str| {
+        let mut opts = SimpleStreamOptions::default();
+        opts.stream.session_id = Some(id.into());
+        opts
+    };
+    let notice_count = |msg: &maho_ai::types::AssistantMessage| {
+        msg.content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text(t) => Some(t.text.matches(FORCE_DISABLED_WARNING).count()),
+                _ => None,
+            })
+            .sum::<usize>()
+    };
+    let controller = AbortController::new();
+    controller.abort(None);
+    let mut aborted = options("A");
+    aborted.stream.request.signal = Some(controller.signal());
+    let cancelled = fixture
+        .turn(settings.clone(), Some(aborted))
+        .result()
+        .await
+        .expect("aborted turn");
+    assert_eq!(cancelled.stop_reason, StopReason::Aborted);
+    assert_eq!(notice_count(&cancelled), 0);
+    for (id, expected) in [("A", 1), ("A", 0), ("B", 1)] {
+        let output = fixture
+            .turn(settings.clone(), Some(options(id)))
+            .result()
+            .await
+            .expect("turn");
+        assert_eq!(
+            output.stop_reason,
+            StopReason::Stop,
+            "{:?}",
+            output.error_message
+        );
+        assert_eq!(notice_count(&output), expected);
+    }
+    // A newly invalid setting still needs its own notice during the same session.
+    for (mode, should_warn) in [
+        ("invalid-a", true),
+        ("invalid-a", false),
+        ("invalid-b", true),
+    ] {
+        let changed = CursorCliOauthProviderSettings {
+            sandbox_mode: Some(mode.into()),
+            ..settings.clone()
+        };
+        let output = fixture
+            .turn(changed, Some(options("A")))
+            .result()
+            .await
+            .expect("changed setting");
+        assert_eq!(output.stop_reason, StopReason::Stop);
+        assert_eq!(notice_count(&output), 0);
+        assert_eq!(
+            output
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Text(t) if t.text.contains(mode))),
+            should_warn
+        );
+    }
+    // An existing notice gate must not allow a later unacknowledged force request.
+    let refused = fixture
+        .turn(Default::default(), Some(options("A")))
+        .result()
+        .await
+        .expect("refused turn");
+    assert_eq!(refused.stop_reason, StopReason::Error);
+    assert!(
+        refused.error_message.as_deref().is_some_and(
+            |s| s.contains(maho_ext_cursor_cli_oauth::guardrails::ACKNOWLEDGEMENT_STEP)
+        )
+    );
+    fixture.router.lock().await.clear("A");
+    let fresh = fixture
+        .turn(settings, Some(options("A")))
+        .result()
+        .await
+        .expect("reopened session");
+    assert_eq!(fresh.stop_reason, StopReason::Stop);
+    assert_eq!(notice_count(&fresh), 1);
 }
 
 #[tokio::test]

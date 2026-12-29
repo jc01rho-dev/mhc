@@ -484,6 +484,7 @@ async fn native_startup_probes_account_home_and_replaces_offline_catalog() {
                 api.registered.handlers[&maho_ext_api::EventKind::SessionStart][0].clone();
             let shutdown = self.0.shutdown.clone().expect("generation");
             let retired_refresh = self.0.catalog_refresh.clone().expect("catalog owner");
+            let router = self.0.router.clone().expect("native router");
             api.register_command(
                 "retire-generation",
                 None,
@@ -493,7 +494,10 @@ async fn native_startup_probes_account_home_and_replaces_offline_catalog() {
                     let startup = startup_handler.clone();
                     let shutdown = shutdown.clone();
                     let refresh = retired_refresh.clone();
+                    let router = router.clone();
                     Box::pin(async move {
+                        let id = ctx.session_manager.session_id();
+                        router.lock().await.observe_init(id, "a", "first", "m", 1);
                         let mut event = maho_ext_api::ExtensionEvent::SessionShutdown(
                             maho_ext_api::SessionShutdownEvent {
                                 closed: false,
@@ -504,12 +508,35 @@ async fn native_startup_probes_account_home_and_replaces_offline_catalog() {
                         );
                         handler(&mut event, ctx).await?;
                         assert!(
+                            router.lock().await.get_record(id).is_none(),
+                            "quit clears this session"
+                        );
+                        assert!(
                             shutdown.signal().aborted(),
                             "registered shutdown handler must retire its generation"
                         );
                         assert!(
                             refresh.lock().expect("catalog task").is_none(),
                             "shutdown joins the owned refresh"
+                        );
+                        router.lock().await.observe_init(id, "a", "second", "m", 2);
+                        let mut reload = maho_ext_api::ExtensionEvent::SessionShutdown(
+                            maho_ext_api::SessionShutdownEvent {
+                                closed: false,
+                                reason: maho_ext_api::SessionReason::Reload,
+                                target_session_file: None,
+                                signal: None,
+                            },
+                        );
+                        handler(&mut reload, ctx).await?;
+                        assert_eq!(
+                            router
+                                .lock()
+                                .await
+                                .get_record(id)
+                                .expect("reload retains the session")
+                                .chat_id,
+                            "second"
                         );
                         let mut start = maho_ext_api::ExtensionEvent::SessionStart(
                             maho_ext_api::SessionStartEvent {

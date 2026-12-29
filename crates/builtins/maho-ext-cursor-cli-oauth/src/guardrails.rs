@@ -64,6 +64,18 @@ pub fn force_refusal_pending(input: &CursorCliOauthProviderSettings) -> bool {
         && input.force_execution
         && input.no_approval_acknowledged_at.is_none()
 }
+pub(crate) fn validate_force_acknowledgement(
+    input: &CursorCliOauthProviderSettings,
+) -> Result<(), CursorCliExecutionRefusalError> {
+    if force_refusal_pending(input) {
+        return Err(CursorCliExecutionRefusalError {
+            code: "no_approval_acknowledgement_required",
+            message: format!("{NO_APPROVAL_EXPLANATION} {ACKNOWLEDGEMENT_STEP}"),
+            acknowledgement_step: ACKNOWLEDGEMENT_STEP,
+        });
+    }
+    Ok(())
+}
 pub fn sanitize_deny_commands(entries: &[String], mut warn: impl FnMut(String)) -> Vec<String> {
     let mut kept = Vec::new();
     for entry in entries {
@@ -87,13 +99,7 @@ pub fn resolve_execution_policy(
     session: &mut GuardrailSession,
     deny_commands: &[String],
 ) -> Result<ExecutionDecision, CursorCliExecutionRefusalError> {
-    if force_refusal_pending(input) {
-        return Err(CursorCliExecutionRefusalError {
-            code: "no_approval_acknowledgement_required",
-            message: format!("{NO_APPROVAL_EXPLANATION} {ACKNOWLEDGEMENT_STEP}"),
-            acknowledgement_step: ACKNOWLEDGEMENT_STEP,
-        });
-    }
+    validate_force_acknowledgement(input)?;
     let plan = input.execution_mode == ExecutionMode::Plan;
     if !plan && !input.force_execution {
         session.warn(

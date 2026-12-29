@@ -284,33 +284,57 @@ impl SessionRouter {
         }
     }
 }
+#[derive(Default)]
+struct SessionEntry {
+    record: Option<SessionRecord>,
+    guardrails: crate::guardrails::GuardrailSession,
+}
 #[derive(Clone, Default)]
 pub struct SessionRouter {
-    records: std::sync::Arc<std::sync::Mutex<BTreeMap<String, SessionRecord>>>,
+    entries: std::sync::Arc<std::sync::Mutex<BTreeMap<String, SessionEntry>>>,
     turn_locks:
         std::sync::Arc<std::sync::Mutex<BTreeMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>>,
 }
 impl SessionRouter {
     pub fn get_record(&self, session: &str) -> Option<SessionRecord> {
-        self.records
+        self.entries
             .lock()
-            .expect("router records")
+            .expect("router entries")
             .get(session)
-            .cloned()
+            .and_then(|entry| entry.record.clone())
     }
     pub fn clear(&mut self, session: &str) {
-        self.records.lock().expect("router records").remove(session);
+        self.entries.lock().expect("router entries").remove(session);
     }
     pub fn observe_init(&mut self, session: &str, account: &str, chat: &str, model: &str, at: i64) {
-        self.records.lock().expect("router records").insert(
-            session.into(),
-            SessionRecord {
-                account_name: account.into(),
-                chat_id: chat.into(),
-                last_model: model.into(),
-                last_used_at: at,
-            },
-        );
+        self.entries
+            .lock()
+            .expect("router entries")
+            .entry(session.into())
+            .or_default()
+            .record = Some(SessionRecord {
+            account_name: account.into(),
+            chat_id: chat.into(),
+            last_model: model.into(),
+            last_used_at: at,
+        });
+    }
+    /// Re-evaluate permissions each turn; only notices already delivered to this session are omitted.
+    pub(crate) fn turn_execution_policy(
+        &self,
+        session_id: &str,
+        settings: &crate::settings::CursorCliOauthProviderSettings,
+    ) -> Result<
+        crate::guardrails::ExecutionDecision,
+        crate::guardrails::CursorCliExecutionRefusalError,
+    > {
+        let mut entries = self.entries.lock().expect("router entries");
+        let gate = &mut entries.entry(session_id.into()).or_default().guardrails;
+        let before = gate.warnings.len();
+        let mut policy =
+            crate::guardrails::resolve_execution_policy(settings, gate, &settings.deny_commands)?;
+        policy.warnings.drain(..before);
+        Ok(policy)
     }
     pub fn plan_turn(
         &self,
