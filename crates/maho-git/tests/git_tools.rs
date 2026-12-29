@@ -375,9 +375,9 @@ fn unstaged_queries_neither_write_the_index_nor_name_touched_files() {
             .expect("diff");
         assert_eq!(text(&diff), "(no diff)");
     }
-    let repo = Git::new(dir.path());
-    let patch = repo.diff_patch(&[]).expect("patch");
-    let patch = String::from_utf8(patch).expect("utf-8");
+    let patch = Git::new(dir.path())
+        .diff_text(false, true, &[])
+        .expect("patch");
     assert_eq!(patch.matches("diff --git ").count(), 1, "{patch}");
     assert!(index() == before, "a query rewrote the index");
 
