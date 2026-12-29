@@ -49,7 +49,6 @@ fn required_question_flag_is_optional_boolean() {
         }
     }
 }
-#[test]
 /// senpi#9850: the old `required` name still means the same thing, and the present name wins when a
 /// call carries both.
 #[test]
