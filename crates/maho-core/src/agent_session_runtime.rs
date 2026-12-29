@@ -2399,15 +2399,24 @@ mod tests {
             })],
         );
         let context = crate::sdk::extension_context::create(runtime.session());
-        runtime
-            .session()
-            .set_extension_runner(maho_ext_host::ExtensionRunner::new(
-                vec![extension],
-                Default::default(),
-                Default::default(),
-                context,
-            ))
-            .await;
+        let mut runner = maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            context,
+        );
+        // A successful replacement rebuilds the runner through this factory.
+        runner.set_runtime_factory(std::sync::Arc::new(|context| {
+            Box::pin(async move {
+                Ok(maho_ext_host::ExtensionRunner::new(
+                    Vec::new(),
+                    Default::default(),
+                    Default::default(),
+                    context,
+                ))
+            })
+        }));
+        runtime.session().set_extension_runner(runner).await;
         assert!(!runtime.new_session(Default::default()).await.expect("veto"));
         assert!(
             !runtime
