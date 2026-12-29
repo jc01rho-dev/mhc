@@ -433,6 +433,29 @@ fn serve(probe: &dyn PathProbe, receiver: &Receiver<Request>) {
     }
 }
 
+/// The longest start of an absolute `path` that a system call takes, cut between two names: `stat` of
+/// more fails. A climb to the existing ancestors starts here, since for a long quoted text each lookup
+/// of more would keep the whole text up to its name. A missing folder is no reason to stop: a file
+/// system can answer below a folder it does not list (senpi#9642).
+pub fn longest_lookup(path: &Path) -> &Path {
+    // Bytes on macOS and Linux, UTF-16 units on Windows. A text has at least as many bytes as units.
+    let limit = if cfg!(target_os = "macos") {
+        1024
+    } else if cfg!(windows) {
+        32_767
+    } else {
+        4096
+    };
+    let mut start = path;
+    while start.to_string_lossy().len() > limit {
+        match start.parent() {
+            Some(parent) => start = parent,
+            None => break,
+        }
+    }
+    start
+}
+
 /// The facts for `path`, probed on the worker thread.
 ///
 /// The caller's thread waits for the answer within a bounded deadline and performs no filesystem call

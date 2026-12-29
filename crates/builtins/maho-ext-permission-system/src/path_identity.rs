@@ -9,7 +9,9 @@ use crate::{
     external_dir::{lexical_resolve, network_root},
     external_pattern::is_missing,
     parsers::PermissionRequest,
-    path_facts::{PathProbe, canonical_path, is_worker_unavailable, volume_folds_case_with},
+    path_facts::{
+        PathProbe, canonical_path, is_worker_unavailable, longest_lookup, volume_folds_case_with,
+    },
     types::{Action, Rule},
     wildcard,
 };
@@ -133,7 +135,15 @@ pub(crate) fn canonical_path_with(
     }
     // The walk also follows a dangling link; the system then spells the existing part (case, short names).
     let physical = probe.follow_links(&opened)?;
-    for ancestor in physical.ancestors() {
+    // The `realpath` of glibc goes name by name and takes any length. More than the start can resolve
+    // only if that does (senpi#9642).
+    let start = longest_lookup(&physical);
+    let first = if start == physical.as_path() || probe.canonicalize(start).is_ok() {
+        physical.as_path()
+    } else {
+        start
+    };
+    for ancestor in first.ancestors() {
         match probe.canonicalize(ancestor) {
             Ok(real) => {
                 let folds_case = volume_folds_case_with(probe, &real);
