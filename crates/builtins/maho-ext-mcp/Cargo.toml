@@ -41,10 +41,9 @@ maho-tui = { path = "../../maho-tui" }
 maho-interactive = { path = "../../maho-interactive" }
 
 [target.'cfg(unix)'.dependencies]
+# The descendants of a server, told apart from later processes with their pids.
+maho-pty = { path = "../../vendor/maho-pty" }
 rustix = { version = "=1.1.6", features = ["process", "fs"] }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-maho-tools = { path = "../../maho-tools" }
 
 [dev-dependencies]
 tempfile = "=3.27.0"

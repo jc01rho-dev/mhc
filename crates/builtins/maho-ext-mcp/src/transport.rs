@@ -366,15 +366,17 @@ pub async fn shutdown_mcp_transport(connection: &McpTransportConnection) -> Resu
                     .await
                     .unwrap_or(Ok(()))?;
             }
-            Some(pid) => {
+            Some(_) => {
                 let cleanup = async {
                     tokio::time::sleep(Duration::from_millis(100)).await;
-                    crate::process_tree::reap_process_tree(
-                        pid,
-                        Duration::from_millis(400),
-                        Duration::from_millis(500),
-                    )
-                    .await;
+                    if let Some(root) = &client.root_process {
+                        crate::process_tree::reap_process_tree(
+                            root,
+                            Duration::from_millis(400),
+                            Duration::from_millis(500),
+                        )
+                        .await;
+                    }
                 };
                 // Mirrors upstream: close runs concurrently, then is bounded to 400 ms after the reap
                 // (Promise.race).
@@ -466,10 +468,11 @@ mod tests {
         // (close() does not go through `this`).
         let mut client = Arc::into_inner(materialize_client("cap", root.path()).await)
             .expect("the just-materialized client has a single strong owner");
-        let pid = client
-            .root_pid
-            .take()
-            .expect("a stdio client has a root pid");
+        client.root_pid = None;
+        let server = client
+            .root_process
+            .clone()
+            .expect("a stdio client knows its server");
         let connection = connection_for("cap", root.path());
         assert!(connection.client.set(Arc::new(client)).is_ok());
         let started = tokio::time::Instant::now();
@@ -479,7 +482,7 @@ mod tests {
         assert_eq!(started.elapsed(), Duration::from_millis(500));
         tokio::time::resume();
         crate::process_tree::reap_process_tree(
-            pid,
+            &server,
             Duration::from_millis(100),
             Duration::from_millis(100),
         )
@@ -494,7 +497,7 @@ mod tests {
             .close()
             .await
             .expect("the second close reaps the killed child");
-        assert!(!crate::process_tree::is_process_alive(pid).await);
+        assert!(!server.is_running());
     }
 
     // A stdio client keeps the 100 ms grace before the process tree is reaped.
@@ -502,7 +505,10 @@ mod tests {
     async fn shutdown_with_a_root_pid_keeps_the_100_ms_grace() {
         let root = tempfile::tempdir().expect("a temporary directory");
         let client = materialize_client("grace", root.path()).await;
-        let pid = client.root_pid.expect("a stdio client has a root pid");
+        let server = client
+            .root_process
+            .clone()
+            .expect("a stdio client knows its server");
         let connection = connection_for("grace", root.path());
         assert!(connection.client.set(client).is_ok());
         let started = tokio::time::Instant::now();
@@ -512,11 +518,11 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_millis(100));
         tokio::time::resume();
         crate::process_tree::reap_process_tree(
-            pid,
+            &server,
             Duration::from_millis(100),
             Duration::from_millis(100),
         )
         .await;
-        assert!(!crate::process_tree::is_process_alive(pid).await);
+        assert!(!server.is_running());
     }
 }

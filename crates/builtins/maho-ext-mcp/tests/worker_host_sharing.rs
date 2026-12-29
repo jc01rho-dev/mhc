@@ -151,7 +151,7 @@ async fn keeps_the_original_process_across_worker_exits_and_a_later_attach() {
     let pid = pid(&first, "fx").await;
     let mut second = worker(&registry, 2, cwd.path(), agent.path()).await;
     first.dispose().await.unwrap();
-    assert!(maho_ext_mcp::process_tree::is_process_alive(pid).await);
+    assert!(maho_ext_mcp::process_tree::is_process_alive(pid));
     assert_eq!(connection(&second, "fx").await.get_root_pid(), Some(pid));
     second.dispose().await.unwrap();
     let mut third = worker(&registry, 3, cwd.path(), agent.path()).await;
@@ -172,11 +172,11 @@ async fn reaps_idle_servers_when_the_host_shuts_down() {
     let mut child = worker(&registry, 1, cwd.path(), agent.path()).await;
     let pid = pid(&child, "fx").await;
     child.dispose().await.unwrap();
-    assert!(maho_ext_mcp::process_tree::is_process_alive(pid).await);
+    assert!(maho_ext_mcp::process_tree::is_process_alive(pid));
     // senpi drives this through SessionCommandRouter.dispose -> RpcSessionRegistry.disposeMcp; the fork's rpc host
     // does not own the MCP registry, so the drain is called directly.
     registry.shutdown().await.unwrap();
-    assert!(!maho_ext_mcp::process_tree::is_process_alive(pid).await);
+    assert!(!maho_ext_mcp::process_tree::is_process_alive(pid));
     assert!(registry.ensure_open().is_err());
     assert!(registry.detach("fx", 1).await.is_ok());
     let mut late = McpService::new(registry.clone(), 2);
@@ -242,7 +242,7 @@ async fn an_untrusted_peer_leaves_a_trusted_sessions_project_server_running() {
     assert!(!untrusted.connections.contains_key("fx"));
     assert_eq!(pid(&trusted, "fx").await, running);
     untrusted.dispose().await.unwrap();
-    assert!(maho_ext_mcp::process_tree::is_process_alive(running).await);
+    assert!(maho_ext_mcp::process_tree::is_process_alive(running));
     assert_eq!(pid(&trusted, "fx").await, running);
     trusted.dispose().await.unwrap();
     registry.dispose().await.unwrap();

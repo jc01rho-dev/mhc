@@ -1,4 +1,6 @@
 pub mod oom_score;
+#[cfg(unix)]
+pub mod process_descendants;
 #[cfg(windows)]
 mod process_tree_windows;
 mod session;
