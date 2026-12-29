@@ -593,11 +593,36 @@ fn an_unreadable_credential_file_is_left_for_the_next_start() {
     assert!(!agent.join("auth.json").exists());
     assert!(!agent.join(".auth-migration-in-progress").exists());
 
+    // Opening the store created `auth.json`, and the user signed in to another provider and again to one of the two.
+    let signed_in = r#"{"again":{"type":"oauth","access":"new"},"other":{"type":"api_key","key":"synthetic-key"}}"#;
+    fs::write(agent.join("auth.json"), signed_in).expect("signed in");
+    run_migrations(&cwd, &home, &agent).expect("still unreadable");
+    assert_eq!(
+        fs::read_to_string(agent.join("auth.json")).unwrap(),
+        signed_in
+    );
     fs::write(
         agent.join("oauth.json"),
-        r#"{"provider":{"access":"synthetic-token"}}"#,
+        r#"{"provider":{"access":"synthetic-token"},"again":{"access":"old"}}"#,
     )
     .expect("fixed file");
     let result = run_migrations(&cwd, &home, &agent).expect("next start");
     assert_eq!(result.migrated_auth_providers, ["provider"]);
+    let auth: serde_json::Value =
+        serde_json::from_slice(&fs::read(agent.join("auth.json")).unwrap()).unwrap();
+    assert_eq!(auth["provider"]["access"], "synthetic-token");
+    assert_eq!(auth["again"]["access"], "new");
+    assert_eq!(auth["other"]["key"], "synthetic-key");
+    assert!(!agent.join("oauth.json").exists());
+    let result = run_migrations(&cwd, &home, &agent).expect("later start");
+    assert!(result.migrated_auth_providers.is_empty());
+}
+
+#[test]
+fn a_settings_file_that_is_not_utf8_does_not_end_the_start() {
+    let (_root, home, cwd, agent) = fixture();
+    let settings = b"{\"apiKeys\":{\"other\":\"\xff\"}}";
+    fs::write(agent.join("settings.json"), settings).expect("settings fixture");
+    run_migrations(&cwd, &home, &agent).expect("start");
+    assert_eq!(fs::read(agent.join("settings.json")).unwrap(), settings);
 }
