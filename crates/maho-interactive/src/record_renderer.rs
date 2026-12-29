@@ -4,7 +4,9 @@
 use crate::{
     components::{
         assistant_message::AssistantMessageComponent,
+        custom_message::CustomMessageComponent,
         markdown_transform::{MarkdownComponent, shared_markdown_theme},
+        remote_delivery_message::built_in_message_renderer,
         user_message::UserMessageComponent,
     },
     theme::theme::{Theme, ThemeColor},
@@ -71,6 +73,44 @@ fn append_to_part(
     true
 }
 
+/// The message a history entry holds, if any: a plain message, or a `custom_message` entry built
+/// into the custom message the components read (senpi 91ad3ca40). `timestamp` becomes milliseconds,
+/// as the streamed custom message carries it.
+fn entry_message(entry: &Value) -> Option<Value> {
+    match entry["type"].as_str() {
+        Some("message") => Some(entry["message"].clone()),
+        Some("custom_message") => {
+            // The entry stamps an ISO string; the streamed custom message carries milliseconds, and
+            // `message_key` pairs the two rows by that value. An unreadable string becomes 0, as the
+            // session reader makes it.
+            let timestamp = match &entry["timestamp"] {
+                Value::String(text) => Value::from(
+                    maho_agent::harness::session::jsonl::legacy_v3::parse_iso_millis(text),
+                ),
+                other => other.clone(),
+            };
+            let mut message = json!({
+                "role": "custom",
+                "customType": entry["customType"],
+                "content": entry["content"],
+                "display": entry["display"],
+                "timestamp": timestamp,
+            });
+            if !entry["details"].is_null() {
+                message["details"] = entry["details"].clone();
+            }
+            Some(message)
+        }
+        _ => None,
+    }
+}
+
+/// Written for the model only, for example the wake of a finished background terminal. A custom message
+/// always records `display` (`CustomMessage.display` has no default), so only an explicit `false` hides.
+fn is_hidden(message: &Value) -> bool {
+    message["role"] == "system" || (message["role"] == "custom" && message["display"] == false)
+}
+
 fn message_text(content: &Value) -> String {
     match content {
         Value::String(text) => text.clone(),
@@ -108,20 +148,22 @@ impl RecordRenderer {
     pub fn prepend(&mut self, entries: &[Value]) {
         let mut added = Vec::new();
         for entry in entries {
-            if entry["type"] != "message" {
-                continue;
-            }
             let Some(key) = entry["id"].as_str() else {
                 continue;
             };
-            let message = &entry["message"];
+            let Some(message) = entry_message(entry) else {
+                continue;
+            };
+            if is_hidden(&message) {
+                continue;
+            }
             self.history_keys
-                .insert(Self::message_key(message), key.to_owned());
+                .insert(Self::message_key(&message), key.to_owned());
             self.finalized.insert(key.to_owned());
             if self.rows.iter().any(|row| row.key == key) {
                 continue;
             }
-            added.push(self.new_row(key.to_owned(), message.clone()));
+            added.push(self.new_row(key.to_owned(), message));
         }
         added.append(&mut self.rows);
         self.rows = added;
@@ -264,6 +306,9 @@ impl RecordRenderer {
     }
 
     fn put(&mut self, message: &Value, entry_id: Option<&str>) {
+        if is_hidden(message) {
+            return;
+        }
         let key = self.key(message, entry_id);
         let message_key = Self::message_key(message);
         let existing = self.rows.iter().position(|row| row.key == key).or_else(|| {
@@ -338,6 +383,14 @@ impl RecordRenderer {
                 )))));
                 Rc::new(RefCell::new(result))
             }
+            Some("custom") => Rc::new(RefCell::new(CustomMessageComponent::new(
+                message.clone(),
+                built_in_message_renderer(message["customType"].as_str().unwrap_or_default()),
+                self.theme.clone(),
+                markdown_theme,
+                // `outputPad`: the attach renderer has no output-padding setting, so senpi's default.
+                1,
+            ))),
             other => {
                 let text = match &message["content"] {
                     Value::String(text) => text.clone(),
@@ -467,6 +520,92 @@ mod tests {
         }));
         assert_eq!(renderer.row_count(), 1);
         assert!(rendered(&mut renderer).contains("authoritative"));
+    }
+
+    #[test]
+    fn custom_message_entries_show_only_when_displayed() {
+        let mut renderer = renderer();
+        renderer.prepend(&[
+            history()[0].clone(),
+            json!({
+                "type": "custom_message", "id": "hidden", "parentId": "history",
+                "timestamp": "2026-01-01", "customType": "note",
+                "content": "for the model only", "display": false,
+            }),
+            json!({
+                "type": "custom_message", "id": "shown", "parentId": "history",
+                "timestamp": "2026-01-01T00:00:01Z", "customType": "note",
+                "content": "for the attached terminal", "display": true,
+            }),
+        ]);
+        assert_eq!(renderer.row_count(), 2);
+        let text = rendered(&mut renderer);
+        assert!(text.contains("for the attached terminal"), "{text}");
+        assert!(!text.contains("for the model only"), "{text}");
+    }
+
+    #[test]
+    fn a_custom_entry_pairs_with_its_streamed_message_by_timestamp() {
+        let entry = json!({
+            "type": "custom_message", "id": "shown", "parentId": null,
+            "timestamp": "2026-01-01T00:00:01Z", "customType": "note",
+            "content": "for the attached terminal", "display": true,
+            "details": {"kind": "wake"},
+        });
+        let message = entry_message(&entry).expect("custom message");
+        assert_eq!(message["timestamp"], 1_767_225_601_000_i64, "{message}");
+        assert_eq!(message["role"], "custom");
+        assert_eq!(message["details"]["kind"], "wake");
+        assert_eq!(
+            RecordRenderer::message_key(&message),
+            RecordRenderer::message_key(&json!({
+                "role": "custom", "customType": "note", "content": "for the attached terminal",
+                "display": true, "details": {"kind": "wake"}, "timestamp": 1_767_225_601_000_i64,
+            }))
+        );
+
+        let mut renderer = renderer();
+        renderer.prepend(&[entry]);
+        renderer.accept(&json!({
+            "type": "message_start",
+            "message": {
+                "role": "custom", "customType": "note", "content": "for the attached terminal",
+                "display": true, "details": {"kind": "wake"}, "timestamp": 1_767_225_601_000_i64,
+            },
+        }));
+        assert_eq!(renderer.row_count(), 1, "the streamed copy joins its row");
+        // An unreadable stamp keeps the session reader's zero rather than a missing field.
+        let unreadable = entry_message(&json!({
+            "type": "custom_message", "timestamp": "soon", "customType": "note",
+            "content": "x", "display": true,
+        }))
+        .expect("custom message");
+        assert_eq!(unreadable["timestamp"], 0);
+    }
+
+    #[test]
+    fn system_messages_stay_out_of_history_and_the_stream() {
+        let system = json!({"role": "system", "content": "for the model", "timestamp": 4});
+        let mut renderer = renderer();
+        renderer.prepend(&[json!({
+            "type": "message", "id": "sys", "parentId": null, "timestamp": "2026-01-01",
+            "message": system,
+        })]);
+        renderer.accept(&json!({"type": "message_start", "message": system}));
+        assert_eq!(renderer.row_count(), 0);
+    }
+
+    #[test]
+    fn hidden_custom_messages_are_not_started_by_a_streamed_record() {
+        let mut renderer = renderer();
+        renderer.accept(&json!({
+            "type": "message_start",
+            "message": {
+                "role": "custom", "customType": "note", "content": "wake for the model",
+                "display": false, "timestamp": 5,
+            },
+        }));
+        assert_eq!(renderer.row_count(), 0);
     }
 
     #[test]
