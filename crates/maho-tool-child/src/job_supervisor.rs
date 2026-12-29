@@ -148,32 +148,38 @@ impl JobSupervisor {
     /// Starts supervising a job; `settle` must be called when its result, error or refusal arrives.
     pub fn track(&self, job_id: &str, options: TrackOptions) {
         let inner = &self.inner;
-        let mut job = TrackedJob {
-            order: 0,
-            reject: options.reject.clone(),
-            cancel_timers: Vec::new(),
-            laddered: false,
-        };
-        if let Some(backstop_ms) = options.backstop_ms {
-            let (target, reject, user_text) = (
-                inner.clone(),
-                options.reject.clone(),
-                options.user_text.clone(),
+        // Tracked before its timers exist: one that fires at once must find the job.
+        {
+            let mut state = lock(&inner.state);
+            let order = state.next_order;
+            state.next_order += 1;
+            state.jobs.insert(
+                job_id.to_owned(),
+                TrackedJob {
+                    order,
+                    reject: options.reject.clone(),
+                    cancel_timers: Vec::new(),
+                    laddered: false,
+                },
             );
-            let job_id = job_id.to_owned();
-            job.cancel_timers.push(inner.timers.set(
+        }
+        if let Some(backstop_ms) = options.backstop_ms {
+            let (target, reject, user_text) = (inner.clone(), options.reject, options.user_text);
+            let id = job_id.to_owned();
+            let timer = inner.timers.set(
                 Box::new(move || {
                     // Rejection synchronously calls settle, but only the caller has finished, not the child.
-                    let Some(laddered) = untrack(&target, &job_id) else {
+                    let Some(climbs) = untrack(&target, &id, true) else {
                         return;
                     };
                     reject(JobSupervisorError::new("tool_child_deadline", &user_text));
-                    if !laddered {
-                        climb_ladder(&target, &job_id);
+                    if climbs {
+                        climb_ladder(&target, &id);
                     }
                 }),
                 backstop_ms,
-            ));
+            );
+            attach_timer(inner, job_id, timer);
         }
         if let Some(signal) = options.signal {
             let (target, id) = (inner.clone(), job_id.to_owned());
@@ -181,24 +187,19 @@ impl JobSupervisor {
                 signal.cancelled().await;
                 cancel(&target, &id);
             });
-            job.cancel_timers.push(Box::new(move || watcher.abort()));
-        }
-        {
-            let mut state = lock(&inner.state);
-            job.order = state.next_order;
-            state.next_order += 1;
-            state.jobs.insert(job_id.to_owned(), job);
+            attach_timer(inner, job_id, Box::new(move || watcher.abort()));
         }
         ensure_pinging(inner);
     }
 
     pub fn settle(&self, job_id: &str) {
-        if untrack(&self.inner, job_id).is_some() {
+        if untrack(&self.inner, job_id, false).is_some() {
             self.cancel_acked(job_id);
         }
     }
 
-    /// The child acted on the cancel: the ladder stops; the job settles on its own, still under its backstop.
+    /// The child acted on the cancel (it acknowledges one for a finished or unknown job too): the ladder stops. A job still
+    /// tracked settles on its own under its backstop; after a deadline nothing is left to supervise.
     pub fn cancel_acked(&self, job_id: &str) {
         let ladder = lock(&self.inner.state).ladders.remove(job_id);
         for cancel in ladder.into_iter().flatten() {
@@ -216,13 +217,31 @@ impl JobSupervisor {
     }
 }
 
-/// Stops supervising a job without touching its cancel ladder; answers whether that ladder was started, or `None` for
-/// a job that is no longer tracked.
-fn untrack(inner: &Arc<Inner>, job_id: &str) -> Option<bool> {
-    let (job, empty) = {
+/// Keeps `timer` until the job is no longer tracked, which it may already be.
+fn attach_timer(inner: &Arc<Inner>, job_id: &str, timer: CancelTimer) {
+    let gone = match lock(&inner.state).jobs.get_mut(job_id) {
+        Some(job) => {
+            job.cancel_timers.push(timer);
+            None
+        }
+        None => Some(timer),
+    };
+    if let Some(cancel) = gone {
+        cancel();
+    }
+}
+
+/// Stops supervising a job; `None` when it is no longer tracked. With `start_ladder` a cancel ladder that has not
+/// started is reserved for the job, and the answer says whether the caller has to climb it.
+fn untrack(inner: &Arc<Inner>, job_id: &str, start_ladder: bool) -> Option<bool> {
+    let (job, climbs, empty) = {
         let mut state = lock(&inner.state);
         let job = state.jobs.remove(job_id)?;
-        (job, state.jobs.is_empty())
+        let climbs = start_ladder && !job.laddered && !state.ended;
+        if climbs {
+            state.ladders.insert(job_id.to_owned(), Vec::new());
+        }
+        (job, climbs, state.jobs.is_empty())
     };
     for cancel in job.cancel_timers {
         cancel();
@@ -230,7 +249,7 @@ fn untrack(inner: &Arc<Inner>, job_id: &str) -> Option<bool> {
     if empty {
         stop_pinging(inner);
     }
-    Some(job.laddered)
+    Some(climbs)
 }
 
 fn end(inner: &Arc<Inner>) {
@@ -258,11 +277,13 @@ fn cancel(inner: &Arc<Inner>, job_id: &str) {
             Some(job) if !job.laddered && !ended => job.laddered = true,
             _ => return,
         }
+        state.ladders.insert(job_id.to_owned(), Vec::new());
     }
     climb_ladder(inner, job_id);
 }
 
-/// Asks the child to cancel the job and signals it when it does not acknowledge in time.
+/// Asks the child to cancel the job and signals it when it does not acknowledge in time. The caller reserved the ladder
+/// while it held the job; a job that settled since, or a child that ended, took the reservation away.
 fn climb_ladder(inner: &Arc<Inner>, job_id: &str) {
     let timers: Vec<CancelTimer> = CANCEL_LADDER
         .into_iter()
@@ -283,14 +304,12 @@ fn climb_ladder(inner: &Arc<Inner>, job_id: &str) {
             )
         })
         .collect();
-    let refused = {
-        let mut state = lock(&inner.state);
-        if state.ended {
-            Some(timers)
-        } else {
-            state.ladders.insert(job_id.to_owned(), timers);
+    let refused = match lock(&inner.state).ladders.get_mut(job_id) {
+        Some(ladder) => {
+            *ladder = timers;
             None
         }
+        None => Some(timers),
     };
     if let Some(timers) = refused {
         for cancel in timers {
@@ -304,7 +323,7 @@ fn climb_ladder(inner: &Arc<Inner>, job_id: &str) {
 fn ensure_pinging(inner: &Arc<Inner>) {
     {
         let state = lock(&inner.state);
-        if state.stop_pings.is_some() || state.ended {
+        if state.stop_pings.is_some() || state.ended || state.jobs.is_empty() {
             return;
         }
     }
@@ -623,6 +642,78 @@ mod tests {
             assert_eq!(rig.events(), [vec!["100:cancel:j1"], signals].concat());
             assert_eq!(rig.rejected(), rejected);
         }
+    }
+
+    /// Runs a hook before the timer of one delay is set, and a zero delay at once: what another thread may do meanwhile.
+    struct RacingTimers {
+        clock: FakeClock,
+        before: (f64, Box<dyn Fn() + Send + Sync>),
+    }
+
+    impl SupervisorTimers for RacingTimers {
+        fn set(&self, f: Box<dyn FnOnce() + Send>, ms: f64) -> CancelTimer {
+            if ms == self.before.0 {
+                (self.before.1)();
+            }
+            if ms == 0.0 {
+                f();
+                return Box::new(|| {});
+            }
+            self.clock.set(f, ms)
+        }
+    }
+
+    fn racing(before: (f64, Box<dyn Fn() + Send + Sync>)) -> (Rig, JobSupervisor) {
+        let mut rig = Rig::new();
+        let child = Arc::new(RecordingChild {
+            clock: rig.clock.clone(),
+            events: rig.events.clone(),
+        });
+        let timers = RacingTimers {
+            clock: rig.clock.clone(),
+            before,
+        };
+        rig.supervisor = JobSupervisor::new(child, Some(Arc::new(timers)));
+        let shared = JobSupervisor {
+            inner: rig.supervisor.inner.clone(),
+        };
+        (rig, shared)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_job_that_settles_while_its_ladder_is_set_up_leaves_no_signal_behind() {
+        let slot: Arc<Mutex<Option<JobSupervisor>>> = Arc::default();
+        let settling = slot.clone();
+        // The kill rung is the last timer of the ladder.
+        let (rig, supervisor) = racing((
+            7_000.0,
+            Box::new(move || {
+                if let Some(supervisor) = lock(&settling).as_ref() {
+                    supervisor.settle("j1");
+                }
+            }),
+        ));
+        *lock(&slot) = Some(supervisor);
+        let abort = AbortSignal::default();
+        rig.track("j1", None, Some(abort.clone()));
+        abort.abort();
+        turns().await;
+        rig.clock.advance(10_000.0);
+        assert!(rig.events().is_empty(), "{:?}", rig.events());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_deadline_that_fires_at_once_still_rejects_the_caller() {
+        let (rig, _supervisor) = racing((f64::NAN, Box::new(|| {})));
+        rig.track("j1", Some(0.0), None);
+        assert_eq!(
+            rig.rejected(),
+            vec![("j1".to_owned(), "tool_child_deadline".to_owned())]
+        );
+        rig.clock.advance(4_000.0);
+        rig.supervisor.cancel_acked("j1");
+        rig.clock.advance(10_000.0);
+        assert_eq!(rig.events(), vec!["0:cancel:j1"], "no ping without a job");
     }
 
     #[tokio::test(flavor = "current_thread")]
