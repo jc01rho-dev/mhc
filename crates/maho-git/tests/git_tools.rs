@@ -290,8 +290,13 @@ fn a_broken_worktree_keeps_the_reason_of_git() {
     // Git names the broken gitfile itself; that cause must reach the caller, not a plain
     // "not a git repository: <dir>".
     let error = error.to_string();
+    // git names the broken worktree's gitdir in either wording: an older git says
+    // "not a git repository: <repo>/.git/worktrees/<name>", a newer one
+    // "gitfile does not point to a valid repository: <wt>/.git". Either cause is kept.
     assert!(
-        error.contains("does not point to a valid repository") && error.contains("wt/.git"),
+        error.contains(".git/worktrees/wt")
+            || (error.contains("does not point to a valid repository")
+                && error.contains("wt/.git")),
         "{error}"
     );
     assert!(!error.starts_with("not a git repository:"), "{error}");
