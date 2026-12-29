@@ -700,6 +700,7 @@ pub async fn run(
             }
             host.rows.set(usize::from(terminal.rows()));
             let now = u64::try_from(clock.elapsed().as_millis()).map_err(|error| error.to_string())?;
+            mode.deliver_reload_input(now).await?;
             let chunks = std::mem::take(&mut *input.borrow_mut());
             let had_input = input_has_content(&chunks);
             for chunk in chunks {

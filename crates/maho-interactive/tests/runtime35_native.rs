@@ -2061,6 +2061,26 @@ async fn reload_reports_the_upstream_resource_message() {
     );
 }
 
+// senpi#9882: keys typed while the reload box stood in for the composer were dropped.
+#[tokio::test]
+async fn the_composer_gets_what_was_typed_while_a_reload_ran() {
+    let (mut mode, _directory) = native_mode();
+    mode.submit("/reload", Default::default())
+        .await
+        .expect("reload");
+    for key in ["h", "i"] {
+        mode.handle_runtime_input(key, 0).await.expect("held key");
+    }
+    mode.deliver_reload_input(0).await.expect("still reloading");
+    assert_eq!(mode.editor.editor.get_text(), "");
+    mode.submit_editor().await.expect("queued reload");
+
+    mode.deliver_reload_input(1).await.expect("delivered");
+    assert_eq!(mode.editor.editor.get_text(), "hi");
+    mode.deliver_reload_input(2).await.expect("nothing left");
+    assert_eq!(mode.editor.editor.get_text(), "hi");
+}
+
 struct RestoreKeybindings(maho_tui::keybindings::KeybindingsManager);
 impl Drop for RestoreKeybindings {
     fn drop(&mut self) {
