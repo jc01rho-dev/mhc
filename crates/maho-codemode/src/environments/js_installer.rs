@@ -131,7 +131,7 @@ pub fn js_install_argv(
     } else {
         argv.extend(["--no-audit".into(), "--no-fund".into(), "--prefix".into()]);
         // npm looks for the parents of a verbatim path (`\\?\C:\...`) until its stack is full.
-        let root = maho_core::paths::strip_verbatim_prefix(root.to_path_buf());
+        let root = maho_machine_ops::node_path::strip_verbatim_prefix(root);
         argv.push(root.to_string_lossy().into_owned());
     }
     match remove {

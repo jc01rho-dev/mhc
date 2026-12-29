@@ -3788,6 +3788,7 @@ dependencies = [
  "maho-ext-api",
  "maho-ext-host",
  "maho-interactive",
+ "maho-machine-ops",
  "maho-process-env",
  "maho-rpc",
  "maho-support",

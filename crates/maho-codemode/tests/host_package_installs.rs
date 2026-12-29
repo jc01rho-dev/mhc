@@ -409,7 +409,6 @@ fn managed_copy_rejects_unrecorded_external_links_and_strips_registry_credential
 }
 
 /// npm fails on a verbatim path; bun takes it as it is.
-#[cfg(windows)]
 #[test]
 fn npm_gets_its_folder_without_the_verbatim_prefix() {
     let folder = |installer, flag: &str| {
