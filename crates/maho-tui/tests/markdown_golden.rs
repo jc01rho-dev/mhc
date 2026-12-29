@@ -4,6 +4,8 @@
 //! with the `chalk` theme and compared byte-for-byte with the `.ansi` fixture senpi produced.
 
 use maho_tui::components::markdown::{Markdown, MarkdownOptions, MarkdownTheme, ThemeFn};
+use maho_tui::terminal_image::{TerminalCapabilities, with_capabilities};
+use maho_tui::utils::strip_terminal_sequences;
 use serde_json::Value;
 
 fn wrap(open: &'static str, close: &'static str) -> ThemeFn {
@@ -59,6 +61,87 @@ fn case() -> Value {
 fn golden(name: &str) -> String {
     let path = format!("{}/tests/golden/{name}.ansi", env!("CARGO_MANIFEST_DIR"));
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+}
+
+#[test]
+fn only_absolute_markdown_destinations_become_terminal_hyperlinks() {
+    for hyperlinks in [true, false] {
+        with_capabilities(
+            TerminalCapabilities {
+                hyperlinks,
+                ..Default::default()
+            },
+            || {
+                for (label, href, absolute) in [
+                    ("doc", "README.md", false),
+                    ("parent", "../doc.md", false),
+                    ("jump", "#heading", false),
+                    ("site", "//example.org", false),
+                    ("drive", "C:/doc.md", false),
+                    ("drive", r"z:\doc.md", false),
+                    ("README.md", "README.md", false),
+                    ("file", "file:///repo/doc.md", true),
+                    ("edit", "vscode:docs", true),
+                    ("site", "https://example.org", true),
+                ] {
+                    let source = format!("[{label}]({href})");
+                    let mut markdown = Markdown::new(
+                        &source,
+                        0,
+                        0,
+                        chalk_theme(),
+                        None,
+                        MarkdownOptions::default(),
+                    );
+                    let output = markdown.render(80).join("\n");
+                    let linked = hyperlinks && absolute;
+                    assert_eq!(output.contains("\x1b]8;;"), linked, "{source}: {output:?}");
+                    if linked {
+                        assert!(output.contains(&format!("\x1b]8;;{href}")), "{output:?}");
+                    }
+                    let visible = if linked || label == href {
+                        label.to_owned()
+                    } else {
+                        format!("{label} ({href})")
+                    };
+                    assert_eq!(
+                        strip_terminal_sequences(&output).trim_end(),
+                        visible,
+                        "{source}"
+                    );
+                }
+            },
+        );
+    }
+}
+
+#[test]
+fn wrapped_reference_link_keeps_its_unresolved_destination_on_screen() {
+    with_capabilities(
+        TerminalCapabilities {
+            hyperlinks: true,
+            ..Default::default()
+        },
+        || {
+            let mut markdown = Markdown::new(
+                "[**guide**][docs]\n\n[docs]: README.md",
+                0,
+                0,
+                chalk_theme(),
+                None,
+                MarkdownOptions::default(),
+            );
+            let output = markdown.render(12).join("\n");
+            assert!(!output.contains("\x1b]8;;"), "{output:?}");
+            let visible = strip_terminal_sequences(&output);
+            let rows: Vec<_> = visible
+                .lines()
+                .map(str::trim)
+                .filter(|row| !row.is_empty())
+                .collect();
+            assert_eq!(rows, ["guide", "(README.md)"]);
+        },
+    );
 }
 
 #[test]

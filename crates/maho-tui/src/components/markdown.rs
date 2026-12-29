@@ -15,6 +15,13 @@ use crate::utils::{
     apply_background_to_line, split_lines_with_ansi, visible_width, wrap_text_with_ansi,
 };
 
+/// OSC 8 has no base for relative destinations. A Windows drive prefix would
+/// otherwise parse as a URL scheme even on a non-Windows host.
+fn is_absolute_link_target(href: &str) -> bool {
+    !matches!(href.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
+        && url::Url::parse(href).is_ok()
+}
+
 pub type ThemeFn = Arc<dyn Fn(&str) -> String + Send + Sync>;
 pub type HighlightFn = Arc<dyn Fn(&str, Option<&str>) -> Vec<String> + Send + Sync>;
 
@@ -1392,7 +1399,7 @@ impl Markdown {
                 } => {
                     let link_text = self.render_inline_tokens(tokens.tokens(), Some(&resolved));
                     let styled_link = (self.theme.link)(&(self.theme.underline)(&link_text));
-                    if get_capabilities().hyperlinks {
+                    if get_capabilities().hyperlinks && is_absolute_link_target(href) {
                         result.push_str(&hyperlink(&styled_link, href));
                         result.push_str(&style_prefix);
                     } else {
