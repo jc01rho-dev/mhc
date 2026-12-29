@@ -507,7 +507,10 @@ mod tests {
         let temp = root();
         let endpoint = RpcPublicEndpoint::new(temp.path(), "/tmp/host.sock").unwrap();
         endpoint.publish().unwrap();
-        assert_eq!(names(temp.path()), [endpoint.launch_id.clone()]);
+        assert_eq!(
+            names(temp.path()),
+            std::slice::from_ref(&endpoint.launch_id)
+        );
 
         let taken = RpcPublicEndpoint::new(temp.path(), "/tmp/other.sock").unwrap();
         std::fs::write(&taken.record_path, "sentinel").unwrap();
