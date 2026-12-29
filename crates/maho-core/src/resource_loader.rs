@@ -446,6 +446,15 @@ pub fn dedupe_prompts(
     let mut diagnostics = Vec::new();
     for prompt in prompts {
         if let Some(existing) = kept.iter().find(|existing| existing.name == prompt.name) {
+            // Copies of one prompt behave the same wherever they lie, so dropping one is no conflict
+            // (senpi#7438). `source_info` and `file_path` say where a copy lay, not what it does.
+            if prompt.description == existing.description
+                && prompt.argument_hint == existing.argument_hint
+                && prompt.requires_arguments == existing.requires_arguments
+                && prompt.content == existing.content
+            {
+                continue;
+            }
             diagnostics.push(ResourceDiagnostic {
                 category: None,
                 diagnostic_type: ResourceDiagnosticType::Collision,
@@ -1547,8 +1556,11 @@ mod tests {
             source_info: SourceInfo::default(),
             file_path: path.into(),
         };
-        let (kept, diagnostics) =
-            dedupe_prompts(vec![prompt("/a/review.md"), prompt("/b/review.md")]);
+        let different = PromptTemplate {
+            content: "a different body".into(),
+            ..prompt("/b/review.md")
+        };
+        let (kept, diagnostics) = dedupe_prompts(vec![prompt("/a/review.md"), different]);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].file_path, "/a/review.md");
         assert_eq!(diagnostics[0].message, "name \"/review\" collision");
@@ -1563,6 +1575,43 @@ mod tests {
         );
     }
 
+    #[test]
+    fn identical_prompt_copies_are_not_a_collision() {
+        // senpi#7438: two files holding the same prompt are copies, not a conflict.
+        let prompt =
+            |path: &str, description: &str, hint: Option<&str>, content: &str| PromptTemplate {
+                name: "review".into(),
+                description: description.into(),
+                argument_hint: hint.map(str::to_owned),
+                requires_arguments: hint.is_some(),
+                content: content.into(),
+                source_info: SourceInfo::default(),
+                file_path: path.into(),
+            };
+        let same = vec![
+            prompt("/a/review.md", "Fix one file", Some("<file>"), "body"),
+            prompt("/b/review.md", "Fix one file", Some("<file>"), "body"),
+        ];
+        let (kept, diagnostics) = dedupe_prompts(same);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].file_path, "/a/review.md");
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        for other in [
+            prompt("/b/review.md", "Explain one file", Some("<file>"), "body"),
+            prompt("/b/review.md", "Fix one file", Some("<folder>"), "body"),
+            prompt("/b/review.md", "Fix one file", Some("<file>"), "other body"),
+        ] {
+            let (kept, diagnostics) = dedupe_prompts(vec![
+                prompt("/a/review.md", "Fix one file", Some("<file>"), "body"),
+                other,
+            ]);
+            assert_eq!(kept.len(), 1);
+            assert_eq!(
+                diagnostics[0].message, "name \"/review\" collision",
+                "a prompt that differs stays a collision"
+            );
+        }
+    }
     #[test]
     fn a_repeated_context_file_is_loaded_once() {
         let dir = crate::test_support::isolated_tempdir();
