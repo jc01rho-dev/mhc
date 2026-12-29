@@ -39,10 +39,7 @@ mod stopped_marker_tests {
 pub fn goal_status_text(goal: &Goal, live_elapsed_seconds: Option<f64>) -> String {
     // goalDisplayStatus: an active goal whose automatic continuation stopped reads as paused, with
     // goalStatusLabel's stopped wording (footer text uses the short v7 HUD form, docs/divergences.md UX-2).
-    if goal.status == GoalStatus::Active && goal.continuation_stopped_at.is_some() {
-        return "goal stopped: no progress (send a message or /goal resume)".into();
-    }
-    match goal.status {
+    match crate::types::goal_display_status(goal) {
         GoalStatus::Active => {
             if let Some(seconds) = live_elapsed_seconds {
                 format!("goal {}", format_goal_elapsed_seconds(seconds))

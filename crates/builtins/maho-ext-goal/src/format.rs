@@ -149,11 +149,7 @@ pub fn goal_tool_snapshot(goal: &Goal) -> GoalToolSnapshot {
     GoalToolSnapshot {
         thread_id: goal.thread_id.clone(),
         objective: goal.objective.clone(),
-        status: if goal.status == GoalStatus::Active && goal.continuation_stopped_at.is_some() {
-            GoalStatus::Paused
-        } else {
-            goal.status
-        },
+        status: crate::types::goal_display_status(goal),
         continuation_stopped_at: goal.continuation_stopped_at.map(|value| value as f64),
         tokens_used: goal.tokens_used as f64,
         time_used_seconds: goal.time_used_seconds,

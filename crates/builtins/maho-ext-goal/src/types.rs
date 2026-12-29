@@ -9,6 +9,14 @@ pub enum GoalStatus {
     Blocked,
     Complete,
 }
+/// `goalDisplayStatus`: an active goal whose automatic continuation stopped reads as paused.
+pub fn goal_display_status(goal: &Goal) -> GoalStatus {
+    if goal.status == GoalStatus::Active && goal.continuation_stopped_at.is_some() {
+        GoalStatus::Paused
+    } else {
+        goal.status
+    }
+}
 impl std::fmt::Display for GoalStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
