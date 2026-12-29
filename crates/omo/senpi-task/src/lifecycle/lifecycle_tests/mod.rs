@@ -546,6 +546,9 @@ impl LifecycleStore for RacingStore {
     fn complete_expunge(&self, task_id: &str) -> Result<(), StoreError> {
         self.inner.complete_expunge(task_id)
     }
+    fn restore_expunging(&self, task_id: &str) -> Result<(), StoreError> {
+        self.inner.restore_expunging(task_id)
+    }
     fn list_expunging(&self) -> Result<Vec<String>, StoreError> {
         self.inner.list_expunging()
     }
