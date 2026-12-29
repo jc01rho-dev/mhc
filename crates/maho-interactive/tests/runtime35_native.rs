@@ -1061,6 +1061,45 @@ fn ctrl_c_clear_then_second_press_requests_shutdown_without_timing_luck() {
 }
 
 #[test]
+fn a_second_ctrl_c_read_late_after_a_blocked_loop_still_quits() {
+    let (mut mode, _directory) = native_mode();
+    mode.handle_input_at("\x03", 1000);
+    // The loop was blocked: its next frame runs long after the window was due, then reads the press.
+    // Painting that frame may itself take long.
+    mode.take_frame_rebuild(5000.0);
+    mode.handle_input_at("\x03", 5400);
+    assert!(mode.shutdown_requested);
+}
+
+#[test]
+fn a_second_ctrl_c_after_the_window_closed_starts_a_new_one() {
+    let (mut mode, _directory) = native_mode();
+    mode.handle_input_at("\x03", 1000);
+    // The host wakes for the two frames that close the window, and then has no more reason to.
+    assert_eq!(mode.quit_window_wait_ms(1100), Some(400));
+    mode.take_frame_rebuild(1500.0);
+    assert_eq!(mode.quit_window_wait_ms(1500), Some(50));
+    mode.take_frame_rebuild(1550.0);
+    assert_eq!(mode.quit_window_wait_ms(1550), None);
+    mode.handle_input_at("\x03", 1560);
+    assert!(!mode.shutdown_requested);
+    mode.handle_input_at("\x03", 1600);
+    assert!(mode.shutdown_requested);
+}
+
+#[test]
+fn a_second_ctrl_c_clears_input_typed_since_the_first() {
+    let (mut mode, _directory) = native_mode();
+    mode.handle_input_at("\x03", 1000);
+    mode.editor.editor.set_text("typed between");
+    mode.handle_input_at("\x03", 1100);
+    assert!(!mode.shutdown_requested);
+    assert!(mode.editor.editor.get_text().is_empty());
+    mode.handle_input_at("\x03", 1200);
+    assert!(mode.shutdown_requested);
+}
+
+#[test]
 fn question_opens_shortcut_overlay_and_next_key_dismisses_while_typing() {
     use maho_tui::tui::Component;
     let (mut mode, _directory) = native_mode();

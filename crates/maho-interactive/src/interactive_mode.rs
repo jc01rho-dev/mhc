@@ -1017,6 +1017,40 @@ struct PendingMessageRow {
     status: Option<String>,
 }
 
+const QUIT_WINDOW_MS: u64 = 500;
+const QUIT_WINDOW_GRACE_MS: u64 = 50;
+
+/// senpi `quitPressTimer` (senpi#9645): running frames close the window, not the clock. A second press made while
+/// the event loop was blocked is read late and still quits; the first frame past the window can run before that
+/// press is read, so the window stays open for a short moment after it.
+#[derive(Clone, Copy)]
+struct QuitWindow {
+    opened_ms: u64,
+    /// The first frame that ran after the window was due to close.
+    due_seen_ms: Option<u64>,
+}
+
+impl QuitWindow {
+    fn closes_at_ms(self) -> u64 {
+        self.due_seen_ms
+            .map_or(self.opened_ms + QUIT_WINDOW_MS, |seen| {
+                seen + QUIT_WINDOW_GRACE_MS
+            })
+    }
+
+    /// The window as this frame leaves it. Input is read between two frames, so the frame that first sees it due
+    /// never closes it.
+    fn after_frame(self, now_ms: u64) -> Option<Self> {
+        if now_ms < self.closes_at_ms() {
+            return Some(self);
+        }
+        self.due_seen_ms.is_none().then_some(Self {
+            due_seen_ms: Some(now_ms),
+            ..self
+        })
+    }
+}
+
 pub struct InteractiveMode {
     session: Arc<AgentSession>,
     events: tokio::sync::mpsc::UnboundedReceiver<maho_ext_api::AgentSessionEvent>,
@@ -1087,7 +1121,8 @@ pub struct InteractiveMode {
     rename_input: Option<crate::components::extension_input::ExtensionInputComponent>,
     rename_result: Rc<RefCell<Option<Option<String>>>>,
     shortcut_overlay: bool,
-    last_clear_ms: Option<u64>,
+    /// Set while another `app.clear` press quits.
+    quit_window: Option<QuitWindow>,
     /// senpi `lastEscapeTime`: the first press of a double-escape on an empty editor.
     last_escape_ms: Option<u64>,
     /// A terminal hand-off (suspend / external editor) the loop that owns the terminal performs.
@@ -1643,6 +1678,12 @@ impl InteractiveMode {
         self.extension_ui.set_request_wake(wake);
     }
 
+    /// How long the host may wait for input before the double-press quit window needs a frame to close it.
+    pub fn quit_window_wait_ms(&self, now_ms: u64) -> Option<u64> {
+        self.quit_window
+            .map(|window| window.closes_at_ms().saturating_sub(now_ms))
+    }
+
     /// Whether an editor autocomplete request is debouncing or awaiting its worker. The host keeps
     /// the frame cadence meanwhile so the popup lands when [`InteractiveMode::drain_events`] polls
     /// it, instead of after an idle-length input wait.
@@ -1683,6 +1724,9 @@ impl InteractiveMode {
                 self.show_status(notice);
             }
         }
+        self.quit_window = self
+            .quit_window
+            .and_then(|window| window.after_frame(now_ms.max(0.0) as u64));
         if self.poll_footer_sources(now_ms) {
             self.frame_dirty = true;
         }
@@ -3767,7 +3811,7 @@ impl InteractiveMode {
             rename_input: None,
             rename_result: Rc::new(RefCell::new(None)),
             shortcut_overlay: false,
-            last_clear_ms: None,
+            quit_window: None,
             shutdown_requested: false,
             fatal_runtime_error: false,
             pending_question_click_submit: None,
@@ -6578,14 +6622,15 @@ impl InteractiveMode {
             return;
         }
         if keys.matches(data, "app.clear") {
-            if self
-                .last_clear_ms
-                .is_some_and(|last| now_ms.saturating_sub(last) < 500)
-            {
+            // The first press emptied the editor, so input in it now came between the presses: this press clears it.
+            if self.quit_window.is_some() && self.editor.editor.get_text().is_empty() {
                 self.shutdown_requested = true;
             } else {
                 self.editor.editor.set_text("");
-                self.last_clear_ms = Some(now_ms);
+                self.quit_window = Some(QuitWindow {
+                    opened_ms: now_ms,
+                    due_seen_ms: None,
+                });
             }
             return;
         }

@@ -950,6 +950,7 @@ pub async fn run(
                 frame_ms,
             );
             let wait_now = u64::try_from(clock.elapsed().as_millis()).map_err(|error| error.to_string())?;
+            let wait_ms = mode.quit_window_wait_ms(wait_now).map_or(wait_ms, |due| due.min(wait_ms));
             let wait_ms = if terminal.is_write_backpressured() {
                 // Coalesced frame: wake promptly to notice the drain (senpi#9405).
                 wait_ms.min(WRITE_BACKPRESSURE_POLL_MS)
