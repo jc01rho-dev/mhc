@@ -1802,7 +1802,7 @@ impl WebSocketStreamFailure {
 pub type WebSocketFailureSlot = Arc<Mutex<Option<WebSocketStreamFailure>>>;
 
 /// The per-API differences between senpi's two `parseWebSocket` generators.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ParseWebSocketOptions {
     /// Event types that complete the response.
     pub completion_types: &'static [&'static str],
@@ -1810,6 +1810,10 @@ pub struct ParseWebSocketOptions {
     pub invalid_json_prefix: Option<&'static str>,
     /// The per-wait idle timeout (`0`/absent disables it).
     pub idle_timeout_ms: Option<u64>,
+    /// Where transport activity is counted: a message and a ping/pong frame both show a healthy
+    /// connection, so a long silent reasoning turn is not cancelled by the transport watchdog. This
+    /// is the stream's provider chunk counter, the one the watchdog reads (senpi#9277).
+    pub activity: Option<AssistantMessageEventStream>,
 }
 
 struct ParseWebSocketState {
@@ -1966,6 +1970,9 @@ async fn next_web_socket_frame(state: &mut ParseWebSocketState) -> Option<Bytes>
             }
             ParseWebSocketStep::Event(Some(WebSocketEvent::Message(text))) => {
                 state.liveness.note_activity();
+                if let Some(activity) = state.options.activity.as_ref() {
+                    activity.note_provider_chunk();
+                }
                 if text.is_empty() {
                     continue;
                 }
@@ -1994,6 +2001,9 @@ async fn next_web_socket_frame(state: &mut ParseWebSocketState) -> Option<Bytes>
             }
             ParseWebSocketStep::Event(Some(WebSocketEvent::Activity)) => {
                 state.liveness.note_activity();
+                if let Some(activity) = state.options.activity.as_ref() {
+                    activity.note_provider_chunk();
+                }
             }
             ParseWebSocketStep::Event(Some(WebSocketEvent::Error(message))) => {
                 state.transport_failure.on_error(&WebSocketErrorEvent {
@@ -2131,6 +2141,7 @@ async fn process_web_socket_stream(
                 completion_types: &["response.completed", "response.incomplete"],
                 invalid_json_prefix: None,
                 idle_timeout_ms: None,
+                activity: None,
             },
             failed.clone(),
         );
