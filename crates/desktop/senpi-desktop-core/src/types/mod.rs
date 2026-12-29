@@ -18,8 +18,8 @@ pub use capture::{
     DEFAULT_CAPTURE_MAX_BYTES,
 };
 pub use display::{
-    DesktopCapabilities, DesktopDisplay, DisplaySelector, InterventionWatch, ScreenState,
-    WindowInput,
+    DesktopCapabilities, DesktopDisplay, DisplaySelector, InterventionWatch, ScreenLockState,
+    ScreenState, WindowInput,
 };
 pub use window::{
     DesktopPoint, DesktopWindow, FrontWindow, PointerOptions, Target, WindowIdentity,
