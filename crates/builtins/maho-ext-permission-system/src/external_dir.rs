@@ -1,6 +1,6 @@
 use crate::{
     external_pattern::stat_identity,
-    path_facts::{canonical_path, is_worker_unavailable},
+    path_facts::{canonical_path, is_worker_unavailable, longest_lookup},
     path_identity::{fold_case, opened_names, windows_file_name},
 };
 use std::{
@@ -280,7 +280,8 @@ pub fn resolve_external_path(input: &str, cwd: &Path, home: &Path) -> Option<Str
     let Ok(cwd_identity) = stat_identity(&cwd.to_string_lossy()) else {
         return Some(target_text);
     };
-    let mut ancestor = target.as_path();
+    // More than the longest path a system call takes can resolve only if its start does (senpi#9642).
+    let mut ancestor = longest_lookup(target.as_path());
     loop {
         if stat_identity(&ancestor.to_string_lossy()).is_ok_and(|identity| identity == cwd_identity)
         {
@@ -565,6 +566,58 @@ fn is_shell_operator(ch: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_lookup_starts_at_the_longest_path_the_system_takes() {
+        // senpi#9642: a quoted argument longer than a system call takes must not cost one lookup per
+        // name above the limit.
+        let limit = if cfg!(target_os = "macos") {
+            1024
+        } else if cfg!(windows) {
+            32_767
+        } else {
+            4096
+        };
+        let short = std::path::Path::new("/project/file");
+        assert_eq!(crate::path_facts::longest_lookup(short), short);
+        let long: std::path::PathBuf = std::iter::once("/senpi-no-such-folder".to_owned())
+            .chain(std::iter::repeat_n("/name".to_owned(), 4000))
+            .collect::<String>()
+            .into();
+        let start = crate::path_facts::longest_lookup(&long);
+        assert!(
+            start.as_os_str().len() < limit,
+            "{}",
+            start.as_os_str().len()
+        );
+        assert!(long.starts_with(start));
+        assert!(
+            start.to_string_lossy().ends_with("/name"),
+            "{}",
+            start.display()
+        );
+        assert_eq!(crate::path_facts::longest_lookup(start), start);
+        if long.as_os_str().len() >= limit {
+            // The next name below the start is the first path over the limit: the start is the
+            // longest one still under it.
+            let child = start.join("name");
+            assert!(
+                child.as_os_str().len() >= limit,
+                "the start is the longest under the limit: {}",
+                start.display()
+            );
+        }
+    }
+
+    #[test]
+    fn a_long_quoted_path_keeps_its_answer() {
+        // senpi#9642: a quoted bash argument longer than a system call takes is still classified by
+        // its text, and the climb over its ancestors changes nothing.
+        let long = format!("/senpi-no-such-folder{}", "/name".repeat(4000));
+        let cwd = std::env::temp_dir();
+        let answer = resolve_external_path(&long, &cwd, std::path::Path::new("/home/u"));
+        assert!(answer.is_some(), "{answer:?}");
+    }
 
     #[test]
     fn network_urls_are_not_command_paths_but_file_urls_stay() {
