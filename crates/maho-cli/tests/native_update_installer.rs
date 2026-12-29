@@ -329,6 +329,20 @@ async fn reinstall_replaces_a_malformed_pointer_and_keeps_a_copy() {
     assert_eq!(read(&fx.root.join(".current.json.bad")), malformed);
 }
 
+/// A pointer with one bad name is damaged as a whole: neither name may reach the new one.
+#[tokio::test]
+async fn reinstall_drops_the_names_of_a_pointer_it_refused() {
+    for (current, previous) in [(NEW_VERSION, "../bad"), ("../bad", "1.0.0")] {
+        let fx = reinstall_repairs(|fx| {
+            let text =
+                format!(r#"{{"schemaVersion":1,"current":"{current}","previous":"{previous}"}}"#);
+            std::fs::write(fx.root.join("current.json"), text).expect("damage the pointer");
+        })
+        .await;
+        assert_eq!(pointer(&fx), (NEW_VERSION.to_owned(), None));
+    }
+}
+
 #[tokio::test]
 async fn reinstall_restores_a_missing_pointer() {
     reinstall_repairs(|fx| {

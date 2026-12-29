@@ -227,34 +227,42 @@ switching=0      # 1 while the root is between the old and the new version
 migrating=""     # version of the flat install being moved into versions/
 new_launcher=""  # "replaced" or "created" once the root launcher is being switched, its backup complete
 
-# Puts the previous launcher, flat install and pointer back.
+# Puts the previous launcher, flat install and pointer back; false when something could not be put back.
 rollback() {
+  rollback_status=0
+  # A new pointer goes first: while it is there, the next run would not see a flat install to continue.
+  [ "$had_pointer" = 1 ] || rm -f "$install_dir/current.json" || rollback_status=1
   case "$new_launcher" in
-    replaced) mv -f "$work/launcher.old" "$install_dir/mhc" ;;
-    created) rm -f "$install_dir/mhc" ;;
+    replaced) mv -f "$work/launcher.old" "$install_dir/mhc" || rollback_status=1 ;;
+    created) rm -f "$install_dir/mhc" || rollback_status=1 ;;
   esac
   if [ -n "$migrating" ]; then
     # Reverse order of the migration, so that a kill here can be continued as well.
     for entry in "$install_dir/versions/$migrating/manifest.json" "$install_dir/versions/$migrating/mhc" \
       "$install_dir/versions/$migrating"/*; do
       [ -e "$entry" ] || [ -L "$entry" ] || continue
-      mv "$entry" "$install_dir/${entry##*/}"
+      mv "$entry" "$install_dir/${entry##*/}" || rollback_status=1
     done
-    rmdir "$install_dir/versions/$migrating"
+    rmdir "$install_dir/versions/$migrating" || rollback_status=1
   fi
   if [ "$had_pointer" = 1 ]; then
-    mv -f "$work/current.json.old" "$install_dir/current.json"
-  else
-    rm -f "$install_dir/current.json"
+    mv -f "$work/current.json.old" "$install_dir/current.json" || rollback_status=1
   fi
+  return "$rollback_status"
 }
 finish() {
   finish_status=$?
   set +e
   trap '' HUP INT TERM
   if [ -n "$damaged" ] && [ ! -e "$dest" ]; then mv "$damaged" "$dest"; fi
-  [ "$switching" = 0 ] || rollback
-  rm -rf "$work"
+  if [ "$switching" = 0 ]; then
+    rm -rf "$work"
+  elif rollback; then
+    rm -rf "$work"
+    printf 'mhc install: the previous state was restored\n' >&2
+  else
+    printf 'mhc install: the previous state could not be restored completely; its files are kept in %s\n' "$work" >&2
+  fi
   exit "$finish_status"
 }
 trap finish EXIT
@@ -296,6 +304,8 @@ if [ -f "$install_dir/current.json" ]; then
   else
     say "Warning: $install_dir/current.json is damaged; replacing it (copy kept as .current.json.bad)."
     cp "$install_dir/current.json" "$install_dir/.current.json.bad"
+    old_current=""
+    old_previous=""
   fi
 fi
 
@@ -391,8 +401,10 @@ fi
 
 installed=$(payload_version "$launcher")
 [ "$installed" = "$new" ] ||
-  die "installed launcher reports '$installed', expected '$new'; the previous state was restored$(probe_report)"
+  die "installed launcher reports '$installed', expected '$new'$(probe_report)"
 switching=0
+# Left by a run that was killed while it replaced a damaged package.
+rm -rf "$install_dir"/.damaged-*
 
 ln -sfn "$launcher" "$bin_dir/mhc"
 
@@ -400,10 +412,11 @@ say "Installed mhc $installed to $install_dir"
 case ":$PATH:" in
   *":$bin_dir:"*) say "Run: mhc" ;;
   *)
-    profile="$HOME/.profile"
+    home="${HOME:-\$HOME}"
+    profile="$home/.profile"
     case "${SHELL:-}" in
-      */zsh) profile="$HOME/.zshrc" ;;
-      */bash) if [ "$(uname -s)" = Darwin ]; then profile="$HOME/.bash_profile"; else profile="$HOME/.bashrc"; fi ;;
+      */zsh) profile="$home/.zshrc" ;;
+      */bash) if [ "$(uname -s)" = Darwin ]; then profile="$home/.bash_profile"; else profile="$home/.bashrc"; fi ;;
     esac
     case "${SHELL:-}" in
       */fish) say "Add $bin_dir to your PATH, e.g.: fish_add_path \"$bin_dir\"" ;;

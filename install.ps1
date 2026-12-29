@@ -302,8 +302,12 @@ function Add-UserPath([string]$directory, [string]$keyName) {
 }
 
 # Runs one step of a rollback; a failure is reported and the other steps still run.
+$script:RestoreFailed = $false
 function Restore-Step([string]$what, [scriptblock]$restoreAction) {
-    try { & $restoreAction } catch { Write-Host "Warning: cannot restore $what`: $((Get-RootException $_).Message)" }
+    try { & $restoreAction } catch {
+        $script:RestoreFailed = $true
+        Write-Host "Warning: cannot restore $what`: $((Get-RootException $_).Message)"
+    }
 }
 
 New-Item -ItemType Directory -Force -Path $installDir | Out-Null
@@ -488,7 +492,7 @@ try {
     if ($installed -ne $new) {
         $reason = ''
         if ($script:PayloadVersionError) { $reason = "; $script:PayloadVersionError" }
-        throw "mhc install: installed launcher reports '$installed', expected '$new'; the previous state was restored$reason"
+        throw "mhc install: installed launcher reports '$installed', expected '$new'$reason"
     }
     $switching = $false
 
@@ -497,6 +501,10 @@ try {
         Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 } finally {
     if ($switching) {
+        # A new pointer goes first: while it is there, the next run would not see a flat install to continue.
+        if ($pointerSwitching -and -not $oldPointer -and (Test-Path -LiteralPath $pointerPath)) {
+            Restore-Step 'current.json' { Remove-Item -LiteralPath $pointerPath -Force -ErrorAction Stop }
+        }
         Restore-Step $launcher {
             # The file at $launcher is the new one only when the old one stands aside or never existed.
             $launcherAside = $launcherOld -and (Test-Path -LiteralPath $launcherOld)
@@ -513,17 +521,16 @@ try {
                 Remove-Item -LiteralPath $flatDir
             }
         }
-        if ($pointerSwitching) {
-            Restore-Step 'current.json' {
-                if ($oldPointer) {
-                    Publish-Pointer $pointerOld $pointerPath
-                } else {
-                    Remove-Item -LiteralPath $pointerPath -Force -ErrorAction SilentlyContinue
-                }
-            }
+        if ($pointerSwitching -and $oldPointer) {
+            Restore-Step 'current.json' { Publish-Pointer $pointerOld $pointerPath }
+        }
+        if ($script:RestoreFailed) {
+            [Console]::Error.WriteLine("mhc install: the previous state could not be restored completely; its files are kept in $work")
+        } else {
+            [Console]::Error.WriteLine('mhc install: the previous state was restored')
         }
     }
-    if ($work) { Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue }
+    if ($work -and -not $script:RestoreFailed) { Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue }
     if ($updateLock) { $updateLock.Dispose() }
 }
 
@@ -534,7 +541,7 @@ if ($updatePath) {
             if ($pathKey -eq 'Environment') {
                 # Writing a user variable through .NET tells running programs to reload the environment.
                 [Environment]::SetEnvironmentVariable('MHC_INSTALL_BROADCAST', '1', 'User')
-                [Environment]::SetEnvironmentVariable('MHC_INSTALL_BROADCAST', $null, 'User')
+                [Environment]::SetEnvironmentVariable('MHC_INSTALL_BROADCAST', [NullString]::Value, 'User')
             }
             Write-Host "Added $installDir to your user PATH (open a new terminal to pick it up)."
         }
