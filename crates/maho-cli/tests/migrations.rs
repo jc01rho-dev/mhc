@@ -297,7 +297,7 @@ fn auth_migration_reads_commented_settings() {
 /// Another process that saves its settings must not lose them, and a busy file must not stop the start.
 #[test]
 fn keys_leave_the_settings_only_under_their_lock() {
-    const KEYS: &str = r#"{"apiKeys":{"groq":"gsk"},"theme":"dark"}"#;
+    const KEYS: &str = r#"{"apiKeys":{"groq":"gsk","openai":"old"},"theme":"dark"}"#;
     let (_root, _home, _cwd, agent) = fixture();
     let settings = agent.join("settings.json");
     fs::write(&settings, KEYS).expect("settings fixture");
@@ -305,20 +305,27 @@ fn keys_leave_the_settings_only_under_their_lock() {
         .expect("settings lock");
 
     let migrated = maho_cli::migrations::migrate_auth_to_auth_json(&agent).expect("start goes on");
-    assert_eq!(migrated, ["groq"]);
+    assert_eq!(migrated, ["groq", "openai"]);
     assert_eq!(fs::read_to_string(&settings).unwrap(), KEYS);
-    let read_auth = || -> serde_json::Value {
-        serde_json::from_slice(&fs::read(agent.join("auth.json")).unwrap()).unwrap()
-    };
-    assert_eq!(read_auth()["groq"]["key"], "gsk");
+    let stored: serde_json::Value =
+        serde_json::from_slice(&fs::read(agent.join("auth.json")).unwrap()).unwrap();
+    assert_eq!(stored["groq"]["key"], "gsk");
+    assert_eq!(stored["openai"]["key"], "old");
 
+    // Before the next start the user signs out of groq and changes the openai key in the settings.
     drop(held);
+    let auth = r#"{"openai":{"type":"api_key","key":"old"}}"#;
+    fs::write(agent.join("auth.json"), auth).expect("signed out");
+    fs::write(&settings, KEYS.replace("old", "new")).expect("changed key");
     let migrated = maho_cli::migrations::migrate_auth_to_auth_json(&agent).expect("next start");
     assert!(migrated.is_empty());
-    assert_eq!(read_auth()["groq"]["key"], "gsk");
+    assert_eq!(fs::read_to_string(agent.join("auth.json")).unwrap(), auth);
     let cleaned: serde_json::Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
-    assert_eq!(cleaned, serde_json::json!({"theme": "dark"}));
-    assert!(!agent.join(".auth-migration-skipped").exists());
+    assert_eq!(
+        cleaned,
+        serde_json::json!({"apiKeys": {"openai": "new"}, "theme": "dark"})
+    );
+    assert!(!agent.join(".auth-migration-settings-cleanup").exists());
 }
 
 #[test]

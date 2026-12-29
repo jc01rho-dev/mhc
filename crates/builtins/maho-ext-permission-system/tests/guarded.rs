@@ -370,9 +370,16 @@ fn a_credential_file_is_protected_under_its_other_names() {
     std::fs::write(agent.join("auth.json"), "{}").expect("auth");
     std::fs::write(agent.join("settings.json"), "{}").expect("settings");
     std::fs::hard_link(agent.join("auth.json"), project.join("notes.txt")).expect("hard link");
+    std::fs::write(agent.join("oauth.json.migrated.1"), "{}").expect("archive");
+    std::fs::hard_link(
+        agent.join("oauth.json.migrated.1"),
+        project.join("archive.txt"),
+    )
+    .expect("archive hard link");
     let home = Path::new("/home/u");
     let protected = |path: &str| is_credential_path(path, &project, home, &agent);
     assert!(protected("notes.txt"));
+    assert!(protected("archive.txt"));
     assert!(!protected("../agent/settings.json"));
     // Another case is the same file only where the volume says so.
     assert_eq!(

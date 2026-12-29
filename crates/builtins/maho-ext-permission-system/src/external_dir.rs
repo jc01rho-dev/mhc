@@ -297,8 +297,9 @@ pub fn is_external_path(input: &str, cwd: &Path, home: &Path) -> bool {
     resolve_external_path(input, cwd, home).is_some()
 }
 /// The files in the agent dir that hold credentials: `auth.json`, and the `oauth.json` of older versions with the
-/// archive the move into `auth.json` (maho-cli `migrations.rs`) leaves beside it. Not `settings.json`: its `apiKeys`
-/// are moved out at the first start, and agents read and edit the settings for the user.
+/// archive the move into `auth.json` (maho-cli `migrations.rs`) leaves beside it. Not `settings.json`, as agents read
+/// and edit the settings for the user: its `apiKeys` are moved out at the first start, or at a later one while the
+/// settings cannot be written.
 const CREDENTIAL_FILES: [&str; 4] = [
     "auth.json",
     "auth.json.lock",
@@ -326,9 +327,14 @@ pub fn is_credential_path(input: &str, cwd: &Path, home: &Path, agent_dir: &Path
     CREDENTIAL_FILES
         .iter()
         .any(|name| is_same_file(&target, &agent_dir.join(name)))
+        // The move numbers further archives without a gap.
+        || (1u32..)
+            .map(|number| agent_dir.join(format!("oauth.json.migrated.{number}")))
+            .take_while(|archive| stat_identity(&archive.to_string_lossy()).is_ok())
+            .any(|archive| is_same_file(&target, &archive))
         || target.file_name().is_some_and(|name| {
-            is_credential_file_name(&name.to_string_lossy())
-                && is_same_file(&target, &agent_dir.join(name))
+            let name = name.to_string_lossy().to_ascii_lowercase();
+            is_credential_file_name(&name) && is_same_file(&target, &agent_dir.join(name))
         })
 }
 /// The same file on disk (a hard link, another case), or the same name for one that does not exist yet. A path nothing
