@@ -1804,6 +1804,20 @@ pub mod win32_pipe {
             .reject_remote_clients(true)
             .create(address)
     }
+    /// The next client of the pipe `address`. `listener` keeps an instance whatever fails: without one the name would be
+    /// gone, and a client would take this host for dead. A client whose successor instance could not be created stays
+    /// connected and is answered by the next call.
+    pub(crate) async fn accept_instance(
+        listener: &mut NamedPipeServer,
+        address: &str,
+    ) -> std::io::Result<NamedPipeServer> {
+        if let Err(error) = listener.connect().await {
+            *listener = next_instance(address)?;
+            return Err(error);
+        }
+        let next = next_instance(address)?;
+        Ok(std::mem::replace(listener, next))
+    }
     /// Connects to a named pipe, waiting out a busy pipe until `timeout`.
     pub async fn connect(
         address: &str,
@@ -1889,6 +1903,7 @@ pub mod win32_pipe {
         public_clients: Arc<crate::host_client_occupancy::PublicClients>,
     ) -> std::io::Result<()> {
         let mut clients = tokio::task::JoinSet::new();
+        let mut retry = crate::host_lifecycle_proxy::AcceptRetry::default();
         loop {
             if *draining.borrow() {
                 break;
@@ -1897,9 +1912,8 @@ pub mod win32_pipe {
                 biased;
                 changed = draining.changed() => { if changed.is_err() || *draining.borrow() { break; } },
                 result = clients.join_next(), if !clients.is_empty() => { let _ = result; },
-                connected = listener.connect() => {
-                    connected?;
-                    let accepted = std::mem::replace(&mut listener, next_instance(&public_address)?);
+                accepted = async { retry.ready().await; accept_instance(&mut listener, &public_address).await } => {
+                    let Some(accepted) = retry.settle(accepted)? else { continue };
                     if *draining.borrow() { break; }
                     clients.spawn(proxy_client(accepted, public_clients.admit(), options.clone()));
                 },
