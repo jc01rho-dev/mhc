@@ -27072,6 +27072,122 @@ fn text_handler(ran: Arc<std::sync::atomic::AtomicUsize>) -> maho_ext_api::Exten
     })
 }
 
+/// senpi#9590: a message sent during a tool run without starting a turn was missing from the rest of that turn and
+/// then appeared in the middle of the next turn's history.
+#[tokio::test]
+async fn a_message_that_starts_no_turn_keeps_the_history_append_only() {
+    use maho_ai::providers::faux::{
+        FauxResponseStep, RegisterFauxProviderOptions, faux_assistant_message, faux_provider,
+    };
+    for deliver_as in [Some(maho_ext_api::DeliverAs::Steer), None] {
+        let provider = faux_provider(RegisterFauxProviderOptions {
+            tokens_per_second: Some(0.0),
+            ..Default::default()
+        })
+        .expect("valid faux provider");
+        let requests = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let answer = |message: AssistantMessage| {
+            let requests = requests.clone();
+            FauxResponseStep::Factory(Arc::new(move |context, _, _, _| {
+                let sent = context
+                    .messages
+                    .iter()
+                    .map(|message| serde_json::to_value(message).expect("message"))
+                    .filter(|message| message["role"] != "system")
+                    .map(|message| format!("{} {}", message["role"], message["content"]))
+                    .collect();
+                lock(&requests).push(sent);
+                let message = message.clone();
+                Box::pin(async move { message })
+            }))
+        };
+        let call = |id: &str| {
+            let mut message = faux_assistant_message("", Default::default());
+            message.content = vec![maho_ai::types::ContentBlock::ToolCall(
+                maho_ai::types::ToolCall {
+                    id: id.into(),
+                    name: "work".into(),
+                    arguments: serde_json::Map::new(),
+                    ..Default::default()
+                },
+            )];
+            message.stop_reason = StopReason::ToolUse;
+            answer(message)
+        };
+        provider.set_responses(vec![
+            call("call-1"),
+            call("call-2"),
+            answer(faux_assistant_message("first done", Default::default())),
+            answer(faux_assistant_message("second done", Default::default())),
+        ]);
+        let session = test_session_with_stream_function(true);
+        session.install_default_stream_function();
+        keep_custom_messages(&session);
+        session
+            .agent
+            .set_model(provider.get_model(Some("faux-1")).expect("model"));
+        let mut runtime = session.model_runtime().clone();
+        runtime.register_native_provider(provider.provider.clone());
+        runtime
+            .register_provider(
+                "faux",
+                crate::provider_composer::ProviderConfigInput {
+                    config: crate::model_config_schema::ModelsJsonProvider {
+                        api_key: Some("faux-test".into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .expect("auth");
+        let mut tool = test_tool("work");
+        let weak = Arc::downgrade(&session.inner);
+        let sent = Arc::new(AtomicBool::new(false));
+        tool.execute = Arc::new(move |_, _, _, _| {
+            if !sent.swap(true, Ordering::SeqCst) {
+                maho_ext_api::ExtensionActions::send_message(
+                    &SessionExtensionActions(weak.clone()),
+                    maho_ext_api::CustomMessage {
+                        custom_type: "notice".to_owned(),
+                        content: vec![maho_tools::definition::ToolContent::text("NOTICE")],
+                        display: true,
+                        details: None,
+                    },
+                    maho_ext_api::SendMessageOptions {
+                        deliver_as,
+                        trigger_turn: false,
+                    },
+                )
+                .expect("send");
+            }
+            Box::pin(async { AgentToolResult::text("worked") })
+        });
+        session.register_tool_definition(test_definition("work"), empty_source_info(), tool);
+        session.set_active_tools_by_name(vec!["work".to_owned()]);
+        for input in ["first", "second"] {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                session.prompt(input, PromptOptions::default()),
+            )
+            .await
+            .expect("bounded prompt")
+            .expect("prompt");
+        }
+        let requests = lock(&requests).clone();
+        assert_eq!(
+            requests
+                .iter()
+                .map(|request| request.iter().any(|message| message.contains("NOTICE")))
+                .collect::<Vec<_>>(),
+            [false, true, true, true],
+            "{deliver_as:?}"
+        );
+        for pair in requests.windows(2) {
+            assert!(pair[1].starts_with(&pair[0]), "{deliver_as:?}: {pair:#?}");
+        }
+    }
+}
+
 /// senpi#7268: the prompt an extension appended to still names the part before the append, so requests that
 /// differ only in that tail share one cache key.
 #[tokio::test]
