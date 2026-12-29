@@ -36,7 +36,6 @@ tokio-rustls = "=0.26.4"
 maho-support = { path = "../maho-support", features = ["http"] }
 chrono = { workspace = true, features = ["alloc", "clock"] }
 dirs = { workspace = true }
-eventsource-stream = "=0.2.3"
 fancy-regex = { workspace = true }
 flate2 = { workspace = true }
 futures = { workspace = true }
