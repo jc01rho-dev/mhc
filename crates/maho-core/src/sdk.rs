@@ -1369,7 +1369,13 @@ mod tests {
         if let Ok(Ok(created)) = &result {
             created.session.dispose().await;
         }
-        assert!(result.expect("bounded startup admission").is_err());
+        let error = result
+            .expect("bounded startup admission")
+            .expect_err("the startup admission refuses the model");
+        assert!(
+            error.contains("cannot start") && error.contains("context window"),
+            "{error}"
+        );
         let entries = crate::session_manager::load_entries_from_file(&file);
         let written: Vec<_> = entries
             .iter()
@@ -1377,6 +1383,43 @@ mod tests {
             .filter(|kind| *kind == "model_change" || *kind == "thinking_level_change")
             .collect();
         assert!(written.is_empty(), "{written:?}");
+    }
+
+    // senpi#3839: an admitted start writes the model change and the initial thinking level, as before.
+    #[tokio::test]
+    async fn sdk_admitted_start_records_the_model_and_thinking_level() {
+        let dir = tempfile::tempdir().expect("directory");
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let sessions = dir.path().join("sessions");
+        let mut manager = SessionManager::create(&cwd, Some(&sessions.to_string_lossy()), None);
+        manager.persist_header_now().expect("header");
+        let file = manager.session_file().expect("session file").to_owned();
+        let created = create_agent_session(CreateAgentSessionOptions {
+            cwd: Some(cwd.clone()),
+            agent_dir: Some(dir.path().join("agent").to_string_lossy().into_owned()),
+            model: Some(test_model()),
+            thinking_level: Some(ThinkingLevel::Low),
+            session_manager: Some(manager),
+            tools: Some(Vec::new()),
+            ..Default::default()
+        })
+        .await
+        .expect("admitted start");
+        created.session.dispose().await;
+        let entries = crate::session_manager::load_entries_from_file(&file);
+        let kinds: Vec<_> = entries
+            .iter()
+            .filter_map(|entry| entry["type"].as_str())
+            .filter(|kind| *kind == "model_change" || *kind == "thinking_level_change")
+            .collect();
+        assert_eq!(kinds, ["model_change", "thinking_level_change"]);
+        let thinking = entries
+            .iter()
+            .find(|entry| entry["type"] == "thinking_level_change")
+            .expect("thinking entry");
+        assert_eq!(thinking["thinkingLevel"], "low");
+        assert_eq!(thinking["provider"], "faux");
+        assert_eq!(thinking["modelId"], "faux-1");
     }
 
     #[tokio::test]
