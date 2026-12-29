@@ -474,10 +474,8 @@ impl SharedMcpConnection {
                 }
                 dispose
             };
-            if dispose {
-                if let Err(error) = shared.connection.dispose().await {
-                    maho_ext_api::diagnostic(&format!("MCP shared idle disposal failed: {error}"));
-                }
+            if dispose && let Err(error) = shared.connection.dispose().await {
+                maho_ext_api::diagnostic(&format!("MCP shared idle disposal failed: {error}"));
             }
         }));
     }
