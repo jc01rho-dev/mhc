@@ -58,6 +58,8 @@ pub struct WatchTarget {
     pub path: PathBuf,
     pub allow_list: Option<Vec<PathBuf>>,
     pub filter: Option<WatchFilter>,
+    /// Directory descent, falling back to the file filter when not specified.
+    pub directory_filter: Option<WatchFilter>,
 }
 /// `directories` lists the changed paths that are an allowed directory appearing or vanishing,
 /// as opposed to a file whose content was created, edited or removed.
@@ -176,19 +178,6 @@ impl NativeWatchEngine {
             let sender = self.sender.clone();
             let signal = Arc::clone(&self.signal);
             let directory = path.clone();
-            let targets: Vec<_> = self
-                .engine
-                .targets
-                .iter()
-                .map(|target| {
-                    (
-                        target.path.clone(),
-                        target.kind,
-                        target.allow_list.clone(),
-                        target.filter.clone(),
-                    )
-                })
-                .collect();
             let subscription = self.source.subscribe_with_options(
                 path.clone(),
                 WatchSubscribeOptions {
@@ -202,20 +191,6 @@ impl NativeWatchEngine {
                             return;
                         };
                         let absolute = directory.join(filename);
-                        if !targets.iter().any(|(root, kind, allowed, filter)| {
-                            absolute.strip_prefix(root).is_ok_and(|relative| {
-                                (*kind == WatchKind::DirRecursive
-                                    || relative.components().count() <= 1)
-                                    && allowed.as_ref().is_none_or(|allowed| {
-                                        allowed.iter().any(|allowed| {
-                                            relative == allowed || relative.starts_with(allowed)
-                                        })
-                                    })
-                                    && filter.as_ref().is_none_or(|filter| filter(relative))
-                            })
-                        }) {
-                            return;
-                        }
                         affected = Some(absolute);
                     }
                     if sender.send(affected).is_ok() {
@@ -232,18 +207,30 @@ impl NativeWatchEngine {
         Ok(added)
     }
     pub fn next_change(&mut self, timeout: std::time::Duration) -> Result<RealChange, String> {
-        let first = self
-            .receiver
-            .recv_timeout(timeout)
-            .map_err(|error| error.to_string())?;
+        let started = std::time::Instant::now();
+        let first = loop {
+            let path = self
+                .receiver
+                .recv_timeout(timeout.saturating_sub(started.elapsed()))
+                .map_err(|error| error.to_string())?;
+            if self.engine.admits_event(path.as_deref()) {
+                break path;
+            }
+        };
         let mut full = first.is_none();
         let mut affected: BTreeSet<_> = first.into_iter().collect();
+        let mut last = std::time::Instant::now();
         loop {
-            match self.receiver.recv_timeout(self.debounce) {
-                Ok(path) => {
+            match self
+                .receiver
+                .recv_timeout(self.debounce.saturating_sub(last.elapsed()))
+            {
+                Ok(path) if self.engine.admits_event(path.as_deref()) => {
                     full |= path.is_none();
                     affected.extend(path);
+                    last = std::time::Instant::now();
                 }
+                Ok(_) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
                 Err(error) => return Err(error.to_string()),
             }
@@ -264,7 +251,8 @@ impl NativeWatchEngine {
                 tokio::pin!(notified);
                 notified.as_mut().enable();
                 match self.receiver.try_recv() {
-                    Ok(path) => break path,
+                    Ok(path) if self.engine.admits_event(path.as_deref()) => break path,
+                    Ok(_) => {}
                     Err(std::sync::mpsc::TryRecvError::Empty) => notified.await,
                     Err(error) => return Err(error.to_string()),
                 }
@@ -278,6 +266,9 @@ impl NativeWatchEngine {
                 notified.as_mut().enable();
                 let mut received = false;
                 while let Ok(path) = self.receiver.try_recv() {
+                    if !self.engine.admits_event(path.as_deref()) {
+                        continue;
+                    }
                     full |= path.is_none();
                     affected.extend(path);
                     received = true;
@@ -459,6 +450,16 @@ impl ConfigReloadWatchEngine {
     ) -> Result<RealChange, std::io::Error> {
         self.evaluate_paths(Some(paths))
     }
+    // Check the live baseline at dequeue time: a deleted file/directory may no
+    // longer satisfy its filters, but its old entries still need to be removed.
+    fn admits_event(&self, path: Option<&Path>) -> bool {
+        path.is_none_or(|path| {
+            self.targets
+                .iter()
+                .zip(&self.states)
+                .any(|(target, state)| affected_relative(target, state, path).is_some())
+        })
+    }
     fn evaluate_paths(
         &mut self,
         paths: Option<&BTreeSet<PathBuf>>,
@@ -473,10 +474,7 @@ impl ConfigReloadWatchEngine {
                 let prefixes: Vec<_> = paths
                     .iter()
                     .filter_map(|path| {
-                        path.strip_prefix(&target.path)
-                            .ok()
-                            .filter(|relative| matches(target, relative))
-                            .map(|relative| (path, relative))
+                        affected_relative(target, state, path).map(|relative| (path, relative))
                     })
                     .collect();
                 if prefixes.is_empty() {
@@ -549,14 +547,48 @@ impl ConfigReloadWatchEngine {
         })
     }
 }
-fn matches(target: &WatchTarget, relative: &Path) -> bool {
-    (target.kind == WatchKind::DirRecursive || relative.components().count() <= 1)
-        && target.allow_list.as_ref().is_none_or(|allowed| {
-            allowed
-                .iter()
-                .any(|allowed| relative == allowed || relative.starts_with(allowed))
-        })
-        && target.filter.as_ref().is_none_or(|filter| filter(relative))
+impl WatchTarget {
+    fn within(&self, relative: &Path) -> bool {
+        (self.kind == WatchKind::DirRecursive || relative.components().count() <= 1)
+            && self.allow_list.as_ref().is_none_or(|allowed| {
+                allowed
+                    .iter()
+                    .any(|entry| relative == entry || relative.starts_with(entry))
+            })
+    }
+
+    fn file_in_scope(&self, relative: &Path) -> bool {
+        self.filter.as_ref().is_none_or(|filter| filter(relative))
+    }
+
+    fn directory_in_scope(&self, relative: &Path) -> bool {
+        self.directory_filter
+            .as_ref()
+            .or(self.filter.as_ref())
+            .is_none_or(|filter| filter(relative))
+    }
+
+    pub(crate) fn matches_path(&self, relative: &Path) -> bool {
+        self.within(relative)
+            && (self.file_in_scope(relative)
+                || self
+                    .directory_filter
+                    .as_ref()
+                    .is_some_and(|filter| filter(relative)))
+    }
+}
+
+fn affected_relative<'a>(
+    target: &WatchTarget,
+    state: &ScanResult,
+    path: &'a Path,
+) -> Option<&'a Path> {
+    let relative = path.strip_prefix(&target.path).ok()?;
+    (target.matches_path(relative)
+        || state.hashes.contains_key(path)
+        || state.scanned_directories.contains(path)
+        || state.allowed_directories.contains(path))
+    .then_some(relative)
 }
 fn explicitly_allowed(target: &WatchTarget, relative: &Path) -> bool {
     target.allow_list.as_ref().is_some_and(|allowed| {
@@ -624,7 +656,13 @@ fn scan_entry(
     on_error: Option<&WatchErrorListener>,
     hash_file: &HashFile,
 ) -> Result<(), std::io::Error> {
-    if !relative.as_os_str().is_empty() && !matches(target, relative) {
+    let non_root = !relative.as_os_str().is_empty();
+    if non_root && !target.within(relative) {
+        return Ok(());
+    }
+    let file_in_scope = !non_root || target.file_in_scope(relative);
+    let directory_in_scope = !non_root || target.directory_in_scope(relative);
+    if !file_in_scope && !directory_in_scope {
         return Ok(());
     }
     let entry = match std::fs::symlink_metadata(absolute) {
@@ -632,6 +670,9 @@ fn scan_entry(
         Err(error) if is_not_found(absolute, &error) => return Ok(()),
         Err(error) => return Err(error),
     };
+    if (entry.is_dir() && !directory_in_scope) || (!entry.is_dir() && !file_in_scope) {
+        return Ok(());
+    }
     // senpi#7796: a symlinked `models.json`/`settings.json[c]`/`keybindings.json` in the agent dir is
     // followed to its regular-file target and watched there, so a changed target (or a replaced link)
     // reloads like the file itself would. Only a file target is followed: a link to a directory or a
@@ -650,7 +691,6 @@ fn scan_entry(
     if !entry.is_dir() {
         return Ok(());
     }
-    let non_root = !relative.as_os_str().is_empty();
     let allowed = non_root && explicitly_allowed(target, relative);
     if allowed {
         result.allowed_directories.insert(absolute.into());

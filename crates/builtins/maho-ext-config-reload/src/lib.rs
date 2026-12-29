@@ -7,6 +7,7 @@ pub mod protocol;
 pub mod reload_deferral;
 pub mod routine_settings;
 pub mod session_scoped_callback;
+mod skill_watch_scope;
 pub mod watch_engine;
 pub mod watch_event_source;
 pub use lifecycle::ConfigReload;
