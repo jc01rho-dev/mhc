@@ -3297,6 +3297,10 @@ impl HostCore {
                     .await
                 {
                     Ok(mut reply) => {
+                        // The session attached: a stale handle resolves to another one by its durable id.
+                        let session_id = reply["sessionId"]
+                            .as_str()
+                            .map_or(session_id, str::to_owned);
                         // senpi#7572 `attachAnswerer`: a caller presenting the run's key becomes its answerer; the
                         // reply says whether it is one.
                         if let Some(object) = reply.as_object_mut() {
@@ -7463,9 +7467,20 @@ impl HostCore {
             )
         })
     }
+    /// The handle of the session loaded here that `durable_session_id` names.
+    async fn handle_by_durable_id(&self, durable_session_id: &str) -> Option<String> {
+        self.registry
+            .lock()
+            .await
+            .list_sessions(true)
+            .iter()
+            .find(|row| row["durableSessionId"].as_str() == Some(durable_session_id))
+            .and_then(|row| row["sessionId"].as_str().map(str::to_owned))
+    }
     /// senpi `wakeByDurableId`: the handle of the parked session `durable_session_id` names once it is loaded here,
-    /// under its listed dormant handle when it has one; `None` when no parked session names it, or the wake was
-    /// refused.
+    /// under its listed dormant handle when it has one; `None` when neither a park nor a loaded session has it, or the
+    /// wake was refused. Without a park to load, this waits for a running open of the session to end, whether another
+    /// attach, an `open_session` or the host's own restore started it (senpi#9599).
     async fn wake_by_durable_id(
         self: &std::sync::Arc<Self>,
         durable_session_id: &str,
@@ -7484,10 +7499,25 @@ impl HostCore {
         )
         .await
         .unwrap_or_default();
-        let park = listed
-            .into_iter()
-            .find(|listed| listed.park.durable_session_id.as_deref() == Some(durable_session_id))?
-            .park;
+        let rows = self.registry.lock().await.list_sessions(true);
+        let loaded: std::collections::HashSet<std::path::PathBuf> = rows
+            .iter()
+            .filter_map(|row| row["sessionPath"].as_str())
+            .map(|path| crate::session_path_key::canonical_session_path(std::path::Path::new(path)))
+            .collect();
+        let park = listed.into_iter().map(|listed| listed.park).find(|park| {
+            park.durable_session_id.as_deref() == Some(durable_session_id)
+                && !loaded.contains(&crate::session_path_key::canonical_session_path(
+                    std::path::Path::new(&park.session_path),
+                ))
+        });
+        let Some(park) = park else {
+            let wait = crate::session_registry_attach::open_in_progress_wait_ms();
+            self.opens_by_durable_id
+                .after_running_open(durable_session_id, std::time::Duration::from_millis(wait))
+                .await;
+            return self.handle_by_durable_id(durable_session_id).await;
+        };
         let reserved = self
             .dormant_handles
             .lock()
@@ -7509,20 +7539,8 @@ impl HostCore {
             ));
             return None;
         }
-        let mut registry = self.registry.lock().await;
-        registry
-            .list_sessions(true)
-            .iter()
-            .find(|row| {
-                row.get("durableSessionId")
-                    .and_then(serde_json::Value::as_str)
-                    == Some(durable_session_id)
-            })
-            .and_then(|row| {
-                row.get("sessionId")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-            })
+        self.handle_by_durable_id(durable_session_id)
+            .await
             .or(handle)
     }
     /// senpi `attachLiveSession` + `recordAttachment`: a synchronous refcount change that never opens a path and
@@ -7700,25 +7718,6 @@ impl HostCore {
             .owns(Some(connection), session_id)
     }
 
-    /// `attach_session` for a session a wake just loaded: senpi `answerAttachSession` joins the connection to it.
-    async fn attach_live_reply(
-        self: &std::sync::Arc<Self>,
-        connection: Option<&str>,
-        session_id: &str,
-    ) -> Result<serde_json::Value, (&'static str, serde_json::Value)> {
-        let Some(owner) = connection else {
-            return Err((
-                crate::rpc_types::RPC_ERROR_SESSION_NOT_ATTACHED,
-                serde_json::json!({"reason":"no_connection"}),
-            ));
-        };
-        self.attach_live(owner, session_id)
-            .await
-            .map_err(|code| (code, serde_json::json!({})))?;
-        self.publish_status(session_id, "attach", "client", false)
-            .await;
-        Ok(crate::session_attachment_commands::attach_reply(session_id))
-    }
     /// senpi `attachSession`.
     #[allow(
         clippy::too_many_arguments,
@@ -7746,27 +7745,36 @@ impl HostCore {
                 serde_json::json!({}),
             )
         };
-        // senpi `answerAttachSession` -> `wakeByDurableId`: an attach by durable id with a handle from another
-        // generation loads a parked session it names, so the handle resolves here first (senpi#7609). A retired or
-        // unreadable park wakes nothing, and the refusal below stands.
-        let Some(live) = self.live_identity(session_id).await else {
-            if !self.is_draining()
-                && let Some(durable) = durable_session_id.as_str()
-                && let Some(woken) = Box::pin(self.wake_by_durable_id(durable)).await
-            {
-                return self.attach_live_reply(connection, &woken).await;
+        let names = |durable: Option<&str>| {
+            crate::session_attachment_commands::identity_matches(
+                durable,
+                durable_session_id,
+                expected_host_instance,
+                crate::protocol_identity::host_instance_id(),
+            )
+        };
+        // senpi `answerAttachSession` -> `wakeByDurableId`: a handle from another generation names nothing here, or
+        // another session. The durable id then resolves the handle, loading a parked session it names (senpi#7609),
+        // and the checks below apply to that session. When it resolves nothing, the first refusal stands.
+        let mut live = self.live_identity(session_id).await;
+        let named = matches!(&live, Some((true, durable, _)) if names(durable.as_deref()));
+        let woken = match durable_session_id.as_str() {
+            Some(durable) if !named && names(Some(durable)) => {
+                Box::pin(self.wake_by_durable_id(durable)).await
             }
+            _ => None,
+        };
+        let session_id = match woken.as_deref() {
+            Some(handle) => {
+                live = self.live_identity(handle).await;
+                handle
+            }
+            None => session_id,
+        };
+        let Some((true, durable, _)) = live else {
             return Err(unknown());
         };
-        let (true, durable, _) = live else {
-            return Err(unknown());
-        };
-        if !crate::session_attachment_commands::identity_matches(
-            durable.as_deref(),
-            durable_session_id,
-            expected_host_instance,
-            crate::protocol_identity::host_instance_id(),
-        ) {
+        if !names(durable.as_deref()) {
             return Err((
                 crate::rpc_types::RPC_ERROR_SESSION_IDENTITY_MISMATCH,
                 serde_json::json!({}),
@@ -16498,6 +16506,141 @@ mod dormant_tests {
                 .is_empty(),
             "the parked session is loaded by the attach"
         );
+    }
+
+    fn attach_with_a_stale_handle(handle: &str, host_instance: Option<&str>) -> String {
+        serde_json::json!({
+            "id": "late",
+            "type": "attach_session",
+            "sessionId": handle,
+            "durableSessionId": ID,
+            "expectedHostInstance": host_instance,
+        })
+        .to_string()
+    }
+
+    // senpi#9599: a client that reconnects after another one opened the session gets it, unless it asks for the host
+    // it knew before.
+    #[tokio::test]
+    async fn an_attach_by_durable_id_joins_a_session_loaded_under_another_handle() {
+        let mut scene = scene();
+        let open = serde_json::json!({"id":"open","type":"open_session","cwd":scene.cwd,"sessionPath":scene.session});
+        let opened = send(&mut scene, &open).await;
+        assert_eq!(opened["success"], true, "{opened}");
+        let mut late = super::handoff_tests::peer(&scene.core, "late");
+
+        for host_instance in [
+            Some("another-host"),
+            None,
+            Some(crate::protocol_identity::host_instance_id()),
+        ] {
+            scene
+                .core
+                .handle(
+                    Some("late"),
+                    &attach_with_a_stale_handle("rpc-999", host_instance),
+                )
+                .await
+                .expect("handled");
+            let answer = super::handoff_tests::reply_to(&mut late, "late").await;
+            if host_instance == Some("another-host") {
+                assert_eq!(answer["error"], "unknown_session", "{answer}");
+            } else {
+                assert_eq!(answer["data"]["attached"], true, "{answer}");
+                assert_eq!(answer["data"]["sessionId"], opened["data"]["sessionId"]);
+            }
+        }
+    }
+
+    // senpi#7609: handles start over in a new generation, so an old one can name another session here.
+    #[tokio::test]
+    async fn an_attach_by_durable_id_ignores_the_other_session_its_old_handle_names() {
+        const OTHER: &str = "0197f6e4-4cf9-7f44-a2d8-f8f7f49e8095";
+        let mut scene = scene();
+        let sessions = Path::new(&scene.session)
+            .parent()
+            .expect("sessions")
+            .to_path_buf();
+        let other = write_session_file(&sessions, OTHER, "2026-12-05T00-00-01-000Z");
+        let mut handles = Vec::new();
+        for (id, path) in [("other", other), ("wanted", scene.session.clone())] {
+            let open = serde_json::json!({"id":id,"type":"open_session","cwd":scene.cwd,"sessionPath":path});
+            let opened = send(&mut scene, &open).await;
+            let handle = opened["data"]["sessionId"].as_str().expect("handle");
+            handles.push(handle.to_owned());
+        }
+        let mut late = super::handoff_tests::peer(&scene.core, "late");
+        scene
+            .core
+            .handle(Some("late"), &attach_with_a_stale_handle(&handles[0], None))
+            .await
+            .expect("handled");
+        let answer = super::handoff_tests::reply_to(&mut late, "late").await;
+        assert_eq!(answer["data"]["sessionId"], handles[1], "{answer}");
+        let attached = |handle: &str| scene.core.connection_attached_to(Some("late"), handle);
+        assert!(attached(&handles[1]));
+        assert!(!attached(&handles[0]));
+    }
+
+    // senpi#9599: the attach used to be refused while the open it could have waited for was still running.
+    #[tokio::test]
+    async fn an_attach_by_durable_id_joins_the_open_that_is_loading_the_session() {
+        let scene = scene();
+        let load = std::sync::Arc::clone(&scene.core.options.create_runtime);
+        let (loading_tx, mut loading) = tokio::sync::mpsc::unbounded_channel();
+        let (go, held) = tokio::sync::watch::channel(false);
+        let create_runtime: HostRuntimeFactory = std::sync::Arc::new(move |profile| {
+            let load = load(profile);
+            let loading = loading_tx.clone();
+            let mut held = held.clone();
+            Box::pin(async move {
+                let _ = loading.send(());
+                while !*held.borrow_and_update() {
+                    held.changed().await.map_err(|error| error.to_string())?;
+                }
+                load.await
+            })
+        });
+        let core = std::sync::Arc::new(HostCore::new(
+            HostCoreOptions {
+                agent_dir: scene.agent.clone(),
+                cwd: scene.cwd.clone(),
+                create_runtime,
+                capabilities: Vec::new(),
+                close_grace_ms: 10_000,
+                on_telemetry_containment_lost: None,
+            },
+            std::sync::Arc::new(crate::session_event_writer::SessionWriterActor::new(
+                tokio::io::sink(),
+            )),
+        ));
+        let mut opener = super::handoff_tests::peer(&core, "opener");
+        let mut late = super::handoff_tests::peer(&core, "late");
+        let open = serde_json::json!({"id":"open","type":"open_session","cwd":scene.cwd,"sessionPath":scene.session});
+        let opening = tokio::spawn({
+            let core = std::sync::Arc::clone(&core);
+            async move { core.handle(Some("opener"), &open.to_string()).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), loading.recv())
+            .await
+            .expect("bounded load")
+            .expect("the open is loading the session");
+
+        // With the clock paused, the timer fires only once nothing else can run: the attach is waiting by then.
+        tokio::time::pause();
+        let attach = attach_with_a_stale_handle("rpc-999", None);
+        let (attached, _) = tokio::join!(Box::pin(core.handle(Some("late"), &attach)), async {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            tokio::time::resume();
+            go.send_replace(true)
+        });
+        attached.expect("handled");
+        opening.await.expect("the open task").expect("handled");
+
+        let opened = super::handoff_tests::reply_to(&mut opener, "open").await;
+        let answer = super::handoff_tests::reply_to(&mut late, "late").await;
+        assert_eq!(answer["data"]["attached"], true, "{answer}");
+        assert_eq!(answer["data"]["sessionId"], opened["data"]["sessionId"]);
     }
 
     // senpi#7609: a command naming a listed dormant handle wakes the parked session under that same handle.
