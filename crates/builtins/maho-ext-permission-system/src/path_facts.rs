@@ -438,7 +438,9 @@ fn serve(probe: &dyn PathProbe, receiver: &Receiver<Request>) {
 /// of more would keep the whole text up to its name. A missing folder is no reason to stop: a file
 /// system can answer below a folder it does not list (senpi#9642).
 pub fn longest_lookup(path: &Path) -> &Path {
-    // Bytes on macOS and Linux, UTF-16 units on Windows. A text has at least as many bytes as units.
+    // The longest path a system call takes holds its ending NUL too: 1024 on macOS, 32767 on Windows,
+    // 4096 elsewhere. `OsStr::len` is the stored length, O(1), and never smaller than the unit a
+    // platform counts in (bytes on unix, UTF-16 units on Windows).
     let limit = if cfg!(target_os = "macos") {
         1024
     } else if cfg!(windows) {
@@ -447,7 +449,7 @@ pub fn longest_lookup(path: &Path) -> &Path {
         4096
     };
     let mut start = path;
-    while start.to_string_lossy().len() > limit {
+    while start.as_os_str().len() >= limit {
         match start.parent() {
             Some(parent) => start = parent,
             None => break,

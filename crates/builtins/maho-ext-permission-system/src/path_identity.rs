@@ -135,27 +135,52 @@ pub(crate) fn canonical_path_with(
     }
     // The walk also follows a dangling link; the system then spells the existing part (case, short names).
     let physical = probe.follow_links(&opened)?;
-    // The `realpath` of glibc goes name by name and takes any length. More than the start can resolve
-    // only if that does (senpi#9642).
-    let start = longest_lookup(&physical);
-    let first = if start == physical.as_path() || probe.canonicalize(start).is_ok() {
-        physical.as_path()
-    } else {
-        start
+    let finish = |real: &Path, ancestor: &Path| -> io::Result<CanonicalPath> {
+        let folds_case = volume_folds_case_with(probe, real);
+        let tail = physical.strip_prefix(ancestor).map_err(io::Error::other)?;
+        Ok(CanonicalPath {
+            path: comparable(&real.join(tail)),
+            folds_case,
+        })
     };
-    for ancestor in first.ancestors() {
-        match probe.canonicalize(ancestor) {
+    // The `realpath` of glibc goes name by name and takes any length; more than the start can resolve
+    // only if that does, so the climb meets the start unless the full path itself answers (senpi#9642).
+    let start = longest_lookup(&physical);
+    let mut answered_at_start = None;
+    let mut climbed = physical.as_path();
+    if start != physical.as_path() {
+        match probe.canonicalize(start) {
             Ok(real) => {
-                let folds_case = volume_folds_case_with(probe, &real);
-                let tail = physical.strip_prefix(ancestor).map_err(io::Error::other)?;
-                let path = comparable(&real.join(tail));
-                return Ok(CanonicalPath { path, folds_case });
+                climbed = start;
+                if let Ok(full) = probe.canonicalize(&physical) {
+                    return finish(&full, &physical);
+                }
+                answered_at_start = Some(real);
             }
-            Err(error) if is_missing(&error) => {}
+            Err(error) if is_missing(&error) => {
+                climbed = match start.parent() {
+                    Some(parent) => parent,
+                    None => return Err(io::Error::from(io::ErrorKind::NotFound)),
+                };
+            }
             Err(error) => return Err(error),
         }
     }
-    Err(io::Error::from(io::ErrorKind::NotFound))
+    loop {
+        let answer = match answered_at_start.take() {
+            Some(real) => Ok(real),
+            None => probe.canonicalize(climbed),
+        };
+        match answer {
+            Ok(real) => return finish(&real, climbed),
+            Err(error) if is_missing(&error) => {}
+            Err(error) => return Err(error),
+        }
+        match climbed.parent() {
+            Some(parent) => climbed = parent,
+            None => return Err(io::Error::from(io::ErrorKind::NotFound)),
+        }
+    }
 }
 
 /// Every file the requests of one call open, by its written path and its canonical form (`None` when it cannot be
@@ -358,6 +383,68 @@ mod tests {
         }
     }
 
+    /// A path longer than a system call takes is asked from its longest start, and the full path is
+    /// tried only when that start resolves (senpi#9642).
+    #[test]
+    fn a_path_over_the_limit_is_asked_from_its_longest_start() {
+        struct StartOnly {
+            start: PathBuf,
+            calls: RefCell<Vec<PathBuf>>,
+        }
+        impl PathProbe for StartOnly {
+            fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
+                self.calls.borrow_mut().push(path.to_path_buf());
+                if path == self.start {
+                    Ok(path.to_path_buf())
+                } else {
+                    Err(io::Error::new(io::ErrorKind::NotFound, "start only"))
+                }
+            }
+            fn stat(&self, _: &Path) -> io::Result<crate::path_facts::Identity> {
+                Err(io::Error::new(io::ErrorKind::NotFound, "start only"))
+            }
+            fn lstat(&self, _: &Path) -> io::Result<crate::path_facts::Identity> {
+                Err(io::Error::new(io::ErrorKind::NotFound, "start only"))
+            }
+            fn entries(&self, _: &Path) -> io::Result<Vec<String>> {
+                Err(io::Error::new(io::ErrorKind::NotFound, "start only"))
+            }
+            fn exists(&self, _: &Path) -> io::Result<bool> {
+                Err(io::Error::new(io::ErrorKind::NotFound, "start only"))
+            }
+            fn is_file(&self, _: &Path) -> io::Result<bool> {
+                Err(io::Error::new(io::ErrorKind::NotFound, "start only"))
+            }
+            fn is_symlink(&self, _: &Path) -> io::Result<bool> {
+                Err(io::Error::new(io::ErrorKind::NotFound, "start only"))
+            }
+            fn kind(&self, _: &Path) -> io::Result<crate::path_facts::TargetKind> {
+                Err(io::Error::new(io::ErrorKind::NotFound, "start only"))
+            }
+            fn follow_links(&self, path: &Path) -> io::Result<PathBuf> {
+                Ok(path.to_path_buf())
+            }
+        }
+        let long: PathBuf = format!("/senpi-no-such-folder{}", "/name".repeat(8000)).into();
+        let start = longest_lookup(&long).to_path_buf();
+        assert_ne!(start, long, "the text is over the limit on every platform");
+        let probe = StartOnly {
+            start: start.clone(),
+            calls: RefCell::new(Vec::new()),
+        };
+        let canonical = canonical_path_with(&probe, &long).expect("the start answers");
+        assert_eq!(canonical.path, comparable(&start));
+        let calls = probe.calls.borrow();
+        assert_eq!(calls.first().map(PathBuf::as_path), Some(start.as_path()));
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| call.as_path() != start.as_path())
+                .count(),
+            1,
+            "the full path is asked once"
+        );
+    }
     #[test]
     fn case_folds_one_character_at_a_time() {
         assert_eq!(fold_case("Secret/\u{c9}T\u{c9}"), "secret/\u{e9}t\u{e9}");

@@ -586,13 +586,35 @@ mod tests {
             .into();
         let start = crate::path_facts::longest_lookup(&long);
         assert!(
-            start.to_string_lossy().len() <= limit,
+            start.as_os_str().len() < limit,
             "{}",
-            start.to_string_lossy().len()
+            start.as_os_str().len()
         );
         assert!(long.starts_with(start));
-        assert!(start.ends_with("/name"), "{}", start.display());
+        assert!(
+            start.to_string_lossy().ends_with("/name"),
+            "{}",
+            start.display()
+        );
         assert_eq!(crate::path_facts::longest_lookup(start), start);
+        if long.as_os_str().len() >= limit {
+            let parent = start.parent().unwrap_or(start);
+            assert!(
+                parent.as_os_str().len() >= limit,
+                "the start is the longest under the limit: {}",
+                parent.display()
+            );
+        }
+    }
+
+    #[test]
+    fn a_long_quoted_path_keeps_its_answer() {
+        // senpi#9642: a quoted bash argument longer than a system call takes is still classified by
+        // its text, and the climb over its ancestors changes nothing.
+        let long = format!("/senpi-no-such-folder{}", "/name".repeat(4000));
+        let cwd = std::env::temp_dir();
+        let answer = resolve_external_path(&long, &cwd, std::path::Path::new("/home/u"));
+        assert!(answer.is_some(), "{answer:?}");
     }
 
     #[test]
