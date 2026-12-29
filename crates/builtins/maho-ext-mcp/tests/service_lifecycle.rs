@@ -1203,11 +1203,8 @@ async fn sessions_on_one_connection_list_a_servers_tools_once_per_change() {
         }
         offered
     };
-    let connection = {
-        let entry = sessions[0].lock().await.connections["fx"].entry.clone();
-        let connection = entry.lock().await.connection.clone();
-        connection
-    };
+    let shared = sessions[0].lock().await.connections["fx"].entry.clone();
+    let connection = shared.lock().await.connection.clone();
     for session in &sessions {
         let entry = session.lock().await.connections["fx"].entry.clone();
         assert!(Arc::ptr_eq(&connection, &entry.lock().await.connection));
