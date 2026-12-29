@@ -2,7 +2,7 @@
 //! (queue, steer or revive), the full `task_cancel` contract, `/task-kill`, the gateway steering
 //! channel and the delegated-run inbox (the §1.1 exception to `gateway.md` §5).
 use crate::manager::{TaskManager, WrittenSteer};
-use crate::record::{PendingMessage, TaskRecord, TaskStatus, is_task_child, now_ms};
+use crate::record::{PendingMessage, TaskRecord, TaskStatus, now_ms};
 use crate::runner::BoxFuture;
 use crate::settings::TASK_ID_ENV;
 use maho_ext_api::{CustomMessage, SendMessageOptions};
@@ -487,28 +487,8 @@ pub async fn cancel(
             json!({"id": id, "status": previous.as_str()}),
         ),
         TaskStatus::Queued | TaskStatus::Running | TaskStatus::Interrupted => {
-            // Owned by another process (running) or by none (interrupted). The pid is signalled
-            // only while it is still this task's child (task.md Delta D8).
-            let signalled = match record
-                .pid
-                .filter(|_| previous == TaskStatus::Running && is_task_child(&record))
-            {
-                Some(pid) => {
-                    crate::manager::terminate(pid);
-                    true
-                }
-                None => false,
-            };
-            let result = manager.update(&id, |stored| {
-                let dropped = stored.pending_messages.len();
-                stored.pending_messages.clear();
-                stored.status = TaskStatus::Cancelled;
-                stored.error.clone_from(&reason);
-                stored.finished_at_ms = Some(now_ms());
-                dropped
-            });
-            match result {
-                Ok((_, dropped)) => {
+            match manager.cancel_orphan(&record, reason, crate::manager::terminate) {
+                Ok((dropped, signalled)) => {
                     cancelled_result(&id, previous, TaskStatus::Cancelled, dropped, signalled)
                 }
                 Err(error) => Outcome::new(
