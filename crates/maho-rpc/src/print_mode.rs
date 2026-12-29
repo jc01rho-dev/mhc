@@ -213,10 +213,21 @@ pub async fn run_print_session(
             i32::from(json_run_failed(assistant.as_ref()))
         }
     };
+    let exit_code = if exit_code == 0 && session.agent().has_queued_messages() {
+        // A notice or message no turn could take (a wake turn whose compaction failed) went unread.
+        diagnostics
+            .write_all(format!("{QUEUED_INPUT_UNREAD}\n").as_bytes())
+            .await?;
+        1
+    } else {
+        exit_code
+    };
     output.flush().await?;
     diagnostics.flush().await?;
     Ok(exit_code)
 }
+const QUEUED_INPUT_UNREAD: &str =
+    "The run ended with queued messages the model never read, so its result may be incomplete.";
 /// The `message_update` record `to_json_event` reads, without the cumulative `message` and
 /// `partial` snapshots it discards (`partial` stays a trailing null so key order is unchanged).
 /// `None` when the full record is needed: a non-assistant message, `toolcall_start` (reads
