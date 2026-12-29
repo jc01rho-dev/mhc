@@ -4,7 +4,7 @@ This file lists the third-party dependencies and their licenses.
 
 ## Overview
 
-- [MIT License](#MIT) (792)
+- [MIT License](#MIT) (790)
 - [Apache License 2.0](#Apache-2.0) (35)
 - [Unicode License v3](#Unicode-3.0) (24)
 - [BSD 3-Clause &quot;New&quot; or &quot;Revised&quot; License](#BSD-3-Clause) (12)
@@ -10243,7 +10243,6 @@ Used by:
 - [custom_derive 0.1.7](https://github.com/DanielKeep/rust-custom-derive/tree/custom_derive-master)
 - [dispatch2 0.3.1](https://github.com/madsmtm/objc2)
 - [drm-fourcc 2.2.0](https://github.com/danielzfranklin/drm-fourcc-rs)
-- [eventsource-stream 0.2.3](https://github.com/jpopesculian/eventsource-stream)
 - [gbm-sys 0.4.0](https://github.com/Drakulix/gbm.rs/tree/master/gbm-sys)
 - [generic-btree 0.10.7](https://github.com/loro-dev/generic-btree)
 - [jni-sys-macros 0.4.1](https://github.com/jni-rs/jni-sys)
