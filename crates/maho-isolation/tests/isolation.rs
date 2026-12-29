@@ -142,6 +142,7 @@ async fn the_users_diff_settings_do_not_reach_the_patches() {
         ("diff.external", "echo"),
         ("diff.conv.textconv", "git hash-object"),
         ("diff.submodule", "log"),
+        ("diff.ignoreSubmodules", "all"),
     ] {
         let repo = repo();
         let wt = tempfile::tempdir().expect("wt");

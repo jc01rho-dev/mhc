@@ -327,6 +327,7 @@ impl Git {
             "--no-ext-diff",
             "--no-textconv",
             "--submodule=short",
+            "--ignore-submodules=dirty",
             "--src-prefix=a/",
             "--dst-prefix=b/",
             "-U3",
