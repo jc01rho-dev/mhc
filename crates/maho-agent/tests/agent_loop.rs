@@ -1290,15 +1290,20 @@ async fn first_reply(
     (reply, cancelled.load(Ordering::SeqCst))
 }
 
+/// A model whose empty replies are recovered: its replies are held back until they say something.
+fn recovered_model() -> maho_ai::types::Model {
+    let mut model = test_model();
+    model.id = "kimi-test".to_owned();
+    model.api = "openai-completions".to_owned();
+    model.recover_text_tool_calls = Some(true);
+    model
+}
+
 /// oh-my-openagent#18035: a model produced more than 1,300 empty thinking blocks, and nothing ended the reply. The
 /// second model's replies are held back until they say something, so the loop alone would see the blocks too late.
 #[tokio::test]
 async fn ends_a_reply_at_the_limit_of_empty_thinking_blocks_in_a_row() {
-    let mut recovered = test_model();
-    recovered.id = "kimi-test".to_owned();
-    recovered.api = "openai-completions".to_owned();
-    recovered.recover_text_tool_calls = Some(true);
-    for model in [test_model(), recovered] {
+    for model in [test_model(), recovered_model()] {
         let id = model.id.clone();
         // The provider never ends this reply.
         let events = block_events(&empty_thinking(MAX_EMPTY_THINKING_BLOCKS));
@@ -1339,9 +1344,12 @@ async fn counts_empty_thinking_blocks_from_the_start_again_after_other_content()
             reason: support::done_reason(stop_reason),
             message: assistant(blocks.clone(), stop_reason),
         });
-        let (reply, _) = first_reply(test_model(), events).await;
+        for model in [test_model(), recovered_model()] {
+            let id = model.id.clone();
+            let (reply, _) = first_reply(model, events.clone()).await;
 
-        assert_eq!(reply.error_message, None);
-        assert_eq!(reply.content.len(), blocks.len());
+            assert_eq!(reply.error_message, None, "{id}");
+            assert_eq!(reply.content.len(), blocks.len(), "{id}");
+        }
     }
 }
