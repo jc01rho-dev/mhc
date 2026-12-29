@@ -345,6 +345,13 @@ impl McpSessionConnection {
             None => self.entry.lock().await.connection.forget_diagnosis(),
         }
     }
+    /// Upstream `forgetEra` on the connection that opens this server's transports.
+    pub async fn forget_era(&self) {
+        match &self.shared {
+            Some(shared) => shared.base_connection().forget_era(),
+            None => self.entry.lock().await.connection.forget_era(),
+        }
+    }
 }
 pub async fn dispose_entry_connection(
     entry: &McpSessionConnection,

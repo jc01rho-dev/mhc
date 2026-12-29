@@ -72,12 +72,12 @@ struct SharedState {
 pub struct SharedMcpConnection {
     pub connection: Arc<ServerConnection>,
     state: Mutex<SharedState>,
-    catalog: tokio::sync::Mutex<Option<(u64, McpCachedServerCatalog)>>,
+    /// The last catalog, with the connection generation and tools version it was read at.
+    catalog: tokio::sync::Mutex<Option<((u64, u64), McpCachedServerCatalog)>>,
     renewal: tokio::sync::Mutex<()>,
     agent_dir: PathBuf,
     config_hash: String,
     request_timeout: Duration,
-    subscription: Mutex<Option<tokio::task::JoinHandle<()>>>,
     idle_timeout: Duration,
     /// Each owner's re-key, called when a renewal finds the reference snapshot changed (upstream lease
     /// `options.onGenerationChanged`): one owner's renewal re-keys every lease, not only the one that admitted it.
@@ -284,7 +284,6 @@ impl SharedMcpConnection {
         request_timeout: Duration,
         idle_timeout: Duration,
     ) -> Arc<Self> {
-        let mut changes = connection.on_tools_changed();
         let shared = Arc::new(Self {
             connection,
             state: Mutex::new(SharedState {
@@ -299,7 +298,6 @@ impl SharedMcpConnection {
             agent_dir,
             config_hash,
             request_timeout,
-            subscription: Mutex::new(None),
             idle_timeout,
             generation_listeners: Mutex::new(BTreeMap::new()),
             lease_options: Mutex::new(Vec::new()),
@@ -334,24 +332,6 @@ impl SharedMcpConnection {
                     None => Box::new(|| {}),
                 }),
             });
-        let weak = Arc::downgrade(&shared);
-        let task = tokio::spawn(async move {
-            loop {
-                match changes.recv().await {
-                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        let Some(shared) = weak.upgrade() else {
-                            return;
-                        };
-                        *shared.catalog.lock().await = None;
-                    }
-                    Err(_) => return,
-                }
-            }
-        });
-        *shared
-            .subscription
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(task);
         shared
     }
     pub fn attach(
@@ -495,14 +475,6 @@ impl SharedMcpConnection {
                 dispose
             };
             if dispose {
-                if let Some(task) = shared
-                    .subscription
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take()
-                {
-                    task.abort();
-                }
                 if let Err(error) = shared.connection.dispose().await {
                     maho_ext_api::diagnostic(&format!("MCP shared idle disposal failed: {error}"));
                 }
@@ -638,9 +610,11 @@ impl SharedMcpConnection {
         let client = self.connect().await?;
         let mut cached = self.catalog.lock().await;
         let generation = self.connection.generation();
+        // Read before the list: a change that lands while the server answers outdates that answer.
+        let read_at = (generation, self.connection.tools_version());
         if !refresh
             && let Some((previous, catalog)) = &*cached
-            && *previous == generation
+            && *previous == read_at
         {
             return Ok(catalog.clone());
         }
@@ -654,7 +628,7 @@ impl SharedMcpConnection {
         if self.connection.generation() == generation {
             if cached
                 .as_ref()
-                .is_none_or(|(previous, _)| *previous != generation)
+                .is_none_or(|(previous, _)| *previous != read_at)
             {
                 write_mcp_cached_server(
                     &self.agent_dir,
@@ -663,7 +637,7 @@ impl SharedMcpConnection {
                 )
                 .map_err(|error| McpError::new(McpErrorKind::Connect, error.to_string()))?;
             }
-            *cached = Some((generation, catalog.clone()));
+            *cached = Some((read_at, catalog.clone()));
             crate::resources::ensure_mcp_resource_subscriptions(
                 client.clone(),
                 &catalog.resources,
@@ -706,26 +680,6 @@ impl SharedMcpConnection {
         for unsubscribe in subscriptions.into_values() {
             unsubscribe();
         }
-        if let Some(task) = self
-            .subscription
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
-            task.abort();
-        }
         self.connection.dispose().await
-    }
-}
-impl Drop for SharedMcpConnection {
-    fn drop(&mut self) {
-        if let Some(task) = self
-            .subscription
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
-            task.abort();
-        }
     }
 }

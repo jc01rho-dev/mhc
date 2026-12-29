@@ -52,6 +52,8 @@ pub struct ServerConnection {
     /// Upstream `#diagnosticReruns`: outlives renew(), so automatic reconnects of a crashing server share one
     /// diagnostic rerun.
     diagnostic_reruns: Mutex<crate::diagnose::McpDiagnosticReruns>,
+    /// How often the server's tools changed; a list read before the current change is outdated.
+    tools_version: std::sync::atomic::AtomicU64,
 }
 impl ServerConnection {
     /// The resolved configuration this connection opens transports from.
@@ -106,16 +108,21 @@ impl ServerConnection {
             renegotiating_forms: std::sync::atomic::AtomicBool::new(false),
             era: Arc::default(),
             diagnostic_reruns: Mutex::default(),
+            tools_version: std::sync::atomic::AtomicU64::new(0),
         })
     }
     /// Upstream `forgetDiagnosis`: the next failure reruns the server for its message (after a connect, or when a
-    /// person asks for the current reason). A new map, so a rerun still in flight for a superseded attempt cannot
+    /// person asks for the current reason). A new cell, so a rerun still in flight for a superseded attempt cannot
     /// fill it.
     pub fn forget_diagnosis(&self) {
         *self
             .diagnostic_reruns
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Default::default();
+    }
+    /// Upstream `forgetEra`: the next connect probes again, when a person asks for a fresh start.
+    pub fn forget_era(&self) {
+        self.era.forget();
     }
     pub fn set_project_policy(&self, resolve: crate::transport::ProjectPolicyResolver) {
         *self
@@ -392,7 +399,14 @@ impl ServerConnection {
     pub fn mark_tools_changed(&self) {
         self.emit_tools_changed(ServerConnectionToolsChangedCause::Notification);
     }
+    pub fn tools_version(&self) -> u64 {
+        self.tools_version
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
     fn emit_tools_changed(&self, cause: ServerConnectionToolsChangedCause) {
+        // Before the event: whoever hears of the change must not find the list of before it current.
+        self.tools_version
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let _ = self.tools.send(ServerConnectionToolsChangedEvent {
             server_name: self.server_name.clone(),
             generation: self.generation(),

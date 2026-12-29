@@ -14,10 +14,10 @@ use std::{
 use tokio::{io::AsyncReadExt, process::Child};
 pub const MCP_STDIO_DIAGNOSTIC_TIMEOUT_MS: u64 = 5000;
 const MAX_BYTES: usize = 2048;
-/// The diagnostic reruns of one connection, by failure cause. A rerun starts the server once more, so a failure
-/// that repeats across automatic reconnects reuses the first result.
-pub type McpDiagnosticReruns =
-    Arc<Mutex<BTreeMap<String, Arc<tokio::sync::OnceCell<Option<String>>>>>>;
+/// The diagnostic rerun of one connection. A rerun starts the server once more, so failures that repeat across
+/// automatic reconnects share the first result, however each of them is worded: one crash is a timeout or a closed
+/// connection, depending on how fast the machine is.
+pub type McpDiagnosticReruns = Arc<tokio::sync::OnceCell<Option<String>>>;
 fn meaningful_lines(text: &str) -> Vec<String> {
     text.lines()
         .map(str::trim)
@@ -196,13 +196,7 @@ pub async fn diagnose_mcp_connect_failure(
     else {
         return connect_error(server, cause, None);
     };
-    let rerun = reruns
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .entry(cause.message.clone())
-        .or_default()
-        .clone();
-    let diagnostic = rerun
+    let diagnostic = reruns
         .get_or_init(|| rerun_for_diagnostic(command, config, env))
         .await
         .clone();
