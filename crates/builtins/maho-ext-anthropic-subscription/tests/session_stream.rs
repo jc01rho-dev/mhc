@@ -847,8 +847,12 @@ async fn a_native_frame_seed_over_the_window_is_refused_before_dispatch() {
     let mut registry = SessionRegistry::default();
     let options = json!({"cwd":directory.path()});
     // The history is long and the final prompt short: only the seeded history makes this re-send overflow.
+    let answer = maho_ai::types::Message::Assistant(std::sync::Arc::new(
+        maho_ai::providers::faux::faux_assistant_message("answer", Default::default()),
+    ));
     let context = json!({"messages":[
         {"role":"user","content":"x".repeat(4_000),"timestamp":1},
+        answer,
         {"role":"user","content":"next","timestamp":2}
     ]});
     let seed_model = maho_ai::models_generated::MODELS["anthropic"]

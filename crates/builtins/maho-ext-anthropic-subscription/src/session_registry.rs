@@ -61,6 +61,18 @@ pub struct CreateEntry<'a> {
     /// the account dir's own first-party sign-in, or the process is closed before any prompt is sent.
     pub verify_initialization: bool,
 }
+/// By default Claude Code records a conversation's first system prompt and tool descriptions in its transcript and
+/// ignores different ones passed on a later resume. Every resident query opts out, not only one that resumes on a
+/// changed prompt: a query that records or reads the record brings the old text back (senpi#9641).
+fn unrecorded_system_prompt(prompt: &Value) -> Value {
+    let mut prompt = if prompt.is_object() {
+        prompt.clone()
+    } else {
+        json!({"type":"custom","prompt":prompt})
+    };
+    prompt["snapshot"] = json!(false);
+    prompt
+}
 impl SessionEntry {
     pub async fn create(input: CreateEntry<'_>) -> anyhow::Result<Self> {
         let mut options = input.options.clone();
@@ -81,6 +93,9 @@ impl SessionEntry {
             options["extraArgs"] = json!({});
         }
         options["extraArgs"]["replay-user-messages"] = json!("");
+        if let Some(prompt) = input.options.get("systemPrompt") {
+            options["systemPrompt"] = unrecorded_system_prompt(prompt);
+        }
         let query = SdkQueryHandle::spawn(input.executable, &options, input.environment).await?;
         if input.verify_initialization
             && let Err(leak) = crate::claude_cli_token_source::verify_claude_cli_initialization(
@@ -233,6 +248,54 @@ impl SessionEntry {
 mod tests {
     #[cfg(unix)]
     use super::*;
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn every_resident_query_sends_its_current_system_prompt_unrecorded() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("dir");
+        let executable = dir.path().join("claude");
+        std::fs::write(&executable,"#!/usr/bin/python3\nimport sys,json\nfor line in sys.stdin:\n f=json.loads(line)\n if f['type']=='control_request':\n  print(json.dumps({'type':'control_response','response':{'subtype':'success','request_id':f['request_id'],'response':f['request']}}),flush=True)\n").expect("script");
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))
+            .expect("permissions");
+        let environment = BTreeMap::new();
+        for (prompt, field, sent) in [
+            (json!("current"), "systemPrompt", json!(["current"])),
+            (
+                json!({"type":"preset","preset":"claude_code","append":"current"}),
+                "appendSystemPrompt",
+                json!("current"),
+            ),
+        ] {
+            let options = json!({"cwd":dir.path(),"systemPrompt":prompt});
+            for resume_at in [None, Some(None), Some(Some("answer"))] {
+                let mut entry = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    SessionEntry::create(CreateEntry {
+                        session_id: "s",
+                        sdk_session_id: "sdk",
+                        account_name: "default",
+                        model_id: "test",
+                        system_prompt_hash: "prompt",
+                        toolset_hash: "tools",
+                        executable: &executable,
+                        options: &options,
+                        environment: &environment,
+                        generation: 1,
+                        now: 0,
+                        resume_at,
+                        verify_initialization: false,
+                    }),
+                )
+                .await
+                .expect("bounded create")
+                .expect("create");
+                let initialize = &entry.query.as_ref().expect("query").initialization;
+                assert_eq!(initialize[field], sent);
+                assert_eq!(initialize["systemPromptSnapshot"], false);
+                entry.close().await.expect("reaped");
+            }
+        }
+    }
     #[cfg(unix)]
     #[tokio::test]
     async fn resident_query_reuses_child_and_attributes_two_turns() {
