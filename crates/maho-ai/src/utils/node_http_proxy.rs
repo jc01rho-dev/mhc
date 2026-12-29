@@ -162,13 +162,11 @@ pub fn resolve_http_proxy_url_for_target(
         return Ok(None);
     }
     let proxy_url = Url::parse(&proxy).map_err(|error| ProxyUrlError::Invalid {
-        // Without the credentials.
-        proxy: format!(
-            "{:?}",
-            proxy
-                .rsplit_once('@')
-                .map_or(proxy.as_str(), |(_, host)| host)
-        ),
+        // Without the credentials. A value with no `@` may be one whose `@` is missing or encoded, so
+        // nothing of it is shown.
+        proxy: proxy
+            .rsplit_once('@')
+            .map_or_else(|| "(not shown)".to_owned(), |(_, host)| format!("{host:?}")),
         reason: error.to_string(),
     })?;
     match proxy_url.scheme() {
@@ -396,6 +394,18 @@ mod tests {
             .to_string();
         assert!(error.contains("proxy.corp:port"), "{error}");
         assert!(!error.contains("secret"), "{error}");
+        // The `@` is encoded or missing, so the password is read as the port.
+        for proxy in [
+            "http://user:secret%40proxy.corp:8080",
+            "http://user:secret",
+            "user:secret",
+        ] {
+            let scoped = env(&[("HTTPS_PROXY", proxy)]);
+            let error = resolve_http_proxy_url_for_target("https://api.example.com", Some(&scoped))
+                .expect_err("invalid port")
+                .to_string();
+            assert!(!error.contains("secret"), "{error}");
+        }
     }
 
     #[test]
