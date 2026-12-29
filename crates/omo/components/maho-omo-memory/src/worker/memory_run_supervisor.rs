@@ -196,7 +196,7 @@ pub async fn run_child_bootstrap_with_entry(
     let manifest: RunLaunchManifest =
         read_run_json(&run_dir.join("launch.json")).map_err(|error| error.to_string())?;
     let deadline = supervisor_deadline(run_dir, &manifest);
-    let mut env: BTreeMap<String, String> = std::env::vars().collect();
+    let mut env: BTreeMap<String, String> = maho_support::env_vars().collect();
     // Test seam (upstream `supervisor-split-clock.cjs`): pin the bootstrap to its own clock so
     // only one enforcer observes the deadline.
     if env
@@ -442,7 +442,7 @@ pub async fn run_supervisor(
     let admission = super::supervisor_admission::admit_supervisor(run_dir)?;
     let manifest: RunLaunchManifest = admission.manifest.clone();
     let deadline = supervisor_deadline(run_dir, &manifest);
-    let env: BTreeMap<String, String> = std::env::vars().collect();
+    let env: BTreeMap<String, String> = maho_support::env_vars().collect();
     let platform = runtime_platform(&env);
 
     // Containment witness (b0d3c14f7d): a detached reader whose EOF proves every writer in the
@@ -807,7 +807,7 @@ pub async fn run_entry(
             .get(1)
             .and_then(|raw| raw.parse::<u32>().ok())
             .ok_or("group guard leader pid is required")?;
-        let env: BTreeMap<String, String> = std::env::vars().collect();
+        let env: BTreeMap<String, String> = maho_support::env_vars().collect();
         super::supervisor_group_guard::run_group_guard(leader_pid, &env);
         return Ok(());
     }
@@ -1118,7 +1118,7 @@ mod tests {
             return;
         };
         let leader_pid: u32 = leader.parse().expect("leader pid");
-        let env: BTreeMap<String, String> = std::env::vars().collect();
+        let env: BTreeMap<String, String> = maho_support::env_vars().collect();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

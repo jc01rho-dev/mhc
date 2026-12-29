@@ -6,7 +6,7 @@ use maho_git_bash::{Server, ServerOptions, SystemHost, run_cli};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> std::process::ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = maho_support::args_lossy().skip(1).collect();
     let server = Server::new(SystemHost::default(), ServerOptions::default());
     let stdin = tokio::io::BufReader::new(tokio::io::stdin());
     let stdout = tokio::io::stdout();

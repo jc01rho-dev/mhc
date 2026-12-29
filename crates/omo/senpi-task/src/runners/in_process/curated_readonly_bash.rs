@@ -517,7 +517,7 @@ fn execute_command(
     timeout_seconds: u64,
     cancel: &ProcessTreeCancel,
 ) -> Result<String, CuratedReadonlyCommandError> {
-    let mut env: HashMap<String, String> = std::env::vars().collect();
+    let mut env: HashMap<String, String> = maho_support::env_vars().collect();
     for (key, value) in [
         ("GH_PAGER", "cat"),
         ("GH_PROMPT_DISABLED", "1"),

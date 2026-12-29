@@ -264,7 +264,7 @@ impl ReattachContext {
         if is_session_gone(self.session.as_ref()) {
             return Ok(ReattachOutcome::SessionGone);
         }
-        let env = std::env::vars().collect();
+        let env = maho_support::env_vars().collect();
         service
             .attach_session(
                 &self.cwd,

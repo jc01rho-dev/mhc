@@ -15,6 +15,7 @@ name = "ast-grep-mcp"
 path = "src/main.rs"
 
 [dependencies]
+maho-support = { path = "../../maho-support" }
 fancy-regex.workspace = true
 libc.workspace = true
 maho-mcp-stdio-core.workspace = true

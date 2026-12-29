@@ -395,7 +395,7 @@ fn resolved_env(options: &GitBashMcpOptions) -> HashMap<String, String> {
     options
         .env
         .clone()
-        .unwrap_or_else(|| std::env::vars().collect())
+        .unwrap_or_else(|| maho_support::env_vars().collect())
 }
 
 fn resolution_path(resolution: &GitBashResolution) -> Option<&str> {

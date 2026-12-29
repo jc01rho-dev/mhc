@@ -184,7 +184,7 @@ pub fn run_ast_grep_skill_install(
     let mut env: HashMap<String, String> = options
         .env
         .cloned()
-        .unwrap_or_else(|| std::env::vars().collect());
+        .unwrap_or_else(|| maho_support::env_vars().collect());
     env.insert(
         AST_GREP_BIN_DIR_ENV_KEY.to_string(),
         options.target_dir.clone(),

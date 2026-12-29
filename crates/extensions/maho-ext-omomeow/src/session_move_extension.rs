@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 pub type Environment = BTreeMap<String, String>;
 
 pub fn process_environment() -> Environment {
-    std::env::vars().collect()
+    maho_support::env_vars().collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

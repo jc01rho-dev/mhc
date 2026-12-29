@@ -715,7 +715,7 @@ pub fn claim_regular_mode_notice(state_dir: &std::path::Path) -> bool {
     claim().is_ok()
 }
 fn default_regular_notice_state_dir() -> std::path::PathBuf {
-    let env = std::env::vars().collect();
+    let env = maho_support::env_vars().collect();
     maho_omo_agent_home::resolve_agent_home(
         &env,
         &std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()),

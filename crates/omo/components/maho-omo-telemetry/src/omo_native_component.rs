@@ -84,7 +84,7 @@ impl OmoNativeTelemetryComponent {
         let env = options
             .env
             .clone()
-            .unwrap_or_else(|| std::env::vars().collect());
+            .unwrap_or_else(|| maho_support::env_vars().collect());
         let diagnostics = options.diagnostics.clone();
         let enabled = Arc::new(move |cwd: &std::path::Path| {
             let loaded = maho_omo_config_resolution::load_senpi_omo_config(
@@ -181,7 +181,7 @@ impl Extension for OmoNativeTelemetryComponent {
             .options
             .env
             .clone()
-            .unwrap_or_else(|| std::env::vars().collect());
+            .unwrap_or_else(|| maho_support::env_vars().collect());
         let state_dir = self
             .options
             .state_dir
@@ -569,7 +569,7 @@ impl Extension for OmoNativeTelemetryComponent {
                                     let env = options
                                         .env
                                         .clone()
-                                        .unwrap_or_else(|| std::env::vars().collect());
+                                        .unwrap_or_else(|| maho_support::env_vars().collect());
                                     let session_hash = hash(ctx.session_manager.session_id());
                                     *state
                                         .session_hash

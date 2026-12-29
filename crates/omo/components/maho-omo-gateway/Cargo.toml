@@ -7,6 +7,7 @@ license = "LicenseRef-SUL-1.0"
 autotests = false
 
 [dependencies]
+maho-support = { path = "../../../maho-support" }
 maho-ext-api = { path = "../../../maho-ext-api" }
 maho-device-service-core = { path = "../../device-service-core" }
 maho-core = { path = "../../../maho-core" }

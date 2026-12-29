@@ -53,7 +53,7 @@ pub fn env_from(pairs: &[(&str, &str)]) -> Env {
 }
 
 pub fn current() -> Env {
-    let mut env: Env = std::env::vars().collect();
+    let mut env: Env = maho_support::env_vars().collect();
     OVERRIDES.with(|stack| {
         for layer in stack.borrow().iter() {
             for (k, v) in layer {

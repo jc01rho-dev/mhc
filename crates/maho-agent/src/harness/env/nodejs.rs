@@ -464,7 +464,7 @@ fn get_shell_env(
 ) -> std::collections::BTreeMap<String, String> {
     let mut result = std::collections::BTreeMap::new();
     if inherit_env {
-        for (key, value) in std::env::vars() {
+        for (key, value) in maho_support::env_vars() {
             result.insert(key, value);
         }
         if let Some(base_env) = base_env {
@@ -488,7 +488,7 @@ fn kill_process_tree(pid: u32) {
     #[cfg(windows)]
     kill_windows_process_tree(
         pid,
-        &windows_taskkill_candidates(&std::env::vars().collect()),
+        &windows_taskkill_candidates(&maho_support::env_vars().collect()),
     );
     #[cfg(not(windows))]
     {

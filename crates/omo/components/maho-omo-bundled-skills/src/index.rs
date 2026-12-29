@@ -221,5 +221,5 @@ fn executable_dir() -> Option<PathBuf> {
 }
 
 fn process_env() -> BTreeMap<String, String> {
-    std::env::vars().collect()
+    maho_support::env_vars().collect()
 }

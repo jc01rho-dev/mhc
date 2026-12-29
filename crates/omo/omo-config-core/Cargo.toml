@@ -11,6 +11,7 @@ name = "omo_config_core"
 path = "src/lib.rs"
 
 [dependencies]
+maho-support = { path = "../../maho-support" }
 # Versions are pinned to the versions already present in this workspace's
 # Cargo.lock (seeded from the FORK's lock); do not `cargo add`.
 jiff.workspace = true

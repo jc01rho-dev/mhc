@@ -265,7 +265,7 @@ pub fn skill_is_shipped(skills_root: &str, skill_name: &str) -> bool {
 pub struct SkillPointersComponent {
     pub skills_root: String,
     /// Overrides the process environment the pointer text resolves against (`disabled_skills` and
-    /// the delegated-session markers); `None` reads `std::env::vars()` per dispatch.
+    /// the delegated-session markers); `None` reads `maho_support::env_vars()` per dispatch.
     pub env: Option<BTreeMap<String, String>>,
 }
 
@@ -349,7 +349,7 @@ impl Extension for SkillPointersComponent {
                         return Ok(EventResult::Input(InputEventResult::Continue));
                     }
 
-                    let env = env.unwrap_or_else(|| std::env::vars().collect());
+                    let env = env.unwrap_or_else(|| maho_support::env_vars().collect());
 
                     // A delegated session (task child, DAG child, team member) is driven by its brief:
                     // a skill its brief names is context for the work, never a request (#9740).

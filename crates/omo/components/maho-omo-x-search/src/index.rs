@@ -70,7 +70,7 @@ impl Extension for XSearchComponent {
             .options
             .env
             .clone()
-            .unwrap_or_else(|| std::env::vars().collect());
+            .unwrap_or_else(|| maho_support::env_vars().collect());
         let agent_dir = self.options.agent_dir.clone().unwrap_or_else(|| {
             let home = self
                 .options

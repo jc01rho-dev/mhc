@@ -21,7 +21,7 @@ impl Default for AstGrepComponentOptions {
             .map(|path| path.with_file_name(sibling_name))
             .unwrap_or_else(|_| PathBuf::from(sibling_name));
         Self {
-            env: std::env::vars().collect(),
+            env: maho_support::env_vars().collect(),
             entry,
         }
     }

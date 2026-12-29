@@ -72,7 +72,7 @@ fn identity(paths: &HostDaemonPaths, instance_id: &str, generation: u64) -> Host
 }
 
 fn process_env() -> BTreeMap<String, String> {
-    std::env::vars().collect()
+    maho_support::env_vars().collect()
 }
 
 fn trust_hand_off(platform: &str) -> HostEnvironment {

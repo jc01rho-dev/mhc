@@ -48,7 +48,7 @@ pub struct GooglePerUserQuota;
 
 impl Extension for GooglePerUserQuota {
     fn register(&self, api: &mut ExtensionApi) {
-        let env = std::env::vars().collect();
+        let env = maho_support::env_vars().collect();
         let brand = maho_core::config::brand();
         let version =
             maho_core::config::display_version(maho_core::engine_build_identity::engine_version());

@@ -121,7 +121,7 @@ impl ClaimReceiptComponent {
 
     #[must_use]
     pub fn from_process_env() -> Self {
-        Self::new(std::env::vars().collect())
+        Self::new(maho_support::env_vars().collect())
     }
 
     fn memory_child(&self) -> bool {

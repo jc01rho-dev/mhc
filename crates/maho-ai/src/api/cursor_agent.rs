@@ -660,7 +660,7 @@ struct RotationStoreHolder {
 static ROTATION: LazyLock<Mutex<RotationStoreHolder>> = LazyLock::new(|| {
     let persist_path =
         super::cursor_conversation_rotation::resolve_conversation_rotation_persist_path(
-            &std::env::vars().collect(),
+            &maho_support::env_vars().collect(),
         );
     Mutex::new(RotationStoreHolder {
         store: ConversationRotationStore::new(persist_path.clone().into()),
@@ -674,7 +674,7 @@ fn rotation_store() -> MutexGuard<'static, RotationStoreHolder> {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let persist_path =
         super::cursor_conversation_rotation::resolve_conversation_rotation_persist_path(
-            &std::env::vars().collect(),
+            &maho_support::env_vars().collect(),
         );
     if persist_path != holder.persist_path {
         holder.persist_path = persist_path.clone();

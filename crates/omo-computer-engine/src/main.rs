@@ -15,7 +15,7 @@ use omo_computer_backend_macos::permissions::MacosPermissions;
 use cli::Mode;
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = maho_support::args_lossy().skip(1).collect();
     let mode = match cli::parse(&args) {
         Ok(mode) => mode,
         Err(message) => {
@@ -31,7 +31,7 @@ fn main() -> ExitCode {
         Mode::Schema => schema::run(),
         Mode::Selftest { json } => selftest::run(json),
         Mode::Stdio if std::env::var(route::BACKEND_SEAM).as_deref() == Ok("macos") => {
-            let vars: Vec<_> = std::env::vars().collect();
+            let vars: Vec<_> = maho_support::env_vars().collect();
             if let Err(error) = route::validate(&vars) {
                 eprintln!("omo-computer-engine: {error}");
                 return ExitCode::from(2);

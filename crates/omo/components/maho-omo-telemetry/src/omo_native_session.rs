@@ -238,7 +238,7 @@ fn env_of(options: &SenpiTelemetryOptions) -> telemetry_core::TelemetryEnv {
     options
         .env
         .clone()
-        .unwrap_or_else(|| std::env::vars().collect())
+        .unwrap_or_else(|| maho_support::env_vars().collect())
 }
 
 /// The one enablement decision: the env opt-out matrix, the omo config gate for the event's cwd, and the recorded

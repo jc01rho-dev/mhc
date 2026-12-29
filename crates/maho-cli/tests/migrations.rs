@@ -578,3 +578,26 @@ fn api_keys_move_out_of_a_utf16_settings_file_and_a_damaged_one_is_left_alone() 
         serde_json::from_slice(&fs::read(agent.join("auth.json")).expect("read")).expect("json");
     assert_eq!(auth["openai"]["key"], "k");
 }
+
+/// A credential file that cannot be read must not end the start; the credentials are moved once it is fixed.
+#[test]
+fn an_unreadable_credential_file_is_left_for_the_next_start() {
+    let (_root, home, cwd, agent) = fixture();
+    let oauth = b"{\"provider\":{\"access\":\"\xff\"}}";
+    fs::write(agent.join("oauth.json"), oauth).expect("oauth fixture");
+    fs::write(agent.join(".auth-migration-in-progress"), "").expect("stale marker");
+
+    let result = run_migrations(&cwd, &home, &agent).expect("start");
+    assert!(result.migrated_auth_providers.is_empty());
+    assert_eq!(fs::read(agent.join("oauth.json")).unwrap(), oauth);
+    assert!(!agent.join("auth.json").exists());
+    assert!(!agent.join(".auth-migration-in-progress").exists());
+
+    fs::write(
+        agent.join("oauth.json"),
+        r#"{"provider":{"access":"synthetic-token"}}"#,
+    )
+    .expect("fixed file");
+    let result = run_migrations(&cwd, &home, &agent).expect("next start");
+    assert_eq!(result.migrated_auth_providers, ["provider"]);
+}

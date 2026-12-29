@@ -59,7 +59,7 @@ impl Locator {
         let resolved = match &self.resolve {
             Some(resolve) => resolve(),
             None => {
-                let env = std::env::vars().collect();
+                let env = maho_support::env_vars().collect();
                 resolve_senpi_comment_checker_binary(&env, self.package.as_deref())
             }
         };

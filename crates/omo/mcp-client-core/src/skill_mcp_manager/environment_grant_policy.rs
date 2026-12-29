@@ -161,7 +161,7 @@ impl EnvironmentGrantPolicy {
             raw,
             &names,
             explicit,
-            &std::env::vars().collect(),
+            &maho_support::env_vars().collect(),
             cfg!(windows),
         );
         let mut authority = json!({"identity":identity,"names":names,"explicit":explicit,"withheld":policy.withheld});

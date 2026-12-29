@@ -11,6 +11,7 @@ name = "ulw_loop_core"
 path = "src/lib.rs"
 
 [dependencies]
+maho-support = { path = "../../maho-support" }
 chrono = { workspace = true, features = ["clock", "std"] }
 indexmap = { workspace = true, features = ["serde"] }
 regex.workspace = true

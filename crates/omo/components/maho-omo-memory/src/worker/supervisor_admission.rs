@@ -50,7 +50,7 @@ impl SupervisorAdmission {
 
 /// Admits the supervisor for `run_dir`, rebasing the deadlines by the time spent queued.
 pub fn admit_supervisor(run_dir: &Path) -> Result<SupervisorAdmission, String> {
-    let env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+    let env: std::collections::BTreeMap<String, String> = maho_support::env_vars().collect();
     admit_supervisor_with_clock(run_dir, &|| read_supervisor_clock_now(&env, wall_now))
 }
 

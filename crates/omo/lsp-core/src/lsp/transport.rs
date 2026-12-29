@@ -201,7 +201,7 @@ impl LspClientTransport {
 
     /// TS `start`: spawns the server and wires the client-side request handlers.
     pub fn start(&self) -> Result<(), LspError> {
-        let mut env: BTreeMap<String, String> = std::env::vars().collect();
+        let mut env: BTreeMap<String, String> = maho_support::env_vars().collect();
         if let Some(server_env) = &self.server.env {
             env.extend(server_env.clone());
         }

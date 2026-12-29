@@ -88,7 +88,9 @@ fn init_deep_reference(
     let commands = maho_omo_bundled_skills::host_commands_from_runtime(api.runtime.clone())()
         .ok()
         .flatten();
-    let env = env.cloned().unwrap_or_else(|| std::env::vars().collect());
+    let env = env
+        .cloned()
+        .unwrap_or_else(|| maho_support::env_vars().collect());
     maho_omo_bundled_skills::bundled_skill_reference(skills_root, cwd, &env, commands.as_deref())
         .reference("init-deep")
 }

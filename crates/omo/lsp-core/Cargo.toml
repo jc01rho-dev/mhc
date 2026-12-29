@@ -11,6 +11,7 @@ name = "lsp_core"
 path = "src/lib.rs"
 
 [dependencies]
+maho-support = { path = "../../maho-support" }
 futures.workspace = true
 hex.workspace = true
 indexmap.workspace = true

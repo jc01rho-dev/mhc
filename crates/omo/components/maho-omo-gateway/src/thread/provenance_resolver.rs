@@ -405,7 +405,7 @@ fn trim_non_empty(value: Option<&String>) -> Option<String> {
 /// Called in the sender runtime; the receiver renders only the provenance saved in the envelope.
 pub fn resolve_provenance(runtime: &ProvenanceRuntime) -> Provenance {
     let env = if runtime.env.is_empty() {
-        std::env::vars().collect()
+        maho_support::env_vars().collect()
     } else {
         runtime.env.clone()
     };

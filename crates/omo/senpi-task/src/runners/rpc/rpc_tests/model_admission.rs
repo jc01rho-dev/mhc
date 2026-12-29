@@ -19,7 +19,7 @@ fn shell_descriptor(script: &str) -> RpcSpawnDescriptor {
         command: "/bin/sh".to_string(),
         args: vec!["-c".to_string(), script.to_string()],
         cwd: std::env::temp_dir().to_string_lossy().into_owned(),
-        env: std::env::vars().collect(),
+        env: maho_support::env_vars().collect(),
 
         ..RpcSpawnDescriptor::default()
     }

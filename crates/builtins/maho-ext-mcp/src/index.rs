@@ -285,7 +285,7 @@ pub fn register_mcp_lifecycle_with_tool_search(
                 let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let cancelled_flag = cancelled.clone();
                 let outcome: Result<(), ExtensionFailure> = async move {
-                    let env = std::env::vars().collect();
+                    let env = maho_support::env_vars().collect();
                     let mut service = service_handle.lock().await;
                     // A newer SessionStart or SessionShutdown superseded this attach while it waited for
                     // the service: stop before touching it. An attach already inside

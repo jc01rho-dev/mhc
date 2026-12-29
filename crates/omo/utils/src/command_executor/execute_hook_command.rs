@@ -66,7 +66,7 @@ fn build_env(home: &str, cwd: &str, options: &ExecuteHookOptions) -> HashMap<Str
     let mut env: HashMap<String, String> = match &options.allowed_env_vars {
         Some(allowed) => {
             let allowed: HashSet<&str> = allowed.iter().map(String::as_str).collect();
-            let mut scrubbed: HashMap<String, String> = std::env::vars()
+            let mut scrubbed: HashMap<String, String> = maho_support::env_vars()
                 .filter(|(key, _)| {
                     allowed.contains(key.as_str()) && !PROTECTED_ENV_KEYS.contains(&key.as_str())
                 })
@@ -76,7 +76,7 @@ fn build_env(home: &str, cwd: &str, options: &ExecuteHookOptions) -> HashMap<Str
             }
             scrubbed
         }
-        None => std::env::vars().collect(),
+        None => maho_support::env_vars().collect(),
     };
     env.insert("HOME".to_string(), home.to_string());
     env.insert("CLAUDE_PROJECT_DIR".to_string(), cwd.to_string());

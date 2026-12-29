@@ -136,7 +136,7 @@ impl ComputerUseComponent {
             .options
             .env
             .clone()
-            .unwrap_or_else(|| std::env::vars().collect());
+            .unwrap_or_else(|| maho_support::env_vars().collect());
 
         let report_permission = wire_computer_permission_events(api, &env_for_perms);
 

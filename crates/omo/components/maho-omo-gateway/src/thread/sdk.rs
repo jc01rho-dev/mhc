@@ -51,7 +51,7 @@ pub fn sdk_provenance(
         ..Default::default()
     };
     if runtime.env.is_empty() {
-        runtime.env = std::env::vars().collect();
+        runtime.env = maho_support::env_vars().collect();
     }
     resolve_provenance(&runtime)
 }

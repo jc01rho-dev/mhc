@@ -37,7 +37,7 @@ async fn bash(
 ) -> Result<String, String> {
     let launch = TerminalChildLaunch {
         barrier: Arc::new(Admitting),
-        env: std::env::vars().collect(),
+        env: maho_support::env_vars().collect(),
         cwd: cwd.to_path_buf(),
     };
     let result = crate::tools::bash::execute_configured_bash_with_launch(

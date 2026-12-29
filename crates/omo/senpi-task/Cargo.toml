@@ -10,6 +10,7 @@ name = "senpi_task"
 path = "src/lib.rs"
 
 [dependencies]
+maho-support = { path = "../../maho-support" }
 maho-ai = { path = "../../maho-ai" }
 maho-delegate-core.workspace = true
 maho-isolation-core.workspace = true

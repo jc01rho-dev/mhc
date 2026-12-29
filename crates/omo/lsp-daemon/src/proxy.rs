@@ -387,7 +387,7 @@ fn standalone_context(options: &ProxyOptions) -> Result<LspRequestContext, Strin
     let env: HashMap<String, String> = options
         .env
         .clone()
-        .unwrap_or_else(|| std::env::vars().collect());
+        .unwrap_or_else(|| maho_support::env_vars().collect());
     let cwd = options.cwd.clone().or_else(|| {
         infer_open_code_project_cwd(env.get("LSP_TOOLS_MCP_PROJECT_CONFIG").map(String::as_str))
     });

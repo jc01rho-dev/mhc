@@ -166,7 +166,7 @@ impl CompactionLogger {
         max_bytes: Option<u64>,
         mirror_to_stderr: Option<bool>,
     ) -> Self {
-        let environment = std::env::vars().collect();
+        let environment = maho_support::env_vars().collect();
         Self {
             file_path: agent_dir
                 .filter(|path| !path.as_os_str().is_empty())

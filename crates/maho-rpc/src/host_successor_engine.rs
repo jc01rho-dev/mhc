@@ -88,7 +88,7 @@ fn parse_report(output: &str) -> Option<EngineBuildIdentity> {
 
 /// This process's environment with the successor's overrides applied; `None` removes a name.
 fn report_environment(env: &HashMap<String, Option<String>>) -> HashMap<String, String> {
-    let mut merged: HashMap<String, String> = std::env::vars().collect();
+    let mut merged: HashMap<String, String> = maho_support::env_vars().collect();
     for (name, value) in env {
         match value {
             Some(value) => {

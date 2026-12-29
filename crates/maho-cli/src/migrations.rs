@@ -34,7 +34,27 @@ pub fn run_migrations_with_lock(
         maho_core::config::config_flat_layout(),
         &maho_core::config::current_env(),
     )?;
-    let migrated_auth_providers = migrate_auth_to_auth_json(agent)?;
+    let migrated_auth_providers = match migrate_auth_to_auth_json(agent) {
+        // Nothing was published and the sources are untouched: the next start tries again.
+        Err(error)
+            if error.kind() == std::io::ErrorKind::InvalidData
+                && !agent.join("auth.json").try_exists()? =>
+        {
+            // A mark left by an interrupted start would make the `auth.json` of a later login look like a
+            // half-finished migration.
+            if let Err(error) = fs::remove_file(agent.join(".auth-migration-in-progress"))
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(error);
+            }
+            maho_core::output_guard::maho_write_stderr(&format!(
+                "Warning: {error}. Fix the file, then restart {}.\n",
+                maho_core::config::app_command()
+            ));
+            Vec::new()
+        }
+        migrated => migrated?,
+    };
     let completed = crate::migrations_state::read_completed_scan_migrations(agent);
     if !completed.contains("restoreDrainedPiDirs") {
         crate::pi_dir_restore::restore_drained_pi_dirs(&completed, home, agent)?;
@@ -160,6 +180,9 @@ pub fn migrate_auth_to_auth_json(agent: &Path) -> std::io::Result<Vec<String>> {
         match maho_support::read_text(path) {
             Ok(text) => Ok(Some(text)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                Err(invalid(path, error))
+            }
             Err(error) => Err(error),
         }
     };

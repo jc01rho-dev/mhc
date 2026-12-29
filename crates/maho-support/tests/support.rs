@@ -480,7 +480,7 @@ fn unix_program_name_is_spawned_unchanged() {
 #[test]
 fn print_forwarded_arguments() {
     println!();
-    for argument in std::env::args()
+    for argument in maho_support::args_lossy()
         .skip_while(|arg| arg != "--nocapture")
         .skip(1)
     {

@@ -148,7 +148,7 @@ fn default_gateway_section() -> Option<Value> {
     let cwd = std::env::current_dir()
         .ok()
         .and_then(|p| p.to_str().map(String::from));
-    let env_map: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+    let env_map: std::collections::BTreeMap<String, String> = maho_support::env_vars().collect();
     let res = load_senpi_omo_config(LoadOmoConfigOptions {
         cwd,
         env: Some(env_map),
@@ -163,7 +163,7 @@ fn default_agent_dir() -> PathBuf {
     let home = std::env::var("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("."));
-    let env_map: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+    let env_map: std::collections::BTreeMap<String, String> = maho_support::env_vars().collect();
     resolve_agent_home(&env_map, &home, &cwd, |p| p.exists())
 }
 

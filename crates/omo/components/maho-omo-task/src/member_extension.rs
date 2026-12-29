@@ -27,7 +27,7 @@ pub struct TaskMemberExtension;
 
 impl Extension for TaskMemberExtension {
     fn register(&self, api: &mut ExtensionApi) {
-        let env: HashMap<String, String> = std::env::vars().collect();
+        let env: HashMap<String, String> = maho_support::env_vars().collect();
         if let Err(error) = register_task_member_extension(api, env) {
             std::panic::panic_any(error);
         }

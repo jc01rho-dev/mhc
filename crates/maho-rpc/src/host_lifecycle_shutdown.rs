@@ -217,7 +217,7 @@ pub async fn stop_child(
     if wait_for_child_exit(child, CHILD_STOP_TIMEOUT_MS).await {
         return Ok(());
     }
-    let env: std::collections::HashMap<String, String> = std::env::vars().collect();
+    let env: std::collections::HashMap<String, String> = maho_support::env_vars().collect();
     // An owner's stop wants the turn ended: it does not wait out a stalled child (senpi#7811).
     let stall_wait_ms = if intent.immediate {
         0

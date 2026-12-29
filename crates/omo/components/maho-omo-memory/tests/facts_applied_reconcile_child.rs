@@ -11,10 +11,10 @@ use memory_core::identity::{layout::build_identity_paths, resolve::MemoryIdentit
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     // nextest enumerates every test target with `--list`; this helper has no tests to report.
-    if std::env::args().any(|arg| arg == "--list") {
+    if maho_support::args_lossy().any(|arg| arg == "--list") {
         return;
     }
-    let Some(root) = std::env::args().nth(1) else {
+    let Some(root) = maho_support::args_lossy().nth(1) else {
         std::process::exit(2)
     };
     let root = std::path::PathBuf::from(root);

@@ -236,7 +236,7 @@ pub fn kill_tracked_detached_children() {
         if let Ok(pid) = u32::try_from(entry.pid) {
             kill_windows_process_tree(
                 pid,
-                &windows_taskkill_candidates(&std::env::vars().collect()),
+                &windows_taskkill_candidates(&maho_support::env_vars().collect()),
             );
         }
     }
@@ -351,7 +351,7 @@ pub fn kill_process_tree(pid: i32) {
     if let Ok(pid) = u32::try_from(pid) {
         kill_windows_process_tree(
             pid,
-            &windows_taskkill_candidates(&std::env::vars().collect()),
+            &windows_taskkill_candidates(&maho_support::env_vars().collect()),
         );
     }
 }

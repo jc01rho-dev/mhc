@@ -139,7 +139,9 @@ pub fn create_task_skill_loader(options: TaskSkillLoaderOptions) -> Arc<SkillLoa
         home_dir: Some(options.home_dir),
         agent_dir: Some(options.agent_dir),
         extra_dirs: options.plugin_skills_dirs.unwrap_or_else(|| {
-            let env = options.env.unwrap_or_else(|| std::env::vars().collect());
+            let env = options
+                .env
+                .unwrap_or_else(|| maho_support::env_vars().collect());
             default_packaged_skill_dirs(&env, options.logger.as_deref())
         }),
         ..Default::default()

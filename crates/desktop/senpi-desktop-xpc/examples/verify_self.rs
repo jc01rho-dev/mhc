@@ -7,7 +7,7 @@ mod status;
 fn main() -> std::process::ExitCode {
     use senpi_desktop_xpc::identity::{AuditToken, SecurityVerifier};
 
-    let role = match std::env::args().nth(1).as_deref() {
+    let role = match maho_support::args_lossy().nth(1).as_deref() {
         Some("engine") => true,
         Some("controller") => false,
         _ => {

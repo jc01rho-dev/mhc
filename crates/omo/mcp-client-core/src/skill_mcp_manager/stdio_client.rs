@@ -33,9 +33,9 @@ pub async fn create_stdio_client(
         .cloned()
         .and_then(|v| serde_json::from_value(v).ok())
         .unwrap_or_default();
-    let env = environment
-        .cloned()
-        .unwrap_or_else(|| create_clean_mcp_environment(&declared, &std::env::vars().collect()));
+    let env = environment.cloned().unwrap_or_else(|| {
+        create_clean_mcp_environment(&declared, &maho_support::env_vars().collect())
+    });
     let spec = maho_ext_mcp::transport_sdk::McpTransportSpec::Stdio {
         command: command.into(),
         args,

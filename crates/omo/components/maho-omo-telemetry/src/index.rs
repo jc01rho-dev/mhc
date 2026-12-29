@@ -77,7 +77,7 @@ pub async fn record_senpi_daily_active(
         let env = options
             .env
             .clone()
-            .unwrap_or_else(|| std::env::vars().collect());
+            .unwrap_or_else(|| maho_support::env_vars().collect());
         let product = create_senpi_telemetry_product_config();
         let state_dir = options
             .state_dir
