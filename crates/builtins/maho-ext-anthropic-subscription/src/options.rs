@@ -170,6 +170,11 @@ pub fn build_query_configuration(input: QueryOptionsInput<'_>) -> anyhow::Result
         options.insert("pathToClaudeCodeExecutable".into(), json!(executable));
     }
     let mut options = Value::Object(options);
+    // Claude Code need not name a session that leaves no record: each of its queries is a new session, and naming
+    // one sends the whole conversation again (senpi#9755).
+    if ephemeral {
+        options["env"]["CLAUDE_CODE_DISABLE_TERMINAL_TITLE"] = json!("1");
+    }
     disable_auto_memory(&mut options);
     Ok(options)
 }
@@ -601,6 +606,30 @@ mod tests {
         let durable = tool_options(&settings, true, false, None, false);
         assert!(!durable.contains_key("persistSession"));
         assert_eq!(durable["extraArgs"], json!({"strict-mcp-config":null}));
+    }
+    #[test]
+    fn only_a_session_without_a_record_asks_claude_code_for_no_title() {
+        let directory = tempfile::tempdir().expect("directory");
+        let settings = crate::settings::load(&json!({}), &Value::Null, &Default::default());
+        let title = |stream_options: Value| {
+            build_query_configuration(QueryOptionsInput {
+                model: &json!({"id":"claude-test","contextWindow":200_000}),
+                context: &json!({}),
+                stream_options: &stream_options,
+                settings: &settings,
+                lane: crate::auth_lane::TokenInjection::OAuthSlots,
+                cwd: directory.path(),
+                agent_dir: directory.path(),
+                config_directory: ".omo",
+                tools: None,
+                executable: None,
+                session_id: None,
+            })
+            .expect("configuration")["env"]["CLAUDE_CODE_DISABLE_TERMINAL_TITLE"]
+                .clone()
+        };
+        assert_eq!(title(json!({"ephemeralSession": true})), "1");
+        assert_eq!(title(json!({})), Value::Null);
     }
     #[test]
     fn lifts_claude_code_mcp_description_cap_and_respects_host_override() {
