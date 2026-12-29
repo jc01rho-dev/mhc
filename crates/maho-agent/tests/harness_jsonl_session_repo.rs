@@ -12,7 +12,7 @@ use maho_agent::harness::session::jsonl::{
 };
 use maho_agent::harness::session::types::{ForkOptions, Write};
 use maho_agent::harness::session::values::{session_name, set_value};
-use maho_agent::harness::types::FileSystem;
+use maho_agent::harness::types::{FileErrorCode, FileSystem};
 
 const NOW: i64 = 1_700_000_000_000;
 
@@ -454,5 +454,104 @@ async fn allows_the_same_id_to_be_active_in_different_working_directories() {
         .close(&context)
         .await;
     repo.close(&context).await;
+    std::fs::remove_dir_all(&root).expect("cleanup");
+}
+
+// senpi#5621: a session file deleted after list_dir returned it must be skipped, not fail the whole
+// listing; any other read error still fails it.
+#[tokio::test]
+async fn skips_a_session_file_that_vanishes_before_its_header_is_read() {
+    let root = temp_root("vanish");
+    let context = BACKGROUND_CONTEXT.clone();
+    let first = repo(node_env(&root));
+    let kept = first
+        .create(create_options("kept", "/workspace"), &context)
+        .await
+        .expect("kept");
+    kept.close(&context).await;
+    let gone = first
+        .create(create_options("gone", "/workspace"), &context)
+        .await
+        .expect("gone");
+    gone.close(&context).await;
+    let listed = first
+        .list(
+            Some(JsonlSessionListOptions {
+                cwd: Some("/workspace".to_owned()),
+            }),
+            &context,
+        )
+        .await
+        .expect("initial list");
+    let gone_path = listed
+        .iter()
+        .find(|entry| entry.id == "gone")
+        .expect("gone listed")
+        .path
+        .clone();
+    first.close(&context).await;
+
+    let observing = Arc::new(support::ObservingFileSystem::new(node_env(&root), 0));
+    observing.fail_read_text_lines(&gone_path, FileErrorCode::NotFound);
+    let relisting = repo(observing);
+    let listed = relisting
+        .list(
+            Some(JsonlSessionListOptions {
+                cwd: Some("/workspace".to_owned()),
+            }),
+            &context,
+        )
+        .await
+        .expect("list");
+    assert_eq!(
+        listed
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["kept"]
+    );
+    relisting.close(&context).await;
+    std::fs::remove_dir_all(&root).expect("cleanup");
+}
+
+#[tokio::test]
+async fn still_fails_the_listing_when_a_session_header_read_fails_for_another_reason() {
+    let root = temp_root("header-refused");
+    let context = BACKGROUND_CONTEXT.clone();
+    let first = repo(node_env(&root));
+    let session = first
+        .create(create_options("session", "/workspace"), &context)
+        .await
+        .expect("create");
+    session.close(&context).await;
+    let listed = first
+        .list(
+            Some(JsonlSessionListOptions {
+                cwd: Some("/workspace".to_owned()),
+            }),
+            &context,
+        )
+        .await
+        .expect("initial list");
+    let session_path = listed.first().expect("session listed").path.clone();
+    first.close(&context).await;
+
+    let observing = Arc::new(support::ObservingFileSystem::new(node_env(&root), 0));
+    observing.fail_read_text_lines(&session_path, FileErrorCode::PermissionDenied);
+    let relisting = repo(observing);
+    let error = relisting
+        .list(
+            Some(JsonlSessionListOptions {
+                cwd: Some("/workspace".to_owned()),
+            }),
+            &context,
+        )
+        .await
+        .expect_err("listing");
+    assert!(
+        error.to_string().contains("Failed to read session header"),
+        "{error}"
+    );
+    relisting.close(&context).await;
     std::fs::remove_dir_all(&root).expect("cleanup");
 }

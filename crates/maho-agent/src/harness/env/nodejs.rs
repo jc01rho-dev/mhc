@@ -1049,6 +1049,7 @@ impl FileSystem for NodeExecutionEnv {
                 Err(error) => return err(to_file_error(&error, Some(&resolved))),
             };
             let mut infos = Vec::new();
+            let mut skipped_missing = false;
             for entry in entries {
                 if let Some(aborted) =
                     abort_result::<Vec<FileInfo>>(signal.as_ref(), Some(&resolved))
@@ -1077,9 +1078,20 @@ impl FileSystem for NodeExecutionEnv {
                     // Another process can remove an entry after read_dir listed it (a released lock
                     // directory, a renamed staging file); the listing omits it as if read_dir had run later.
                     Err(error) if to_file_error(&error, None).code == FileErrorCode::NotFound => {
+                        skipped_missing = true;
                         continue;
                     }
                     Err(error) => return err(to_file_error(&error, Some(&entry_path))),
+                }
+            }
+            if skipped_missing {
+                // The listed directory itself may have been removed mid-call, in which case every
+                // remaining lstat reported NotFound and the listing above is partial. Re-check the
+                // directory so a removed directory fails with not_found, as a later read_dir would.
+                // `metadata` follows a symlink as `read_dir` did, so a link left dangling by the
+                // removal also fails (senpi#5621).
+                if let Err(error) = std::fs::metadata(&resolved) {
+                    return err(to_file_error(&error, Some(&resolved)));
                 }
             }
             ok(infos)

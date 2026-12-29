@@ -10,7 +10,7 @@ use crate::harness::session::session::{
     session_invariant_error,
 };
 use crate::harness::session::types::{ForkOptions, Session};
-use crate::harness::types::{FileInfo, FileSystem};
+use crate::harness::types::{FileErrorCode, FileInfo, FileSystem};
 
 use super::codec::{JsonlParsedSessionHeader, parse_jsonl_session_header};
 use super::fork::{JsonlForkInput, JsonlForkSourceMetadata, run_jsonl_fork};
@@ -368,10 +368,21 @@ impl JsonlSessionRepo {
         file: &FileInfo,
         context: &Context,
     ) -> Result<Option<JsonlSessionMetadata>, SessionError> {
+        let read = self
+            .file_system
+            .read_text_lines(&file.path, Some(1), context)
+            .await;
+        // A session file can be deleted or renamed after list_dir returned it (the same race as
+        // #5272, one step later); a vanished file is skipped, every other read error still fails
+        // the listing (senpi#5621).
+        if read
+            .as_ref()
+            .is_err_and(|error| error.code == FileErrorCode::NotFound)
+        {
+            return Ok(None);
+        }
         let lines = file_value(
-            self.file_system
-                .read_text_lines(&file.path, Some(1), context)
-                .await,
+            read,
             &format!("Failed to read session header {}", file.path),
         )?;
         let Some(line) = lines.first() else {
