@@ -1,17 +1,15 @@
 #[cfg(any(windows, test))]
 use maho_agent::harness::env::windows_process_probe::{ProcessRow, tree_kill_plan};
-#[cfg(unix)]
-use maho_pty::process_descendants::{signal_known, snapshot_below};
 use maho_support::process_probe::{KnownProcess, ProcessProbe, probe};
 use std::time::Duration;
 
-/// `root` and its descendants, parents first; empty when `root` is gone.
+/// `root` and its descendants; empty when `root` is gone.
 #[cfg(unix)]
 pub fn collect_process_tree(root: u32) -> Vec<u32> {
     let Some(root) = KnownProcess::find(root) else {
         return Vec::new();
     };
-    let below = snapshot_below(&root);
+    let below = known_below(&root);
     std::iter::once(root)
         .chain(below)
         .map(|process| process.pid)
@@ -21,6 +19,45 @@ pub fn collect_process_tree(root: u32) -> Vec<u32> {
 #[cfg(windows)]
 pub fn collect_process_tree(root: u32) -> Vec<u32> {
     maho_agent::harness::env::windows_process_probe::process_tree(root)
+}
+
+/// Every process below `root` right now; empty when its pid names another process by now.
+#[cfg(unix)]
+fn known_below(root: &KnownProcess) -> Vec<KnownProcess> {
+    use maho_tools::process_descendants::{DESCENDANT_SNAPSHOT_TIMEOUT_MS, snapshot_descendants};
+    let found = snapshot_descendants(root.pid, DESCENDANT_SNAPSHOT_TIMEOUT_MS).unwrap_or_default();
+    // Asked after the listing: the pid was not reused while the listing was made.
+    if !root.is_running() {
+        return Vec::new();
+    }
+    found
+        .pids
+        .into_keys()
+        .filter_map(KnownProcess::find)
+        .collect()
+}
+
+/// [`known_below`] off the event loop: macOS runs `ps` for the listing.
+#[cfg(unix)]
+async fn list_below(root: &KnownProcess) -> Vec<KnownProcess> {
+    let root = root.clone();
+    tokio::task::spawn_blocking(move || known_below(&root))
+        .await
+        .unwrap_or_default()
+}
+
+/// Signals each of `known` that is still the recorded process. One that refuses the signal, such as
+/// one of another user, does not keep the others.
+#[cfg(unix)]
+fn signal_known(known: &[KnownProcess], signal: rustix::process::Signal) {
+    for process in known.iter().filter(|process| process.is_running()) {
+        if let Some(pid) = i32::try_from(process.pid)
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+        {
+            let _ = rustix::process::kill_process(pid, signal);
+        }
+    }
 }
 
 pub fn is_process_alive(pid: u32) -> bool {
@@ -42,19 +79,18 @@ pub async fn reap_process_tree(root: &KnownProcess, term_wait: Duration, kill_wa
     if !root.is_running() {
         return;
     }
-    let mut known = snapshot_below(root);
-    // Children first.
-    known.reverse();
+    let mut known = list_below(root).await;
     known.push(root.clone());
-    // A process that refuses the signal, such as one of another user, does not keep the others.
-    let _ = signal_known(&known, None, rustix::process::Signal::TERM.as_raw());
+    signal_known(&known, rustix::process::Signal::TERM);
     wait_for_dead(&known, term_wait).await;
-    let mut started = snapshot_below(root);
+    if !known.iter().any(KnownProcess::is_running) {
+        return;
+    }
+    let mut started = list_below(root).await;
     started.retain(|process| !known.contains(process));
-    started.reverse();
-    started.append(&mut known);
-    let _ = signal_known(&started, None, rustix::process::Signal::KILL.as_raw());
-    wait_for_dead(&started, kill_wait).await;
+    known.append(&mut started);
+    signal_known(&known, rustix::process::Signal::KILL);
+    wait_for_dead(&known, kill_wait).await;
 }
 
 /// Ends `root` and its descendants. A process that got one of their pids meanwhile is spared.
@@ -191,7 +227,7 @@ mod tests {
         let tree = collect_process_tree(pid);
         assert_eq!(tree.len(), 3, "{tree:?}");
         assert_eq!(tree.first(), Some(&pid));
-        assert_eq!(tree.last(), Some(&grandchild));
+        assert!(tree.contains(&grandchild));
 
         let known = KnownProcess::find(pid).unwrap();
         let ((), status) = tokio::join!(reap_process_tree(&known, WAIT, WAIT), root.wait());

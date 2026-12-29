@@ -4522,9 +4522,9 @@ dependencies = [
  "maho-ext-tool-search",
  "maho-interactive",
  "maho-process-env",
- "maho-pty",
  "maho-support",
  "maho-test-support",
+ "maho-tools",
  "maho-tui",
  "notify",
  "rcgen",
@@ -6397,7 +6397,6 @@ name = "maho-pty"
 version = "0.0.0"
 dependencies = [
  "libc",
- "maho-support",
  "portable-pty",
 ]
 
