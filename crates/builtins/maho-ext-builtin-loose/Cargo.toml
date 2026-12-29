@@ -14,6 +14,7 @@ maho-tui = { path = "../../maho-tui" }
 maho-agent = { path = "../../maho-agent" }
 maho-ai = { path = "../../maho-ai" }
 maho-core = { path = "../../maho-core" }
+maho-support = { path = "../../maho-support" }
 maho-ext-gpt-apply-patch = { path = "../maho-ext-gpt-apply-patch" }
 anyhow = "=1.0.104"
 async-trait = "=0.1.92"
@@ -24,6 +25,7 @@ reqwest = { workspace = true, features = ["rustls-tls", "json"] }
 percent-encoding.workspace = true
 
 [dev-dependencies]
+tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
 
 [lints]
