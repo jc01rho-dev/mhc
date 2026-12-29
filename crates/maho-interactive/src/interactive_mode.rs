@@ -7424,6 +7424,7 @@ impl InteractiveMode {
             || self.pending_turn.is_some()
             || self.provisional_working
             || self.working_started_ms.is_some()
+            || (self.session_host.is_none() && self.session.has_scheduled_continuation())
         {
             self.abort_and_restore_queue();
             return;

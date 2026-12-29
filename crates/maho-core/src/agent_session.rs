@@ -2067,6 +2067,8 @@ pub struct AgentSessionInner {
     settled_delivery: Mutex<crate::agent_settled_delivery::AgentSettledDelivery>,
     error_settle_wake_hold: Mutex<crate::error_settle_wake_hold::ErrorSettleWakeHold>,
     user_abort_generation: AtomicU64,
+    /// Continuations whose run has not started. The agent has no run to abort yet, so an abort stops them here.
+    scheduled_continuations: Arc<std::sync::atomic::AtomicUsize>,
     monitor_generation: AtomicU64,
     settlement_epoch: AtomicU64,
     probe_scheduler: Mutex<crate::retry_fallback::probe_scheduler::ProbeBackScheduler>,
@@ -6721,6 +6723,7 @@ impl AgentSession {
                     crate::error_settle_wake_hold::ErrorSettleWakeHold::disabled(),
                 ),
                 user_abort_generation: AtomicU64::new(0),
+                scheduled_continuations: Arc::default(),
                 monitor_generation: AtomicU64::new(0),
                 settlement_epoch: AtomicU64::new(0),
                 probe_scheduler: Mutex::new(
@@ -11069,9 +11072,10 @@ impl AgentSession {
     /// `_scheduleContinuationAfterCurrentEvent`), and its work guard keeps the session busy meanwhile.
     fn run_kept_queue(&self) {
         let guard = self.begin_session_work(crate::idle_hold_watch::IdleHoldKind::KeptRun);
+        let scheduled = self.schedule_continuation();
         let session = self.clone();
         self.spawn_session_task(async move {
-            session.continue_kept_queue().await;
+            session.continue_kept_queue(scheduled).await;
             drop(guard);
         });
     }
@@ -11137,9 +11141,8 @@ impl AgentSession {
         }
     }
 
-    async fn continue_kept_queue(&self) {
-        let generation = self.user_abort_generation.load(Ordering::SeqCst);
-        if let Err(error) = heap_future(|| self.continue_session_internal(Some(generation))).await {
+    async fn continue_kept_queue(&self, scheduled: ScheduledContinuation) {
+        if let Err(error) = heap_future(|| self.continue_session_internal(scheduled)).await {
             self.emit(AgentSessionEvent::ContinuationError {
                 error_message: error.to_string(),
             });
@@ -13542,7 +13545,10 @@ impl AgentSession {
         let joined_agent_end_boundary = self.state().abort_provenance.has_open_agent_end_boundary();
         let should_emit_abort = !joined_agent_end_boundary
             && !was_mid_run
-            && (had_retry_backoff || had_compaction_or_pending || had_cleared_queues);
+            && (had_retry_backoff
+                || had_compaction_or_pending
+                || had_cleared_queues
+                || self.has_scheduled_continuation());
         self.user_abort_generation.fetch_add(1, Ordering::SeqCst);
         lock(&self.settled_delivery).cancel();
         lock(&self.error_settle_wake_hold).release();
@@ -13987,9 +13993,9 @@ impl AgentSession {
         if result.is_ok() && self.agent.has_queued_messages() {
             let session = self.clone();
             let guard = self.begin_session_work(crate::idle_hold_watch::IdleHoldKind::Continuation);
-            let generation = self.user_abort_generation.load(Ordering::SeqCst);
+            let scheduled = self.schedule_continuation();
             tokio::spawn(async move {
-                if let Err(error) = session.continue_session_internal(Some(generation)).await {
+                if let Err(error) = session.continue_session_internal(scheduled).await {
                     session.emit(AgentSessionEvent::ContinuationError {
                         error_message: error.to_string(),
                     });
@@ -25291,10 +25297,10 @@ impl AgentSession {
             return;
         }
         let session = self.clone();
-        let generation = self.user_abort_generation.load(Ordering::SeqCst);
+        let scheduled = self.schedule_continuation();
         let guard = self.begin_session_work(crate::idle_hold_watch::IdleHoldKind::Continuation);
         self.spawn_session_task(async move {
-            if let Err(error) = session.continue_session_internal(Some(generation)).await {
+            if let Err(error) = session.continue_session_internal(scheduled).await {
                 session.emit(AgentSessionEvent::ContinuationError {
                     error_message: error.to_string(),
                 });
@@ -26160,6 +26166,18 @@ impl AgentSession {
     }
 }
 
+/// A continuation on its way to its run (senpi#9629), from its schedule until that run starts.
+struct ScheduledContinuation {
+    scheduled: Arc<std::sync::atomic::AtomicUsize>,
+    abort_generation: u64,
+}
+
+impl Drop for ScheduledContinuation {
+    fn drop(&mut self) {
+        self.scheduled.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Typed continuation failure (gate M7): the keep-queued tail must not classify by substring.
 #[derive(Debug, Clone)]
 pub enum ContinueSessionError {
@@ -26188,18 +26206,34 @@ impl From<String> for ContinueSessionError {
 
 impl AgentSession {
     pub async fn continue_session(&self) -> Result<(), ContinueSessionError> {
-        self.continue_session_internal(None).await
+        self.continue_session_internal(self.schedule_continuation())
+            .await
+    }
+
+    /// Whether a run is about to start on its own, which an abort still stops while the session reads idle.
+    pub fn has_scheduled_continuation(&self) -> bool {
+        self.scheduled_continuations.load(Ordering::SeqCst) > 0
+    }
+
+    fn schedule_continuation(&self) -> ScheduledContinuation {
+        self.scheduled_continuations.fetch_add(1, Ordering::SeqCst);
+        ScheduledContinuation {
+            scheduled: Arc::clone(&self.scheduled_continuations),
+            abort_generation: self.user_abort_generation.load(Ordering::SeqCst),
+        }
+    }
+
+    fn continuation_stopped(&self, scheduled: &ScheduledContinuation) -> bool {
+        scheduled.abort_generation != self.user_abort_generation.load(Ordering::SeqCst)
     }
 
     async fn continue_session_internal(
         &self,
-        expected_abort_generation: Option<u64>,
+        scheduled: ScheduledContinuation,
     ) -> Result<(), ContinueSessionError> {
         let _admission = self.prompt_admission.lock().await;
         let _work = self.begin_session_work(crate::idle_hold_watch::IdleHoldKind::Continuation);
-        if expected_abort_generation.is_some_and(|generation| {
-            generation != self.user_abort_generation.load(Ordering::SeqCst)
-        }) {
+        if self.continuation_stopped(&scheduled) {
             return Ok(());
         }
         {
@@ -26212,9 +26246,7 @@ impl AgentSession {
         self.revalidate_scheduled_continuation_admission()
             .await
             .map_err(ContinueSessionError::Failed)?;
-        if expected_abort_generation.is_some_and(|generation| {
-            generation != self.user_abort_generation.load(Ordering::SeqCst)
-        }) {
+        if self.continuation_stopped(&scheduled) {
             return Ok(());
         }
         let lifecycle = self.compaction_state();
@@ -26235,9 +26267,16 @@ impl AgentSession {
         }
         self.begin_agent_run();
         self.hydrate_runtime_messages_for_run_offloaded().await;
+        if self.continuation_stopped(&scheduled) {
+            self.agent_run_active.store(false, Ordering::SeqCst);
+            self.idle_holds.run_settled();
+            return Ok(());
+        }
         self.agent
             .set_abort_server_side_fallback(Some(self.abort_server_side_fallback_enabled()));
         self.flush_model_switch_markers();
+        // The agent's run starts without another wait, so from here an abort reaches it.
+        drop(scheduled);
         if let Err(error) = self
             .agent
             .continue_with_queued_messages(Default::default())
