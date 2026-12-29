@@ -291,6 +291,36 @@ fn frame_line_bytes_track_cjk_tail_replacements_growth_shrink_and_stop() {
     assert_eq!(base.previous_lines_bytes(), 0);
 }
 
+/// senpi#9133: an empty first frame still commits its size, so the frame after it is not
+/// mistaken for a first render and a painted screen is never left over it.
+#[test]
+fn an_empty_first_frame_still_commits_its_size() {
+    let mut base = TuiBase::new();
+    let mut terminal = RecordingTerminal::default();
+    let lines = Rc::new(RefCell::new(Vec::<String>::new()));
+    base.add_child(Rc::new(RefCell::new(LinesComponent(Rc::clone(&lines)))));
+    base.prepare_start();
+    base.after_terminal_start(&mut terminal);
+
+    terminal.out.clear();
+    base.do_render(&mut terminal);
+    assert!(!terminal.out.is_empty(), "the first frame is painted");
+    terminal.out.clear();
+    base.do_render(&mut terminal);
+    assert!(
+        terminal.out.is_empty(),
+        "an unchanged empty frame writes nothing: {:?}",
+        terminal.out
+    );
+    *lines.borrow_mut() = vec!["one".to_owned(), "two".to_owned()];
+    terminal.out.clear();
+    base.do_render(&mut terminal);
+    assert!(
+        terminal.out.contains("one") && terminal.out.contains("two"),
+        "{}",
+        terminal.out
+    );
+}
 #[test]
 fn unchanged_prefix_reuses_the_held_total() {
     let mut base = TuiBase::new();

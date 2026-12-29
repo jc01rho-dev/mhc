@@ -4444,8 +4444,8 @@ impl TuiBase {
 
         let previous_lines_len = self.state.borrow().previous_lines.len();
 
-        // First render: emit everything without clearing.
-        if previous_lines_len == 0 && !width_changed && !height_changed {
+        // An empty frame still commits its size. Only an unpainted screen has zero dimensions.
+        if previous_width == 0 && previous_height == 0 {
             self.log_redraw("first render", new_lines.len(), height);
             self.full_render(
                 terminal,
