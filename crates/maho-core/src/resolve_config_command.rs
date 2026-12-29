@@ -30,6 +30,22 @@ struct CommandTree {
     pid: Option<i32>,
 }
 
+/// The processes of a command that has not ended. The kill is in `Drop`, not in the task that is to run it: a
+/// runtime that shuts down drops the tasks it was given instead of running them.
+struct RunningTree {
+    pid: i32,
+    child: Child,
+}
+
+impl Drop for RunningTree {
+    fn drop(&mut self) {
+        kill_process_tree(self.pid);
+        // In case the tree could not be listed. The shell is usually gone by now, which is no failure.
+        let _ = self.child.start_kill();
+        untrack_detached_child_pid(self.pid);
+    }
+}
+
 impl CommandTree {
     fn new(child: Child) -> Self {
         let pid = child.id().and_then(|pid| i32::try_from(pid).ok());
@@ -41,27 +57,36 @@ impl CommandTree {
             pid,
         }
     }
+
+    /// What is left to end; nothing once the shell has been waited for.
+    fn take_running(&mut self) -> Option<RunningTree> {
+        let pid = self.pid.take()?;
+        // The id is there only until the child is reaped, so it cannot name another process.
+        match self.child.take().filter(|child| child.id().is_some()) {
+            Some(child) => Some(RunningTree { pid, child }),
+            None => {
+                untrack_detached_child_pid(pid);
+                None
+            }
+        }
+    }
+
+    /// Returns when the command has been ended, off the event loop: it can take seconds on Windows.
+    async fn end(mut self) {
+        if let Some(running) = self.take_running() {
+            let _ = tokio::task::spawn_blocking(move || drop(running)).await;
+        }
+    }
 }
 
 impl Drop for CommandTree {
+    /// For a caller that stops waiting, which drops this on the event loop.
     fn drop(&mut self) {
-        let Some(pid) = self.pid else { return };
-        // The id is there only until the child is reaped, so it cannot name another process.
-        let Some(child) = self.child.take().filter(|child| child.id().is_some()) else {
-            untrack_detached_child_pid(pid);
+        let Some(running) = self.take_running() else {
             return;
         };
-        let end = move || {
-            kill_process_tree(pid);
-            untrack_detached_child_pid(pid);
-            drop(child);
-        };
-        // It can take seconds on Windows, and a caller that stops waiting drops this on the event loop.
-        match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => {
-                runtime.spawn_blocking(end);
-            }
-            Err(_) => end(),
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn_blocking(move || drop(running));
         }
     }
 }
@@ -81,7 +106,7 @@ async fn execute_command_once(
     };
     #[cfg(not(windows))]
     let mut process = {
-        let mut cmd = tokio::process::Command::new("sh");
+        let mut cmd = tokio::process::Command::new("/bin/sh");
         cmd.arg("-c").arg(command);
         cmd
     };
@@ -119,7 +144,9 @@ async fn execute_command_once(
     };
 
     let deadline = Duration::from_millis(COMMAND_TIMEOUT_MS);
-    tokio::time::timeout(deadline, finished).await.ok()?
+    let value = tokio::time::timeout(deadline, finished).await;
+    tree.end().await;
+    value.ok()?
 }
 
 /// Executes a !command config value, retrying a transient failure with an awaited backoff.
@@ -209,6 +236,25 @@ mod tests {
             tokio::time::resume();
             ends(child.ended).await;
         }
+    }
+
+    #[test]
+    fn a_runtime_that_shuts_down_ends_the_children_of_the_shell() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let child = shell_child("");
+        let config = child.config;
+        runtime.spawn(async move { run_config_command(&config, None).await });
+        runtime.block_on(child.started).expect("the child starts");
+        drop(runtime);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime")
+            .block_on(ends(child.ended));
     }
 
     #[tokio::test]
