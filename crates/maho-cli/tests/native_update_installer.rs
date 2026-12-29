@@ -283,6 +283,15 @@ fn assert_refused(output: &Output, reason: &str) {
     );
 }
 
+/// An executable beside `mhc` in this build's package; the MIT package ships none but the launcher.
+fn helper_name() -> String {
+    exe(if maho_cli::native_update::signature::PROFILE == "mit" {
+        "mhc-launcher"
+    } else {
+        "lsp-daemon"
+    })
+}
+
 /// Installs the probe as `NEW_VERSION`, applies `damage`, installs the same package again and expects a
 /// working install.
 async fn reinstall_repairs(damage: impl FnOnce(&Fixture)) -> Fixture {
@@ -294,7 +303,7 @@ async fn reinstall_repairs(damage: impl FnOnce(&Fixture)) -> Fixture {
     expect_ok(&run(installer(&fx, &package)).await, "reinstall");
     assert_eq!(launcher_version(&fx).await, NEW_VERSION);
     assert_eq!(pointer(&fx), (NEW_VERSION.to_owned(), None));
-    for name in [exe("mhc"), exe("lsp-daemon"), "manifest.json".to_owned()] {
+    for name in [exe("mhc"), helper_name(), "manifest.json".to_owned()] {
         assert!(
             read(&installed_file(&fx, NEW_VERSION, &name)) == read(&package.join(&name)),
             "{name} differs from the package"
@@ -311,7 +320,7 @@ async fn reinstall_repairs_a_truncated_payload() {
 
 #[tokio::test]
 async fn reinstall_repairs_a_truncated_helper() {
-    reinstall_repairs(|fx| truncate(&installed_file(fx, NEW_VERSION, &exe("lsp-daemon")))).await;
+    reinstall_repairs(|fx| truncate(&installed_file(fx, NEW_VERSION, &helper_name()))).await;
 }
 
 #[tokio::test]
@@ -396,7 +405,7 @@ async fn a_damaged_version_in_use_is_not_replaced() {
     let work = scratch_dir();
     let package = built(work.path(), "package", probe(NEW_VERSION));
     expect_ok(&run(installer(&fx, &package)).await, "first install");
-    let helper = installed_file(&fx, NEW_VERSION, &exe("lsp-daemon"));
+    let helper = installed_file(&fx, NEW_VERSION, &helper_name());
     truncate(&helper);
 
     let session = maho_cli::native_update::install::SessionLease::acquire(&fx.root, NEW_VERSION)
@@ -411,7 +420,7 @@ async fn a_damaged_version_in_use_is_not_replaced() {
 
     drop(session);
     expect_ok(&run(installer(&fx, &package)).await, "repair");
-    assert!(read(&helper) == read(&package.join(exe("lsp-daemon"))));
+    assert!(read(&helper) == read(&package.join(helper_name())));
 }
 
 #[tokio::test]
