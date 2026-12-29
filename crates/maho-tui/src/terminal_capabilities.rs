@@ -143,7 +143,7 @@ pub fn detect_terminal_capabilities_in(
             ..caps(Some(ImageProtocol::Kitty), true, true)
         };
     }
-    if (term_program == "rex" && !term.starts_with("screen")) || is_rex_term_name(&term) {
+    if (term_program == "rex" && !term.starts_with("screen")) || is_rex_term_name(term) {
         return DetectedTerminalCapabilities {
             kitty_unicode_placeholders: Some(true),
             ..caps(Some(ImageProtocol::Kitty), true, true)
