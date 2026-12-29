@@ -1164,8 +1164,9 @@ struct AgentSessionState {
     agent_end_continuation: Option<&'static str>,
     /// senpi `_resumeQueueAfterAbort`: a `keepQueued` abort lets the kept queue start once the run settled.
     resume_queue_after_abort: bool,
-    /// This run's end already gave up waiting for its detached listeners, so its settle does not wait again.
-    listener_wait_given_up: bool,
+    /// The `assistant_generation` whose failed answer the retry took off the transcript: until a new answer
+    /// arrives the transcript ends on an older one, which queued input must not follow.
+    retired_failure_generation: Option<u64>,
     /// True when the last `AgentEnd` finished with an unretried `StopReason::Error`.
     last_turn_ended_with_error: bool,
     probe_phase: crate::retry_fallback::hint_policy::ProbePhase,
@@ -6499,7 +6500,7 @@ impl AgentSession {
             pending_agent_end: None,
             agent_end_continuation: None,
             resume_queue_after_abort: false,
-            listener_wait_given_up: false,
+            retired_failure_generation: None,
             last_turn_ended_with_error: false,
             probe_phase: crate::retry_fallback::hint_policy::ProbePhase::Idle,
             hint_deadline_ms: None,
@@ -15504,7 +15505,9 @@ impl AgentSession {
         })?;
         messages.pop();
         self.agent.set_messages(messages);
-        self.state().message_revision += 1;
+        let mut state = self.state();
+        state.message_revision += 1;
+        state.retired_failure_generation = Some(state.assistant_generation);
         Ok(())
     }
 
@@ -16222,6 +16225,7 @@ impl AgentSession {
         // A continuation that brought no new answer must not be tried again behind the same one.
         (!state.user_aborted
             && state.required_compaction_admission_error.is_none()
+            && state.retired_failure_generation != Some(answer)
             && ran_behind != Some(answer))
         .then_some(answer)
     }
@@ -16244,7 +16248,6 @@ impl AgentSession {
     async fn finish_provider_turn(&self) -> Result<(), String> {
         let mut ran_behind = None;
         loop {
-            self.state().listener_wait_given_up = false;
             let outcome = heap_future(|| self.finish_provider_turn_retrying()).await;
             self.end_unhandled_retry();
             let retry_cancelled = outcome? == TurnRetryOutcome::RetryCancelled;
@@ -16340,22 +16343,12 @@ impl AgentSession {
                     continue;
                 }
             }
-            // The settle's own wait for the run's detached listeners, taken here while this task still owns the
-            // queue: what they or the boundary handlers queued runs next. A wait that had to be given up leaves
-            // it queued, and so does a boundary that left no context to continue from.
-            let may_continue = !boundary_refused
-                && !retry_cancelled
-                && self.agent.signal().is_none()
-                && !self.state().user_aborted;
-            if may_continue {
-                let drained = self.settle_own_listener_work().await;
-                self.state().listener_wait_given_up = !drained;
-                if drained {
-                    match self.run_queue_behind_answer(&mut ran_behind).await {
-                        QueueBehindAnswer::Waits => {}
-                        QueueBehindAnswer::Ran => continue,
-                        QueueBehindAnswer::Refused => return Ok(()),
-                    }
+            // What the boundary handlers queued runs next, unless the boundary left no context to continue from.
+            if !boundary_refused && !retry_cancelled {
+                match self.run_queue_behind_answer(&mut ran_behind).await {
+                    QueueBehindAnswer::Waits => {}
+                    QueueBehindAnswer::Ran => continue,
+                    QueueBehindAnswer::Refused => return Ok(()),
                 }
             }
             // senpi `retryExhaustionAllowsQueuedContinuation` (senpi#6868): a terminal provider error ends the agent
@@ -26522,10 +26515,7 @@ impl AgentSession {
         if self.is_streaming() {
             self.agent.wait_for_idle().await;
         }
-        let given_up = std::mem::take(&mut self.state().listener_wait_given_up);
-        if !given_up {
-            self.settle_own_listener_work().await;
-        }
+        self.settle_own_listener_work().await;
         let required_compaction = self
             .state()
             .required_compaction_admission_error
@@ -26738,14 +26728,14 @@ impl AgentSession {
     /// stops waiting on it (abort, release, its budget), its call keeps running detached and it gets
     /// the rest of the run's events from a background queue, so the run is settled for the session
     /// only once that work drains. Bounded by the listener-settlement budget; past it the held
-    /// handlers are released and the drain gets one more budget. False when the first budget ran out.
-    async fn settle_own_listener_work(&self) -> bool {
+    /// handlers are released and the drain gets one more budget.
+    async fn settle_own_listener_work(&self) {
         let subscription = lock(&self.agent_subscription).clone();
         let Some(subscription) = subscription else {
-            return true;
+            return;
         };
         if !self.agent.has_detached_listener_work(&subscription) {
-            return true;
+            return;
         }
         let budget = std::time::Duration::from_millis(
             self.agent
@@ -26759,7 +26749,7 @@ impl AgentSession {
         .await
         .is_ok()
         {
-            return true;
+            return;
         }
         crate::output_guard::maho_write_stderr(
             "Agent settlement deadline reached; releasing run-owned waits\n",
@@ -26776,7 +26766,6 @@ impl AgentSession {
                 "Agent settlement: the session's event handling still runs after the release\n",
             );
         }
-        false
     }
 
     async fn emit_late_user_abort(&self) {

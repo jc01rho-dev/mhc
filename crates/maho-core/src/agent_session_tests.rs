@@ -22883,9 +22883,11 @@ async fn input_behind_an_answer_stays_queued_after_a_stop_a_refused_compaction_o
     }
 }
 
-/// Runs one prompt whose first `agent_end` handler outlives the agent's listener budget, then queues input; it
-/// ends after that, or hangs. The input arrives while the run's end waits for its detached listener.
-async fn queue_from_a_detached_listener(hangs: bool) -> AgentSession {
+/// The agent loop has read its queue for the last time before `agent_end`, so input a handler queues there needs
+/// the session to continue the run. The handler outlives the agent's listener budget, which does not apply to the
+/// session's own subscription.
+#[tokio::test(start_paused = true)]
+async fn input_queued_by_a_slow_end_handler_runs_next() {
     let session = retry_session(
         ["first reply", "late reply"]
             .map(|reply| {
@@ -22919,9 +22921,6 @@ async fn queue_from_a_detached_listener(hangs: bool) -> AgentSession {
                 if let Some(session) = late {
                     tokio::time::sleep(slow).await;
                     queue_late_input(&session);
-                    if hangs {
-                        std::future::pending::<()>().await;
-                    }
                 }
                 Ok(maho_ext_api::EventResult::None)
             })
@@ -22939,28 +22938,11 @@ async fn queue_from_a_detached_listener(hangs: bool) -> AgentSession {
         .prompt("start", Default::default())
         .await
         .expect("prompt admitted");
-    session
-}
-
-#[tokio::test(start_paused = true)]
-async fn input_queued_by_a_detached_listener_runs_once_the_listener_ends() {
-    let session = queue_from_a_detached_listener(false).await;
 
     assert!(!session.agent.has_queued_messages());
     assert_eq!(
         session.get_last_assistant_text().as_deref(),
         Some("late reply")
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn input_queued_by_a_listener_that_had_to_be_released_stays_queued() {
-    let session = queue_from_a_detached_listener(true).await;
-
-    assert!(session.agent.has_queued_messages());
-    assert_eq!(
-        session.get_last_assistant_text().as_deref(),
-        Some("first reply")
     );
 }
 
