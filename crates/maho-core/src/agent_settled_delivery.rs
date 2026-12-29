@@ -63,12 +63,13 @@ pub struct DeferredAgentSettledBatch {
     pub turn_claims: Vec<Arc<DeferredTurnClaim>>,
 }
 
-/// Collects actions deferred until the agent settles for one abort generation; a generation
-/// mismatch at finish drops the batch instead of running it.
+/// Collects actions deferred until the agent settles for one abort generation; when a person stopped the session
+/// meanwhile, finish drops the ones that start a turn and still returns the others.
 #[derive(Default)]
 pub struct AgentSettledDelivery {
     generation: Option<u64>,
-    actions: Vec<DeferredAgentSettledAction>,
+    /// In order; `true` marks an action that starts a turn.
+    actions: Vec<(bool, DeferredAgentSettledAction)>,
     turn_claims: Vec<Arc<DeferredTurnClaim>>,
     next_window: u64,
     current_window: Option<u64>,
@@ -118,7 +119,7 @@ impl AgentSettledDelivery {
         if self.generation.is_none() {
             return false;
         }
-        self.actions.push(action);
+        self.actions.push((false, action));
         true
     }
 
@@ -131,7 +132,7 @@ impl AgentSettledDelivery {
         }
         let claim = Arc::new(DeferredTurnClaim::new());
         self.turn_claims.push(Arc::clone(&claim));
-        self.actions.push(Box::new(move || action(claim)));
+        self.actions.push((true, Box::new(move || action(claim))));
         true
     }
 
@@ -150,16 +151,20 @@ impl AgentSettledDelivery {
         if self.current_window != Some(window) {
             return DeferredAgentSettledBatch::default();
         }
-        let batch = if self.generation == Some(user_abort_generation) {
-            DeferredAgentSettledBatch {
-                actions: std::mem::take(&mut self.actions),
-                turn_claims: std::mem::take(&mut self.turn_claims),
-            }
-        } else {
-            for claim in &self.turn_claims {
+        let stopped = self.generation != Some(user_abort_generation);
+        let mut turn_claims = std::mem::take(&mut self.turn_claims);
+        if stopped {
+            for claim in turn_claims.drain(..) {
                 claim.resolve(DeferredTurnDisposition::FinishedWithoutStart);
             }
-            DeferredAgentSettledBatch::default()
+        }
+        let batch = DeferredAgentSettledBatch {
+            actions: std::mem::take(&mut self.actions)
+                .into_iter()
+                .filter(|(starts_turn, _)| !(stopped && *starts_turn))
+                .map(|(_, action)| action)
+                .collect(),
+            turn_claims,
         };
         self.generation = None;
         self.current_window = None;
@@ -242,14 +247,31 @@ mod tests {
         assert_eq!(ran.load(Ordering::SeqCst), 1);
     }
 
-    #[test]
-    fn a_generation_mismatch_drops_the_batch() {
+    /// senpi#9657: a person's stop drops the turns it held back, not the notes.
+    #[tokio::test]
+    async fn a_generation_mismatch_drops_only_the_turns() {
         let mut delivery = AgentSettledDelivery::new();
         delivery.begin(1);
-        delivery.defer(Box::new(|| {}));
+        let ran = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let note = |name: &'static str| {
+            let ran = ran.clone();
+            Box::new(move || ran.lock().unwrap().push(name))
+        };
+        let turn = note("turn");
+        assert!(delivery.defer(note("first")));
+        assert!(delivery.defer_trigger_turn(move |_| turn()));
+        let claim = delivery.turn_claims[0].clone();
+        assert!(delivery.defer(note("second")));
         let batch = delivery.finish(2);
-        assert!(batch.actions.is_empty());
         assert!(batch.turn_claims.is_empty());
+        for action in batch.actions {
+            action();
+        }
+        assert_eq!(*ran.lock().unwrap(), ["first", "second"]);
+        assert_eq!(
+            claim.disposition().await,
+            Some(DeferredTurnDisposition::FinishedWithoutStart)
+        );
     }
 
     #[tokio::test]

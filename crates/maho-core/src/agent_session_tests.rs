@@ -16433,6 +16433,81 @@ async fn custom_message_end_persists_custom_entry() {
     assert_eq!(session.message_revision(), 1);
 }
 
+/// senpi#9657: a person's stop during settlement drops the turn an extension asked for, and keeps its note.
+#[tokio::test]
+async fn a_stop_during_settlement_keeps_a_note_and_drops_a_turn() {
+    let session = test_session();
+    lock(&session.settled_delivery).begin(session.user_abort_generation.load(Ordering::SeqCst));
+    for (custom_type, trigger_turn, deliver_as) in [
+        ("note", false, None),
+        ("turn", true, None),
+        ("later", true, Some(maho_ext_api::DeliverAs::NextTurn)),
+    ] {
+        session
+            .send_custom_message(
+                maho_ext_api::CustomMessage {
+                    custom_type: custom_type.to_owned(),
+                    content: vec![maho_ext_api::ToolContent::text(custom_type)],
+                    display: true,
+                    details: None,
+                },
+                maho_ext_api::SendMessageOptions {
+                    trigger_turn,
+                    deliver_as,
+                },
+            )
+            .await
+            .expect("deferred message");
+    }
+    assert!(session.messages().is_empty());
+    let stopped = session.user_abort_generation.fetch_add(1, Ordering::SeqCst) + 1;
+    let batch = lock(&session.settled_delivery).finish(stopped);
+    for action in batch.actions {
+        action();
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(5), session.wait_for_idle())
+        .await
+        .expect("settled");
+    let recorded = session
+        .with_session_manager(|manager| manager.entries())
+        .iter()
+        .filter_map(|entry| entry["customType"].as_str().map(str::to_owned))
+        .collect::<Vec<_>>();
+    let kept_for_later = session.state().pending_next_turn_messages.len();
+    session.dispose().await;
+    assert_eq!(recorded, ["note"]);
+    assert_eq!(kept_for_later, 1);
+}
+
+/// senpi#9657: no later tool boundary writes a message the run accepted after its last one.
+#[tokio::test]
+async fn a_note_held_when_the_run_ends_is_recorded() {
+    let session = test_session();
+    session.agent_run_active.store(true, Ordering::SeqCst);
+    session
+        .state()
+        .pending_custom_messages
+        .push(maho_agent::harness::messages::CustomMessage {
+            role: "custom".into(),
+            custom_type: "aside".into(),
+            content: maho_agent::harness::messages::CustomMessageContent::Text("late".into()),
+            display: true,
+            details: None,
+            timestamp: 0,
+        });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.emit_agent_settled(),
+    )
+    .await
+    .expect("settled");
+    assert!(session.state().pending_custom_messages.is_empty());
+    let messages = session.messages();
+    session.dispose().await;
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].role(), "custom");
+}
+
 #[tokio::test]
 async fn nontriggering_custom_messages_flush_at_turn_end() {
     let session = test_session();
@@ -19151,6 +19226,58 @@ async fn idle_custom_trigger_respects_abort_before_scheduled_admission() {
             .is_empty()
     );
     assert!(!session.agent.has_queued_messages());
+}
+
+/// senpi#9519: a wake on the head model has no user message to end the previous turn's fallback walk.
+#[tokio::test]
+async fn a_wake_on_the_head_model_starts_a_new_fallback_walk() {
+    let reply = |text| maho_ai::providers::faux::faux_assistant_message(text, Default::default());
+    let session = retry_session(vec![reply("first"), reply("woken")], 0);
+    session
+        .prompt("start", PromptOptions::default())
+        .await
+        .expect("prompt");
+    session
+        .retry_fallback
+        .lock()
+        .await
+        .as_mut()
+        .expect("controller")
+        .exhausted_chain_key = Some("faux/previous".to_owned());
+    session
+        .send_custom_message(
+            maho_ext_api::CustomMessage {
+                custom_type: "notice".to_owned(),
+                content: vec![maho_ext_api::ToolContent::text("wake")],
+                display: true,
+                details: None,
+            },
+            maho_ext_api::SendMessageOptions {
+                trigger_turn: true,
+                deliver_as: None,
+            },
+        )
+        .await
+        .expect("wake");
+    tokio::time::timeout(std::time::Duration::from_secs(5), session.wait_for_idle())
+        .await
+        .expect("settled wake");
+    let replies = session
+        .messages()
+        .iter()
+        .filter(|message| message.role() == "assistant")
+        .count();
+    let walk = session
+        .retry_fallback
+        .lock()
+        .await
+        .as_ref()
+        .expect("controller")
+        .exhausted_chain_key
+        .clone();
+    session.dispose().await;
+    assert_eq!(replies, 2);
+    assert_eq!(walk, None);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
