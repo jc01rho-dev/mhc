@@ -1386,7 +1386,7 @@ impl TaskManager {
         if !record.status.is_active() {
             return Ok(format!("Task {id} is already {}", record.status.as_str()));
         }
-        match self.cancel_orphan(&record, None, terminate) {
+        match self.cancel_orphan(&record, record.error.clone(), terminate) {
             Ok(_) => Ok(format!("Cancelled task {id}")),
             Err(error) => Err(format!("Task {id} could not be cancelled: {error}")),
         }
@@ -1394,7 +1394,8 @@ impl TaskManager {
 
     /// Cancels a run owned by another process (running) or by none (interrupted), ending its child
     /// through `end`. The pid is signalled only while it is still this task's child (task.md Delta
-    /// D8). Returns the number of dropped messages and whether a child was signalled.
+    /// D8). `reason` becomes the error of the record. Returns the number of dropped messages and
+    /// whether a child was signalled.
     ///
     /// # Errors
     /// The child was not ended: the record stays as it is, so a later cancel tries again. Or the
@@ -1405,9 +1406,7 @@ impl TaskManager {
         reason: Option<String>,
         end: impl FnOnce(u32) -> std::io::Result<()>,
     ) -> Result<(usize, bool), String> {
-        let child = record
-            .pid
-            .filter(|_| record.status == TaskStatus::Running && is_task_child(record));
+        let child = record.pid.filter(|_| is_task_child(record));
         if let Some(pid) = child {
             end(pid).map_err(|error| format!("its process {pid} was not stopped: {error}"))?;
         }
@@ -2083,6 +2082,24 @@ mod tests {
             manager.get("Refused").expect("record").status,
             TaskStatus::Cancelled
         );
+    }
+
+    /// The reason of an earlier interruption stays readable after a cancel without a reason.
+    #[tokio::test]
+    async fn cancelling_an_orphan_keeps_its_error() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let (manager, _runner) = manager(dir.path(), 1);
+        let mut record = crate::record::sample("Failed");
+        record.pid = None;
+        record.error = Some("the owner ended".into());
+        manager.state().save(&record).expect("save");
+        assert_eq!(
+            manager.try_cancel("Failed"),
+            Ok("Cancelled task Failed".to_owned())
+        );
+        let cancelled = manager.get("Failed").expect("record");
+        assert_eq!(cancelled.status, TaskStatus::Cancelled);
+        assert_eq!(cancelled.error.as_deref(), Some("the owner ended"));
     }
 
     #[tokio::test]

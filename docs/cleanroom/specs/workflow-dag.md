@@ -128,7 +128,9 @@ Error codes (tool level): `invalid_definition`, `definition_conflict`, `run_not_
 missing `run_id`), `run_not_owned`, `invalid_arguments`, `invalid_amendment`,
 `amend_running_node`, `run_still_active` (retry/amend on an unsettled run), `node_not_found`,
 `node_not_retryable`, `node_has_no_task`, `node_not_continuable`, `run_paused_by_user`,
-`run_not_user_paused`, `guidance_frozen` (guidance already being delivered), `guidance_not_found`.
+`run_not_user_paused`, `guidance_frozen` (guidance already being delivered), `guidance_not_found`,
+`task_not_stopped` (a retry or resume would start a node beside its old child, which refused to
+stop; the run stays as it is).
 
 ## 5. The `/dag` command
 
