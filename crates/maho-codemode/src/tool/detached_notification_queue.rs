@@ -60,7 +60,7 @@ impl DetachedNotificationQueue {
         self.tasks.push(tokio::spawn(async move {
             let mut sender = sender;
             loop {
-                let pending: Vec<_> = state
+                let mut pending: Vec<_> = state
                     .lock()
                     .expect("notification queue poisoned")
                     .pending
