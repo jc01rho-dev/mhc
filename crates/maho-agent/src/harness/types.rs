@@ -588,6 +588,9 @@ pub trait FileSystem: Send + Sync {
         path: &'a str,
         context: &'a Context,
     ) -> BoxFuture<'a, Result<FileInfo, FileError>>;
+    /// List direct children of a directory without following symlinks. Entries that disappear
+    /// between the directory read and their stat are omitted; if the listed directory itself
+    /// disappears mid-call, the call fails with `not_found`.
     fn list_dir<'a>(
         &'a self,
         path: &'a str,

@@ -1430,6 +1430,64 @@ async fn omits_an_entry_that_disappears_between_readdir_and_lstat() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Removes `directory` (with the real fs) the first time `list_dir` stats `entry`.
+fn remove_dir_before_first_stat(
+    entry: PathBuf,
+    directory: PathBuf,
+) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    let removed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = removed.clone();
+    maho_agent::harness::env::nodejs::register_before_list_dir_stat_hook(
+        entry.to_string_lossy().into_owned(),
+        Box::new(move || {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = std::fs::remove_dir_all(&directory);
+        }),
+    );
+    removed
+}
+
+// senpi#5621: when the listed directory itself disappears mid-call, every remaining lstat reports
+// NotFound; the call must fail with not_found instead of returning the partial list a read_dir
+// after the removal would never produce.
+#[tokio::test]
+async fn fails_with_not_found_when_the_listed_directory_itself_disappears_mid_call() {
+    let root = unique_dir("listdir-race-directory");
+    std::fs::write(root.join("only.txt"), b"only").expect("write only");
+    let env = env_for(&root);
+    let removed = remove_dir_before_first_stat(root.join("only.txt"), root.clone());
+
+    let error = env
+        .list_dir(".", &bg_context())
+        .await
+        .expect_err("partial listing");
+
+    assert!(removed.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(error.code, FileErrorCode::NotFound);
+}
+
+// senpi#5621 review: a symlink survives its directory's removal, so the re-check must follow it as
+// read_dir did instead of reporting the dangling link as present.
+#[cfg(unix)]
+#[tokio::test]
+async fn fails_with_not_found_when_a_symlinked_directory_disappears_mid_call() {
+    let root = unique_dir("listdir-race-link");
+    let target = root.join("real");
+    std::fs::create_dir(&target).expect("real dir");
+    std::fs::write(target.join("only.txt"), b"only").expect("write only");
+    std::os::unix::fs::symlink(&target, root.join("link")).expect("symlink");
+    let env = env_for(&root);
+    let removed = remove_dir_before_first_stat(root.join("link").join("only.txt"), target.clone());
+
+    let error = env
+        .list_dir("link", &bg_context())
+        .await
+        .expect_err("partial listing");
+
+    assert!(removed.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(error.code, FileErrorCode::NotFound);
+}
+
 #[tokio::test]
 async fn lists_sessions_while_another_owner_releases_a_session_lock_directory() {
     use maho_agent::harness::session::jsonl::{

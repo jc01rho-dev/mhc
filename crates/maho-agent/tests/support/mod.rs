@@ -480,6 +480,7 @@ pub struct ObservedPublication {
 pub struct ObservingFileSystem {
     inner: Arc<dyn FileSystem>,
     remaining_append_failures: AtomicUsize,
+    read_text_lines_failure: Mutex<Option<(String, FileErrorCode)>>,
     publications: Mutex<Vec<ObservedPublication>>,
 }
 
@@ -488,8 +489,15 @@ impl ObservingFileSystem {
         Self {
             inner,
             remaining_append_failures: AtomicUsize::new(append_failures),
+            read_text_lines_failure: Mutex::new(None),
             publications: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Makes `read_text_lines` answer `code` for `path`, as a file removed or refused after the
+    /// listing would.
+    pub fn fail_read_text_lines(&self, path: &str, code: FileErrorCode) {
+        *self.read_text_lines_failure.lock().expect("read failure") = Some((path.to_owned(), code));
     }
 
     pub fn publications(&self) -> Vec<ObservedPublication> {
@@ -546,7 +554,23 @@ impl FileSystem for ObservingFileSystem {
         max_lines: Option<u64>,
         context: &'a HarnessContext,
     ) -> FileFuture<'a, FileResult<Vec<String>>> {
-        delegate!(self, read_text_lines, (path, max_lines, context))
+        Box::pin(async move {
+            let injected = self
+                .read_text_lines_failure
+                .lock()
+                .expect("read failure")
+                .clone();
+            if let Some((target, code)) = injected
+                && target == path
+            {
+                return Err(FileError::new(
+                    code,
+                    "injected read failure",
+                    Some(path.to_owned()),
+                ));
+            }
+            self.inner.read_text_lines(path, max_lines, context).await
+        })
     }
 
     fn read_binary_file<'a>(
