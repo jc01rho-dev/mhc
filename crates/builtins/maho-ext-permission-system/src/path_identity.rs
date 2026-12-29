@@ -389,11 +389,11 @@ mod tests {
     fn a_path_over_the_limit_is_asked_from_its_longest_start() {
         struct StartOnly {
             start: PathBuf,
-            calls: RefCell<Vec<PathBuf>>,
+            calls: std::sync::Mutex<Vec<PathBuf>>,
         }
         impl PathProbe for StartOnly {
             fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
-                self.calls.borrow_mut().push(path.to_path_buf());
+                self.calls.lock().expect("calls").push(path.to_path_buf());
                 if path == self.start {
                     Ok(path.to_path_buf())
                 } else {
@@ -430,11 +430,11 @@ mod tests {
         assert_ne!(start, long, "the text is over the limit on every platform");
         let probe = StartOnly {
             start: start.clone(),
-            calls: RefCell::new(Vec::new()),
+            calls: std::sync::Mutex::new(Vec::new()),
         };
         let canonical = canonical_path_with(&probe, &long).expect("the start answers");
         assert_eq!(canonical.path, comparable(&start));
-        let calls = probe.calls.borrow();
+        let calls = probe.calls.lock().expect("calls");
         assert_eq!(calls.first().map(PathBuf::as_path), Some(start.as_path()));
         assert_eq!(
             calls
