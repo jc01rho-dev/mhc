@@ -117,6 +117,36 @@ async fn preserves_raw_gemini_finish_reasons_for_google_generative_ai_errors() {
     );
 }
 
+/// senpi#9570: only the reasons a policy caused are a refusal.
+#[tokio::test]
+async fn marks_only_policy_finish_reasons_as_a_refusal() {
+    let refusal = Some(maho_ai::types::AssistantStopDetails::Refusal { explanation: None });
+    for (reason, expected) in [
+        ("SAFETY", refusal.clone()),
+        ("PROHIBITED_CONTENT", refusal.clone()),
+        ("BLOCKLIST", refusal.clone()),
+        ("SPII", refusal),
+        ("RECITATION", None),
+        ("OTHER", None),
+    ] {
+        let server = RecordingServer::start(
+            sse_body(&[stop_reason_chunk(reason, false)]),
+            "text/event-stream",
+        )
+        .await;
+        let context = context(vec![user_text("hello")]);
+        let options = || Some(options(Some("test-api-key"), None));
+        for stream in [
+            stream_google_generative_ai(&google_model(&server.base_url()), &context, options()),
+            stream_google_vertex(&vertex_model(&server.base_url()), &context, options()),
+        ] {
+            let message = result(stream).await;
+            assert_eq!(message.raw_stop_reason.as_deref(), Some(reason));
+            assert_eq!(message.stop_details, expected, "{} {reason}", message.api);
+        }
+    }
+}
+
 #[tokio::test]
 async fn preserves_raw_gemini_finish_reasons_for_google_vertex_errors() {
     let server = RecordingServer::start(
