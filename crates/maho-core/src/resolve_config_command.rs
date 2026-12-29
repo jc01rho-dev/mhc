@@ -23,9 +23,10 @@ const COMMAND_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 /// usually a child of the shell. The command stays in the process group of mhc: only there can it
 /// ask for a password on the terminal, and only there does Ctrl+C reach it while mhc does not listen
 /// for signals yet. While it runs it is tracked, so mhc ends it on shutdown. What a finished command
-/// left running is kept.
+/// left running is kept, and so is a process whose parent ended before it: nothing leads to it from the
+/// shell any more.
 struct CommandTree {
-    child: Child,
+    child: Option<Child>,
     pid: Option<i32>,
 }
 
@@ -35,7 +36,10 @@ impl CommandTree {
         if let Some(pid) = pid {
             track_detached_child_pid(pid);
         }
-        Self { child, pid }
+        Self {
+            child: Some(child),
+            pid,
+        }
     }
 }
 
@@ -43,10 +47,22 @@ impl Drop for CommandTree {
     fn drop(&mut self) {
         let Some(pid) = self.pid else { return };
         // The id is there only until the child is reaped, so it cannot name another process.
-        if self.child.id().is_some() {
+        let Some(child) = self.child.take().filter(|child| child.id().is_some()) else {
+            untrack_detached_child_pid(pid);
+            return;
+        };
+        let end = move || {
             kill_process_tree(pid);
+            untrack_detached_child_pid(pid);
+            drop(child);
+        };
+        // It can take seconds on Windows, and a caller that stops waiting drops this on the event loop.
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn_blocking(end);
+            }
+            Err(_) => end(),
         }
-        untrack_detached_child_pid(pid);
     }
 }
 
@@ -78,7 +94,8 @@ async fn execute_command_once(
     }
     process.env_remove("__PI_INTERNAL_SPAWN");
     let mut tree = CommandTree::new(process.spawn().ok()?);
-    let mut stdout = tree.child.stdout.take();
+    let child = tree.child.as_mut()?;
+    let mut stdout = child.stdout.take();
     let finished = async {
         let mut buffer = Vec::new();
         if let Some(stdout) = stdout.as_mut() {
@@ -96,18 +113,13 @@ async fn execute_command_once(
                 }
             }
         }
-        let succeeded = tree.child.wait().await.is_ok_and(|status| status.success());
+        let succeeded = child.wait().await.is_ok_and(|status| status.success());
         let text = String::from_utf8_lossy(&buffer).trim().to_owned();
-        Some((succeeded && !text.is_empty()).then_some(text))
+        (succeeded && !text.is_empty()).then_some(text)
     };
 
     let deadline = Duration::from_millis(COMMAND_TIMEOUT_MS);
-    if let Ok(Some(value)) = tokio::time::timeout(deadline, finished).await {
-        return value;
-    }
-    // Ending a process tree on Windows can take seconds.
-    let _panicked = tokio::task::spawn_blocking(move || drop(tree)).await;
-    None
+    tokio::time::timeout(deadline, finished).await.ok()?
 }
 
 /// Executes a !command config value, retrying a transient failure with an awaited backoff.

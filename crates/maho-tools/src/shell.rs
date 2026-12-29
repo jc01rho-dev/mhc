@@ -393,3 +393,54 @@ pub fn kill_process_tree(pid: i32) {
         );
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read};
+    use std::process::{Child, Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// A shell in this process's group whose grandchild holds its output open; the receiver hears when that output ends,
+    /// which is when the last process below the shell has ended.
+    fn shell_with_a_grandchild() -> (Child, mpsc::Receiver<()>) {
+        let mut child = Command::new("sh")
+            .args(["-c", "sh -c '(echo started; exec sleep 60) & wait' & wait"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn the shell");
+        let mut output = BufReader::new(child.stdout.take().expect("output"));
+        let mut line = String::new();
+        output.read_line(&mut line).expect("the first line");
+        assert_eq!(line, "started\n");
+        let (send, ended) = mpsc::channel();
+        std::thread::spawn(move || {
+            output
+                .read_to_end(&mut Vec::new())
+                .expect("read to the end");
+            send.send(()).expect("the test waits for the end");
+        });
+        (child, ended)
+    }
+
+    #[test]
+    fn ending_a_child_that_leads_no_group_ends_what_is_below_it() {
+        let tracked = |pid| {
+            kill_tracked_detached_group(&TrackedDetachedChild {
+                pid,
+                pgid: pid,
+                leader_exited: false,
+            });
+        };
+        for end in [&kill_process_tree as &dyn Fn(i32), &tracked] {
+            let (mut child, ended) = shell_with_a_grandchild();
+            end(i32::try_from(child.id()).expect("pid"));
+            ended
+                .recv_timeout(Duration::from_secs(20))
+                .expect("every process below the shell ends");
+            assert!(!child.wait().expect("reap the shell").success());
+        }
+    }
+}

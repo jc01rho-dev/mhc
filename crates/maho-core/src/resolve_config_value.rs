@@ -441,6 +441,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_command_that_fails_or_prints_nothing_has_no_value() {
+        let (fails, silent) = if cfg!(windows) {
+            ("!echo partial& exit 1", "!rem")
+        } else {
+            ("!echo partial; exit 1", "!true")
+        };
+        let values = tokio::join!(
+            resolve_config_value_uncached(fails, None),
+            resolve_config_value_uncached(silent, None)
+        );
+        assert_eq!(values, (None, None));
+    }
+
+    #[tokio::test]
     async fn a_command_reads_the_scoped_environment() {
         let env = env_map(&[("MAHO_TEST_KEY", "env-value")]);
         let config = if cfg!(windows) {
