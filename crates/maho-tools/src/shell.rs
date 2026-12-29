@@ -253,7 +253,45 @@ fn kill_tracked_detached_group(entry: &TrackedDetachedChild) {
     if kill(Pid::from_raw(-entry.pgid), Signal::SIGKILL).is_ok() || entry.leader_exited {
         return;
     }
-    let _already_dead = kill(Pid::from_raw(entry.pid), Signal::SIGKILL);
+    kill_ungrouped_tree(entry.pid);
+}
+
+/// End `pid` and the processes below it one by one, for a child that is in the process group of mhc and so cannot be
+/// ended as a group. `pid` must not have been waited for.
+#[cfg(unix)]
+fn kill_ungrouped_tree(pid: i32) {
+    use crate::process_descendants::{
+        DESCENDANT_SNAPSHOT_TIMEOUT_MS, DescendantSnapshot, signal_descendants,
+        snapshot_descendants,
+    };
+    use nix::{
+        sys::signal::{Signal, kill},
+        unistd::Pid,
+    };
+    /// Only a process that cannot be stopped, such as one of another user, starts more after this.
+    const STOP_ROUNDS: usize = 16;
+    let root = Pid::from_raw(pid);
+    // A stopped process starts no other one, and its children keep it as their parent.
+    if kill(root, Signal::SIGSTOP).is_err() {
+        return;
+    }
+    let mut tree = DescendantSnapshot::default();
+    for _ in 0..STOP_ROUNDS {
+        let Some(mut found) = u32::try_from(pid)
+            .ok()
+            .and_then(|pid| snapshot_descendants(pid, DESCENDANT_SNAPSHOT_TIMEOUT_MS))
+        else {
+            break;
+        };
+        found.pids.retain(|pid, _| !tree.pids.contains_key(pid));
+        if found.pids.is_empty() {
+            break;
+        }
+        signal_descendants(&found, "SIGSTOP");
+        tree.pids.append(&mut found.pids);
+    }
+    signal_descendants(&tree, "SIGKILL");
+    let _already_dead = kill(root, Signal::SIGKILL);
 }
 
 /// Ordered `taskkill` launchers to try, most reliable first.
@@ -344,7 +382,7 @@ pub fn kill_process_tree(pid: i32) {
             unistd::Pid,
         };
         if kill(Pid::from_raw(-pid), Signal::SIGKILL).is_err() {
-            let _already_dead = kill(Pid::from_raw(pid), Signal::SIGKILL);
+            kill_ungrouped_tree(pid);
         }
     }
     #[cfg(not(unix))]
@@ -353,5 +391,56 @@ pub fn kill_process_tree(pid: i32) {
             pid,
             &windows_taskkill_candidates(&std::env::vars().collect()),
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read};
+    use std::process::{Child, Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// A shell in this process's group whose grandchild holds its output open; the receiver hears when that output ends,
+    /// which is when the last process below the shell has ended.
+    fn shell_with_a_grandchild() -> (Child, mpsc::Receiver<()>) {
+        let mut child = Command::new("sh")
+            .args(["-c", "sh -c '(echo started; exec sleep 60) & wait' & wait"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn the shell");
+        let mut output = BufReader::new(child.stdout.take().expect("output"));
+        let mut line = String::new();
+        output.read_line(&mut line).expect("the first line");
+        assert_eq!(line, "started\n");
+        let (send, ended) = mpsc::channel();
+        std::thread::spawn(move || {
+            output
+                .read_to_end(&mut Vec::new())
+                .expect("read to the end");
+            send.send(()).expect("the test waits for the end");
+        });
+        (child, ended)
+    }
+
+    #[test]
+    fn ending_a_child_that_leads_no_group_ends_what_is_below_it() {
+        let tracked = |pid| {
+            kill_tracked_detached_group(&TrackedDetachedChild {
+                pid,
+                pgid: pid,
+                leader_exited: false,
+            });
+        };
+        for end in [&kill_process_tree as &dyn Fn(i32), &tracked] {
+            let (mut child, ended) = shell_with_a_grandchild();
+            end(i32::try_from(child.id()).expect("pid"));
+            ended
+                .recv_timeout(Duration::from_secs(20))
+                .expect("every process below the shell ends");
+            assert!(!child.wait().expect("reap the shell").success());
+        }
     }
 }
