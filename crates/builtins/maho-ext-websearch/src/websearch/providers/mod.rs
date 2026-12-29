@@ -179,7 +179,9 @@ pub fn normalize_search_response(
         SearchProvider::Exa => exa::normalize_response(payload),
         SearchProvider::Tavily => tavily::normalize_response(payload),
         SearchProvider::Brave => brave::normalize_response(payload),
-        SearchProvider::DuckduckgoHtml => duckduckgo_html::normalize_response(payload),
+        SearchProvider::DuckduckgoHtml => {
+            duckduckgo_html::normalize_html(payload["html"].as_str().unwrap_or_default())
+        }
         SearchProvider::Deepseek => deepseek::normalize_response(payload),
         SearchProvider::Serper => serper::normalize_response(payload),
         SearchProvider::GoogleCse => google_cse::normalize_response(payload),
