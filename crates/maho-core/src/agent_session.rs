@@ -28019,6 +28019,32 @@ impl AgentSession {
         options: maho_ext_api::SendMessageOptions,
         items: Vec<crate::extensions::types::SendMessageItem>,
     ) -> Result<Vec<crate::extensions::types::SendMessageReceipt>, String> {
+        let generation = self.user_abort_generation.load(Ordering::SeqCst);
+        let admitted = self
+            .admit_itemized(message.clone(), options.clone(), items.clone(), false)
+            .await;
+        let overtaken = options.trigger_turn
+            && generation != self.user_abort_generation.load(Ordering::SeqCst)
+            && !self.state().disposed
+            && admitted
+                .as_ref()
+                .is_err_and(|error| crate::itemized_send::dropped_before_its_turn(error));
+        if !overtaken {
+            return admitted;
+        }
+        self.wait_for_settled_work().await;
+        self.admit_itemized(message, options, items, true).await
+    }
+
+    /// Admits one itemized batch whole. One a person's stop overtook (senpi#9659) is kept but starts no turn: it is
+    /// held as notices under the Stop, or written for the next turn to see.
+    async fn admit_itemized(
+        &self,
+        message: maho_ext_api::CustomMessage,
+        options: maho_ext_api::SendMessageOptions,
+        items: Vec<crate::extensions::types::SendMessageItem>,
+        overtaken: bool,
+    ) -> Result<Vec<crate::extensions::types::SendMessageReceipt>, String> {
         let value = json!({"customType":message.custom_type,"content":message.content,"display":message.display,"details":message.details});
         let held = self.holds();
         let batch_held = held
@@ -28072,7 +28098,10 @@ impl AgentSession {
         let receipt = maho_ext_api::ExtensionActions::send_message_with_receipt(
             &SessionExtensionActions(Arc::downgrade(&self.inner)),
             message.clone(),
-            options,
+            maho_ext_api::SendMessageOptions {
+                trigger_turn: options.trigger_turn && !overtaken,
+                ..options
+            },
         )
         .map_err(|e| e.message)?;
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -28224,7 +28253,7 @@ impl AgentSession {
                 let deferred_guard = receipt.clone().map(|receipt| {
                     maho_ext_api::MessageDeliveryGuard::new(
                         receipt,
-                        "deferred custom message dropped before settlement",
+                        crate::itemized_send::DEFERRED_DROPPED,
                     )
                 });
                 let deferred_receipt = receipt.clone();
@@ -28253,7 +28282,7 @@ impl AgentSession {
                                 );
                                 if let Some(receipt) = &deferred_receipt {
                                     receipt.resolve_failed(
-                                        "deferred custom message cancelled before settlement",
+                                        crate::itemized_send::DEFERRED_CANCELLED,
                                     );
                                 }
                                 if let Some(guard) = &mut delivery_guard {
@@ -28298,9 +28327,7 @@ impl AgentSession {
                             || deferred_session.taken_back(deferred_ticket.as_deref())
                         {
                             if let Some(receipt) = &deferred_receipt {
-                                receipt.resolve_failed(
-                                    "deferred custom message cancelled before settlement",
-                                );
+                                receipt.resolve_failed(crate::itemized_send::DEFERRED_CANCELLED);
                             }
                             if let Some(guard) = &mut delivery_guard {
                                 guard.disarm();
@@ -28388,7 +28415,7 @@ impl AgentSession {
                 let mut delivery_guard = receipt.clone().map(|receipt| {
                     maho_ext_api::MessageDeliveryGuard::new(
                         receipt,
-                        "held engine wake dropped before release",
+                        crate::itemized_send::HELD_WAKE_DROPPED,
                     )
                 });
                 let generation = self.user_abort_generation.load(Ordering::SeqCst);
@@ -28404,7 +28431,7 @@ impl AgentSession {
                     {
                         if let Some(receipt) = &receipt {
                             receipt.resolve_failed(
-                                "held engine wake cancelled before turn started".to_owned(),
+                                crate::itemized_send::HELD_WAKE_CANCELLED.to_owned(),
                             );
                         }
                         if let Some(guard) = &mut delivery_guard {

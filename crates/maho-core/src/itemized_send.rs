@@ -16,6 +16,23 @@ pub struct QueuedDeliveryCleared {
     pub item_ids: Vec<String>,
 }
 
+/// Why a delivery that was to start a turn ended before the message was written or queued.
+pub const DEFERRED_DROPPED: &str = "deferred custom message dropped before settlement";
+pub const DEFERRED_CANCELLED: &str = "deferred custom message cancelled before settlement";
+pub const HELD_WAKE_DROPPED: &str = "held engine wake dropped before release";
+pub const HELD_WAKE_CANCELLED: &str = "held engine wake cancelled before turn started";
+
+/// Nothing of the message was kept, so its sender may send it again.
+pub fn dropped_before_its_turn(error: &str) -> bool {
+    [
+        DEFERRED_DROPPED,
+        DEFERRED_CANCELLED,
+        HELD_WAKE_DROPPED,
+        HELD_WAKE_CANCELLED,
+    ]
+    .contains(&error)
+}
+
 /// senpi `sameItems`: two batches carry the same item ids, in any order.
 pub fn same_items(a: &[String], b: &[String]) -> bool {
     let mut left: Vec<&String> = a.iter().collect();
