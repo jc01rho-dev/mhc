@@ -20,7 +20,14 @@ pub fn resolve_session_artifacts_dir(
     session_file: Option<&Path>,
 ) -> Result<SessionArtifactsDir, std::io::Error> {
     let dir = match session_file {
-        Some(path) => maho_core::session_artifacts::session_artifacts_dir(&path.to_string_lossy()),
+        // The naming rule of `maho_core::session_artifacts`, which this crate cannot depend on: keep them equal.
+        Some(path) => {
+            let path = path.to_string_lossy();
+            PathBuf::from(format!(
+                "{}-artifacts",
+                path.strip_suffix(".jsonl").unwrap_or(&path)
+            ))
+        }
         None => {
             let mut bytes = [0u8; 8];
             getrandom::fill(&mut bytes).map_err(std::io::Error::other)?;
