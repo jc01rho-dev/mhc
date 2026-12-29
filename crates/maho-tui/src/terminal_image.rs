@@ -362,6 +362,7 @@ fn detect_capabilities_from_environment(
         return plain(Some(ImageProtocol::Kitty), true, true);
     }
 
+    // A screen session inside Rex already returned above, as it does in the capabilities detector.
     if term_program == "rex" || is_rex_term_name(&term) {
         return plain(Some(ImageProtocol::Kitty), true, true);
     }

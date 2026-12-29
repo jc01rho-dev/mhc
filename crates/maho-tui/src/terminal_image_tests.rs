@@ -71,6 +71,8 @@ fn rex_terminal_gets_kitty_images_from_its_program_or_term_name() {
             ("TERM", "xterm-256color"),
         ][..],
         &[("TERM", "xterm-terex")][..],
+        // A screen session inside Rex is not Rex, matching the capabilities detector.
+        &[("TERM_PROGRAM", "rex"), ("TERM", "screen-256color")][..],
     ] {
         assert_eq!(
             detect(&crate::process_env::env_from(pairs)).images,
