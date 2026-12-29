@@ -1316,18 +1316,6 @@ fn is_disposable_entry(entry: &Value) -> bool {
     )
 }
 
-/// senpi `isConversationEntry`: a user or assistant message.
-fn is_conversation_entry(entry: &Value) -> bool {
-    entry_type(entry) == "message"
-        && matches!(
-            entry
-                .get("message")
-                .and_then(|message| message.get("role"))
-                .and_then(Value::as_str),
-            Some("user" | "assistant")
-        )
-}
-
 /// The header another manager wrote at `session_file`, when that line is all the file holds and it names the session of
 /// `own` in the same format version; `None` for a file that is missing or empty. Anything else is an error: those entries
 /// belong to another writer.
