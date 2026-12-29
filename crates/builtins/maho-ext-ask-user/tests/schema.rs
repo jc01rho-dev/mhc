@@ -23,14 +23,30 @@ fn required_question_flag_is_optional_boolean() {
         };
         let mut args = json!({"questions":[question]});
         args[wait] = json!(true);
-        assert!(to_canonical(variant, &args, "r".into(), None).is_ok());
-        args["required"] = json!(true);
-        assert!(to_canonical(variant, &args, "r".into(), None).is_ok());
-        args["required"] = json!("yes");
-        assert_eq!(
-            to_canonical(variant, &args, "r".into(), None).unwrap_err(),
-            "required must be a boolean when present"
+        assert!(
+            !to_canonical(variant, &args, "r".into(), None)
+                .unwrap()
+                .required
         );
+        // senpi#9850 renamed the parameter; a call under its old name still has to pass the schema and
+        // gate the action.
+        let present = answer_required_name(variant);
+        for name in ["required", present] {
+            args[name] = json!(true);
+            assert!(
+                to_canonical(variant, &args, "r".into(), None)
+                    .unwrap()
+                    .required
+            );
+            args[name] = json!("yes");
+            assert_eq!(
+                to_canonical(variant, &args, "r".into(), None).unwrap_err(),
+                format!("{present} must be a boolean when present")
+            );
+            args.as_object_mut()
+                .unwrap_or_else(|| panic!("object arguments"))
+                .remove(name);
+        }
     }
 }
 #[test]
