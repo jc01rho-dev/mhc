@@ -9863,8 +9863,8 @@ impl AgentSession {
             ) {
                 self.write_notice(message);
                 wrote_notice = true;
-            } else if let Err(error_message) = self.append_extension_custom_message(message) {
-                self.emit(AgentSessionEvent::ContinuationError { error_message });
+            } else {
+                self.record_without_turn(message);
             }
         }
         if wrote_notice {
@@ -26453,6 +26453,8 @@ impl AgentSession {
         }
         self.agent_run_active.store(false, Ordering::SeqCst);
         self.turn_started_at_ms.store(0, Ordering::SeqCst);
+        // No later tool boundary writes a message this run accepted after its last one (senpi#9657).
+        self.flush_pending_custom_messages();
         self.idle_holds.run_settled();
         // senpi#3900: a kept queue (a `keepQueued` abort's, or the one a person's Stop kept) starts its own
         // run, so this end resolves as `queued`; a required-compaction refusal still holds it.
@@ -28226,7 +28228,10 @@ impl AgentSession {
                     )
                 });
                 let deferred_receipt = receipt.clone();
-                if options.trigger_turn {
+                // A person's stop drops only a message that asks for a turn; any other one is still delivered (senpi#9657).
+                if options.trigger_turn
+                    && options.deliver_as != Some(maho_ext_api::DeliverAs::NextTurn)
+                {
                     let spawner = self.clone();
                     let deferred_flight = flight_guard.take();
                     settled_delivery.defer_trigger_turn(move |claim| {
@@ -28290,10 +28295,6 @@ impl AgentSession {
                         if deferred_session.state().disposed
                             || deferred_session.monitor_generation.load(Ordering::SeqCst)
                                 != deferred_generation
-                            || deferred_session
-                                .user_abort_generation
-                                .load(Ordering::SeqCst)
-                                != deferred_abort_generation
                             || deferred_session.taken_back(deferred_ticket.as_deref())
                         {
                             if let Some(receipt) = &deferred_receipt {
@@ -28776,6 +28777,13 @@ impl AgentSession {
                 if user_abort_generation != self.user_abort_generation.load(Ordering::SeqCst) {
                     return Ok(false);
                 }
+            }
+            // A wake on the head model has no user message to reset the previous turn's walk; one still on a fallback
+            // continues it, including the network-blip hold (senpi#3709, senpi#9519).
+            if let Some(controller) = self.retry_fallback.lock().await.as_mut()
+                && controller.state.is_none()
+            {
+                controller.reset_turn();
             }
             delivery_gate(
                 delivery,
