@@ -34,7 +34,7 @@ pub mod notify;
 pub mod orphan_reaper;
 pub mod output_format;
 pub mod pipe_fallback;
-pub mod process_descendants;
+pub use maho_tools::process_descendants;
 pub mod process_identity;
 pub mod prompt;
 pub mod restore;
