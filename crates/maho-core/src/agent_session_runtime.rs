@@ -778,55 +778,90 @@ impl AgentSessionRuntime {
         Ok(())
     }
 
+    // &mut self serializes replacement turns. Once teardown disposed the old session its shutdown
+    // already closed the announcement; never deliver an error to its successor.
+    async fn close_announced_switch(
+        &self,
+        reason: maho_ext_api::SessionReason,
+        target: Option<&str>,
+        result: Result<bool, AgentSessionRuntimeError>,
+    ) -> Result<bool, AgentSessionRuntimeError> {
+        if !self.session_disposed && !matches!(result, Ok(true)) {
+            self.session
+                .runtime_emit_attachment(maho_ext_api::ExtensionEvent::SessionSwitchFailed {
+                    reason,
+                    target_session_file: target.map(str::to_owned),
+                    cancelled: result.is_ok(),
+                    error_message: result.as_ref().err().map(ToString::to_string),
+                })
+                .await;
+        }
+        result
+    }
+
     /// Returns `Ok(false)` when `session_before_switch` cancelled (senpi `{ cancelled: true }`).
     pub async fn switch_session(
         &mut self,
         session_path: &str,
         options: SwitchSessionOptions,
     ) -> Result<bool, AgentSessionRuntimeError> {
-        if self
-            .session
-            .runtime_before_switch(
+        let result = async {
+            if self
+                .session
+                .runtime_before_switch(
+                    maho_ext_api::SessionReason::Resume,
+                    Some(session_path.to_owned()),
+                )
+                .await?
+            {
+                return Ok(false);
+            }
+            // PERF-DIVERGENCE(core/agent-session-runtime.ts): upstream `SessionManager.open` reads and parses the
+            // whole target file inline; it runs on the blocking pool here, so the shared runtime keeps serving.
+            let open_path = session_path.to_owned();
+            let open_cwd_override = options.cwd_override.clone();
+            let opened = tokio::task::spawn_blocking(move || {
+                crate::session_manager::SessionManager::open(
+                    &open_path,
+                    None,
+                    open_cwd_override.as_deref(),
+                    None,
+                )
+            })
+            .await;
+            let manager = match opened {
+                Ok(opened) => opened?,
+                // The inline open would have panicked on this thread; keep that. A cancelled task only
+                // happens while the runtime shuts down.
+                Err(error) => match error.try_into_panic() {
+                    Ok(panic) => std::panic::resume_unwind(panic),
+                    Err(error) => return Err(error.to_string().into()),
+                },
+            };
+            self.check_switch_target(&manager)?;
+            assert_session_cwd_exists(&manager, &self.services.cwd)?;
+            if let Some(error) =
+                crate::session_cwd::session_cwd_not_directory(manager.cwd(), manager.session_file())
+                    .await
+            {
+                return Err(error.into());
+            }
+            let cwd = manager.cwd().to_owned();
+            self.apply_replacement(manager, cwd, maho_ext_api::SessionReason::Resume)
+                .await?;
+            Ok(true)
+        }
+        .await;
+        if !self
+            .close_announced_switch(
                 maho_ext_api::SessionReason::Resume,
-                Some(session_path.to_owned()),
+                Some(session_path),
+                result,
             )
             .await?
         {
             return Ok(false);
         }
-        // PERF-DIVERGENCE(core/agent-session-runtime.ts): upstream `SessionManager.open` reads and parses the
-        // whole target file inline; it runs on the blocking pool here, so the shared runtime keeps serving.
-        let open_path = session_path.to_owned();
-        let open_cwd_override = options.cwd_override.clone();
-        let opened = tokio::task::spawn_blocking(move || {
-            crate::session_manager::SessionManager::open(
-                &open_path,
-                None,
-                open_cwd_override.as_deref(),
-                None,
-            )
-        })
-        .await;
-        let manager = match opened {
-            Ok(opened) => opened?,
-            // The inline open would have panicked on this thread; keep that. A cancelled task only
-            // happens while the runtime shuts down.
-            Err(error) => match error.try_into_panic() {
-                Ok(panic) => std::panic::resume_unwind(panic),
-                Err(error) => return Err(error.to_string().into()),
-            },
-        };
-        self.check_switch_target(&manager)?;
-        assert_session_cwd_exists(&manager, &self.services.cwd)?;
-        if let Some(error) =
-            crate::session_cwd::session_cwd_not_directory(manager.cwd(), manager.session_file())
-                .await
-        {
-            return Err(error.into());
-        }
-        let cwd = manager.cwd().to_owned();
-        self.apply_replacement(manager, cwd, maho_ext_api::SessionReason::Resume)
-            .await?;
         self.finish_session_replacement(options.with_session)
             .await?;
         Ok(true)
@@ -837,35 +872,45 @@ impl AgentSessionRuntime {
         &mut self,
         options: maho_ext_api::NewSessionOptions,
     ) -> Result<bool, AgentSessionRuntimeError> {
-        if self
-            .session
-            .runtime_before_switch(maho_ext_api::SessionReason::New, None)
+        let result = async {
+            if self
+                .session
+                .runtime_before_switch(maho_ext_api::SessionReason::New, None)
+                .await?
+            {
+                return Ok(false);
+            }
+            let cwd = self.services.cwd.clone();
+            let new_options = options.parent_session.map(|parent_session| {
+                crate::session_manager::NewSessionOptions {
+                    id: None,
+                    parent_session: Some(parent_session),
+                    forked_from_leaf_id: None,
+                    spawned_by: None,
+                }
+            });
+            let manager = self.session.with_session_manager(|current| {
+                if current.is_persisted() {
+                    crate::session_manager::SessionManager::create(
+                        &cwd,
+                        Some(current.session_dir()),
+                        new_options,
+                    )
+                } else {
+                    crate::session_manager::SessionManager::in_memory(&cwd, new_options, None)
+                }
+            });
+            self.apply_replacement(manager, cwd, maho_ext_api::SessionReason::New)
+                .await?;
+            Ok(true)
+        }
+        .await;
+        if !self
+            .close_announced_switch(maho_ext_api::SessionReason::New, None, result)
             .await?
         {
             return Ok(false);
         }
-        let cwd = self.services.cwd.clone();
-        let new_options = options.parent_session.map(|parent_session| {
-            crate::session_manager::NewSessionOptions {
-                id: None,
-                parent_session: Some(parent_session),
-                forked_from_leaf_id: None,
-                spawned_by: None,
-            }
-        });
-        let manager = self.session.with_session_manager(|current| {
-            if current.is_persisted() {
-                crate::session_manager::SessionManager::create(
-                    &cwd,
-                    Some(current.session_dir()),
-                    new_options,
-                )
-            } else {
-                crate::session_manager::SessionManager::in_memory(&cwd, new_options, None)
-            }
-        });
-        self.apply_replacement(manager, cwd, maho_ext_api::SessionReason::New)
-            .await?;
         // senpi runs `setup` on the new manager, then rebuilds the agent messages from it.
         if options.setup.is_some() {
             self.session
@@ -1024,48 +1069,62 @@ impl AgentSessionRuntime {
             }
         }
         let destination = destination.to_string_lossy().into_owned();
-        if self
-            .session
-            .runtime_before_switch(
+        let result = async {
+            if self
+                .session
+                .runtime_before_switch(
+                    maho_ext_api::SessionReason::Resume,
+                    Some(destination.clone()),
+                )
+                .await?
+            {
+                return Ok(false);
+            }
+            // senpi takes the shared host's write grant for the destination before copying into it.
+            crate::session_write_reservation::reserve_session_write(&destination);
+            if !stored {
+                let (source, target) = (source.to_path_buf(), destination.clone());
+                tokio::task::spawn_blocking(move || -> std::io::Result<u64> {
+                    let mut input = std::fs::File::open(source)?;
+                    let mut output = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&target)?;
+                    std::io::copy(&mut input, &mut output)
+                })
+                .await
+                .map_err(std::io::Error::other)??;
+            }
+            let manager = crate::session_manager::SessionManager::open(
+                &destination,
+                Some(&directory),
+                cwd_override,
+                None,
+            )?;
+            self.check_switch_target(&manager)?;
+            assert_session_cwd_exists(&manager, &self.services.cwd)?;
+            if let Some(error) =
+                crate::session_cwd::session_cwd_not_directory(manager.cwd(), manager.session_file())
+                    .await
+            {
+                return Err(error.into());
+            }
+            let cwd = manager.cwd().to_owned();
+            self.apply_replacement(manager, cwd, maho_ext_api::SessionReason::Resume)
+                .await?;
+            Ok(true)
+        }
+        .await;
+        if !self
+            .close_announced_switch(
                 maho_ext_api::SessionReason::Resume,
-                Some(destination.clone()),
+                Some(&destination),
+                result,
             )
             .await?
         {
             return Ok(false);
         }
-        // senpi takes the shared host's write grant for the destination before copying into it.
-        crate::session_write_reservation::reserve_session_write(&destination);
-        if !stored {
-            let (source, target) = (source.to_path_buf(), destination.clone());
-            tokio::task::spawn_blocking(move || -> std::io::Result<u64> {
-                let mut input = std::fs::File::open(source)?;
-                let mut output = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&target)?;
-                std::io::copy(&mut input, &mut output)
-            })
-            .await
-            .map_err(std::io::Error::other)??;
-        }
-        let manager = crate::session_manager::SessionManager::open(
-            &destination,
-            Some(&directory),
-            cwd_override,
-            None,
-        )?;
-        self.check_switch_target(&manager)?;
-        assert_session_cwd_exists(&manager, &self.services.cwd)?;
-        if let Some(error) =
-            crate::session_cwd::session_cwd_not_directory(manager.cwd(), manager.session_file())
-                .await
-        {
-            return Err(error.into());
-        }
-        let cwd = manager.cwd().to_owned();
-        self.apply_replacement(manager, cwd, maho_ext_api::SessionReason::Resume)
-            .await?;
         self.finish_session_replacement(None).await?;
         Ok(true)
     }
@@ -2166,6 +2225,121 @@ mod tests {
             dir,
             AgentSessionRuntime::new(created.session, services, Vec::new(), None, None),
         )
+    }
+
+    #[tokio::test]
+    async fn an_announced_switch_closes_only_if_the_original_session_stays() {
+        use maho_ext_api::{
+            EventKind, EventResult, ExtensionEvent, SessionBeforeSwitchResult, SessionReason,
+        };
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let (dir, mut runtime) = runtime_fixture().await;
+        let imports = dir.path().join("imports");
+        let cwd = runtime.cwd().to_owned();
+        runtime.session().with_session_manager_mut(|manager| {
+            *manager = crate::session_manager::SessionManager::create(&cwd, imports.to_str(), None);
+        });
+        let source = dir.path().join("broken.jsonl");
+        std::fs::write(&source, "not json\n").expect("corrupt session");
+        let path = source.to_str().expect("utf8");
+        let veto = Arc::new(AtomicBool::new(true));
+        let closed = Arc::new(Mutex::new(Vec::new()));
+        let mut extension = recording_extension(
+            runtime.session(),
+            "<inline:close-switch>",
+            &[],
+            Default::default(),
+        );
+        let refuse = veto.clone();
+        extension.handlers.insert(
+            EventKind::SessionBeforeSwitch,
+            vec![Arc::new(move |_, _| {
+                let cancel = Some(refuse.load(Ordering::Relaxed));
+                Box::pin(async move {
+                    Ok(EventResult::SessionBefore(SessionBeforeSwitchResult {
+                        cancel,
+                        ..Default::default()
+                    }))
+                })
+            })],
+        );
+        let events = closed.clone();
+        extension.handlers.insert(
+            EventKind::SessionSwitchFailed,
+            vec![Arc::new(move |event, _| {
+                if let ExtensionEvent::SessionSwitchFailed {
+                    reason,
+                    target_session_file,
+                    cancelled,
+                    error_message,
+                } = event
+                {
+                    events.lock().expect("events").push((
+                        *reason,
+                        target_session_file.clone(),
+                        *cancelled,
+                        error_message.clone(),
+                    ));
+                }
+                Box::pin(async { Ok(EventResult::None) })
+            })],
+        );
+        let context = crate::sdk::extension_context::create(runtime.session());
+        runtime
+            .session()
+            .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+                vec![extension],
+                Default::default(),
+                Default::default(),
+                context,
+            ))
+            .await;
+        assert!(!runtime.new_session(Default::default()).await.expect("veto"));
+        assert!(
+            !runtime
+                .switch_session(path, Default::default())
+                .await
+                .expect("veto")
+        );
+        veto.store(false, Ordering::Relaxed);
+        let switch_error = runtime
+            .switch_session(path, Default::default())
+            .await
+            .expect_err("invalid session");
+        let import_error = runtime
+            .import_from_jsonl(path, None)
+            .await
+            .expect_err("invalid import");
+        assert_eq!(
+            *closed.lock().expect("events"),
+            [
+                (SessionReason::New, None, true, None),
+                (SessionReason::Resume, Some(path.to_owned()), true, None),
+                (
+                    SessionReason::Resume,
+                    Some(path.to_owned()),
+                    false,
+                    Some(switch_error.to_string())
+                ),
+                (
+                    SessionReason::Resume,
+                    Some(imports.join("broken.jsonl").to_string_lossy().into_owned()),
+                    false,
+                    Some(import_error.to_string())
+                ),
+            ]
+        );
+        assert!(
+            runtime
+                .new_session(Default::default())
+                .await
+                .expect("replace")
+        );
+        assert_eq!(closed.lock().expect("events").len(), 4);
     }
 
     #[tokio::test]
