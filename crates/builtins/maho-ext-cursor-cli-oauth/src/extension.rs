@@ -133,15 +133,21 @@ impl Extension for CursorCliExtension {
                 maho_ext_api::EventKind::SessionExtensionsRemoved,
             ] {
                 let shutdown = shutdown.clone();
+                let router = self.router.clone();
                 let catalog_refresh = self.catalog_refresh.clone();
                 api.on(
                     kind,
-                    Arc::new(move |_, _| {
+                    Arc::new(move |event, ctx| {
                         shutdown.abort(None);
+                        let router = router.clone();
+                        let clear = matches!(event, maho_ext_api::ExtensionEvent::SessionShutdown(e) if e.reason != maho_ext_api::SessionReason::Reload);
                         let task = catalog_refresh
                             .as_ref()
                             .and_then(|task| task.lock().expect("catalog task").take());
                         Box::pin(async move {
+                            if clear && let Some(router) = router {
+                                router.lock().await.clear(ctx.session_manager.session_id());
+                            }
                             if let Some(task) = task {
                                 task.await.map_err(|error| {
                                     maho_ext_api::ExtensionFailure::new(error.to_string())
