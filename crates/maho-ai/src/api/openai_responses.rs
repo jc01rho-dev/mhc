@@ -1810,8 +1810,9 @@ pub struct ParseWebSocketOptions {
     pub invalid_json_prefix: Option<&'static str>,
     /// The per-wait idle timeout (`0`/absent disables it).
     pub idle_timeout_ms: Option<u64>,
-    /// Where transport activity is counted. A message and a ping/pong frame both show a healthy
-    /// connection, so a long silent reasoning turn is not cancelled by the transport watchdog.
+    /// Where transport activity is counted: a message and a ping/pong frame both show a healthy
+    /// connection, so a long silent reasoning turn is not cancelled by the transport watchdog. This
+    /// is the stream's provider chunk counter, the one the watchdog reads (senpi#9277).
     pub activity: Option<AssistantMessageEventStream>,
 }
 

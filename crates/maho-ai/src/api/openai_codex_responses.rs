@@ -2692,11 +2692,7 @@ mod tests {
         .await;
         assert!(failure.is_none(), "{failure:?}");
         assert_eq!(frames.len(), 1);
-        assert!(
-            activity.provider_chunk_count() >= 2,
-            "the ping and the message both count: {}",
-            activity.provider_chunk_count()
-        );
+        assert_eq!(activity.provider_chunk_count(), 2);
         server.abort();
     }
 
