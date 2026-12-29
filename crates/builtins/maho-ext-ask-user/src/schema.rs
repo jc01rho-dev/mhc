@@ -9,6 +9,39 @@ pub enum AskUserVariant {
     Codex,
     Claude,
 }
+/// The parameter that says whether an action depends on the answer. It must not be named `required`:
+/// Kimi reads a property of that name as the schema's own list and calls the tool with no arguments
+/// (senpi#9850).
+pub fn answer_required_name(variant: AskUserVariant) -> &'static str {
+    if variant == AskUserVariant::Codex {
+        "answer_required"
+    } else {
+        "answerRequired"
+    }
+}
+/// A call's arguments under the tool's present parameter names. Calls recorded before senpi#9850, and a
+/// model that copies one, say `required`; that keeps its meaning.
+pub fn with_present_names(variant: AskUserVariant, args: &Value) -> Value {
+    let Some(required) = args.get("required") else {
+        return args.clone();
+    };
+    let mut renamed = args.clone();
+    if let Some(object) = renamed.as_object_mut() {
+        object.remove("required");
+        let name = answer_required_name(variant);
+        if !object.contains_key(name) {
+            object.insert(name.into(), required.clone());
+        }
+    }
+    renamed
+}
+/// Whether the call says that an action depends on the answer.
+pub fn answer_required(variant: AskUserVariant, args: &Value) -> bool {
+    with_present_names(variant, args)
+        .get(answer_required_name(variant))
+        .and_then(Value::as_bool)
+        == Some(true)
+}
 fn text(value: &Value, key: &str) -> String {
     value
         .get(key)
@@ -56,11 +89,13 @@ fn canonical(
     timeout_ms: Option<u64>,
     options_required: bool,
 ) -> Result<QuestionRequest, String> {
+    let args = with_present_names(variant, args);
+    let required_name = answer_required_name(variant);
     if args
-        .get("required")
+        .get(required_name)
         .is_some_and(|required| !required.is_boolean())
     {
-        return Err("required must be a boolean when present".into());
+        return Err(format!("{required_name} must be a boolean when present"));
     }
     let wait_key = if variant == AskUserVariant::Codex {
         "wait_for_answer"
@@ -161,6 +196,6 @@ fn canonical(
         questions,
         wait_for_answer,
         timeout_ms: timeout_ms.unwrap_or(DEFAULT_ASK_USER_TIMEOUT_MS),
-        required: args.get("required").and_then(Value::as_bool) == Some(true),
+        required: args.get(required_name).and_then(Value::as_bool) == Some(true),
     })
 }

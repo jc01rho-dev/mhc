@@ -5,6 +5,8 @@ use serde_json::json;
 fn codex_schema_requires_wait_flag_and_bounded_choices() {
     let schema = codex_params();
     assert_eq!(schema["required"], json!(["questions", "wait_for_answer"]));
+    assert_eq!(schema["properties"]["answer_required"]["type"], "boolean");
+    assert!(schema["properties"].get("required").is_none());
     assert_eq!(schema["additionalProperties"], false);
     assert_eq!(schema["properties"]["questions"]["maxItems"], 3);
     assert_eq!(
@@ -21,6 +23,8 @@ fn codex_schema_requires_wait_flag_and_bounded_choices() {
 fn claude_schema_requires_options_and_multi_select() {
     let schema = claude_params();
     assert_eq!(schema["required"], json!(["questions", "waitForAnswer"]));
+    assert_eq!(schema["properties"]["answerRequired"]["type"], "boolean");
+    assert!(schema["properties"].get("required").is_none());
     assert_eq!(schema["properties"]["questions"]["maxItems"], 4);
     assert_eq!(
         schema["properties"]["questions"]["items"]["required"],
