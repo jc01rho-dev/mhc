@@ -22697,6 +22697,182 @@ async fn truncate_agent_messages_keeps_only_the_last_user_turn() {
     );
 }
 
+/// A session whose last turn was answered, with the context at `tokens`; `replies` answer what runs next.
+fn answered_session(tokens: u64, replies: &[&str]) -> AgentSession {
+    let session = retry_session(
+        replies
+            .iter()
+            .map(|reply| {
+                maho_ai::providers::faux::faux_assistant_message(*reply, Default::default())
+            })
+            .collect(),
+        0,
+    );
+    session.agent.set_model(test_model());
+    let mut answered =
+        maho_ai::providers::faux::faux_assistant_message("answered", Default::default());
+    answered.usage.input = tokens;
+    session.with_session_manager_mut(|manager| {
+        for (at, text) in ["task", "next task"].into_iter().enumerate() {
+            manager.append_message(serde_json::json!({"role":"user","content":[{"type":"text","text":text}],"timestamp":at}));
+            manager.append_message(serde_json::to_value(&answered).expect("answered"));
+        }
+    });
+    session.rebuild_session_context().expect("context");
+    session.with_settings_manager_mut(|manager| manager.apply_overrides(&Map::from_iter([
+        ("compaction".to_owned(), serde_json::json!({"keepRecentTokens":1,"reserveTokens":20000,"reserveScalingEnabled":false})),
+    ])));
+    session
+}
+
+fn queue_late_input(session: &AgentSession) {
+    session.agent.follow_up(
+        session_message_from_value(
+            serde_json::json!({"role":"user","content":"late input","timestamp":0}),
+        )
+        .expect("late input"),
+    );
+}
+
+async fn finish_bounded(session: &AgentSession) {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.finish_provider_turn(),
+    )
+    .await
+    .expect("bounded finish")
+    .expect("finish");
+}
+
+/// senpi#9618: input that joined the queue while the run's last automatic compaction ended waited for the
+/// person's next prompt.
+#[tokio::test]
+async fn input_queued_as_an_automatic_compaction_ends_runs_next() {
+    let session = answered_session(120_000, &["late reply"]);
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:late-input>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::SessionBeforeCompact,
+        vec![Arc::new(|event, _| {
+            let maho_ext_api::ExtensionEvent::SessionBeforeCompact(event) = event else {
+                panic!("preparation");
+            };
+            let result = maho_ext_api::CompactionResult {
+                summary: "digest".to_owned(),
+                first_kept_entry_id: event.preparation.first_kept_entry_id.clone(),
+                tokens_before: event.preparation.tokens_before,
+                details: None,
+            };
+            Box::pin(async move {
+                Ok(maho_ext_api::EventResult::SessionBefore(
+                    maho_ext_api::SessionBeforeEventResult {
+                        compaction: Some(result),
+                        ..Default::default()
+                    },
+                ))
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let compactions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (counted, queued_on) = (compactions.clone(), session.clone());
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if let AgentSessionEvent::CompactionEnd {
+            accepted: Some(true),
+            ..
+        } = event
+            && counted.fetch_add(1, Ordering::SeqCst) == 0
+        {
+            queue_late_input(&queued_on);
+        }
+    }));
+
+    finish_bounded(&session).await;
+
+    assert_eq!(compactions.load(Ordering::SeqCst), 1);
+    assert!(!session.agent.has_queued_messages());
+    assert_eq!(
+        session.get_last_assistant_text().as_deref(),
+        Some("late reply")
+    );
+}
+
+/// senpi#9618: the settle boundary is the last place a run's own work can queue input before the run is over.
+#[tokio::test]
+async fn input_queued_while_the_settle_boundary_runs_starts_its_turn() {
+    let session = answered_session(10, &["late reply"]);
+    let boundaries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (counted, queued_on) = (boundaries.clone(), session.clone());
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:late-input>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::AgentBeforeSettle,
+        vec![Arc::new(move |_, _| {
+            if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+                queue_late_input(&queued_on);
+            }
+            Box::pin(async { Ok(maho_ext_api::EventResult::None) })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+
+    finish_bounded(&session).await;
+
+    assert_eq!(
+        boundaries.load(Ordering::SeqCst),
+        2,
+        "the late turn settles too"
+    );
+    assert!(!session.agent.has_queued_messages());
+    assert_eq!(
+        session.get_last_assistant_text().as_deref(),
+        Some("late reply")
+    );
+}
+
+#[tokio::test]
+async fn input_behind_an_answer_stays_queued_after_a_stop_or_a_refused_compaction() {
+    for stopped in [true, false] {
+        let session = answered_session(10, &["must not run"]);
+        queue_late_input(&session);
+        {
+            let mut state = session.state();
+            state.user_aborted = stopped;
+            state.required_compaction_admission_error =
+                (!stopped).then(|| RequiredCompactionError.to_string());
+        }
+
+        finish_bounded(&session).await;
+
+        assert!(session.agent.has_queued_messages(), "stopped: {stopped}");
+        assert_eq!(
+            session.get_last_assistant_text().as_deref(),
+            Some("answered"),
+            "stopped: {stopped}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn required_threshold_compaction_precedes_retry_start() {
     let session = retry_session(
