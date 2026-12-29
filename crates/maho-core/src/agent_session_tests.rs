@@ -21939,6 +21939,115 @@ async fn rate_limit_body_hint_drives_tier_delay_without_marker() {
     assert_eq!(*lock(&observed), Some(500));
 }
 
+// senpi#9659: a batch sent while agent_settled handlers run is dropped by a person's stop. It is kept and answered,
+// and the next turn sees it.
+#[tokio::test]
+async fn an_itemized_batch_a_stop_overtakes_in_the_settle_window_is_kept_without_a_turn() {
+    let session = retry_session(
+        vec![
+            maho_ai::providers::faux::faux_assistant_message("first", Default::default()),
+            maho_ai::providers::faux::faux_assistant_message("second", Default::default()),
+        ],
+        0,
+    );
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let settle_gate = Arc::new(Mutex::new(Some((entered_tx, release_rx))));
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:slow-agent-settled>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::AgentSettled,
+        vec![Arc::new(move |_event, _| {
+            let gate = lock(&settle_gate).take();
+            Box::pin(async move {
+                if let Some((entered, release)) = gate {
+                    let _ = entered.send(());
+                    let _ = release.await;
+                }
+                Ok(maho_ext_api::EventResult::None)
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let first_session = session.clone();
+    let first =
+        tokio::spawn(async move { first_session.prompt("first", Default::default()).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx)
+        .await
+        .expect("first prompt reached agent_settled")
+        .expect("settle handler entered");
+
+    let generation = session.user_abort_generation.load(Ordering::SeqCst);
+    let mut sending = Box::pin(session.send_itemized_message(
+        maho_ext_api::CustomMessage {
+            custom_type: "child_result".to_owned(),
+            content: vec![maho_tools::definition::ToolContent::text("child result")],
+            display: false,
+            details: None,
+        },
+        maho_ext_api::SendMessageOptions {
+            trigger_turn: true,
+            ..Default::default()
+        },
+        vec![crate::extensions::types::SendMessageItem {
+            item_id: "child-1".to_owned(),
+            producer: "child".to_owned(),
+            run_ref: None,
+            content: None,
+            details: None,
+        }],
+    ));
+    // One poll registers the batch in the open settle window; the receipt waits for the window to close.
+    {
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(
+            std::future::Future::poll(sending.as_mut(), &mut context).is_pending(),
+            "the batch waits in the settle window"
+        );
+    }
+    let stopping = session.clone();
+    tokio::spawn(async move { stopping.abort().await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while session.user_abort_generation.load(Ordering::SeqCst) == generation {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the abort begins");
+    let _ = release_tx.send(());
+    let receipts = tokio::time::timeout(std::time::Duration::from_secs(5), sending)
+        .await
+        .expect("bounded send")
+        .expect("the overtaken batch is kept");
+    assert_eq!(receipts[0].item_id, "child-1");
+    tokio::time::timeout(std::time::Duration::from_secs(5), first)
+        .await
+        .expect("first prompt settles")
+        .expect("join")
+        .expect("first prompt");
+
+    // The second response was never asked for: the overtaken batch started no turn.
+    assert_eq!(session.get_last_assistant_text().as_deref(), Some("first"));
+    let written = session.with_session_manager(|manager| {
+        manager
+            .entries()
+            .iter()
+            .any(|entry| entry["customType"] == "child_result")
+    });
+    assert!(written, "the overtaken batch is in the transcript");
+    assert!(!session.agent.has_queued_messages());
+}
+
 #[tokio::test]
 async fn settled_handler_followup_owns_work_until_second_turn_is_idle() {
     let session = retry_session(
