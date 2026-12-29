@@ -12,7 +12,7 @@ use crate::git::command::{exists, git, git_result, str_args};
 use crate::git::detach_git_dir::{
     DetachOutcome, NestedGitResult, detach_git_dir, scan_nested_git_dirs,
 };
-use crate::owner::{IsolationOwner, write_owner_marker};
+use crate::owner::{IsolationOwner, RETAINED_FILE, SAVED_FILE, write_owner_marker};
 use crate::process_identity::get_process_start_identity;
 use crate::sweep::BackendRef;
 use crate::util::{dirname, home_dir, now_ms, random_hex};
@@ -236,17 +236,40 @@ pub fn cleanup_isolation(handle: &IsolationHandle) -> Result<()> {
     remove_dir_all_force(&handle.base_dir)
 }
 
+/// Records in the clone itself that the child's work reached the artifacts and nothing was left behind. The clone root
+/// is shared by every project, and only the project that ran the child has its record, so any other sweep goes by this.
+pub fn mark_isolation_saved(base_dir: &Path) -> Result<()> {
+    std::fs::write(
+        base_dir.join(SAVED_FILE),
+        serde_json::json!({ "saved_at": now_ms() }).to_string(),
+    )?;
+    Ok(())
+}
+
 pub fn retain_isolation(handle: &IsolationHandle, reason: &str) -> Result<PathBuf> {
+    retain_clone(
+        &handle.base_dir,
+        &|from, to| handle.relocate(from, to),
+        reason,
+    )
+}
+
+/// Renames a clone aside so that no sweep takes it, and returns its new place.
+pub fn retain_clone(
+    base_dir: &Path,
+    relocate: &dyn Fn(&Path, &Path) -> Result<()>,
+    reason: &str,
+) -> Result<PathBuf> {
     let retained = PathBuf::from(format!(
         "{}.retained-{}-{}",
-        handle.base_dir.to_string_lossy(),
+        base_dir.to_string_lossy(),
         now_ms(),
         random_hex(6)
     ));
     std::fs::write(
-        handle.base_dir.join(".omo-isolation-retained.json"),
+        base_dir.join(RETAINED_FILE),
         serde_json::json!({ "reason": reason }).to_string(),
     )?;
-    handle.relocate(&handle.base_dir, &retained)?;
+    relocate(base_dir, &retained)?;
     Ok(retained)
 }

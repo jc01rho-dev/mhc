@@ -1,12 +1,14 @@
 //! TTL expiry sweep (`lifecycle/ttl.ts`): two-phase tombstone then expunge.
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use super::context::{LifecycleContext, is_terminal};
 use super::destroy::destroy_resident_task;
 use super::errors::LifecycleError;
 use super::port::DestroyCause;
 use super::types::CleanupResult;
+use crate::isolation::owes_isolated_work;
 use crate::state::{ResidencyState, TaskRecord, TaskStatus};
 use crate::store::TombstoneResult;
 
@@ -26,11 +28,11 @@ pub fn cleanup_expired_records(
                 None
             }
         };
-        context.store.complete_expunge(&task_id)?;
-        if let Some(record) = record {
-            crate::manager::names::release_deleted_task_name(context.store.state_dir(), &record);
+        if complete_expired_record(context, &task_id, record.as_ref())? {
+            result.deleted.push(task_id);
+        } else {
+            result.retained.push(task_id);
         }
-        result.deleted.push(task_id);
     }
 
     let cutoff = (context.now)() - context.config.ttl_ms;
@@ -59,11 +61,58 @@ pub fn cleanup_expired_records(
         {
             destroy_resident_task(context, &record.task_id, DestroyCause::Ttl, Some(pid))?;
         }
-        context.store.complete_expunge(&record.task_id)?;
-        crate::manager::names::release_deleted_task_name(context.store.state_dir(), &tombstoned);
-        result.deleted.push(record.task_id);
+        if complete_expired_record(context, &record.task_id, Some(&tombstoned))? {
+            result.deleted.push(record.task_id);
+        } else {
+            result.retained.push(record.task_id);
+        }
     }
     Ok(result)
+}
+
+/// Deletes a tombstoned record and the clone of its finished child. The record is the only proof that its clone is
+/// finished: once it is gone the startup sweep reads a daemon-hosted owner as unknown forever. So the clone goes first,
+/// or the record is put back and `false` is returned.
+fn complete_expired_record(
+    context: &LifecycleContext,
+    task_id: &str,
+    record: Option<&TaskRecord>,
+) -> Result<bool, LifecycleError> {
+    if let Some(record) = record
+        && let Some(isolation) = record.isolation.as_ref()
+    {
+        // A sweep that died, or an older version, may have begun to expire a record that must stay.
+        if holds_only_copy(record) {
+            context.store.restore_expunging(task_id)?;
+            return Ok(false);
+        }
+        if let Some(runtime) = context.isolation.as_deref()
+            && let Err(error) = runtime.reclaim(Path::new(&isolation.spec.base_dir), task_id)
+        {
+            utils::logger::log(
+                "senpi-task TTL kept a record whose isolation clone could not be removed",
+                Some(&serde_json::json!({ "taskId": task_id, "error": error.to_string() })),
+            );
+            context.store.restore_expunging(task_id)?;
+            return Ok(false);
+        }
+    }
+    context.store.complete_expunge(task_id)?;
+    if let Some(record) = record {
+        crate::manager::names::release_deleted_task_name(context.store.state_dir(), record);
+    }
+    Ok(true)
+}
+
+/// The clone of a finished task whose work was never captured is that work's only copy, and the record is what names
+/// it. Removing the clone by hand lets the record expire.
+fn holds_only_copy(record: &TaskRecord) -> bool {
+    record.isolation.as_ref().is_some_and(|isolation| {
+        owes_isolated_work(record, &|candidate| is_terminal(candidate.status))
+            && Path::new(&isolation.spec.base_dir)
+                .join(isolation_core::OWNER_FILE)
+                .exists()
+    })
 }
 
 fn should_retain(
@@ -83,7 +132,7 @@ fn should_retain(
     if parse_iso_ms(&record.updated_at).is_some_and(|updated| updated > cutoff) {
         return true;
     }
-    if has_undelivered_terminal_notification(record) {
+    if holds_only_copy(record) || has_undelivered_terminal_notification(record) {
         return true;
     }
     if record.status == TaskStatus::Lost && record.execution_mode == "process" {

@@ -8,7 +8,7 @@
 //!
 //! Bound to the ACTUAL published crate root (src/lib.rs):
 //!   - ensure::{ensure_isolation(EnsureIsolationOptions) -> Result<IsolationHandle>,
-//!     cleanup_isolation(&IsolationHandle) -> Result<()>, retain_isolation(&IsolationHandle, &str)
+//!     cleanup_isolation(&IsolationHandle) -> Result<()>, retain_clone(&IsolationHandle, &str)
 //!     -> Result<PathBuf>, relocate_sandbox, EnsureIsolationOptions, IsolationHandle}
 //!   - merge::{merge_isolated_changes(IsolationMergeOptions) -> Result<IsolationMergeResult>,
 //!     IsolationMergeOptions, MergeMode}
@@ -26,6 +26,7 @@
 //! caller retains the sandbox on an artifact-write or replay failure. The delta is optional; when
 //! absent the producer captures it from isolation_dir against the baseline.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -66,14 +67,31 @@ pub trait IsolationRuntime: Send + Sync {
     fn merge(&self, options: IsolationMergeOptions)
     -> Result<IsolationMergeResult, IsolationError>;
     fn cleanup(&self, handle: &IsolationHandle) -> Result<(), IsolationError>;
-    /// Rename the clone aside; returns the retained path.
-    fn retain(&self, handle: &IsolationHandle, reason: &str) -> Result<PathBuf, IsolationError>;
+    /// Rename the clone aside; returns the retained path. A handle names the clone, and so does a task record.
+    fn retain(
+        &self,
+        base_dir: &Path,
+        backend: BackendKind,
+        reason: &str,
+    ) -> Result<PathBuf, IsolationError>;
+    /// Records in a clone that its work is saved, so that the sweep of any project may remove it.
+    fn mark_saved(&self, base_dir: &Path) -> Result<(), IsolationError>;
+    /// Whether an owner stamped on a clone still runs, or nobody can tell.
+    fn may_still_write(
+        &self,
+        base_dir: &Path,
+        probe: &dyn OwnerProbe,
+    ) -> Result<bool, IsolationError>;
+    /// Remove one clone stamped for `id` whose owner the caller has proven finished; any other path is left alone.
+    fn reclaim(&self, base_dir: &Path, id: &str) -> Result<(), IsolationError>;
     /// Re-stamp ownership once the child's identity (pid or host session) is known.
     fn write_owner(&self, base_dir: &Path, id: &str, owner: &IsolationOwner);
+    /// Removes abandoned clones whose work is proven saved: by their own mark, or by the caller's records in `saved`.
     fn sweep(
         &self,
         roots: &[PathBuf],
         probe: Arc<dyn OwnerProbe>,
+        saved: HashSet<PathBuf>,
     ) -> Result<SweepResult, IsolationError>;
     /// Where THIS runtime places clones; the startup sweep scans these plus any root on a record.
     fn sweep_roots(&self) -> Vec<PathBuf>;
@@ -163,8 +181,44 @@ impl IsolationRuntime for CoreIsolationRuntime {
         isolation_core::cleanup_isolation(handle)
     }
 
-    fn retain(&self, handle: &IsolationHandle, reason: &str) -> Result<PathBuf, IsolationError> {
-        isolation_core::retain_isolation(handle, reason)
+    fn retain(
+        &self,
+        base_dir: &Path,
+        backend: BackendKind,
+        reason: &str,
+    ) -> Result<PathBuf, IsolationError> {
+        let backend = self
+            .backends
+            .iter()
+            .find(|candidate| candidate.kind() == backend);
+        isolation_core::retain_clone(
+            base_dir,
+            &|from, to| match backend {
+                Some(backend) => backend.relocate(from, to),
+                None => Ok(std::fs::rename(from, to)?),
+            },
+            reason,
+        )
+    }
+
+    fn mark_saved(&self, base_dir: &Path) -> Result<(), IsolationError> {
+        isolation_core::mark_isolation_saved(base_dir)
+    }
+
+    fn may_still_write(
+        &self,
+        base_dir: &Path,
+        probe: &dyn OwnerProbe,
+    ) -> Result<bool, IsolationError> {
+        Ok(base_dir.try_exists()?
+            && matches!(
+                isolation_core::read_owner_liveness_now(base_dir, probe)?,
+                isolation_core::OwnerLiveness::Live | isolation_core::OwnerLiveness::Unknown
+            ))
+    }
+
+    fn reclaim(&self, base_dir: &Path, id: &str) -> Result<(), IsolationError> {
+        isolation_core::reclaim_isolation(base_dir, id, &self.backends)
     }
 
     fn write_owner(&self, base_dir: &Path, id: &str, owner: &IsolationOwner) {
@@ -176,6 +230,7 @@ impl IsolationRuntime for CoreIsolationRuntime {
         &self,
         roots: &[PathBuf],
         probe: Arc<dyn OwnerProbe>,
+        saved: HashSet<PathBuf>,
     ) -> Result<SweepResult, IsolationError> {
         isolation_core::sweep_stale_isolations(
             roots,
@@ -183,6 +238,7 @@ impl IsolationRuntime for CoreIsolationRuntime {
                 backends: self.backends.clone(),
                 probe: Some(probe),
                 now: None,
+                saved,
             },
         )
     }

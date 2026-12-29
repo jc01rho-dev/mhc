@@ -88,6 +88,13 @@ pub struct IsolationMergeResult {
     pub conflict: Option<String>,
     #[serde(rename = "manualCommand", skip_serializing_if = "Option::is_none")]
     pub manual_command: Option<String>,
+    /// The child's checkout, when it was kept because it may be the only copy of the work.
+    #[serde(
+        default,
+        rename = "retainedDir",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub retained_dir: Option<String>,
 }
 
 impl IsolationMergeResult {
@@ -107,6 +114,7 @@ impl IsolationMergeResult {
             partial: None,
             conflict: None,
             manual_command: None,
+            retained_dir: None,
         }
     }
 }

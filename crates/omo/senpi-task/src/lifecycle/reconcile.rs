@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
+use isolation_core::{OwnerProbe, OwnerStatus};
 use serde_json::json;
 
 use std::sync::Arc;
@@ -10,7 +11,7 @@ use std::sync::Arc;
 use super::context::{LifecycleContext, is_terminal, reconciliation_active};
 use super::destroy::{destroy_resident_task, term_then_kill_claimed};
 use super::errors::LifecycleError;
-use super::host_session::host_session_identity;
+use super::host_session::{HostSessionLiveness, HostSessionProbe, host_session_identity};
 use super::host_session_revive::reconcile_host_session_orphan;
 use super::port::{
     DestroyCause, ReattachFailureKind, ReattachResult, RespawnResult, get_lifecycle_reattach_ports,
@@ -30,7 +31,10 @@ use super::types::{ReconcileOutcome, ReconcileOutcomeKind, ReconcileResult};
 use crate::isolation::{
     SalvagePorts, needs_crash_salvage, salvage_crashed_isolation, sweep_isolations,
 };
-use crate::state::{ResidencyState, TaskRecord, TaskStatus, mark_record_lost_for_reconciliation};
+use crate::state::{
+    HostSessionIdentity, ResidencyState, TaskRecord, TaskStatus,
+    mark_record_lost_for_reconciliation,
+};
 use crate::store::PersistedTaskEvent;
 
 const HEARTBEAT_FRESH_MS: i64 = 30_000;
@@ -266,13 +270,31 @@ fn reclaim_isolations(context: &LifecycleContext) {
     };
     let records = listed.records;
     let terminal = |record: &TaskRecord| record.status.is_terminal();
+    let probe = LifecycleOwnerProbe::new(context, &records);
     let mutate = |task_id: &str, mutation: &dyn Fn(&TaskRecord) -> TaskRecord| {
         let mut apply = |record: &TaskRecord| mutation(record);
         let _ = context.store.mutate(task_id, &mut apply);
     };
     for record in &records {
-        if !needs_crash_salvage(record, &terminal) {
+        let Some(isolation) = record
+            .isolation
+            .as_ref()
+            .filter(|_| needs_crash_salvage(record, &terminal))
+        else {
             continue;
+        };
+        // A child that could not be stopped may still write, and what is captured now would not be all of its work. A
+        // later start captures it.
+        match runtime.may_still_write(std::path::Path::new(&isolation.spec.base_dir), &probe) {
+            Ok(false) => {}
+            Ok(true) => continue,
+            Err(error) => {
+                utils::logger::log(
+                    "senpi-task isolation salvage failed",
+                    Some(&json!({ "taskId": record.task_id, "error": error.to_string() })),
+                );
+                continue;
+            }
         }
         salvage_crashed_isolation(
             &SalvagePorts {
@@ -283,11 +305,60 @@ fn reclaim_isolations(context: &LifecycleContext) {
             record,
         );
     }
-    let _ = sweep_isolations(
-        runtime,
-        &records,
-        std::sync::Arc::clone(&context.isolation_probe),
-    );
+    // Listed again: the salvage above settled records, and only a settled one proves its clone saved.
+    let Ok(current) = context.store.list() else {
+        return;
+    };
+    let probe = LifecycleOwnerProbe::new(context, &current.records);
+    if let Err(error) = sweep_isolations(runtime, &current.records, Arc::new(probe), &terminal) {
+        utils::logger::log(
+            "senpi-task isolation sweep failed",
+            Some(&json!({ "error": error.to_string() })),
+        );
+    }
+}
+
+/// The swept root is shared by every project, but this store knows only its own tasks, and a stopped daemon lists no
+/// sessions at all. A daemon-hosted clone is judged ended only for a task this store has settled; any other owner, such
+/// as another project's parked child, stays unknown.
+struct LifecycleOwnerProbe {
+    processes: Arc<dyn OwnerProbe>,
+    sessions: Arc<dyn HostSessionProbe>,
+    settled: HashMap<String, HostSessionIdentity>,
+}
+
+impl LifecycleOwnerProbe {
+    fn new(context: &LifecycleContext, records: &[TaskRecord]) -> Self {
+        Self {
+            processes: Arc::clone(&context.isolation_probe),
+            sessions: Arc::clone(&context.host_session_probe),
+            settled: records
+                .iter()
+                .filter(|record| record.status.is_terminal())
+                .filter_map(host_session_identity)
+                .map(|session| (session.session_path.clone(), session.clone()))
+                .collect(),
+        }
+    }
+}
+
+impl OwnerProbe for LifecycleOwnerProbe {
+    fn pid_alive(&self, pid: u32, start_identity: Option<&str>) -> OwnerStatus {
+        self.processes.pid_alive(pid, start_identity)
+    }
+
+    fn host_session_alive(&self, socket: &str, session_path: &str) -> Option<OwnerStatus> {
+        let answered = self.processes.host_session_alive(socket, session_path);
+        if answered.is_some() {
+            return answered;
+        }
+        let session = self.settled.get(session_path)?;
+        Some(match self.sessions.session_liveness(session) {
+            HostSessionLiveness::Live => OwnerStatus::Alive,
+            HostSessionLiveness::Gone => OwnerStatus::Dead,
+            HostSessionLiveness::Unknown => OwnerStatus::Unknown,
+        })
+    }
 }
 
 pub(crate) fn reconcile_legacy_record(
