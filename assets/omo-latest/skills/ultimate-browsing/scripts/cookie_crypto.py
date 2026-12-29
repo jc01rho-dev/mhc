@@ -6,6 +6,7 @@ import ctypes
 import hashlib
 import json
 import subprocess
+import sys
 from ctypes import wintypes
 from pathlib import Path
 from typing import Final
@@ -93,6 +94,7 @@ def linux_keyring_secret(safe_storage: str) -> bytes:
     try:
         import secretstorage
     except ImportError:
+        print("Cannot read the keyring without secretstorage; run again with `--with secretstorage`.", file=sys.stderr)
         return LINUX_FIXED_PASSWORD
     conn = secretstorage.dbus_init()
     for item in secretstorage.get_default_collection(conn).get_all_items():

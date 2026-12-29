@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Tests for the ultimate-browsing cookie scripts, on synthetic browser databases.
 
-Run: uv run --python 3.12 --with cryptography python -B tools/ulw-bench/cookie_scripts_test.py
+Run: uv run --no-project --python 3.12 --with cryptography python -B tools/ulw-bench/cookie_scripts_test.py
 """
 from __future__ import annotations
 
@@ -117,6 +117,12 @@ class DecryptTests(unittest.TestCase):
         key = cookie_crypto.derive_key("linux", b"keyring secret")
         encrypted = encrypt_cbc("linux", b"peanuts", b"hello")
         self.assertEqual(cookie_crypto.decrypt_chromium_value("linux", key, encrypted, HOST), "hello")
+
+    def test_missing_secretstorage_is_reported(self) -> None:
+        stderr = io.StringIO()
+        with mock.patch.dict(sys.modules, {"secretstorage": None}), contextlib.redirect_stderr(stderr):
+            self.assertEqual(cookie_crypto.linux_keyring_secret("Chrome Safe Storage"), b"peanuts")
+        self.assertIn("--with secretstorage", stderr.getvalue())
 
     def test_app_bound_cookie_is_refused(self) -> None:
         with self.assertRaises(cookie_crypto.AppBoundCookie):

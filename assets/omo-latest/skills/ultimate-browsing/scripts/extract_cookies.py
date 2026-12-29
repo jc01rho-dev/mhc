@@ -7,8 +7,8 @@ with synthetic fixtures on any OS. This module wires them to a real browser DB
 and a local Chrome CDP session controlled by playwright-core scripts.
 
 Usage (Python 3.11+ with `cryptography`; on Linux also `--with secretstorage` to read the keyring):
-    uv run --python 3.12 --with cryptography python -B extract_cookies.py --browser chrome --domain youtube.com --output cookies.json
-    uv run --python 3.12 --with cryptography python -B extract_cookies.py --browser chrome --domain youtube.com --inject --cdp 9242
+    uv run --no-project --python 3.12 --with cryptography python -B extract_cookies.py --browser chrome --domain youtube.com --output cookies.json
+    uv run --no-project --python 3.12 --with cryptography python -B extract_cookies.py --browser chrome --domain youtube.com --inject --cdp 9242
 """
 from __future__ import annotations
 
