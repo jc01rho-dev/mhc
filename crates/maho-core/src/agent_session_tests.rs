@@ -21982,7 +21982,7 @@ async fn an_itemized_batch_a_stop_overtakes_in_the_settle_window_is_kept_without
             .any(|entry| entry["customType"] == "child_result")
     });
     assert!(written, "the overtaken batch is in the transcript");
-    assert!(session.agent.has_queued_messages() == false);
+    assert!(!session.agent.has_queued_messages());
 }
 
 #[tokio::test]
