@@ -1097,3 +1097,150 @@ async fn a_private_refresh_registers_even_when_the_catalog_cache_cannot_be_writt
     handle.lock().await.dispose().await.unwrap();
     registry.dispose().await.unwrap();
 }
+
+/// omo#18050: every session of a host asked the server for the list its shared connection had just fetched.
+#[tokio::test]
+async fn sessions_on_one_connection_list_a_servers_tools_once_per_change() {
+    use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post};
+    use maho_ext_mcp::connection::ServerConnection;
+    use serde_json::{Value, json};
+
+    #[derive(Default)]
+    struct Script {
+        lists: usize,
+        tools: Vec<&'static str>,
+        /// The server's tools change once more while it answers the next list.
+        changes_while_answering: Option<(Arc<ServerConnection>, Vec<&'static str>)>,
+    }
+    let script = Arc::new(Mutex::new(Script {
+        tools: vec!["fixture"],
+        ..Default::default()
+    }));
+    let served = script.clone();
+    let app = Router::new().route(
+        "/mcp",
+        post(move |Json(request): Json<Value>| {
+            let served = served.clone();
+            async move {
+                let Some(id) = request.get("id").cloned() else {
+                    return StatusCode::ACCEPTED.into_response();
+                };
+                let result = match request["method"].as_str().unwrap_or_default() {
+                    "server/discover" => {
+                        return Json(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Method not found"}}))
+                            .into_response();
+                    }
+                    "initialize" => {
+                        json!({"protocolVersion":"2025-11-25","capabilities":{"tools":{"listChanged":true}},"serverInfo":{"name":"fx","version":"1"}})
+                    }
+                    "tools/list" => {
+                        let mut script = served.lock().unwrap();
+                        script.lists += 1;
+                        let tools = script.tools.clone();
+                        if let Some((connection, next)) = script.changes_while_answering.take() {
+                            script.tools = next;
+                            connection.mark_tools_changed();
+                        }
+                        json!({"tools": tools.iter().map(|name| json!({"name":name,"inputSchema":{"type":"object"}})).collect::<Vec<_>>()})
+                    }
+                    _ => json!({}),
+                };
+                Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let root = tempfile::tempdir().unwrap();
+    let registry = Arc::new(HostMcpRegistry::default());
+    let mut sessions = Vec::new();
+    for owner in 1..=4 {
+        let handle = Arc::new(tokio::sync::Mutex::new(McpService::new(
+            registry.clone(),
+            owner,
+        )));
+        {
+            let mut service = handle.lock().await;
+            service.bind_self(Arc::downgrade(&handle));
+            service.bind_registration(Arc::new(RecordingRegistrar::default()), None);
+            service
+                .attach_session(
+                    root.path(),
+                    root.path(),
+                    &Default::default(),
+                    true,
+                    &[http_declaration("fx", root.path(), url.clone(), 5000.0)],
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                service
+                    .wait_for_deferred_attach(std::time::Duration::from_secs(15))
+                    .await,
+                McpStartupRaceResult::Settled
+            );
+        }
+        sessions.push(handle);
+    }
+    let refresh = || async {
+        for session in &sessions {
+            session
+                .lock()
+                .await
+                .handle_server_tools_changed("fx")
+                .await
+                .unwrap();
+        }
+    };
+    let offered = || async {
+        let mut offered = Vec::new();
+        for session in &sessions {
+            let entry = session.lock().await.connections["fx"].entry.clone();
+            let known = entry.lock().await.known_tool_names.clone();
+            offered.push(known.unwrap_or_default());
+        }
+        offered
+    };
+    let shared = sessions[0].lock().await.connections["fx"].entry.clone();
+    let connection = shared.lock().await.connection.clone();
+    for session in &sessions {
+        let entry = session.lock().await.connections["fx"].entry.clone();
+        assert!(Arc::ptr_eq(&connection, &entry.lock().await.connection));
+    }
+    refresh().await;
+
+    let before = script.lock().unwrap().lists;
+    script.lock().unwrap().tools = vec!["fixture", "added"];
+    connection.mark_tools_changed();
+    refresh().await;
+    assert_eq!(script.lock().unwrap().lists - before, 1);
+    for names in offered().await {
+        assert!(names.iter().any(|name| name.contains("added")), "{names:?}");
+    }
+
+    // The server answers the first change with a list its second change has already replaced.
+    let before = script.lock().unwrap().lists;
+    {
+        let mut script = script.lock().unwrap();
+        script.tools = vec!["fixture", "outdated"];
+        script.changes_while_answering = Some((connection.clone(), vec!["fixture", "newest"]));
+    }
+    connection.mark_tools_changed();
+    refresh().await;
+    refresh().await;
+    assert_eq!(script.lock().unwrap().lists - before, 2);
+    for names in offered().await {
+        assert!(
+            names.iter().any(|name| name.contains("newest")),
+            "{names:?}"
+        );
+        assert!(!names.iter().any(|name| name.contains("outdated")));
+    }
+    for session in &sessions {
+        session.lock().await.dispose().await.unwrap();
+    }
+    registry.dispose().await.unwrap();
+    server.abort();
+}

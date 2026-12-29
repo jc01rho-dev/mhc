@@ -268,6 +268,52 @@ async fn a_crashing_server_is_rerun_for_diagnostics_once_per_connection() {
     connection.dispose().await.unwrap();
 }
 
+/// senpi#4377: a server that crashes on the era probe is restarted without it; the next connect skips the probe too
+/// instead of starting the server twice again. A person's reconnect probes afresh.
+#[tokio::test]
+async fn a_server_that_crashes_on_the_probe_is_probed_once_until_a_manual_reconnect() {
+    let root = tempfile::tempdir().unwrap();
+    let starts = root.path().join("starts");
+    let mut config = config();
+    config.args = Some(vec![
+        "-e".into(),
+        "require('node:fs').appendFileSync(process.argv[1],'x');process.stdin.once('data',()=>process.exit(1));process.stdin.once('end',()=>{console.error('boom');process.exit(1);});".into(),
+        starts.display().to_string(),
+    ]);
+    let connection =
+        ServerConnection::new("crashing", config, None, logger("crashing", root.path()));
+    for expected in [3, 4] {
+        tokio::time::timeout(Duration::from_secs(10), connection.renew())
+            .await
+            .unwrap()
+            .err()
+            .expect("crashing server fails");
+        assert_eq!(marks(&starts), expected);
+    }
+    let allowed = AtomicBool::new(true);
+    let renewed = connection.clone();
+    let reconnect = McpReconnect::configure(
+        connection.clone(),
+        Arc::new(move || {
+            let connection = renewed.clone();
+            Box::pin(async move { connection.renew().await.map(|_| ()) })
+        }),
+        Arc::new(move || allowed.swap(false, Ordering::SeqCst)),
+        Arc::new(|| 0.0),
+    );
+    tokio::time::timeout(Duration::from_secs(10), reconnect.reconnect_now())
+        .await
+        .unwrap()
+        .expect_err("crashing server fails");
+    assert_eq!(
+        marks(&starts),
+        7,
+        "the probe, the restart and the diagnosis"
+    );
+    reconnect.dispose();
+    connection.dispose().await.unwrap();
+}
+
 /// Fails on its first request; on the diagnostic rerun (stdin closed before any request) it counts itself.
 const RERUN_COUNTER: &str = "const fs=require('node:fs');process.stdin.once('data',()=>process.exit(1));process.stdin.once('end',()=>{fs.appendFileSync(process.argv[1],'x');console.error('boom');process.exit(1);});";
 
@@ -279,9 +325,9 @@ fn logger(name: &str, root: &std::path::Path) -> Arc<Mutex<McpLogger>> {
     Arc::new(Mutex::new(McpLogger::new(name, root, None).unwrap()))
 }
 
-/// senpi#4377: the diagnosis is kept per failure cause, so a new cause reruns the server.
+/// senpi#4377: one crash is a timeout or a closed connection, depending on how fast the machine is.
 #[tokio::test]
-async fn each_failure_cause_gets_its_own_diagnostic_rerun() {
+async fn failures_that_are_worded_differently_share_one_diagnostic_rerun() {
     let root = tempfile::tempdir().unwrap();
     let reruns = root.path().join("reruns");
     let mut config = config();
@@ -291,7 +337,10 @@ async fn each_failure_cause_gets_its_own_diagnostic_rerun() {
         reruns.display().to_string(),
     ]);
     let diagnoses = maho_ext_mcp::diagnose::McpDiagnosticReruns::default();
-    for (cause, expected) in [("first", 1), ("first", 1), ("second", 2), ("first", 2)] {
+    for cause in [
+        "timed out during connect after 1600ms",
+        "MCP error -32000: Connection closed",
+    ] {
         let error = tokio::time::timeout(
             Duration::from_secs(10),
             maho_ext_mcp::diagnose::diagnose_mcp_connect_failure(
@@ -305,8 +354,9 @@ async fn each_failure_cause_gets_its_own_diagnostic_rerun() {
         )
         .await
         .unwrap();
+        assert!(error.message.contains(cause), "{}", error.message);
         assert!(error.message.contains("boom"), "{}", error.message);
-        assert_eq!(marks(&reruns), expected, "{cause}");
+        assert_eq!(marks(&reruns), 1, "{cause}");
     }
 }
 

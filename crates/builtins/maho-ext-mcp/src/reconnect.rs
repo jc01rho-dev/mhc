@@ -208,6 +208,7 @@ impl McpReconnect {
     }
     pub async fn reconnect_now(self: &Arc<Self>) -> Result<(), McpError> {
         self.connection.forget_diagnosis();
+        self.connection.forget_era();
         {
             let mut state = self
                 .state

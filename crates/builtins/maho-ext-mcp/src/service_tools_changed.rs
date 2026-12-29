@@ -141,9 +141,8 @@ pub async fn refresh_mcp_tools_on_list_changed(
             .unwrap_or(crate::config::MCP_DEFAULT_REQUEST_TIMEOUT_MS)
             / 1000.0,
     );
-    // A shared lease's catalog may be memoized; a private refresh collects the live catalog once and reuses its
-    // tools response below instead of listing the server again (senpi 3abc4713e6). A connect-only refresh of a
-    // private connection collects only when a session's registration turns out stale.
+    // The refreshed catalog's tools response is reused below instead of listing the server again (senpi 3abc4713e6).
+    // A connect-only refresh of a private connection collects only when a session's registration turns out stale.
     let refreshed = match &scope.shared {
         Some(shared) => Some(shared.catalog().await?),
         None if connect_only => None,
@@ -160,14 +159,16 @@ pub async fn refresh_mcp_tools_on_list_changed(
     if !owns_catalog() {
         return Ok(());
     }
-    let catalog = match (&scope.shared, &refreshed) {
-        (None, Some(refreshed)) => crate::catalog::listed_tool_catalog(
+    let catalog = match &refreshed {
+        // The change outdated the shared connection's list before any lease heard of it, so what a lease reads here was
+        // listed after the change, once for all of them (omo#18050).
+        Some(refreshed) => crate::catalog::listed_tool_catalog(
             &name,
             &refreshed.tools,
             connection.client()?,
             timeout,
         ),
-        _ => crate::catalog::collect_tool_catalog(&name, connection.client()?, timeout).await?,
+        None => crate::catalog::collect_tool_catalog(&name, connection.client()?, timeout).await?,
     };
     if !owns_catalog() {
         return Ok(());
