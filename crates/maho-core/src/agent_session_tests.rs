@@ -19014,22 +19014,85 @@ async fn scheduled_continuation_does_not_clear_a_later_user_abort() {
         )
         .expect("queued message"),
     );
-    let generation = session.user_abort_generation.load(Ordering::SeqCst);
     let admission = session.prompt_admission.lock().await;
-    let continuation = session.continue_session_internal(Some(generation));
+    let continuation = session.continue_session_internal(session.schedule_continuation());
     tokio::pin!(continuation);
     std::future::poll_fn(|context| {
         assert!(std::future::Future::poll(continuation.as_mut(), context).is_pending());
         std::task::Poll::Ready(())
     })
     .await;
+    assert!(session.has_scheduled_continuation());
     session.abort().await;
     drop(admission);
     continuation.await.expect("suppressed continuation");
+    assert!(!session.has_scheduled_continuation());
     assert!(session.state().user_aborted);
     assert!(session.agent.has_queued_messages());
     assert!(session.messages().is_empty());
     assert!(!session.work_barrier.has_active_work());
+}
+
+// senpi#9629: the abort comes between the schedule and the first poll of the task that starts the run.
+#[tokio::test]
+async fn an_abort_stops_a_kept_queue_whose_run_was_scheduled_and_has_not_started() {
+    let session = retry_session(
+        vec![maho_ai::providers::faux::faux_assistant_message(
+            "unexpected",
+            Default::default(),
+        )],
+        0,
+    );
+    session.agent.follow_up(
+        session_message_from_value(
+            serde_json::json!({"role":"user","content":"queued","timestamp":0}),
+        )
+        .expect("queued message"),
+    );
+    session.run_kept_queue();
+    assert!(session.has_scheduled_continuation());
+
+    session.abort().await;
+    session.wait_for_idle().await;
+
+    assert!(!session.has_scheduled_continuation());
+    assert!(session.agent.has_queued_messages());
+    assert!(session.messages().is_empty());
+}
+
+#[tokio::test]
+async fn a_continuation_that_started_its_run_is_no_longer_scheduled() {
+    let session = retry_session(
+        vec![maho_ai::providers::faux::faux_assistant_message(
+            "answered",
+            Default::default(),
+        )],
+        0,
+    );
+    session.agent.follow_up(
+        session_message_from_value(
+            serde_json::json!({"role":"user","content":"queued","timestamp":0}),
+        )
+        .expect("queued message"),
+    );
+    let seen = Arc::new(Mutex::new(None));
+    let (observed, sampled) = (session.clone(), seen.clone());
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if matches!(
+            event,
+            AgentSessionEvent::Agent(maho_agent::types::AgentEvent::AgentStart)
+        ) {
+            *lock(&sampled) = Some(observed.has_scheduled_continuation());
+        }
+    }));
+
+    session.continue_session().await.expect("continued");
+
+    assert_eq!(*lock(&seen), Some(false));
+    assert_eq!(
+        session.get_last_assistant_text().as_deref(),
+        Some("answered")
+    );
 }
 
 #[tokio::test]
