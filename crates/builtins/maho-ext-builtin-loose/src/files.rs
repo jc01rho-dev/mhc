@@ -228,10 +228,16 @@ pub fn open_command(path: &str, search: &ProgramSearch<'_>) -> Option<(String, V
         return None;
     }
     let program = spawn_program("code", search).to_string_lossy().into_owned();
-    let args = if search.windows {
-        vec![path.into()]
+    // A name that starts with a dash is not an option.
+    let path = if path.starts_with('-') {
+        format!("./{path}")
     } else {
-        vec!["-g".into(), path.into()]
+        path.to_owned()
+    };
+    let args = if search.windows {
+        vec![path]
+    } else {
+        vec!["-g".into(), path]
     };
     Some((program, args))
 }

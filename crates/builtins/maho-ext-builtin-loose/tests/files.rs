@@ -119,6 +119,10 @@ fn windows_open_passes_a_path_with_a_space_as_one_plain_argument() {
         open_command_in(root.path(), "/a b/c&d.txt", false),
         Some(("code".into(), vec!["-g".into(), "/a b/c&d.txt".into()]))
     );
+    assert_eq!(
+        open_command_in(root.path(), "-x.txt", false),
+        Some(("code".into(), vec!["-g".into(), "./-x.txt".into()]))
+    );
 }
 
 #[test]

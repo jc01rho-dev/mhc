@@ -6,6 +6,8 @@ pub struct FileInfo {
     pub file: String,
     /// The name before a rename or copy.
     pub from: Option<String>,
+    /// Whether the index holds the whole change, so that the work tree does not differ from it.
+    pub staged_only: bool,
 }
 impl FileInfo {
     /// The name to show; git reports it verbatim, so it may hold escape sequences.
@@ -52,6 +54,7 @@ pub fn parse_status(stdout: &str) -> Vec<FileInfo> {
             status_label: label,
             file: file.to_owned(),
             from,
+            staged_only: status.ends_with(' '),
         });
     }
     files
@@ -59,6 +62,26 @@ pub fn parse_status(stdout: &str) -> Vec<FileInfo> {
 /// The path of a [`FileInfo::file`] from the working directory, given the output of [`TO_ROOT_ARGS`].
 pub fn working_path(to_root: &str, file: &str) -> String {
     format!("{}{file}", to_root.trim_end_matches(['\r', '\n']))
+}
+/// The git arguments that show the change of `file` in VS Code. A change that is only staged is compared
+/// with the last commit: against the index there is no difference, and git would open nothing.
+pub fn difftool_args(to_root: &str, file: &FileInfo) -> Vec<String> {
+    // A name is not a pattern: `[id].tsx` must not open `i.tsx` too.
+    let mut args = vec![
+        "--literal-pathspecs".to_owned(),
+        "difftool".to_owned(),
+        "-y".to_owned(),
+        "--tool=vscode".to_owned(),
+    ];
+    if file.staged_only {
+        args.extend(["--cached".to_owned(), "-M".to_owned()]);
+    }
+    args.push("--".to_owned());
+    if let Some(from) = file.from.as_deref().filter(|_| file.staged_only) {
+        args.push(working_path(to_root, from));
+    }
+    args.push(working_path(to_root, &file.file));
+    args
 }
 pub fn windows_unsafe_cmd_path(path: &str) -> bool {
     path.contains(['&', '|', '<', '>', '^', '%', '\r', '\n'])
@@ -91,10 +114,10 @@ impl Extension for Diff {
             let result=ctx.ui.custom_factory(Arc::new(move|host,theme,_,done|{
                 let render=render_binding(host);let owner=owner.clone();let sender=sender.clone();let pending=pending.clone();let selected=files.clone();let to_root=to_root.clone();let runtime=runtime.clone();
                 let items=files.iter().enumerate().map(|(index,file)|{let color=match file.status.as_str(){"M"=>"warning","A"=>"success","D"=>"error","?"=>"muted",_=>"dim"};maho_tui::components::select_list::SelectItem{value:index.to_string(),label:format!("{}{}\x1b[39m {}",theme.colors.get(color).map_or("\x1b[39m",String::as_str),file.status_label,file.label()),description:None}}).collect();
-                let open=Arc::new(move|index:usize|{if let Some(file)=selected.get(index){let file=file.clone();let path=working_path(&to_root,&file.file);let sender=sender.clone();let owner=owner.clone();pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(runtime.spawn(async move{
+                let open=Arc::new(move|index:usize|{if let Some(file)=selected.get(index){let file=file.clone();let path=working_path(&to_root,&file.file);let difftool=difftool_args(&to_root,&file);let sender=sender.clone();let owner=owner.clone();pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(runtime.spawn(async move{
                     let result=async{
                         if file.status!="?"{
-                            let result=sender.exec("git",&["difftool".into(),"-y".into(),"--tool=vscode".into(),path.clone()],ExecOptions{cwd:Some(owner.cwd.clone()),..Default::default()}).await?;
+                            let result=sender.exec("git",&difftool,ExecOptions{cwd:Some(owner.cwd.clone()),..Default::default()}).await?;
                             if result.code==0{return Ok(());}
                             owner.ui.notify(&format!("Failed to show diff with vscode for {} (exit {}){}",file.label(),result.code,if result.stderr.trim().is_empty(){String::new()}else{format!(": {}",result.stderr.trim())}),NotificationType::Error);
                             owner.ui.notify("Troubleshooting: check git difftool config (e.g. `git config --get difftool.vscode.cmd`).",NotificationType::Info);
@@ -153,6 +176,59 @@ mod tests {
         let path = working_path(&git(&sub, &TO_ROOT_ARGS).await, &files[0].file);
         assert_eq!(path, "../한글 이름.txt");
         assert!(sub.join(path).is_file());
+    }
+    /// The tool prints both sides, so the output tells what VS Code would show.
+    #[tokio::test]
+    async fn every_kind_of_change_opens_its_own_diff() {
+        let root = tempfile::tempdir().expect("repository");
+        let sub = root.path().join("sub");
+        std::fs::create_dir(&sub).expect("subdirectory");
+        let write = |name: &str, text: &str| {
+            std::fs::write(root.path().join(name), text).expect("file");
+        };
+        git(root.path(), &["init", "--quiet"]).await;
+        for (key, value) in [
+            ("user.email", "t@example.com"),
+            ("user.name", "T"),
+            ("commit.gpgsign", "false"),
+            ("core.autocrlf", "false"),
+            (
+                "difftool.vscode.cmd",
+                "echo \"$(cat \"$LOCAL\") to $(cat \"$REMOTE\")\"",
+            ),
+        ] {
+            git(root.path(), &["config", key, value]).await;
+        }
+        for name in ["before", "gone", "i.tsx", "[id].tsx"] {
+            write(name, &format!("old {name}"));
+        }
+        git(root.path(), &["add", "."]).await;
+        git(root.path(), &["commit", "--quiet", "-m", "first"]).await;
+        git(root.path(), &["mv", "before", "after"]).await;
+        write("staged", "new staged");
+        git(root.path(), &["add", "staged"]).await;
+        write("i.tsx", "new i.tsx");
+        write("[id].tsx", "new [id].tsx");
+        std::fs::remove_file(root.path().join("gone")).expect("remove");
+
+        let to_root = git(&sub, &TO_ROOT_ARGS).await;
+        let mut shown = Vec::new();
+        for file in parse_status(&git(&sub, &STATUS_ARGS).await) {
+            let args = difftool_args(&to_root, &file);
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            shown.push(git(&sub, &args).await.trim().to_owned());
+        }
+        shown.sort();
+        assert_eq!(
+            shown,
+            [
+                "old [id].tsx to new [id].tsx",
+                "old before to old before",
+                "old gone to",
+                "old i.tsx to new i.tsx",
+                "to new staged",
+            ]
+        );
     }
     #[test]
     fn cmd_metacharacters_are_unsafe_and_spaces_are_not() {
