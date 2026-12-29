@@ -404,7 +404,7 @@ installed=$(payload_version "$launcher")
   die "installed launcher reports '$installed', expected '$new'$(probe_report)"
 switching=0
 # Left by a run that was killed while it replaced a damaged package.
-rm -rf "$install_dir"/.damaged-*
+rm -rf "$install_dir"/.damaged-* || say "Warning: cannot remove $install_dir/.damaged-*"
 
 ln -sfn "$launcher" "$bin_dir/mhc"
 

@@ -365,6 +365,25 @@ async fn reinstall_restores_a_missing_launcher() {
     reinstall_repairs(|fx| std::fs::remove_file(launcher(fx)).expect("remove the launcher")).await;
 }
 
+/// Another user's files in an old damaged package may be impossible to delete; the new version works without that.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_old_damaged_package_that_cannot_be_removed_does_not_fail_the_install() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = fixture();
+    let work = scratch_dir();
+    let locked = fx.root.join(".damaged-old").join("locked");
+    std::fs::create_dir_all(&locked).expect("old damaged package");
+    std::fs::write(locked.join("cache"), "cache").expect("a file in it");
+    let mode = |mode| std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode));
+    mode(0o555).expect("lock the old package");
+    let package = built(work.path(), "package", probe(NEW_VERSION));
+    let output = run(installer(&fx, &package)).await;
+    mode(0o755).expect("unlock the old package");
+    expect_ok(&output, "install beside an old damaged package");
+    assert!(fx.dir.path().join("bin").join("mhc").is_file());
+}
+
 /// Caches that the scripts of a package write beside themselves are not damage.
 #[tokio::test]
 async fn reinstall_reuses_a_package_with_extra_files() {
