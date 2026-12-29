@@ -183,14 +183,14 @@ impl Extension for ConfigWatchComponent {
                         resolve_omo_config_watch_target_resolution(
                             PathBuf::from(cwd).as_path(),
                             PathBuf::from(&home).as_path(),
-                            &std::env::vars().collect(),
+                            &maho_support::env_vars().collect(),
                         )
                     }
                 })
             });
         let create_validator = self.options.create_validator.clone().unwrap_or_else(|| {
             Arc::new(|cwd: &str| {
-                OmoConfigValidator::new(cwd.to_owned(), std::env::vars().collect())
+                OmoConfigValidator::new(cwd.to_owned(), maho_support::env_vars().collect())
             })
         });
         let validator = Arc::new(Mutex::new(create_validator(&cwd)));

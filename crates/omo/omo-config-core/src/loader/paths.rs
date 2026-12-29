@@ -23,7 +23,7 @@ pub struct ResolveOmoConfigPathsOptions<'a> {
 }
 
 pub fn process_env() -> OmoConfigEnv {
-    std::env::vars().collect()
+    maho_support::env_vars().collect()
 }
 
 pub fn resolve_home_dir(env: &OmoConfigEnv) -> String {

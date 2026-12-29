@@ -15,6 +15,7 @@ unsafe_code = "deny"
 [lints.clippy]
 unwrap_used = "deny"
 [dependencies]
+maho-support = { path = "../../maho-support" }
 libc.workspace = true
 serde = { workspace = true, features = ["derive"] }
 sha2.workspace = true

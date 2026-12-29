@@ -12,7 +12,7 @@ use omo_computer_session::Session;
 use crate::{route, rpc};
 
 pub fn run() -> ExitCode {
-    let vars: Vec<(String, String)> = std::env::vars().collect();
+    let vars: Vec<(String, String)> = maho_support::env_vars().collect();
     let backend = match route::backend(&vars) {
         Ok(backend) => backend,
         Err(error) => {

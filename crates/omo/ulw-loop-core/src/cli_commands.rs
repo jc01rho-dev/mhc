@@ -56,7 +56,9 @@ fn command_scope(repo_root: &Path, argv: &[String]) -> Result<UlwLoopScope, UlwL
         });
     }
 
-    if let Some(session_id) = resolve_ulw_loop_session_id_from_env(&env::vars().collect()) {
+    if let Some(session_id) =
+        resolve_ulw_loop_session_id_from_env(&maho_support::env_vars().collect())
+    {
         return Ok(UlwLoopScope {
             session_id: Some(session_id),
             ..Default::default()

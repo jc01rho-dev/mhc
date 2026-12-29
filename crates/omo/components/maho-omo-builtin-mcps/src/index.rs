@@ -131,5 +131,5 @@ pub fn has_context7_api_key(value: Option<&str>) -> bool {
 }
 
 fn process_env() -> BTreeMap<String, String> {
-    std::env::vars().collect()
+    maho_support::env_vars().collect()
 }

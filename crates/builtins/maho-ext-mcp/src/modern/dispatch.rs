@@ -348,8 +348,7 @@ where
                     None,
                     None,
                 );
-            // The legacy era is remembered by `connect_mcp_transport` once the restarted child's `initialize`
-            // succeeds (`track_legacy_initialize`), not before.
+            remember_unprobed(remembers);
             restart_unprobed(client, &inputs, &materialize).await
         }
         StdioProbeResult::Legacy { silent } => {
@@ -364,7 +363,18 @@ where
             }
             Ok(client)
         }
-        StdioProbeResult::Restart => restart_unprobed(client, &inputs, &materialize).await,
+        StdioProbeResult::Restart => {
+            remember_unprobed(remembers);
+            restart_unprobed(client, &inputs, &materialize).await
+        }
+    }
+}
+
+/// The fresh process of a restart is not probed, and neither is the next connect: otherwise each reconnect of a
+/// crashing server would probe it again and start it twice (senpi#4377).
+fn remember_unprobed(remembers: Option<&super::era_memory::McpEraMemory>) {
+    if let Some(memory) = remembers {
+        memory.remember(McpEra::Legacy);
     }
 }
 

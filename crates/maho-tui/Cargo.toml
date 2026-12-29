@@ -15,6 +15,7 @@ unsafe_code = "deny"
 unwrap_used = "deny"
 
 [dependencies]
+maho-support = { path = "../maho-support" }
 base64 = { workspace = true }
 maho-process-env = { path = "../maho-process-env" }
 crossterm = "=0.29.0"

@@ -49,14 +49,14 @@ pub struct InitDeepAdvisorComponent {
     pub state_dir: std::path::PathBuf,
     pub skills_root: std::path::PathBuf,
     /// Overrides the process environment the run message resolves the skill reference against
-    /// (`disabled_skills`); `None` reads `std::env::vars()` per run.
+    /// (`disabled_skills`); `None` reads `maho_support::env_vars()` per run.
     pub env: Option<BTreeMap<String, String>>,
     pub marker_mtime: OnboardingMarkerMtime,
     pub process_start: f64,
 }
 impl InitDeepAdvisorComponent {
     pub fn new(skills_root: std::path::PathBuf) -> Self {
-        let env = std::env::vars().collect();
+        let env = maho_support::env_vars().collect();
         Self {
             state_dir: maho_omo_telemetry::product_identity::get_omo_native_state_dir(&env),
             skills_root,

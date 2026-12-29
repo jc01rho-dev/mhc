@@ -1026,6 +1026,11 @@ fn handle_chunk(
         .and_then(Value::as_str)
     {
         output.raw_stop_reason = Some(finish_reason.to_owned());
+        if let Some(refused) =
+            crate::utils::stop_details::policy_stop_details(output.raw_stop_reason.as_deref())
+        {
+            output.stop_details = Some(refused);
+        }
         output.stop_reason = map_stop_reason(finish_reason).map_err(GoogleRequestError::Message)?;
         if output.stop_reason == StopReason::Stop
             && output

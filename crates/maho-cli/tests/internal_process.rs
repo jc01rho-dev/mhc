@@ -55,7 +55,7 @@ fn terminate_waits_for_a_spawned_internal_child_to_be_killed() {
         .build()
         .unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let mut env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+    let mut env: std::collections::BTreeMap<String, String> = maho_support::env_vars().collect();
     env.insert(PROBE.into(), "1".into());
     let args = [
         "--exact".to_owned(),

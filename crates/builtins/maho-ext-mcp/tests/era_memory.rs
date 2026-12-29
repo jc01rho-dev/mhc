@@ -374,18 +374,14 @@ async fn a_remembered_modern_stdio_server_that_goes_silent_is_not_refused() {
 }
 
 // era-memory.test.ts: `trackLegacyInitialize` remembers a successful legacy initialize and forgets the era when
-// `initialize` is refused the way a modern-only server refuses it: method-not-found, an error naming supported
-// versions, or HTTP 404/405. Any other failure leaves the memory as it was.
+// `initialize` is refused: with any error reply (senpi#4377: one exit on a slow start marks a server as legacy, and a
+// modern one must be able to lose that mark), or with HTTP 404/405. A failure without a reply leaves the memory as it was.
 #[test]
-fn a_refused_legacy_initialize_forgets_the_era_only_for_a_modern_only_refusal() {
+fn a_legacy_initialize_refused_with_a_reply_forgets_the_era() {
     let memory = McpEraMemory::default();
     track_legacy_initialize(&memory, None, true);
     assert_eq!(memory.era(), Some(McpEra::Legacy));
-    for cause in [
-        json!({"code": -32000}),
-        json!({"status": 500}),
-        json!({"data": {"supported": "none"}}),
-    ] {
+    for cause in [json!({"status": 500}), json!({"message": "closed"})] {
         track_legacy_initialize(&memory, Some(&cause), false);
         assert_eq!(memory.era(), Some(McpEra::Legacy), "{cause}");
     }
@@ -393,7 +389,8 @@ fn a_refused_legacy_initialize_forgets_the_era_only_for_a_modern_only_refusal() 
     assert_eq!(memory.era(), Some(McpEra::Legacy));
     for cause in [
         json!({"code": -32601}),
-        json!({"data": {"supported": ["2026-07-28"]}}),
+        json!({"code": -32602}),
+        json!({"code": -32020, "data": {"supported": ["2026-07-28"]}}),
         json!({"status": 404}),
         json!({"status": 405}),
     ] {

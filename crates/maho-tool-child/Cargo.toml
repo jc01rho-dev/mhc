@@ -8,6 +8,7 @@ license = "MIT"
 # senpi packages/coding-agent/src/modes/rpc/tool-child/* (pin 26acd9353): the out-of-process tool child,
 # its framed channel, launch barrier, job policy and host calls. Selected with `--tool-runtime child`.
 [dependencies]
+maho-support = { path = "../maho-support" }
 maho-ext-api = { path = "../maho-ext-api" }
 maho-process-env = { path = "../maho-process-env" }
 serde = { workspace = true, features = ["derive"] }

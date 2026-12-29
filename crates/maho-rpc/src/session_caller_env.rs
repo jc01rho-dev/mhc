@@ -50,7 +50,7 @@ pub fn caller_env_passable_names(host_env: &BTreeMap<String, String>) -> BTreeSe
 }
 
 pub fn caller_env_passable_names_from_process() -> BTreeSet<String> {
-    let host_env: BTreeMap<String, String> = std::env::vars().collect();
+    let host_env: BTreeMap<String, String> = maho_support::env_vars().collect();
     caller_env_passable_names(&host_env)
 }
 
@@ -110,7 +110,7 @@ pub fn session_env_error(
 }
 
 pub fn session_env_error_from_process(value: Option<&Value>) -> Option<String> {
-    let host_env: BTreeMap<String, String> = std::env::vars().collect();
+    let host_env: BTreeMap<String, String> = maho_support::env_vars().collect();
     session_env_error(value, &host_env)
 }
 

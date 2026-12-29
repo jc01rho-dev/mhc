@@ -49,7 +49,7 @@ impl NativeConsent {
         let env = options
             .env
             .clone()
-            .unwrap_or_else(|| std::env::vars().collect());
+            .unwrap_or_else(|| maho_support::env_vars().collect());
         Arc::new(Self {
             options: options.clone(),
             env,

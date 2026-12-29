@@ -5,6 +5,9 @@ use crate::process_identity::get_process_start_identity;
 use crate::util::{is_denied, mtime_ms, now_ms, random_hex};
 
 pub const OWNER_FILE: &str = ".omo-isolation-owner.json";
+pub const RETAINED_FILE: &str = ".omo-isolation-retained.json";
+/// Written into a clone once nothing in it is unique any more; see `mark_isolation_saved`.
+pub const SAVED_FILE: &str = ".omo-isolation-saved.json";
 
 const CREATING_GRACE_MS: u64 = 10 * 60_000;
 
@@ -243,6 +246,19 @@ fn is_owner_marker(value: &serde_json::Value) -> bool {
     }
 }
 
+/// Who a clone is stamped for; `None` when it has no readable, well-formed marker.
+pub fn read_owner_marker(base_dir: &Path) -> Result<Option<OwnerMarker>> {
+    let text = match std::fs::read_to_string(base_dir.join(OWNER_FILE)) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .filter(is_owner_marker)
+        .and_then(|marker| serde_json::from_value(marker).ok()))
+}
+
 pub fn read_owner_liveness(
     base_dir: &Path,
     probe: &dyn OwnerProbe,
@@ -252,7 +268,9 @@ pub fn read_owner_liveness(
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    if name.contains(".retained-") {
+    // The marker is written before the rename, so a copy whose rename failed is kept too.
+    if name.contains(".retained-") || matches!(base_dir.join(RETAINED_FILE).try_exists(), Ok(true))
+    {
         return Ok(OwnerLiveness::Retained);
     }
     let marker_path = base_dir.join(OWNER_FILE);

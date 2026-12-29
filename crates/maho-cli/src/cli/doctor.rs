@@ -74,7 +74,7 @@ pub fn package_lines(directory: &Path) -> Vec<String> {
 }
 
 fn env_map() -> BTreeMap<String, String> {
-    std::env::vars().collect()
+    maho_support::env_vars().collect()
 }
 
 fn loaded_config(

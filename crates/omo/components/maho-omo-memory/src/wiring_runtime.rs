@@ -217,7 +217,7 @@ impl MemoryRuntimeWiring {
         if let Some(dir) = self.current_launch_facts()?.agent_dir {
             return Ok(dir);
         }
-        let env: BTreeMap<String, String> = std::env::vars().collect();
+        let env: BTreeMap<String, String> = maho_support::env_vars().collect();
         let home = std::env::var_os("HOME")
             .map(std::path::PathBuf::from)
             .unwrap_or_default();

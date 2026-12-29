@@ -113,7 +113,7 @@ impl Drop for Cleanup {
 #[tokio::main(flavor = "current_thread")]
 #[cfg(unix)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut args = std::env::args().skip(1);
+    let mut args = maho_support::args_lossy().skip(1);
     let executable = args.next().ok_or("native mhc required")?;
     let home = args.next().ok_or("isolated HOME required")?;
     let receipt_socket = args.next().ok_or("provider receipt Unix socket required")?;

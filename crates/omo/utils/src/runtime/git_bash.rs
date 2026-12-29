@@ -145,7 +145,7 @@ pub fn resolve_git_bash_for_current_process() -> GitBashResolution {
     } else {
         std::env::consts::OS
     };
-    let env: HashMap<String, String> = std::env::vars().collect();
+    let env: HashMap<String, String> = maho_support::env_vars().collect();
     resolve_git_bash(&GitBashResolverInput {
         platform,
         env: &env,

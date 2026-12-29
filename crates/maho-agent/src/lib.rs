@@ -7,6 +7,7 @@ pub mod agent_loop;
 pub mod assistant_terminal_state;
 pub mod chain_count;
 pub mod empty_assistant_recovery;
+mod empty_thinking_run;
 pub mod harness;
 pub mod heap_future;
 pub mod internal_events;

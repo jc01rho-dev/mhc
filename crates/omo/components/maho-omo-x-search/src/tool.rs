@@ -104,7 +104,7 @@ pub fn create_x_search_tool(
         move |_id, params, signal, _update, context: &ExtensionContext| {
             let env = env_captured
                 .clone()
-                .unwrap_or_else(|| std::env::vars().collect());
+                .unwrap_or_else(|| maho_support::env_vars().collect());
             let fetch = fetch_impl.clone();
             let resolve_bearer_fn = resolve_bearer_impl.clone();
             let model_registry = context.model_registry.clone();

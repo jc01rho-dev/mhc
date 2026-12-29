@@ -62,7 +62,7 @@ pub async fn run_command_hook(
     .map_err(std::io::Error::other)?;
     // Hooks run agent-triggered commands: declared credentials are withheld as for the bash tool (senpi#6820).
     let inherited: BTreeMap<String, String> =
-        maho_tools::credential_proxy_holds::with_credential_proxy(std::env::vars());
+        maho_tools::credential_proxy_holds::with_credential_proxy(maho_support::env_vars());
     let env = build_hook_environment(
         handler,
         event,
@@ -259,7 +259,7 @@ async fn kill_windows_tree(child: &mut tokio::process::Child, pid: u32) -> std::
     .await
     .map_err(std::io::Error::other)?;
     if !args.is_empty() {
-        let env = std::env::vars().collect();
+        let env = maho_support::env_vars().collect();
         for taskkill in maho_tools::shell::windows_taskkill_candidates(&env) {
             let status = tokio::process::Command::new(taskkill)
                 .args(&args)

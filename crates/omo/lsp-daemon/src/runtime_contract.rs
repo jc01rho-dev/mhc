@@ -9,7 +9,7 @@ pub const OMO_LSP_DAEMON_VERSION: &str = "OMO_LSP_DAEMON_VERSION";
 pub type Env = BTreeMap<String, String>;
 
 pub fn process_env() -> Env {
-    std::env::vars().collect()
+    maho_support::env_vars().collect()
 }
 
 fn is_valid_daemon_version(version: &str) -> bool {

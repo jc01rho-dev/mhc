@@ -57,6 +57,20 @@ fn mark_cache_breakpoint(
         block["cache_control"] = json!({"type":"ephemeral","ttl":ttl.as_str()});
     }
 }
+/// Joins neighbouring text blocks from `from` on. The API finds an earlier cache entry only within 20 blocks before a
+/// breakpoint, so the results of one wide tool turn may not each add blocks of their own (senpi#2988).
+fn join_text_blocks(blocks: &mut Vec<Value>, from: usize) {
+    for index in (from + 1..blocks.len()).rev() {
+        let (head, tail) = blocks.split_at_mut(index);
+        let (Some(Value::String(previous)), Some(text)) =
+            (head[index - 1].get_mut("text"), tail[0]["text"].as_str())
+        else {
+            continue;
+        };
+        previous.push_str(text);
+        blocks.remove(index);
+    }
+}
 /// [`build_prompt_blocks`] with senpi `PromptBlockOptions.cacheBreakpoint`: the last history text block becomes a
 /// prompt-cache breakpoint with the lifetime Claude Code is pinned to. History only grows by appending, so the next
 /// rebuilt prompt reads it from cache (senpi#2982). Only for one-shot queries.
@@ -67,22 +81,24 @@ pub fn build_prompt_blocks_with(
     cache_breakpoint: Option<crate::prompt_cache_ttl::PromptCacheTtl>,
 ) -> Vec<Value> {
     let mut blocks = Vec::new();
-    let final_user = messages.last().filter(|m| m["role"] == "user");
-    let history = if final_user.is_some() {
-        &messages[..messages.len() - 1]
-    } else {
+    let (history, new_turn) = messages.split_at(crate::new_turn::history_length(
         messages
-    };
+            .iter()
+            .map(|message| message["role"].as_str().expect("message role")),
+    ));
     let continues_turn =
-        final_user.is_none() && history.last().is_some_and(|m| m["role"] == "toolResult");
+        new_turn.is_empty() && history.last().is_some_and(|m| m["role"] == "toolResult");
     let replayed_images =
         crate::cold_seed_images::replay_history_images(history, custom, continues_turn);
     if !history.is_empty() {
         let history_start = blocks.len();
         push_text(&mut blocks, "<conversation_history>\n");
         let mut previous = false;
+        let mut after_tool_result = false;
         for (message_index, message) in history.iter().enumerate() {
             let role = message["role"].as_str().expect("message role");
+            let continues_tool_results = after_tool_result;
+            after_tool_result = role == "toolResult";
             if role == "configurationUpdate" || role == "system" {
                 continue;
             }
@@ -121,6 +137,9 @@ pub fn build_prompt_blocks_with(
                 }
                 if role != "user" {
                     neutralize_tool_result_text(&mut blocks, content_start);
+                    // The label sits right before the content; the previous result's text right before the label.
+                    let label = content_start - 1;
+                    join_text_blocks(&mut blocks, label - usize::from(continues_tool_results));
                 }
             }
         }
@@ -139,18 +158,21 @@ pub fn build_prompt_blocks_with(
         push_text(&mut blocks, note);
         push_text(&mut blocks, "\n</recovered_tool_results>");
     }
-    push_text(
-        &mut blocks,
-        if continues_turn {
-            CONTINUE_TURN_INSTRUCTION
-        } else {
-            RESPOND_TO_USER_INSTRUCTION
-        },
-    );
-    if let Some(user) = final_user
-        && !append_sdk_content_blocks(&mut blocks, &user["content"])
-    {
-        push_text(&mut blocks, "(see attached image)");
+    // Both sentences speak of what stands above them; a first message has nothing above it.
+    if !blocks.is_empty() {
+        push_text(
+            &mut blocks,
+            if continues_turn {
+                CONTINUE_TURN_INSTRUCTION
+            } else {
+                RESPOND_TO_USER_INSTRUCTION
+            },
+        );
+    }
+    for user in new_turn.iter().filter(|message| message["role"] == "user") {
+        if !append_sdk_content_blocks(&mut blocks, &user["content"]) {
+            push_text(&mut blocks, "(see attached image)");
+        }
     }
     blocks
 }
@@ -235,8 +257,9 @@ mod tests {
             .iter()
             .filter_map(|block| block["text"].as_str())
             .collect();
-        assert!(texts.contains(&"[tool output] /clear"));
-        assert!(texts.contains(&"[tool output]   /goal x"));
+        assert!(texts.contains(
+            &"\n\nTOOL RESULT (historical Bash, id=call):\n[tool output] /clear[tool output]   /goal x"
+        ));
         assert!(texts.contains(&"/compact"));
         assert_eq!(texts.last(), Some(&"/next"));
         assert!(!texts.contains(&"/clear"));
@@ -283,6 +306,71 @@ mod tests {
         assert!(!blocks.iter().any(|b| b["text"] == "USER:\n"));
         assert_eq!(blocks.last().expect("final")["text"], "continue");
         assert!(blocks.iter().any(|b| b["text"] == "recovered"));
+    }
+
+    #[test]
+    fn every_user_message_after_the_last_answer_is_sent_as_the_new_turn() {
+        let user = |text: &str| json!({"role":"user","content":text});
+        let texts = |messages: &[Value]| -> Vec<String> {
+            build_prompt_blocks(messages, &BTreeMap::new(), None)
+                .iter()
+                .map(|block| block["text"].as_str().expect("text").to_owned())
+                .collect()
+        };
+        // A first turn has nothing above it, so neither history nor the sentence about it is sent.
+        assert_eq!(
+            texts(&[user("environment"), user("request"), user("reminder")]),
+            ["environment", "request", "reminder"]
+        );
+        let sent = texts(&[
+            user("first"),
+            json!({"role":"assistant","content":[{"type":"text","text":"answer"}]}),
+            user("request"),
+            user("reminder"),
+        ]);
+        let closer = sent
+            .iter()
+            .position(|text| text == CONVERSATION_HISTORY_CLOSER)
+            .expect("closer");
+        assert_eq!(
+            sent[closer + 1..],
+            [RESPOND_TO_USER_INSTRUCTION, "request", "reminder"]
+        );
+    }
+
+    #[test]
+    fn a_wide_tool_turn_stays_within_the_cache_lookback_issue_2988() {
+        let one_hour = Some(crate::prompt_cache_ttl::PromptCacheTtl::OneHour);
+        let build = |messages: &[Value]| {
+            build_prompt_blocks_with(messages, &BTreeMap::new(), None, one_hour)
+        };
+        let breakpoint = |blocks: &[Value]| {
+            blocks
+                .iter()
+                .rposition(|block| block.get("cache_control").is_some())
+                .expect("cache breakpoint")
+        };
+        let mut transcript = vec![json!({"role":"user","content":"Read them all"})];
+        transcript.extend(shot_call("warm-up", SHOTS[0]));
+        let before = build(&transcript);
+        for calls in [1, 10, 60] {
+            let ids: Vec<String> = (0..calls).map(|n| format!("read-{n}")).collect();
+            let mut wide = transcript.clone();
+            wide.push(json!({"role":"assistant","content":ids.iter().map(|id| json!({"type":"toolCall","id":id,"name":"read","arguments":{}})).collect::<Vec<_>>()}));
+            wide.extend(ids.iter().map(|id| json!({"role":"toolResult","toolCallId":id,"toolName":"read","content":[{"type":"text","text":format!("contents of {id}")}]})));
+            let after = build(&wide);
+            assert!(first_divergence(&before, &after) > breakpoint(&before));
+            assert!(breakpoint(&after) - breakpoint(&before) <= 20, "{calls}");
+            let text: String = after
+                .iter()
+                .filter_map(|block| block["text"].as_str())
+                .collect();
+            for id in &ids {
+                assert!(text.contains(&format!(
+                    "TOOL RESULT (historical Read, id={id}):\n[tool output] contents of {id}"
+                )));
+            }
+        }
     }
 
     const SHOTS: [&str; 6] = [

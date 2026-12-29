@@ -215,8 +215,8 @@ fn iso_timestamp(timestamp_ms: i64) -> String {
 
 /// Build the history of `messages` as a Claude Code session transcript, so a query resumed from it sends the history
 /// as native turns: tool calls as `tool_use`, results as `tool_result` with their images, and thinking per the
-/// Anthropic replay rules (`to_anthropic_message_params`). A final user message is not seeded; it is the prompt of
-/// the resumed query. Pure and deterministic: the same history and options give byte-identical entries.
+/// Anthropic replay rules (`to_anthropic_message_params`). The new turn is not seeded; it is the prompt of the
+/// resumed query. Pure and deterministic: the same history and options give byte-identical entries.
 ///
 /// The upstream counts ride on a symbol key through `transformMessages` (`history.join("\0")` never sees them); here
 /// the source count is kept beside the history in a parallel map, keyed by the assistant's history position (senpi
@@ -225,12 +225,7 @@ pub fn build_seed_transcript(
     messages: &[Message],
     options: &SeedTranscriptOptions<'_>,
 ) -> SeedTranscript {
-    let final_message = messages.last();
-    let history_length = if matches!(final_message, Some(Message::User(_))) {
-        messages.len() - 1
-    } else {
-        messages.len()
-    };
+    let history_length = crate::new_turn::history_length(messages.iter().map(Message::role));
     let mut history: Vec<Message> = Vec::new();
     let mut source_count_by_history_index: BTreeMap<usize, usize> = BTreeMap::new();
     for (index, message) in messages.iter().take(history_length).enumerate() {

@@ -126,7 +126,7 @@ pub fn install_host_log_prefix(instance_id: &str, pid: u32) {
 
 /// senpi `installSupervisedHostLogPrefix`: installs the prefix when this process is a supervised host child.
 pub fn install_supervised_host_log_prefix() {
-    install_supervised_host_log_prefix_with(&std::env::vars().collect());
+    install_supervised_host_log_prefix_with(&maho_support::env_vars().collect());
 }
 
 /// As above, with an explicit environment map (for tests).

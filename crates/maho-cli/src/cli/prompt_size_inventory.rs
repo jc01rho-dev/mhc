@@ -17,7 +17,7 @@ impl PromptSizeInventory for CliPromptSizeInventory {
 
     fn mcp_server_names(&self, cwd: &str, project_trusted: bool) -> Vec<String> {
         // The process environment: the loader finds the user's Claude files through it.
-        let env: BTreeMap<String, String> = std::env::vars().collect();
+        let env: BTreeMap<String, String> = maho_support::env_vars().collect();
         let agent_dir = maho_core::config::get_agent_dir();
         let options = LoadMcpConfigOptions {
             cwd: Path::new(cwd),

@@ -80,6 +80,23 @@ fn themed_lines(art: &crate::grok_mermaid::MermaidArt, theme: &Theme) -> Vec<Str
         .collect()
 }
 
+/// Whether any fence opens a block whose language starts with `mermaid`: a backtick or tilde
+/// fence at any position (a longer fence holds one too), then spaces, then the word in any case.
+/// Every frame of a streamed answer is transformed, so text without one is not lexed for Mermaid
+/// at all (senpi#9707).
+fn has_mermaid_fence(markdown: &str) -> bool {
+    let bytes = markdown.as_bytes();
+    (0..bytes.len()).any(|at| {
+        (bytes[at..].starts_with(b"```") || bytes[at..].starts_with(b"~~~"))
+            && markdown[at + 3..]
+                .trim_start_matches(|character: char| {
+                    character.is_whitespace() && character != '\n'
+                })
+                .get(..7)
+                .is_some_and(|word| word.eq_ignore_ascii_case("mermaid"))
+    })
+}
+
 fn is_mermaid(token: &Token) -> bool {
     match token {
         Token::Code {
@@ -113,8 +130,8 @@ pub fn create_live_mermaid_markdown_transformer(
         {
             return Ok(Some(markdown.to_owned()));
         }
-        // Every Mermaid block opens a backtick or tilde fence.
-        if !markdown.contains("```") && !markdown.contains("~~~") {
+        // This runs on every frame of a streamed answer, so text without a Mermaid fence is not parsed.
+        if !has_mermaid_fence(markdown) {
             return Ok(Some(markdown.to_owned()));
         }
         let theme = get_theme();
@@ -239,6 +256,65 @@ mod tests {
         assert!(rendered.contains("│ Start ├───▶│ Done │"));
         assert!(!rendered.contains("~~~mermaid"));
         assert!(rendered.contains("After"));
+    }
+
+    #[test]
+    fn a_mermaid_fence_is_recognized_whatever_its_length_spacing_or_case() {
+        for input in [
+            "```mermaid",
+            "``` mermaid",
+            "````Mermaid",
+            "`````mermaid",
+            "`````` MERMAID",
+            "```````mermaid",
+            "~~~ mermaid",
+            "~~~~  MERMAID theme=dark",
+            "text\n``` mermaid\nflowchart\n```",
+        ] {
+            assert!(has_mermaid_fence(input), "{input:?}");
+        }
+        for input in [
+            "```ts\nconst mermaid = 1;\n```",
+            "~~~\nplain\n~~~",
+            "no fence mermaid here",
+            "`mermaid`",
+            "",
+        ] {
+            assert!(!has_mermaid_fence(input), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn an_answer_without_a_mermaid_fence_is_not_parsed_for_diagrams() {
+        let markdown = "Before\n\n```ts\nconst mermaid = 1;\n```\n\n~~~\nplain\n~~~\nAfter";
+        assert_eq!(
+            transform_mermaid(
+                markdown,
+                TransformOptions {
+                    is_streaming: true,
+                    ..Default::default()
+                }
+            ),
+            markdown
+        );
+    }
+
+    #[test]
+    fn a_mermaid_block_opened_with_spaces_a_longer_fence_or_a_theme_is_replaced() {
+        for (open, close) in [
+            ("``` mermaid", "```"),
+            ("````Mermaid", "````"),
+            ("~~~~  MERMAID theme=dark", "~~~~"),
+        ] {
+            let rendered = transform_mermaid(
+                &format!("{open}\nflowchart LR\n  A[Start] --> B[Done]\n{close}"),
+                TransformOptions::default(),
+            );
+            assert!(
+                rendered.contains("│ Start ├───▶│ Done │"),
+                "{open}: {rendered:?}"
+            );
+        }
     }
 
     #[test]

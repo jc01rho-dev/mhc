@@ -34,7 +34,25 @@ pub fn run_migrations_with_lock(
         maho_core::config::config_flat_layout(),
         &maho_core::config::current_env(),
     )?;
-    let migrated_auth_providers = migrate_auth_to_auth_json(agent)?;
+    let migrated_auth_providers = match migrate_auth_to_auth_json(agent) {
+        // Nothing was published and the sources are untouched: the next start tries again.
+        Err(error)
+            if error.kind() == std::io::ErrorKind::InvalidData
+                && !(agent.join("auth.json").try_exists()?
+                    && agent.join(AUTH_MIGRATION_PENDING).try_exists()?) =>
+        {
+            // A mark left by an interrupted start would make the `auth.json` of a later login look like a
+            // half-finished migration.
+            remove_if_present(&agent.join(AUTH_MIGRATION_PENDING))?;
+            fs::write(agent.join(AUTH_MIGRATION_SKIPPED), "")?;
+            maho_core::output_guard::maho_write_stderr(&format!(
+                "Warning: {error}. Fix the file, then restart {}.\n",
+                maho_core::config::app_command()
+            ));
+            Vec::new()
+        }
+        migrated => migrated?,
+    };
     let completed = crate::migrations_state::read_completed_scan_migrations(agent);
     if !completed.contains("restoreDrainedPiDirs") {
         crate::pi_dir_restore::restore_drained_pi_dirs(&completed, home, agent)?;
@@ -145,32 +163,137 @@ fn invalid(path: &Path, error: impl std::fmt::Display) -> std::io::Error {
         ),
     )
 }
+/// `auth.json` is being published from the legacy files.
+const AUTH_MIGRATION_PENDING: &str = ".auth-migration-in-progress";
+/// A legacy file could not be read. Every start opens the store, which creates an empty `auth.json`, so its presence
+/// does not say that the credentials were moved.
+const AUTH_MIGRATION_SKIPPED: &str = ".auth-migration-skipped";
+
+fn remove_if_present(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// The credentials of `oauth.json` and of `apiKeys` in `settings.json`.
+struct LegacyCredentials {
+    migrated: Map<String, Value>,
+    providers: Vec<String>,
+    cleaned_settings: Option<Value>,
+    archive_oauth: bool,
+}
+
 pub fn migrate_auth_to_auth_json(agent: &Path) -> std::io::Result<Vec<String>> {
     let auth = agent.join("auth.json");
-    let pending = agent.join(".auth-migration-in-progress");
+    let pending = agent.join(AUTH_MIGRATION_PENDING);
+    let skipped = agent.join(AUTH_MIGRATION_SKIPPED);
     let persisted = auth.try_exists()?;
     if persisted && !pending.try_exists()? {
+        if !skipped.try_exists()? {
+            return Ok(Vec::new());
+        }
+        let mut legacy = read_legacy_credentials(agent)?;
+        let added = add_missing_credentials(&auth, std::mem::take(&mut legacy.migrated))?;
+        retire_legacy_credentials(agent, legacy)?;
+        remove_if_present(&skipped)?;
+        return Ok(added);
+    }
+    let mut legacy = read_legacy_credentials(agent)?;
+    if !persisted && legacy.migrated.is_empty() {
+        remove_if_present(&pending)?;
+        remove_if_present(&skipped)?;
+        return Ok(legacy.providers);
+    }
+    if persisted {
+        let existing = read_source(&auth)?;
+        if !existing
+            .as_ref()
+            .and_then(Value::as_object)
+            .is_some_and(|data| {
+                legacy
+                    .migrated
+                    .iter()
+                    .all(|(provider, value)| data.get(provider) == Some(value))
+            })
+        {
+            return Err(std::io::Error::other(format!(
+                "auth migration sources no longer match {}; resolve the credentials and remove {}",
+                auth.display(),
+                pending.display()
+            )));
+        }
+    } else {
+        if !pending.try_exists()? {
+            fs::File::create_new(&pending)?;
+        }
+        let mut staged = tempfile::NamedTempFile::new_in(agent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            staged
+                .as_file()
+                .set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        serde_json::to_writer_pretty(&mut staged, &legacy.migrated)?;
+        staged.as_file().sync_all()?;
+        staged.persist_noclobber(&auth)?;
+    }
+    let providers = std::mem::take(&mut legacy.providers);
+    retire_legacy_credentials(agent, legacy)?;
+    fs::remove_file(pending)?;
+    remove_if_present(&skipped)?;
+    Ok(providers)
+}
+
+/// Adds the credentials of providers the store does not have: a sign-in since the skipped migration is newer.
+fn add_missing_credentials(
+    auth: &Path,
+    credentials: Map<String, Value>,
+) -> std::io::Result<Vec<String>> {
+    if credentials.is_empty() {
         return Ok(Vec::new());
     }
+    maho_core::auth_storage::FileAuthStorageBackend::new(&auth.to_string_lossy())
+        .with_lock(|current| {
+            let mut stored: Map<String, Value> =
+                serde_json::from_str(current.unwrap_or("{}")).map_err(|error| error.to_string())?;
+            let mut added = Vec::new();
+            for (provider, credential) in credentials {
+                if !stored.contains_key(&provider) {
+                    stored.insert(provider.clone(), credential);
+                    added.push(provider);
+                }
+            }
+            let next = serde_json::to_string_pretty(&stored).map_err(|error| error.to_string())?;
+            Ok((added, Some(next)))
+        })
+        .map_err(std::io::Error::other)
+}
+
+fn read_text(path: &Path) -> std::io::Result<Option<String>> {
+    match maho_support::read_text(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => Err(invalid(path, error)),
+        Err(error) => Err(error),
+    }
+}
+
+fn read_source(path: &Path) -> std::io::Result<Option<Value>> {
+    read_text(path)?
+        .map(|text| {
+            serde_json::from_str(maho_core::text::strip_bom(&text))
+                .map_err(|error| invalid(path, error))
+        })
+        .transpose()
+}
+
+fn read_legacy_credentials(agent: &Path) -> std::io::Result<LegacyCredentials> {
     let mut migrated = Map::new();
     let mut providers = Vec::new();
     let oauth = agent.join("oauth.json");
     let settings = agent.join("settings.json");
-    let read_text = |path: &Path| -> std::io::Result<Option<String>> {
-        match maho_support::read_text(path) {
-            Ok(text) => Ok(Some(text)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error),
-        }
-    };
-    let read_source = |path: &Path| -> std::io::Result<Option<Value>> {
-        read_text(path)?
-            .map(|text| {
-                serde_json::from_str(maho_core::text::strip_bom(&text))
-                    .map_err(|error| invalid(path, error))
-            })
-            .transpose()
-    };
     let oauth_data = read_source(&oauth)?;
     let settings_data = read_text(&settings)?
         .map(|text| {
@@ -223,51 +346,24 @@ pub fn migrate_auth_to_auth_json(agent: &Path) -> std::io::Result<Vec<String>> {
             cleaned_settings = Some(Value::Object(settings_object));
         }
     }
-    if !persisted && migrated.is_empty() {
-        match fs::remove_file(&pending) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        return Ok(providers);
+    Ok(LegacyCredentials {
+        migrated,
+        providers,
+        cleaned_settings,
+        archive_oauth,
+    })
+}
+
+/// Takes the moved credentials out of the legacy files.
+fn retire_legacy_credentials(agent: &Path, legacy: LegacyCredentials) -> std::io::Result<()> {
+    if let Some(value) = legacy.cleaned_settings {
+        maho_support::replace_file(
+            &agent.join("settings.json"),
+            &serde_json::to_vec_pretty(&value)?,
+            None,
+        )?;
     }
-    if persisted {
-        let existing = read_source(&auth)?;
-        if !existing
-            .as_ref()
-            .and_then(Value::as_object)
-            .is_some_and(|data| {
-                migrated
-                    .iter()
-                    .all(|(provider, value)| data.get(provider) == Some(value))
-            })
-        {
-            return Err(std::io::Error::other(format!(
-                "auth migration sources no longer match {}; resolve the credentials and remove {}",
-                auth.display(),
-                pending.display()
-            )));
-        }
-    } else {
-        if !pending.try_exists()? {
-            fs::File::create_new(&pending)?;
-        }
-        let mut staged = tempfile::NamedTempFile::new_in(agent)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            staged
-                .as_file()
-                .set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
-        serde_json::to_writer_pretty(&mut staged, &migrated)?;
-        staged.as_file().sync_all()?;
-        staged.persist_noclobber(&auth)?;
-    }
-    if let Some(value) = cleaned_settings {
-        maho_support::replace_file(&settings, &serde_json::to_vec_pretty(&value)?, None)?;
-    }
-    if archive_oauth {
+    if legacy.archive_oauth {
         let mut archive = agent.join("oauth.json.migrated");
         let mut suffix = 1u32;
         while match fs::symlink_metadata(&archive) {
@@ -278,10 +374,9 @@ pub fn migrate_auth_to_auth_json(agent: &Path) -> std::io::Result<Vec<String>> {
             archive = agent.join(format!("oauth.json.migrated.{suffix}"));
             suffix += 1;
         }
-        maho_support::rename_over(&oauth, &archive)?;
+        maho_support::rename_over(&agent.join("oauth.json"), &archive)?;
     }
-    fs::remove_file(pending)?;
-    Ok(providers)
+    Ok(())
 }
 pub fn migrate_sessions_from_agent_root(agent: &Path) -> std::io::Result<()> {
     let entries = match fs::read_dir(agent) {

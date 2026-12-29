@@ -195,7 +195,8 @@ pub fn with_stranded_git_lock_recovery<T>(
                 &ProductionLockScans,
             );
             if !report.removed.is_empty() {
-                return run();
+                // Another writer may take the lock right after the sweep: that contention is as transient as any.
+                return super::config_lock::with_git_lock_retry(&mut run);
             }
             if report.kept.is_empty() {
                 return Err(error);
@@ -327,6 +328,28 @@ mod tests {
                 .len(),
             1
         );
+    }
+    #[test]
+    fn contention_right_after_the_sweep_is_retried() {
+        let (_root, repo) = fixture();
+        authorize(&repo, true);
+        let lock = repo.join(".git/index.lock");
+        let mut failures_after_sweep = 0;
+        let result = with_stranded_git_lock_recovery(&repo, || {
+            if lock.exists() || failures_after_sweep == 0 {
+                if !lock.exists() {
+                    failures_after_sweep += 1;
+                }
+                return Err(GitError::Other(format!(
+                    "fatal: Unable to create '{}': File exists.",
+                    lock.display()
+                )));
+            }
+            Ok("written")
+        });
+        assert_eq!(result.expect("the retry lands"), "written");
+        assert_eq!(failures_after_sweep, 1);
+        assert!(!lock.exists());
     }
     #[test]
     fn blind_scans_require_local_kernel_proof_and_previous_capability() {

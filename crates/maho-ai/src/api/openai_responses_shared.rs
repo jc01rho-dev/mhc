@@ -2418,6 +2418,7 @@ fn handle_event(
         "response.failed" => {
             state.saw_terminal_response_event = true;
             let response = event.get("response").cloned().unwrap_or(Value::Null);
+            record_responses_usage(&response, output, model, options);
             output.raw_stop_reason = field_str(&response, "status").map(str::to_owned);
             let error = response.get("error").filter(|error| error.is_object());
             let details = response.get("incomplete_details");
@@ -2440,33 +2441,14 @@ fn handle_event(
     Ok(())
 }
 
-fn finalize_response(
+/// Usage and cost of a finished response. A failed one reports them too, and what it used was paid for
+/// (senpi#7686).
+pub(crate) fn record_responses_usage(
     response: &Value,
     output: &mut AssistantMessage,
-    stream: &AssistantMessageEventStream,
     model: &Model,
     options: &ResponsesStreamOptions<'_>,
-    state: &mut StreamState,
-) -> Result<(), ResponsesStreamError> {
-    state.saw_terminal_response_event = true;
-    let response_output = response
-        .get("output")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    backfill_reasoning_signatures(&response_output, output, state);
-    backfill_native_image_generation_calls(&response_output, output, stream, options, state)?;
-    backfill_completed_function_calls(response, &response_output, output, stream, state);
-
-    if let Some(id) = field_str(response, "id") {
-        output.response_id = Some(id.to_owned());
-    }
-    if let Some(diagnostics) = response
-        .get("prompt_cache_diagnostics")
-        .and_then(openai_responses_prompt_cache::parse_prompt_cache_diagnostics)
-    {
-        output.prompt_cache_diagnostics = Some(diagnostics);
-    }
+) {
     if let Some(usage) = response.get("usage").filter(|usage| usage.is_object()) {
         let input_details = usage.get("input_tokens_details");
         let cached_tokens = input_details
@@ -2515,6 +2497,36 @@ fn finalize_response(
             },
         );
     }
+}
+
+fn finalize_response(
+    response: &Value,
+    output: &mut AssistantMessage,
+    stream: &AssistantMessageEventStream,
+    model: &Model,
+    options: &ResponsesStreamOptions<'_>,
+    state: &mut StreamState,
+) -> Result<(), ResponsesStreamError> {
+    state.saw_terminal_response_event = true;
+    let response_output = response
+        .get("output")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    backfill_reasoning_signatures(&response_output, output, state);
+    backfill_native_image_generation_calls(&response_output, output, stream, options, state)?;
+    backfill_completed_function_calls(response, &response_output, output, stream, state);
+
+    if let Some(id) = field_str(response, "id") {
+        output.response_id = Some(id.to_owned());
+    }
+    if let Some(diagnostics) = response
+        .get("prompt_cache_diagnostics")
+        .and_then(openai_responses_prompt_cache::parse_prompt_cache_diagnostics)
+    {
+        output.prompt_cache_diagnostics = Some(diagnostics);
+    }
+    record_responses_usage(response, output, model, options);
 
     let status = field_str(response, "status").map(str::to_owned);
     let incomplete_reason = response
@@ -2528,6 +2540,11 @@ fn finalize_response(
         )),
         None => status.clone(),
     };
+    if let Some(refused) =
+        crate::utils::stop_details::policy_stop_details(output.raw_stop_reason.as_deref())
+    {
+        output.stop_details = Some(refused);
+    }
     let mapped = map_stop_reason(status.as_deref(), incomplete_reason.as_deref())?;
     output.stop_reason = mapped.stop_reason;
     output.error_message = mapped.error_message;

@@ -522,7 +522,7 @@ fn subscribe(
             "subscriptionId": subscribed.subscription_id,
             "snapshot": subscribed.snapshot,
             "seq": subscribed.seq,
-            "hostGeneration": maho_rpc::protocol_identity::host_generation(&std::env::vars().collect()).to_string(),
+            "hostGeneration": maho_rpc::protocol_identity::host_generation(&maho_support::env_vars().collect()).to_string(),
             "hostInstanceId": maho_rpc::protocol_identity::host_instance_id(),
         }),
     );

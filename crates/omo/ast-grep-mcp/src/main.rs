@@ -4,7 +4,9 @@ use ast_grep_mcp::AstGrepMcpOptions;
 use ast_grep_mcp::run_mcp_stdio_server;
 
 fn main() -> ExitCode {
-    let command = std::env::args().nth(1).unwrap_or_else(|| "mcp".to_owned());
+    let command = maho_support::args_lossy()
+        .nth(1)
+        .unwrap_or_else(|| "mcp".to_owned());
     if command != "mcp" {
         eprintln!("Usage: omo-ast-grep [mcp]");
         return ExitCode::from(2);

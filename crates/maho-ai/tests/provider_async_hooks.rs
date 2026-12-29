@@ -9,7 +9,7 @@ use maho_ai::api::{
 };
 use maho_ai::types::{
     AssistantMessageEventStream, Context, InputModality, Model, ModelCost, ProviderRequestOptions,
-    StreamOptions,
+    StreamOptions, Transport,
 };
 use maho_ai::utils::abort::{AbortController, AbortReason};
 use serde_json::{Value, json};
@@ -1152,4 +1152,45 @@ async fn rejected_image_http_responses_do_not_invoke_source_success_only_hook() 
     }
     server.abort();
     assert!(server.await.expect_err("aborted").is_cancelled());
+}
+
+/// A Responses answer that starts, then fails: 511 tokens in, 500 of them cached, 3 out.
+const BROKEN_OFF_RESPONSE: &str = concat!(
+    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r\",\"status\":\"in_progress\",\"output\":[],\"usage\":null}}\n\n",
+    "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"i\",\"role\":\"assistant\",\"status\":\"in_progress\",\"content\":[]}}\n\n",
+    "data: {\"type\":\"response.content_part.added\",\"item_id\":\"i\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]}}\n\n",
+    "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"i\",\"output_index\":0,\"content_index\":0,\"delta\":\"Hel\"}\n\n",
+    "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"r\",\"status\":\"failed\",\"error\":{\"code\":\"invalid_prompt\",\"message\":\"broken\"},\"usage\":{\"input_tokens\":511,\"output_tokens\":3,\"total_tokens\":514,\"input_tokens_details\":{\"cached_tokens\":500},\"output_tokens_details\":{\"reasoning_tokens\":0}}}}\n\n",
+);
+
+/// senpi#7686: what a failed answer used was paid for, so the message keeps its usage and cost.
+#[tokio::test]
+async fn an_answer_that_ends_in_a_failure_keeps_the_usage_its_backend_reported() {
+    for api in [
+        "openai-responses",
+        "azure-openai-responses",
+        "openai-codex-responses",
+    ] {
+        let server = WireServer::with_body("text/event-stream", BROKEN_OFF_RESPONSE).await;
+        let mut model = model(api, &server.url);
+        model.cost.input = 1_000_000.0;
+        let mut options = options(ProviderRequestOptions::default());
+        options.transport = Some(Transport::Sse);
+        let message = bounded(start(&model, options).result())
+            .await
+            .expect("terminal message");
+        assert_eq!(
+            message.stop_reason,
+            maho_ai::types::StopReason::Error,
+            "{api}"
+        );
+        let usage = message.usage;
+        assert_eq!(
+            (usage.input, usage.output, usage.cache_read),
+            (11, 3, 500),
+            "{api}"
+        );
+        assert_eq!(usage.cost.total, 11.0, "{api}");
+        server.close().await;
+    }
 }

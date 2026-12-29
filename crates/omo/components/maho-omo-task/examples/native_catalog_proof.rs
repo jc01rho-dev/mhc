@@ -11,7 +11,7 @@ use std::{
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut args = std::env::args().skip(1);
+    let mut args = maho_support::args_lossy().skip(1);
     let executable = args.next().ok_or("native mhc path required")?;
     let home = args
         .next()

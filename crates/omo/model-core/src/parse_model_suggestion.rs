@@ -33,7 +33,9 @@ fn extract_message(error: &Value) -> String {
 #[expect(clippy::expect_used, reason = "static regex literals are valid")]
 pub fn parse_model_suggestion(error: &Value) -> Option<ModelSuggestionInfo> {
     static MODEL_NOT_FOUND: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)model not found:\s*([^/\s]+)\s*/\s*([^.\s]+)").expect("valid regex")
+        // A model id may hold dots; only the period that ends the sentence is left out.
+        Regex::new(r"(?i)model not found:\s*([^/\s]+)\s*/\s*(\S+?)\.?(?:\s|$)")
+            .expect("valid regex")
     });
     static DID_YOU_MEAN: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)did you mean:\s*([^,?]+)").expect("valid regex"));

@@ -6,6 +6,7 @@ publish.workspace = true
 license = "MIT"
 
 [dependencies]
+maho-support = { path = "../../maho-support" }
 regex = "=1.12.3"
 indexmap = { version = "=2.14.0", features = ["serde"] }
 serde = { version = "=1.0.228", features = ["derive"] }

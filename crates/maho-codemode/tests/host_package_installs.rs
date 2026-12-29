@@ -336,7 +336,7 @@ async fn local_packages_accumulate_and_resolve_in_the_persistent_kernel() {
         artifacts_dir: root.path().join("artifacts"),
         cwd: cwd.clone(),
         runtime: "bun".into(),
-        env: std::env::vars().collect(),
+        env: maho_support::env_vars().collect(),
         settings: Default::default(),
     }));
     let kernel = JavaScriptKernel::start(&cwd, "managed-installs", 2, None)
@@ -406,4 +406,16 @@ fn managed_copy_rejects_unrecorded_external_links_and_strips_registry_credential
         config,
         "registry=https://example.test/path\nstrict-ssl=true\n"
     );
+}
+
+/// npm fails on a verbatim path; bun takes it as it is.
+#[test]
+fn npm_gets_its_folder_without_the_verbatim_prefix() {
+    let folder = |installer, flag: &str| {
+        let argv = js_install_argv(installer, Path::new(r"\\?\C:\a b\rev"), &[], None);
+        let at = argv.iter().position(|arg| arg == flag).expect("flag");
+        argv[at + 1].clone()
+    };
+    assert_eq!(folder("npm", "--prefix"), r"C:\a b\rev");
+    assert_eq!(folder("bun", "--cwd"), r"\\?\C:\a b\rev");
 }

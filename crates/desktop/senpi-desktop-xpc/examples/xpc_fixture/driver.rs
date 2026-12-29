@@ -104,7 +104,7 @@ fn signal(marker: &str) -> Result<(), String> {
 }
 
 pub(super) fn run() -> Result<(), String> {
-    let args: Vec<String> = std::env::args().collect();
+    let args: Vec<String> = maho_support::args_lossy().collect();
     let mode = args.get(1).ok_or("missing mode")?;
     let name = args.get(2).ok_or("missing service")?;
     match mode.as_str() {

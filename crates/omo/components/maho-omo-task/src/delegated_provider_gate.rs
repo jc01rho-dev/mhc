@@ -33,7 +33,7 @@ pub fn register_delegated_provider_gate_with_probe(
     get_omo_config: ResolveOmoConfig,
     engine_refuses: Option<EngineRefusalProbe>,
 ) {
-    let env: BTreeMap<String, String> = std::env::vars().collect();
+    let env: BTreeMap<String, String> = maho_support::env_vars().collect();
     register_delegated_provider_gate_with_env(api, get_omo_config, engine_refuses, &env);
 }
 

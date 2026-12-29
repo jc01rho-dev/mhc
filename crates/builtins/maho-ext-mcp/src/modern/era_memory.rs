@@ -73,8 +73,8 @@ pub fn select_era_mode(selection: &McpEraSelection) -> McpEraMode {
 }
 
 /// Upstream `trackLegacyInitialize`: a legacy era is remembered once `initialize` succeeds, and dropped when it is
-/// refused the way a modern-only server refuses it: method-not-found, an error naming supported versions, or an
-/// HTTP 404/405.
+/// refused: with any error reply, since modern-only servers word it differently and a crashing one sends none, or with
+/// an HTTP 404/405.
 pub fn track_legacy_initialize(memory: &McpEraMemory, cause: Option<&Value>, succeeded: bool) {
     if succeeded {
         memory.remember(McpEra::Legacy);
@@ -83,13 +83,9 @@ pub fn track_legacy_initialize(memory: &McpEraMemory, cause: Option<&Value>, suc
     let Some(cause) = cause else {
         return;
     };
-    let code = cause.get("code").and_then(Value::as_i64);
+    let replied = cause.get("code").is_some_and(Value::is_i64);
     let status = cause.get("status").and_then(Value::as_u64);
-    let supported = cause
-        .get("data")
-        .and_then(|data| data.get("supported"))
-        .is_some_and(Value::is_array);
-    if code == Some(-32601) || supported || matches!(status, Some(404 | 405)) {
+    if replied || matches!(status, Some(404 | 405)) {
         memory.forget();
     }
 }

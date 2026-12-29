@@ -430,7 +430,7 @@ pub async fn format_one(
     #[cfg(not(windows))]
     let platform = SpawnPlatform::Unix;
 
-    let env_map: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+    let env_map: std::collections::BTreeMap<String, String> = maho_support::env_vars().collect();
     let prepared = match create_spawn_command(&cmd_parts, platform, "cmd.exe", &env_map) {
         Ok(p) => p,
         Err(_) => {

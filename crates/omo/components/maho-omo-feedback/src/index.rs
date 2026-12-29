@@ -231,7 +231,7 @@ impl FeedbackCommandUi for UiAdapter {
 }
 
 fn process_env() -> BTreeMap<String, String> {
-    std::env::vars().collect()
+    maho_support::env_vars().collect()
 }
 
 fn state_dir_of(env: &BTreeMap<String, String>, home: &Path) -> PathBuf {

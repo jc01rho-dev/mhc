@@ -3,7 +3,9 @@
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    let command = std::env::args().nth(1).unwrap_or_else(|| "mcp".to_string());
+    let command = maho_support::args_lossy()
+        .nth(1)
+        .unwrap_or_else(|| "mcp".to_string());
     let result = match command.as_str() {
         "daemon" => run_daemon(),
         "mcp" => lsp_daemon::proxy::run_process_proxy()

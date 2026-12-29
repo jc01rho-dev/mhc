@@ -25,7 +25,13 @@ pub fn ensure_repo_config_defaults(
     if get("user.name")?.is_none() {
         set("user.name", author_name)?;
     }
-    for (key, value) in [("commit.gpgsign", "false"), ("gc.auto", "0")] {
+    for (key, value) in [
+        ("commit.gpgsign", "false"),
+        ("gc.auto", "0"),
+        // Git does not flush new loose objects by default, so a crash can leave a note's objects empty (omo#17983).
+        // Git before 2.36 ignores the key.
+        ("core.fsync", "committed"),
+    ] {
         if get(key)?.is_none() {
             set(key, value)?;
         }

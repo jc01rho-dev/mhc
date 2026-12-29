@@ -1646,6 +1646,7 @@ impl McpService {
             hop += 1;
             if connection.credentials_current() {
                 connection.forget_diagnosis().await;
+                connection.forget_era().await;
                 let result = if let Some(shared) = &connection.shared {
                     shared.renew().await
                 } else if let Some(reconnect) = &connection.reconnect {

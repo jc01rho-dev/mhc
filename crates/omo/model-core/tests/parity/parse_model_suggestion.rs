@@ -76,6 +76,16 @@ fn extracts_suggestions_from_plain_string_message_payloads() {
 }
 
 #[test]
+fn keeps_the_dots_inside_a_model_id_and_drops_the_sentence_period() {
+    let error = json!("Model not found: openai/gpt-6.2-sol. Did you mean: gpt-6.3-astra?");
+
+    assert_eq!(
+        parse_model_suggestion(&error),
+        suggestion("openai", "gpt-6.2-sol", "gpt-6.3-astra")
+    );
+}
+
+#[test]
 fn returns_none_for_unrelated_errors() {
     assert_eq!(
         parse_model_suggestion(&js_error("Connection timeout")),

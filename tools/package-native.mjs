@@ -573,15 +573,17 @@ async function resolveLatestSkillSources(overlay) {
 			errors.push(`skill ${name} file set differs from its declaration: on-disk=[${onDisk.join(", ")}] declared=[${declaredSorted.join(", ")}]`);
 			continue;
 		}
-		// A declared sha256 binds the shipped bytes to the recorded identity. A mismatch is a
-		// corrupted overlay and refuses the run; a null hash is simply not yet bound.
+		// A declared size and sha256 bind the shipped bytes to the recorded identity. A mismatch is a
+		// corrupted or stale overlay and refuses the run; a missing value is simply not yet bound.
 		const mismatched = [];
 		for (const entry of declared) {
-			if (typeof entry.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(entry.sha256)) continue;
-			if ((await sha256(join(directory, entry.path))) !== entry.sha256) mismatched.push(entry.path);
+			const file = join(directory, entry.path);
+			const staleSize = typeof entry.bytes === "number" && (await stat(file)).size !== entry.bytes;
+			const bound = typeof entry.sha256 === "string" && /^[0-9a-f]{64}$/.test(entry.sha256);
+			if (staleSize || (bound && (await sha256(file)) !== entry.sha256)) mismatched.push(entry.path);
 		}
 		if (mismatched.length > 0) {
-			errors.push(`skill ${name} files disagree with their recorded sha256: ${mismatched.join(", ")}`);
+			errors.push(`skill ${name} files disagree with their recorded bytes or sha256: ${mismatched.join(", ")}`);
 			continue;
 		}
 		resolved.set(name, { directory, root: `${LATEST_ASSETS_DIR}/${SKILLS_DIR}` });
@@ -1729,7 +1731,10 @@ async function selfTest() {
 		await expectReject("latest skill whose file set differs from its declaration is refused", stage({ binary: join(binDir, "mhc"), output: join(root, "latest-short"), repoRoot: repo, skillSource: "latest", gitBashBinary: join(binDir, GIT_BASH_MCP_NAME) }), "file set differs from its declaration");
 		await writeFile(join(overlaySkills, "delta/references/note.md"), "note latest\n");
 		await writeOverlay({ skills: { ...overlayFiles, delta: [{ path: "SKILL.md", sha256: "0".repeat(64) }, { path: "references/note.md", sha256: null }] } });
-		await expectReject("a declared overlay sha256 that disagrees with the bytes is refused", stage({ binary: join(binDir, "mhc"), output: join(root, "latest-hash"), repoRoot: repo, skillSource: "latest", gitBashBinary: join(binDir, GIT_BASH_MCP_NAME) }), "disagree with their recorded sha256");
+		await expectReject("a declared overlay sha256 that disagrees with the bytes is refused", stage({ binary: join(binDir, "mhc"), output: join(root, "latest-hash"), repoRoot: repo, skillSource: "latest", gitBashBinary: join(binDir, GIT_BASH_MCP_NAME) }), "disagree with their recorded bytes or sha256");
+		const noteBytes = (await stat(join(overlaySkills, "delta/references/note.md"))).size;
+		await writeOverlay({ skills: { ...overlayFiles, delta: [{ path: "SKILL.md", sha256: null }, { path: "references/note.md", bytes: noteBytes + 1, sha256: null }] } });
+		await expectReject("a declared overlay size that disagrees with the file is refused", stage({ binary: join(binDir, "mhc"), output: join(root, "latest-size"), repoRoot: repo, skillSource: "latest", gitBashBinary: join(binDir, GIT_BASH_MCP_NAME) }), "recorded bytes or sha256: references/note.md");
 		await writeOverlay();
 		await rm(join(overlayRoot, MANIFEST_NAME));
 		await expectReject("a missing latest overlay manifest is refused", stage({ binary: join(binDir, "mhc"), output: join(root, "latest-no-manifest"), repoRoot: repo, skillSource: "latest", gitBashBinary: join(binDir, GIT_BASH_MCP_NAME) }), "overlay manifest not found");

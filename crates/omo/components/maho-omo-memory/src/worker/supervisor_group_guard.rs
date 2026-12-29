@@ -33,7 +33,7 @@ pub async fn start_group_guard(
         .arg("--group-guard")
         .arg(leader_pid.to_string())
         .env_clear()
-        .envs(std::env::vars())
+        .envs(maho_support::env_vars())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())

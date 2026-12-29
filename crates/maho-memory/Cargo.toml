@@ -7,6 +7,7 @@ publish = false
 license = "MIT"
 
 [dependencies]
+maho-support = { path = "../maho-support" }
 maho-config = { path = "../maho-config" }
 maho-ext-api = { path = "../maho-ext-api" }
 rusqlite = { version = "=0.41.1", default-features = false, features = ["bundled"] }

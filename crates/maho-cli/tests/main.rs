@@ -120,6 +120,8 @@ pub mod native_update_installer;
 pub mod native_update_sessions;
 #[path = "native_update_update.rs"]
 pub mod native_update_update;
+#[path = "non_utf8_start.rs"]
+pub mod non_utf8_start;
 #[cfg(feature = "omo")]
 #[path = "omo_mount.rs"]
 pub mod omo_mount;

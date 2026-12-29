@@ -7,6 +7,7 @@ license = "LicenseRef-SUL-1.0"
 autotests = false
 
 [dependencies]
+maho-support = { path = "../../../maho-support" }
 maho-config-migration = { path = "../../config-migration" }
 maho-omo-config-core = { path = "../../omo-config-core" }
 maho-omo-config-resolution = { path = "../maho-omo-config-resolution" }

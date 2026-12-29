@@ -7,7 +7,7 @@ use std::sync::Arc;
 use isolation_core::{IsolationError, OwnerProbe, SweepResult};
 
 use crate::isolation::runtime::IsolationRuntime;
-use crate::isolation::settle::{SettleIsolationInput, settle_isolation};
+use crate::isolation::settle::{SettleIsolationInput, settle_isolation, unlanded_kind};
 use crate::state::{IsolationRecord, TaskRecord};
 
 /// The ports a salvage pass writes through (TS SalvagePorts).
@@ -26,6 +26,19 @@ pub fn needs_crash_salvage(record: &TaskRecord, terminal: &dyn Fn(&TaskRecord) -
         .as_ref()
         .is_some_and(|isolation| isolation.merge_result.is_none())
         && terminal(record)
+}
+
+/// Whether a clone may still be the only copy of the child's work. An unfinished task's always is. A finished one's is
+/// until its delta reached the artifacts (which always write a summary) and its merge did not fail.
+pub fn owes_isolated_work(record: &TaskRecord, terminal: &dyn Fn(&TaskRecord) -> bool) -> bool {
+    let Some(isolation) = record.isolation.as_ref() else {
+        return false;
+    };
+    !terminal(record)
+        || isolation
+            .merge_result
+            .as_ref()
+            .is_none_or(|merge| merge.summary_path.is_none() || unlanded_kind(merge.kind))
 }
 
 /// A host that died mid-run never got to judge the child's work, so its delta is captured as
@@ -48,14 +61,15 @@ pub fn salvage_crashed_isolation(ports: &SalvagePorts<'_>, record: &TaskRecord) 
     (ports.mutate)(
         &record.task_id,
         &|fresh: &TaskRecord| match fresh.isolation.as_ref() {
-            None => fresh.clone(),
-            Some(current) => TaskRecord {
+            // Another start may have settled it meanwhile.
+            Some(current) if current.merge_result.is_none() => TaskRecord {
                 isolation: Some(IsolationRecord {
                     spec: current.spec.clone(),
                     merge_result: Some(merge_result.clone()),
                 }),
                 ..fresh.clone()
             },
+            _ => fresh.clone(),
         },
     );
 }
@@ -73,12 +87,19 @@ pub fn sweep_roots_for(runtime: &dyn IsolationRuntime, records: &[TaskRecord]) -
     roots.into_iter().collect()
 }
 
-/// Sweep every dead clone under the resolved roots.
+/// Sweep every dead clone under the resolved roots whose work is proven saved.
 pub fn sweep_isolations(
     runtime: &dyn IsolationRuntime,
     records: &[TaskRecord],
     probe: Arc<dyn OwnerProbe>,
+    terminal: &dyn Fn(&TaskRecord) -> bool,
 ) -> Result<SweepResult, IsolationError> {
     let roots = sweep_roots_for(runtime, records);
-    runtime.sweep(&roots, probe)
+    let saved = records
+        .iter()
+        .filter(|record| !owes_isolated_work(record, terminal))
+        .filter_map(|record| Some((&record.task_id, record.isolation.as_ref()?)))
+        .map(|(id, isolation)| (PathBuf::from(&isolation.spec.base_dir), id.clone()))
+        .collect();
+    runtime.sweep(&roots, probe, saved)
 }

@@ -71,7 +71,7 @@ pub struct OmoComponentOptions {
 
 impl Default for OmoComponentOptions {
     fn default() -> Self {
-        let env: BTreeMap<String, String> = std::env::vars().collect();
+        let env: BTreeMap<String, String> = maho_support::env_vars().collect();
         let telemetry_env: std::collections::HashMap<String, String> = env
             .iter()
             .map(|(key, value)| (key.clone(), value.clone()))

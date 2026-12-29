@@ -850,7 +850,7 @@ mod tests {
         let admitted = Arc::new(Mutex::new(None));
         let launch = super::super::context::TerminalChildLaunch {
             barrier: Arc::new(RefusingBarrier(admitted.clone())),
-            env: std::env::vars().collect(),
+            env: maho_support::env_vars().collect(),
             cwd: dir.path().to_path_buf(),
         };
         let outcome = execute_configured_bash_with_launch(
@@ -885,7 +885,7 @@ mod tests {
         dir: &std::path::Path,
         set: &[(&str, &str)],
     ) -> super::super::context::TerminalChildLaunch {
-        let mut env: std::collections::BTreeMap<String, String> = std::env::vars()
+        let mut env: std::collections::BTreeMap<String, String> = maho_support::env_vars()
             .filter(|(key, _)| key != "PAGER" && key != "GIT_PAGER")
             .collect();
         for (key, value) in set {

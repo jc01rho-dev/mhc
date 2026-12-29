@@ -12,7 +12,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut listen = "127.0.0.1:8787".to_string();
     let mut db: Option<PathBuf> = None;
     let mut tokens: Option<PathBuf> = None;
-    let mut arguments = std::env::args().skip(1);
+    let mut arguments = maho_support::utf8_args()?.into_iter();
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
             "--listen" => listen = arguments.next().ok_or("--listen needs an address")?,

@@ -759,7 +759,7 @@ mod startup_tests {
                     command: "/bin/sh".into(),
                     args: vec!["-c".into(), script.clone()],
                     cwd: "/tmp".into(),
-                    env: std::env::vars().collect(),
+                    env: maho_support::env_vars().collect(),
                     ..RpcSpawnDescriptor::default()
                 })),
                 ..Default::default()

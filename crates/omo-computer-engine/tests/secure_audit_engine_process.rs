@@ -182,7 +182,7 @@ fn run_engine(case: &Value, scenario: &Path) -> Left {
         .arg("--stdio")
         .current_dir(repo())
         .env_clear()
-        .envs(std::env::vars().filter(|(name, _)| !name.starts_with("OMO_COMPUTER_")))
+        .envs(maho_support::env_vars().filter(|(name, _)| !name.starts_with("OMO_COMPUTER_")))
         .env("OMO_COMPUTER_BACKEND", "fake")
         .env("OMO_COMPUTER_RUNTIME_DIR", root.path())
         .env("OMO_COMPUTER_FAKE_SCENARIO", scenario)

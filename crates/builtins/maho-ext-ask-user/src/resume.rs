@@ -64,7 +64,7 @@ pub(crate) async fn resume_dangling_questions(
             ASK_USER_RESUMED_ENTRY,
             Some(serde_json::json!({"toolCallId":dangling.tool_call_id})),
         )?;
-        let required = dangling.args.get("required").and_then(Value::as_bool) == Some(true);
+        let required = crate::schema::answer_required(dangling.variant, &dangling.args);
         let Ok(request) = restore_canonical(
             dangling.variant,
             &dangling.args,
@@ -98,7 +98,7 @@ fn settle_unrestorable(
     dangling: &DanglingQuestion,
     timeout: u64,
 ) -> Result<(), maho_ext_api::ExtensionFailure> {
-    let required = dangling.args.get("required").and_then(Value::as_bool) == Some(true);
+    let required = crate::schema::answer_required(dangling.variant, &dangling.args);
     let lost = maho_ext_api::QuestionRequest {
         request_id: dangling.tool_call_id.clone(),
         questions: vec![],

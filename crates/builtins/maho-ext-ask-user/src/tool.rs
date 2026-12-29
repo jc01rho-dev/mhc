@@ -205,6 +205,10 @@ pub fn register_tool(
     );
     definition.allow_lazy_activation = Some(false);
     definition.prepare_arguments = Some(Arc::new(move |args| {
+        // The parameter schema names the flag `answer_required`/`answerRequired`; the shim runs before
+        // argument validation, so a call under the old `required` name is renamed here to pass it
+        // (senpi#9850).
+        let args = crate::schema::with_present_names(variant, &args);
         to_canonical(variant, &args, String::new(), None).map_err(ToolError::Message)?;
         Ok(args)
     }));
@@ -236,8 +240,7 @@ pub fn register_tool(
                         });
                     }
                 };
-                let required =
-                    args.get("required").and_then(serde_json::Value::as_bool) == Some(true);
+                let required = crate::schema::answer_required(variant, &args);
                 let (timed_out, unavailable_now) = {
                     let current = state
                         .lock()

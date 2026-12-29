@@ -514,7 +514,7 @@ fn read_message(reader: &mut impl BufRead) -> Option<Value> {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
+    let args: Vec<String> = maho_support::args_lossy().collect();
     let [_, scenario_path, events_path] = args.as_slice() else {
         eprintln!("usage: lsp_core_workspace_edit_fixture <scenario.json> <events.jsonl>");
         std::process::exit(2);

@@ -74,7 +74,7 @@ pub fn codex_params() -> Value {
           "type": "boolean",
           "description": "Set true to pause here until the user answers; set false to keep working and receive the answer later as a user message."
         },
-        "required": {
+        "answer_required": {
           "type": "boolean",
           "description": "Set true when the answer decides whether you take an action: with no answer, that action is not taken."
         }
@@ -150,7 +150,7 @@ pub fn claude_params() -> Value {
           "type": "boolean",
           "description": "Set true to pause here until the user answers; set false to keep working and receive the answer later as a user message."
         },
-        "required": {
+        "answerRequired": {
           "type": "boolean",
           "description": "Set true when the answer decides whether you take an action: with no answer, that action is not taken."
         }

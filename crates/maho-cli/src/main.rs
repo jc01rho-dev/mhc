@@ -35,7 +35,7 @@ fn main() {
     // omo#17049: parse --omo-home (and normalize any relative OMO_HOME env var) first while
     // single-threaded, so the CLI, internal roles, hooks, and every child process share one
     // absolute relocated omo home regardless of each child's working directory.
-    let mut cli_args: Vec<String> = std::env::args().skip(1).collect();
+    let mut cli_args: Vec<String> = maho_support::args_lossy().skip(1).collect();
     {
         let before_env = maho_core::config::current_env();
         let mut next_env = before_env.clone();
@@ -56,8 +56,14 @@ fn main() {
             }
         }
     }
+    // The kill guard judges any command line, also one that is not UTF-8.
     if let Some(code) = maho_cli::cli::kill_guard_command::dispatch_kill_guard_command(&cli_args) {
         std::process::exit(code);
+    }
+    if let Err(message) = maho_support::utf8_args() {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "{message}");
+        std::process::exit(2);
     }
     #[cfg(feature = "omo")]
     {

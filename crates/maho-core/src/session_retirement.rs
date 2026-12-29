@@ -1013,6 +1013,23 @@ impl RetirementOpenQueue {
         }
     }
 
+    /// Waits for the open of `id` this host is running, whoever started it, and changes nothing (senpi#9599). Returns
+    /// at once when none runs, and also when the open fails or outlasts `grace`: the caller looks at what is loaded.
+    pub async fn after_running_open(
+        self: &std::sync::Arc<Self>,
+        id: &str,
+        grace: std::time::Duration,
+    ) {
+        let running = self
+            .waiters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(id);
+        if running {
+            drop(self.acquire_turn(id, grace, PathBuf::new()).await);
+        }
+    }
+
     /// Pop the front live waiter and hand it the turn; with no live waiters left, drop the id's
     /// entry so the next opener takes the turn directly. Called by the active [`TurnLease`] after
     /// its file lock is released (senpi `leave` / `releaseLock(...).finally(leave)`).
@@ -2154,6 +2171,34 @@ mod tests {
         assert!(queue.entry_present(id));
 
         first.release().unwrap();
+        assert!(!queue.entry_present(id));
+    }
+
+    /// senpi#9599: an attach waits behind the running open and leaves the queue as it found it.
+    #[tokio::test]
+    async fn waiting_for_a_running_open_ends_with_it_or_with_the_grace() {
+        let temp = tempfile::tempdir().unwrap();
+        let (host, queue) = host_opens(10_000);
+        let id = "loading";
+        queue.after_running_open(id, host.grace).await;
+        assert!(!queue.entry_present(id));
+
+        let open = open_with_host(temp.path(), id, false, &host)
+            .await
+            .unwrap()
+            .expect("admission");
+        queue
+            .after_running_open(id, std::time::Duration::ZERO)
+            .await;
+        assert!(queue.entry_present(id));
+        assert_eq!(queue.waiter_count(id), 0);
+
+        let waiting = queue.after_running_open(id, host.grace);
+        tokio::pin!(waiting);
+        assert!(poll_once(waiting.as_mut()).is_pending());
+        assert_eq!(queue.waiter_count(id), 1);
+        open.release().unwrap();
+        waiting.await;
         assert!(!queue.entry_present(id));
     }
 

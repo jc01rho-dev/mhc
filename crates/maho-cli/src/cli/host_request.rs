@@ -116,7 +116,7 @@ fn decision_policy(policy: &str) -> HostDecisionPolicy {
 }
 
 fn process_env() -> BTreeMap<String, Option<String>> {
-    std::env::vars()
+    maho_support::env_vars()
         .map(|(name, value)| (name, Some(value)))
         .collect()
 }
@@ -188,7 +188,7 @@ fn ensure_request(
     };
     let overrides = daemon_env_overrides(&process_env(), &spec.env, platform());
     let env = host_env(
-        std::env::vars().collect(),
+        maho_support::env_vars().collect(),
         &overrides
             .iter()
             .map(|(name, value)| (name.clone(), value.clone()))

@@ -27,7 +27,7 @@ use crate::api::openai_responses::{
 use crate::api::openai_responses_shared::{
     ConvertResponsesMessagesOptions, ConvertResponsesToolsOptions, ResponsesStreamError,
     ResponsesStreamOptions, convert_responses_messages, convert_responses_tools, get_done_reason,
-    process_responses_stream,
+    process_responses_stream, record_responses_usage,
 };
 use crate::api::simple_options::{
     OPENAI_RESPONSES_RESERVED_BODY_KEYS, apply_extra_body, build_base_options, clamp_max_for_openai,
@@ -1157,6 +1157,7 @@ async fn run_web_socket_request(
             completion_types: &["response.completed", "response.done", "response.incomplete"],
             invalid_json_prefix: Some("Invalid Codex WebSocket JSON"),
             idle_timeout_ms,
+            activity: Some(stream.clone()),
         },
         failed.clone(),
     );
@@ -1198,6 +1199,7 @@ async fn run_web_socket_request(
         .error
         .take();
     if let Some(error) = adapter_error {
+        record_failed_codex_usage(&error, output, model, &stream_options);
         return Err(error);
     }
     let failure = failed
@@ -1683,6 +1685,26 @@ fn map_codex_frame(
             Value::Object(event)
         )))),
     }
+}
+
+/// Usage and cost of the `response.failed` frame behind `error` (senpi#7686).
+fn record_failed_codex_usage(
+    error: &CodexError,
+    output: &mut AssistantMessage,
+    model: &Model,
+    options: &ResponsesStreamOptions<'_>,
+) {
+    let CodexError::Api(error) = error else {
+        return;
+    };
+    let Some(event) = error
+        .payload
+        .as_ref()
+        .filter(|event| event["type"] == "response.failed")
+    else {
+        return;
+    };
+    record_responses_usage(&event["response"], output, model, options);
 }
 
 fn fail(
@@ -2249,6 +2271,7 @@ async fn drive(
         .error
         .clone();
     if let Some(error) = adapter_error {
+        record_failed_codex_usage(&error, output, model, &stream_options);
         return Err(match error {
             CodexError::Other(message) => CodexError::from(
                 super::openai_responses::responses_stream_error(message, &provenance),
@@ -2613,6 +2636,14 @@ mod tests {
         socket: Arc<TungsteniteWebSocket>,
         request: &str,
     ) -> (Vec<String>, Option<WebSocketStreamFailure>) {
+        read_live_with(socket, request, None).await
+    }
+
+    async fn read_live_with(
+        socket: Arc<TungsteniteWebSocket>,
+        request: &str,
+        activity: Option<AssistantMessageEventStream>,
+    ) -> (Vec<String>, Option<WebSocketStreamFailure>) {
         let events = socket
             .begin_request(request.to_owned())
             .await
@@ -2626,6 +2657,7 @@ mod tests {
                 completion_types: &["response.completed", "response.done", "response.incomplete"],
                 invalid_json_prefix: Some("Invalid Codex WebSocket JSON"),
                 idle_timeout_ms: Some(5_000),
+                activity,
             },
             failed.clone(),
         );
@@ -2638,6 +2670,52 @@ mod tests {
                 .collect();
         let failure = failed.lock().expect("failure slot").take();
         (frames, failure)
+    }
+
+    // senpi#9277: a pong keeps a long silent reasoning turn alive; the transport watchdog reads this count.
+    #[tokio::test]
+    async fn a_ping_on_the_codex_websocket_counts_as_transport_activity() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind websocket server");
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let mut socket = accept_async(stream).await.expect("handshake");
+            let _ = socket.next().await.expect("request frame");
+            socket
+                .send(Message::Ping(Bytes::new()))
+                .await
+                .expect("send ping");
+            socket
+                .send(Message::Text(
+                    json!({"type":"response.completed","response":{"status":"completed"}})
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .expect("send completion");
+            let _ = socket.next().await;
+        });
+        let socket = connect_web_socket(
+            &format!("ws://{address}"),
+            &BTreeMap::new(),
+            None,
+            Some(DEFAULT_WEBSOCKET_CONNECT_TIMEOUT_MS),
+        )
+        .await
+        .expect("connect");
+        let activity = AssistantMessageEventStream::assistant();
+        let (frames, failure) = read_live_with(
+            socket,
+            "{\"type\":\"response.create\"}",
+            Some(activity.clone()),
+        )
+        .await;
+        assert!(failure.is_none(), "{failure:?}");
+        assert_eq!(frames.len(), 1);
+        assert_eq!(activity.provider_chunk_count(), 2);
+        server.abort();
     }
 
     #[tokio::test]

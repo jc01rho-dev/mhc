@@ -45,7 +45,7 @@ pub fn clear_native_badge(ui: &dyn maho_ext_api::ExtensionUi) {
     ui.set_status(NATIVE_BADGE_STATUS_KEY, None);
 }
 pub fn register_native_badge(api: &mut maho_ext_api::ExtensionApi) {
-    let package_dir = package_dir_from_env(&std::env::vars().collect());
+    let package_dir = package_dir_from_env(&maho_support::env_vars().collect());
     let settled_dir = package_dir.clone();
     api.on(
         maho_ext_api::EventKind::SessionStart,

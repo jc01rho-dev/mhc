@@ -312,7 +312,7 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
         std::path::Path::new(&agent_dir),
     );
     crate::host_daemon_paths::create_daemon_directories(&paths).map_err(|error| error.source)?;
-    let env: HashMap<String, String> = std::env::vars().collect();
+    let env: HashMap<String, String> = maho_support::env_vars().collect();
     let instance_id = env
         .get(crate::protocol_identity::HOST_INSTANCE_ID_ENV)
         .filter(|value| !value.trim().is_empty())

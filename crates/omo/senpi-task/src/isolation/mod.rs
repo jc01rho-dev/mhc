@@ -20,7 +20,8 @@ pub use runtime::{
     isolation_backends,
 };
 pub use salvage::{
-    SalvagePorts, needs_crash_salvage, salvage_crashed_isolation, sweep_isolations, sweep_roots_for,
+    SalvagePorts, needs_crash_salvage, owes_isolated_work, salvage_crashed_isolation,
+    sweep_isolations, sweep_roots_for,
 };
 pub use settle::{SettleIsolationInput, settle_isolation};
 

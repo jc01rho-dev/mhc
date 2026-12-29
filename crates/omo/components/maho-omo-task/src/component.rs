@@ -247,7 +247,7 @@ impl TaskComponent {
         engine: &TaskEngine,
         member_process: bool,
     ) {
-        let mut env: BTreeMap<String, String> = std::env::vars().collect();
+        let mut env: BTreeMap<String, String> = maho_support::env_vars().collect();
         if member_process {
             env.entry("SENPI_TASK_MEMBER".to_string())
                 .or_insert_with(|| "1".to_string());
@@ -852,7 +852,7 @@ impl TaskComponent {
         }
         // TS index.ts createDagRuntime: the task spawn policy governs agent-routed nodes, the session's
         // ancestry sets child depth, and node skills are materialized through the task skill loader.
-        let env: BTreeMap<String, String> = std::env::vars().collect();
+        let env: BTreeMap<String, String> = maho_support::env_vars().collect();
         let materialize_store_cwd = component.engine.runtime.clone();
         let policy_runtime = component.engine.runtime.clone();
         let scheduling = crate::dag_engine::DagRuntimeSchedulingOptions {

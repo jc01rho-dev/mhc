@@ -479,11 +479,18 @@ impl Git {
 
     /// Writes the tree of `HEAD` (or the empty tree on an unborn branch) plus every change in the
     /// work tree, ignored files excepted, through a temporary index; returns the tree id. The real
-    /// index and work tree are not touched.
+    /// index and work tree are not touched. What is at or below the paths in `leave_out` (relative to
+    /// this directory, with `/`) is not read. The tree has it as in `HEAD`, or as in the tree `base`
+    /// when given: `HEAD` may be a later commit that looked through them.
     ///
     /// # Errors
     /// Any git step fails or the temporary index cannot be created.
-    pub fn snapshot_tree(&self, scratch: &Path) -> GitResult<String> {
+    pub fn snapshot_tree(
+        &self,
+        scratch: &Path,
+        leave_out: &[String],
+        base: Option<&str>,
+    ) -> GitResult<String> {
         std::fs::create_dir_all(scratch)
             .map_err(|error| GitError::Io(format!("create {}: {error}", scratch.display())))?;
         let index = scratch.join(format!("index-{}-{}", std::process::id(), unique()));
@@ -494,11 +501,70 @@ impl Git {
             } else {
                 temp.run(&["read-tree", "--empty"])?;
             }
-            temp.run(&["add", "-A", "--", "."])?;
+            let leave_out = temp.addable(leave_out)?;
+            if leave_out.is_empty() {
+                temp.run(&["add", "-A", "--", "."])?;
+                return temp.line(&["write-tree"]);
+            }
+            // By way of stdin: a command line holds only so many paths.
+            let listed = |magic: &str| -> Vec<u8> {
+                leave_out
+                    .iter()
+                    .flat_map(|path| format!(":({magic}){path}\0").into_bytes())
+                    .collect()
+            };
+            let mut others = b".\0".to_vec();
+            others.extend(listed("exclude,literal"));
+            let from_stdin = ["--pathspec-from-file=-", "--pathspec-file-nul"];
+            temp.run_with_input(&["add", "-A", from_stdin[0], from_stdin[1]], Some(&others))?;
+            if let Some(base) = base {
+                temp.run_with_input(
+                    &["reset", "-q", base, from_stdin[0], from_stdin[1]],
+                    Some(&listed("literal")),
+                )?;
+            }
             temp.line(&["write-tree"])
         })();
         let _ = std::fs::remove_file(&index);
         result
+    }
+
+    /// The `paths` (relative to this directory, with `/`) that `git add` would look at: those that
+    /// are neither ignored nor inside a submodule of the index. It refuses the others even in an
+    /// exclusion.
+    ///
+    /// # Errors
+    /// See [`Self::run`].
+    pub fn addable(&self, paths: &[String]) -> GitResult<Vec<String>> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let submodules: Vec<String> = split_nul(&self.run(&["ls-files", "--stage", "-z"])?)
+            .into_iter()
+            .filter(|entry| entry.starts_with("160000 "))
+            .filter_map(|entry| Some(format!("{}/", entry.split_once('\t')?.1)))
+            .collect();
+        // `git check-ignore` dies on a path inside a submodule.
+        let paths: Vec<String> = paths
+            .iter()
+            .filter(|path| !submodules.iter().any(|dir| path.starts_with(dir)))
+            .cloned()
+            .collect();
+        if paths.is_empty() {
+            return Ok(paths);
+        }
+        let input = paths.join("\0");
+        let ignored =
+            match self.run_with_input(&["check-ignore", "-z", "--stdin"], Some(input.as_bytes())) {
+                Ok(out) => split_nul(&out),
+                // Exit 1: none of them is ignored.
+                Err(GitError::Failed { code: 1, .. }) => Vec::new(),
+                Err(error) => return Err(error),
+            };
+        Ok(paths
+            .into_iter()
+            .filter(|path| !ignored.contains(path))
+            .collect())
     }
 
     /// Tree id of `base` (a tree-ish) with `patch` applied, through a temporary index; tries a

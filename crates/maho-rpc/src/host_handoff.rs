@@ -288,7 +288,7 @@ pub async fn launch_successor(
         }
     };
     let env = successor_launch_env(
-        &std::env::vars().collect(),
+        &maho_support::env_vars().collect(),
         agent_dir,
         &options,
         &context.paths,

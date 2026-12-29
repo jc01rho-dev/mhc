@@ -527,3 +527,58 @@ async fn publishes_each_tool_argument_chunks_parsed_prefix_with_its_delta_event(
     }
     server.shutdown();
 }
+
+/// senpi#3934: a thinking block's `reasoning_details` are joined and stored in its signature when the block ends, also
+/// when the stream breaks off inside it.
+#[tokio::test]
+async fn reasoning_details_are_stored_per_thinking_block_when_the_stream_ends_or_breaks() {
+    let deltas = [
+        json!({ "reasoning_details": [{ "type": "reasoning.text", "id": "first", "text": "one" }] }),
+        json!({ "reasoning_details": [{ "type": "reasoning.text", "text": "!" }] }),
+        json!({ "content": "between blocks" }),
+        json!({ "reasoning_details": [{ "type": "reasoning.summary", "id": "second", "summary": "two" }] }),
+        json!({ "reasoning_details": [{ "type": "reasoning.summary", "summary": "!" }] }),
+    ];
+    let expected = [
+        json!([{ "type": "reasoning.text", "id": "first", "text": "one!" }]),
+        json!([{ "type": "reasoning.summary", "id": "second", "summary": "two!" }]),
+    ];
+    for stop_reason in [StopReason::Stop, StopReason::Error] {
+        let mut chunks: Vec<_> = deltas
+            .iter()
+            .map(|delta| chunk(delta.clone(), None))
+            .collect();
+        let response = if stop_reason == StopReason::Stop {
+            chunks.push(chunk(json!({}), Some("stop")));
+            ScriptedResponse::chunks(chunks)
+        } else {
+            ScriptedResponse::chunks_then_error(
+                chunks,
+                maho_ai::api::openai_completions::OpenAiCompletionsError::transport(
+                    "fixture stream interrupted",
+                ),
+            )
+        };
+        let mut options = options("test");
+        options.stream.request.max_retries = Some(0);
+        let message = finish(&run(
+            &lifecycle_model("https://openrouter.ai/api/v1"),
+            &lifecycle_context(),
+            options,
+            ScriptedTransport::new([Ok(response)]),
+        ))
+        .await;
+
+        assert_eq!(message.stop_reason, stop_reason);
+        let signatures: Vec<serde_json::Value> = message
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Thinking(thinking) => thinking.thinking_signature.as_deref(),
+                _ => None,
+            })
+            .map(|signature| serde_json::from_str(signature).expect("stored details"))
+            .collect();
+        assert_eq!(signatures, expected, "{stop_reason:?}");
+    }
+}

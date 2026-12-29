@@ -61,7 +61,7 @@ pub async fn resolve_context_image_gen_auth(
     // senpi#3924 (index.ts): a gateway's key belongs to the account the calling session uses.
     Ok(resolve_image_gen_auth_for_session(
         registry.as_ref(),
-        &std::env::vars().collect(),
+        &maho_support::env_vars().collect(),
         Some(ctx.session_manager.session_id()),
     )
     .await)
@@ -83,7 +83,7 @@ pub fn context_image_gen_candidates(
     // senpi#3924 (tool.ts): a gateway's key belongs to the account the calling session uses.
     Ok(image_gen_candidates(
         registry,
-        std::env::vars().collect(),
+        maho_support::env_vars().collect(),
         Some(ctx.session_manager.session_id().to_owned()),
     ))
 }

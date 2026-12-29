@@ -101,7 +101,7 @@ mod tests {
 
     #[test]
     fn writes_and_deletes_reach_child_environments() {
-        let inherited = std::env::vars()
+        let inherited = maho_support::env_vars()
             .map(|(key, _)| key)
             .next()
             .expect("an inherited variable");

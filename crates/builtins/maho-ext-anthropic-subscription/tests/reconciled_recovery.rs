@@ -447,20 +447,13 @@ fn preset_append_composes_agent_skills_and_project_rule_blocks() {
 }
 
 #[test]
-fn history_envelope_keeps_user_anchor_and_prompt_message_fields() {
+fn a_first_message_is_sent_without_a_history_envelope() {
     let blocks = build_prompt_blocks(
         &[json!({"role":"user","content":"Hello"})],
         &BTreeMap::new(),
         None,
     );
-    assert_eq!(blocks.len(), 2);
-    assert!(
-        blocks[0]["text"]
-            .as_str()
-            .expect("anchor")
-            .starts_with("The above is the conversation history")
-    );
-    assert_eq!(blocks[1]["text"], "Hello");
+    assert_eq!(blocks, [json!({"type":"text","text":"Hello"})]);
 }
 
 #[test]
@@ -1643,8 +1636,8 @@ fn prompt_history_envelope_rules_cover_user_assistant_and_image_only_contexts() 
         &BTreeMap::new(),
         None,
     );
-    assert_eq!(image[1]["type"], "image");
-    assert_eq!(image[2]["text"], "(see attached image)");
+    assert_eq!(image[0]["type"], "image");
+    assert_eq!(image[1]["text"], "(see attached image)");
 }
 
 #[test]
