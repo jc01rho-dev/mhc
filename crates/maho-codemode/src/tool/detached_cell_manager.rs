@@ -31,6 +31,8 @@ use std::{
 };
 
 pub type ManagedCellHandle = Arc<Mutex<ManagedCell>>;
+/// Ended detached cells whose completion notice is still owed: cell id, language, start and end time.
+type UnannouncedCells = Arc<Mutex<Vec<(String, EvalLanguage, f64, f64)>>>;
 pub type DetachedStatusCallback = Arc<dyn Fn(Vec<EvalDetachedCellStatusEntry>) + Send + Sync>;
 pub type DetachedWakeCallback = Arc<dyn Fn(WakeSourceState) + Send + Sync>;
 
@@ -84,7 +86,7 @@ pub struct EvalDetachedCellManager {
     notification_queue: DetachedNotificationQueue,
     /// Ended detached cells whose completion notice was not handed to the notifier yet: cell id, language,
     /// start time and the time it ended, in the order they ended.
-    unannounced: Arc<Mutex<Vec<(String, EvalLanguage, f64, f64)>>>,
+    unannounced: UnannouncedCells,
 }
 
 impl EvalDetachedCellManager {
