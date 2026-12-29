@@ -287,10 +287,14 @@ fn a_broken_worktree_keeps_the_reason_of_git() {
     std::fs::remove_dir_all(dir.path().join(".git").join("worktrees").join(name))
         .expect("break the worktree");
     let error = tools::overview(&target, &json!({})).expect_err("broken");
+    // Git names the broken gitfile itself; that cause must reach the caller, not a plain
+    // "not a git repository: <dir>".
+    let error = error.to_string();
     assert!(
-        error.to_string().contains("not a git repository:"),
+        error.contains("does not point to a valid repository") && error.contains("wt/.git"),
         "{error}"
     );
+    assert!(!error.starts_with("not a git repository:"), "{error}");
 }
 
 #[cfg(unix)]
