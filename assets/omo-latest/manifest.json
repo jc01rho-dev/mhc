@@ -4386,8 +4386,8 @@
       },
       {
         "path": "SKILL.md",
-        "bytes": 13765,
-        "sha256": "58bfa9e09a8948278ba8200781646ff53f22a0abec441f0d3d2d2311ae1e8a61",
+        "bytes": 14551,
+        "sha256": "82a7740392a2d8fec9e2223f7df4c0df43e2ab4f6f80c18ee1ae9258c13cb9cf",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/ultimate-browsing/SKILL.md"
       },
       {
@@ -4650,8 +4650,8 @@
       },
       {
         "path": "scripts/cookie_crypto.py",
-        "bytes": 2996,
-        "sha256": "bd6db0712562d675053a5bd32ff2e398df822da0086d4131af95cc4056fa5e62",
+        "bytes": 5628,
+        "sha256": "5f7213b70dd42a2581205020e19db28ef6e0115d0ea3edeebea58c995abaf19b",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/ultimate-browsing/scripts/cookie_crypto.py"
       },
       {
@@ -4662,14 +4662,14 @@
       },
       {
         "path": "scripts/cookie_paths.py",
-        "bytes": 3840,
-        "sha256": "5bfbe453b028240c1418ccdf0c82819a66d3e0a619f854b1f038c29b2959c308",
+        "bytes": 4163,
+        "sha256": "336bb6db15dabe02e0bb2b6d346365409e55a948f2abdc873ed735fae4683eb3",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/ultimate-browsing/scripts/cookie_paths.py"
       },
       {
         "path": "scripts/extract_cookies.py",
-        "bytes": 9662,
-        "sha256": "1f22b394752b80db6461cf1afdde2bbd1a26b18231041bc63c5a3b819b26759a",
+        "bytes": 11410,
+        "sha256": "7af9f777f80dd96893ec678a1f091ba9421146affc4800c00edd82bf2064edcc",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/ultimate-browsing/scripts/extract_cookies.py"
       }
     ],
@@ -9344,6 +9344,6 @@
     "files": 1025,
     "declaredSha256": 1025,
     "unbound": 0,
-    "mechanism": "The skills map declares each selected skill's complete file set; staging refuses a set that differs (a missing or extra file is `latest overlay is incomplete`). Every staged file is hashed into the package manifest at stage time, and every declared sha256 is checked against the overlay bytes before staging."
+    "mechanism": "The skills map declares each selected skill's complete file set; staging refuses a set that differs (a missing or extra file is `latest overlay is incomplete`). Every staged file is hashed into the package manifest at stage time, and every declared size and sha256 is checked against the overlay files before staging."
   }
 }
