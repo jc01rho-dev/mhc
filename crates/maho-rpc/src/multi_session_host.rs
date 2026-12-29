@@ -7499,11 +7499,8 @@ impl HostCore {
         )
         .await
         .unwrap_or_default();
-        let loaded: std::collections::HashSet<std::path::PathBuf> = self
-            .registry
-            .lock()
-            .await
-            .list_sessions(true)
+        let rows = self.registry.lock().await.list_sessions(true);
+        let loaded: std::collections::HashSet<std::path::PathBuf> = rows
             .iter()
             .filter_map(|row| row["sessionPath"].as_str())
             .map(|path| crate::session_path_key::canonical_session_path(std::path::Path::new(path)))
@@ -16500,11 +16497,11 @@ mod dormant_tests {
         );
     }
 
-    fn attach_with_a_stale_handle(host_instance: Option<&str>) -> String {
+    fn attach_with_a_stale_handle(handle: &str, host_instance: Option<&str>) -> String {
         serde_json::json!({
             "id": "late",
             "type": "attach_session",
-            "sessionId": "rpc-999",
+            "sessionId": handle,
             "durableSessionId": ID,
             "expectedHostInstance": host_instance,
         })
@@ -16528,7 +16525,10 @@ mod dormant_tests {
         ] {
             scene
                 .core
-                .handle(Some("late"), &attach_with_a_stale_handle(host_instance))
+                .handle(
+                    Some("late"),
+                    &attach_with_a_stale_handle("rpc-999", host_instance),
+                )
                 .await
                 .expect("handled");
             let answer = super::handoff_tests::reply_to(&mut late, "late").await;
@@ -16539,6 +16539,36 @@ mod dormant_tests {
                 assert_eq!(answer["data"]["sessionId"], opened["data"]["sessionId"]);
             }
         }
+    }
+
+    // senpi#7609: handles start over in a new generation, so an old one can name another session here.
+    #[tokio::test]
+    async fn an_attach_by_durable_id_ignores_the_other_session_its_old_handle_names() {
+        const OTHER: &str = "0197f6e4-4cf9-7f44-a2d8-f8f7f49e8095";
+        let mut scene = scene();
+        let sessions = Path::new(&scene.session)
+            .parent()
+            .expect("sessions")
+            .to_path_buf();
+        let other = write_session_file(&sessions, OTHER, "2026-12-05T00-00-01-000Z");
+        let mut handles = Vec::new();
+        for (id, path) in [("other", other), ("wanted", scene.session.clone())] {
+            let open = serde_json::json!({"id":id,"type":"open_session","cwd":scene.cwd,"sessionPath":path});
+            let opened = send(&mut scene, &open).await;
+            let handle = opened["data"]["sessionId"].as_str().expect("handle");
+            handles.push(handle.to_owned());
+        }
+        let mut late = super::handoff_tests::peer(&scene.core, "late");
+        scene
+            .core
+            .handle(Some("late"), &attach_with_a_stale_handle(&handles[0], None))
+            .await
+            .expect("handled");
+        let answer = super::handoff_tests::reply_to(&mut late, "late").await;
+        assert_eq!(answer["data"]["sessionId"], handles[1], "{answer}");
+        let attached = |handle: &str| scene.core.connection_attached_to(Some("late"), handle);
+        assert!(attached(&handles[1]));
+        assert!(!attached(&handles[0]));
     }
 
     // senpi#9599: the attach used to be refused while the open it could have waited for was still running.
@@ -16585,8 +16615,12 @@ mod dormant_tests {
             .expect("bounded load")
             .expect("the open is loading the session");
 
-        let attach = attach_with_a_stale_handle(None);
+        // With the clock paused, the timer fires only once nothing else can run: the attach is waiting by then.
+        tokio::time::pause();
+        let attach = attach_with_a_stale_handle("rpc-999", None);
         let (attached, _) = tokio::join!(Box::pin(core.handle(Some("late"), &attach)), async {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            tokio::time::resume();
             go.send_replace(true)
         });
         attached.expect("handled");
