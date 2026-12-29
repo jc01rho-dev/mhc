@@ -224,7 +224,7 @@ fn settle_notice(
             DeliveryOutcome::Indeterminate => {
                 lock(notified).insert(id.to_owned());
                 Some(format!(
-                    "terminal notification for {id} unconfirmed after {}s: kept as delivered and not resent, since it may still land",
+                    "terminal notification for {id} not yet read by the model after {}s: the session still holds it for the running turn's next request; no turn waits on it and it is not resent",
                     RECEIPT_ABANDON_AFTER.as_secs()
                 ))
             }
