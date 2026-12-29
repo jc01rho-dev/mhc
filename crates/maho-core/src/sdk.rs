@@ -328,7 +328,7 @@ pub async fn create_agent_session(
         credential_proxy_settings.as_ref(),
     )
     .await;
-    let mut manager = options
+    let manager = options
         .session_manager
         .take()
         .unwrap_or_else(|| SessionManager::create(&cwd, None, None));
@@ -1371,7 +1371,8 @@ mod tests {
         }
         let error = result
             .expect("bounded startup admission")
-            .expect_err("the startup admission refuses the model");
+            .err()
+            .expect("the startup admission refuses the model");
         assert!(
             error.contains("cannot start") && error.contains("context window"),
             "{error}"
