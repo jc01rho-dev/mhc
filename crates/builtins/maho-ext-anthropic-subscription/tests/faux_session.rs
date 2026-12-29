@@ -100,6 +100,7 @@ async fn an_ended_sessions_continuity_state_is_released_and_a_reloaded_ones_is_k
             let removed_handler = api.registered.handlers
                 [&maho_ext_api::EventKind::SessionExtensionsRemoved][0]
                 .clone();
+            let own_path = api.registered.identity.path.clone();
             let checked = self.0.clone();
             api.register_command(
                 "assert-shutdown-release",
@@ -158,6 +159,18 @@ async fn an_ended_sessions_continuity_state_is_released_and_a_reloaded_ones_is_k
                             assert!(held.dispatch_shapes.contains_key("other"));
                             assert!(warn("other").is_none());
                         }
+                        // Another extension going away leaves this session and its binding alone (senpi#9634).
+                        registry.lock().await.bindings.remember(&session, &binding);
+                        let mut other =
+                            maho_ext_api::ExtensionEvent::SessionExtensionsRemoved {
+                                reason: maho_ext_api::SessionReason::Reload,
+                                removed: vec![maho_ext_api::ExtensionIdentity {
+                                    path: "<other-extension>".into(),
+                                    resolved_path: "<other-extension>".into(),
+                                }],
+                            };
+                        removed_handler(&mut other, ctx).await.expect("other removed");
+                        assert!(registry.lock().await.bindings.get(&session).is_some());
                         for (reason, kept) in [
                             (
                                 maho_ext_api::SessionReason::Reload,
@@ -169,7 +182,10 @@ async fn an_ended_sessions_continuity_state_is_released_and_a_reloaded_ones_is_k
                             let mut event =
                                 maho_ext_api::ExtensionEvent::SessionExtensionsRemoved {
                                     reason,
-                                    removed: Vec::new(),
+                                    removed: vec![maho_ext_api::ExtensionIdentity {
+                                        path: own_path.clone(),
+                                        resolved_path: own_path.clone(),
+                                    }],
                                 };
                             removed_handler(&mut event, ctx).await.expect("removed");
                             let held = registry.lock().await;

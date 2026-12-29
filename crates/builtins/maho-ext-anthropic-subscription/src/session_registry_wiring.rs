@@ -11,6 +11,9 @@ pub fn register(api: &mut ExtensionApi, registry: Arc<tokio::sync::Mutex<Session
         String,
         maho_ext_api::AgentMessage,
     >::new()));
+    // This extension's own path in the removed list: another extension going away leaves this session alone.
+    let own_path = api.registered.identity.path.clone();
+    let own_resolved_path = api.registered.identity.resolved_path.clone();
     for kind in [
         EventKind::SessionStart,
         EventKind::SessionCompact,
@@ -29,9 +32,12 @@ pub fn register(api: &mut ExtensionApi, registry: Arc<tokio::sync::Mutex<Session
         let runtime = api.runtime.clone();
         let cwd = api.cwd.clone();
         let profile = api.profile.clone();
+        let own_path = own_path.clone();
+        let own_resolved_path = own_resolved_path.clone();
         api.on(kind, Arc::new(move |event, ctx| {
             let registry = registry.clone(); let boundary = boundary.clone(); let provider_final = provider_final.clone();
-            let runtime = runtime.clone(); let cwd = cwd.clone(); let profile = profile.clone(); Box::pin(async move {
+            let runtime = runtime.clone(); let cwd = cwd.clone(); let profile = profile.clone();
+            let own_path = own_path.clone(); let own_resolved_path = own_resolved_path.clone(); Box::pin(async move {
                 runtime.assert_active()?;
                 let session = ctx.session_manager.session_id().to_owned();
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("clock").as_millis() as u64;
@@ -119,7 +125,16 @@ pub fn register(api: &mut ExtensionApi, registry: Arc<tokio::sync::Mutex<Session
                         if let Some(binding) = binding { registry.bindings.remember(&session, &binding); }
                         registry.release_when_idle(&session, "child_settled").await.map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))?;
                     },
-                    ExtensionEvent::SessionExtensionsRemoved { reason, .. } => {
+                    ExtensionEvent::SessionExtensionsRemoved { reason, removed } => {
+                        // Another extension going away matters only through the prompt and tools it gave, and the
+                        // next turn's fingerprint check compares those by content (senpi#5577). Without this
+                        // extension no later turn runs that check, so the session has to end here (senpi#9634).
+                        if !removed
+                            .iter()
+                            .any(|extension| extension.path == own_path || extension.resolved_path == own_resolved_path)
+                        {
+                            return Ok(EventResult::None);
+                        }
                         let closed = registry.close(&session).await;
                         registry.bindings.forget(&session);
                         // A replacement already ended the session in session_shutdown; only the ledger record
