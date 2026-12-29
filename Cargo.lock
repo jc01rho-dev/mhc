@@ -5191,6 +5191,7 @@ name = "maho-git"
 version = "0.0.0"
 dependencies = [
  "maho-ext-api",
+ "maho-support",
  "serde",
  "serde_json",
  "tempfile",
