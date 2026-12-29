@@ -61,19 +61,15 @@ fn mark_cache_breakpoint(
 /// breakpoint, so the results of one wide tool turn may not each add blocks of their own (senpi#2988).
 fn join_text_blocks(blocks: &mut Vec<Value>, from: usize) {
     for index in (from + 1..blocks.len()).rev() {
-        let (Some(previous), Some(text)) = (text_of(&blocks[index - 1]), text_of(&blocks[index]))
+        let (head, tail) = blocks.split_at_mut(index);
+        let (Some(Value::String(previous)), Some(text)) =
+            (head[index - 1].get_mut("text"), tail[0]["text"].as_str())
         else {
             continue;
         };
-        let joined = json!({"type":"text","text":format!("{previous}{text}")});
-        blocks[index - 1] = joined;
+        previous.push_str(text);
         blocks.remove(index);
     }
-}
-fn text_of(block: &Value) -> Option<&str> {
-    (block["type"] == "text")
-        .then(|| block["text"].as_str())
-        .flatten()
 }
 /// [`build_prompt_blocks`] with senpi `PromptBlockOptions.cacheBreakpoint`: the last history text block becomes a
 /// prompt-cache breakpoint with the lifetime Claude Code is pinned to. History only grows by appending, so the next
