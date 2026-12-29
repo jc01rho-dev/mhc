@@ -545,10 +545,11 @@ fn closed_filters_still_report_a_tracked_directorys_deleted_source() {
     );
     open.store(false, Ordering::Relaxed);
     fs::remove_dir_all(&demo).unwrap();
-    callbacks.lock().unwrap().get_mut(root).unwrap()(Ok(notify::Event::new(
-        notify::EventKind::Any,
-    )
-    .add_path(demo)));
+    {
+        let mut callbacks = callbacks.lock().expect("registered callbacks");
+        let callback = callbacks.get_mut(root).expect("root subscription");
+        callback(Ok(notify::Event::new(notify::EventKind::Any).add_path(demo)));
+    }
     let change = engine.next_change(Duration::from_secs(5)).unwrap();
     assert_eq!(change.deleted, [source]);
     assert_eq!(
