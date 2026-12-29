@@ -74,7 +74,9 @@ mod tests {
         let config = PathBuf::from("/cfg");
         let home_var = ("HOME", "/home/u");
         let appdata_var = ("APPDATA", r"C:\Users\u\AppData\Roaming");
-        let cases: [(bool, &[(&str, &str)], &PathBuf); 9] = [
+        type Vars<'a> = &'a [(&'a str, &'a str)];
+        type Case<'a> = (bool, Vars<'a>, &'a PathBuf);
+        let cases: [Case<'_>; 9] = [
             (false, &[home_var], &home),
             (false, &[home_var, appdata_var], &home),
             (false, &[("USERPROFILE", "/home/u")], &home),
