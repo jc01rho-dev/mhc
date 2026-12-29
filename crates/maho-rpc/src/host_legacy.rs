@@ -355,8 +355,15 @@ mod tests {
         assert_eq!(describe_sessions(None), "an unknown number of sessions");
         assert_eq!(describe_sessions(Some(1)), "1 open session");
         assert_eq!(describe_sessions(Some(3)), "3 open sessions");
+        let detail = busy_legacy_host_detail(5, "/s", Some(2));
+        assert!(detail.contains("host stop --drain --socket /s"), "{detail}");
+        // The hint names the executable, not the display name (senpi/mhc #741).
         assert!(
-            busy_legacy_host_detail(5, "/s", Some(2)).contains("host stop --drain --socket /s")
+            detail.contains(&format!(
+                "`{} host stop --drain --socket /s`",
+                maho_core::config::app_command()
+            )),
+            "{detail}"
         );
     }
 }
