@@ -546,6 +546,7 @@ async fn bash_silent_success_hides_the_empty_placeholder_from_programmatic_calle
         &result.content[0]
     ));
     assert!(result.is_error.is_none());
+    assert!(result.details.unwrap()["durationMs"].is_u64());
 }
 #[tokio::test]
 async fn bash_exposes_structured_result_for_nonzero_exit() {
@@ -560,6 +561,7 @@ async fn bash_exposes_structured_result_for_nonzero_exit() {
     );
     assert_eq!(result.structured_content.as_ref().unwrap()["exit_code"], 7);
     assert!(text(&result).contains("Command exited with code 7"));
+    assert!(result.details.unwrap()["durationMs"].is_u64());
 }
 #[test]
 fn output_schema_survives_definition_wrapper() {

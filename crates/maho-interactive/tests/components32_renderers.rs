@@ -47,6 +47,84 @@ fn normalize(name: &str, lines: Vec<String>) -> Vec<String> {
 }
 
 #[test]
+fn shell_duration_uses_the_recorded_result_for_finished_cards_only() {
+    let theme = theme();
+    let args = serde_json::json!({"command": "true"});
+    for (live, partial, details, expected) in [
+        (
+            false,
+            false,
+            serde_json::json!({"durationMs": 62_000}),
+            Some("Took 1m 2s"),
+        ),
+        (
+            true,
+            false,
+            serde_json::json!({"durationMs": 0}),
+            Some("Took <1s"),
+        ),
+        (
+            true,
+            true,
+            serde_json::json!({"durationMs": 62_000}),
+            Some("Elapsed 9s"),
+        ),
+        (true, false, Value::Null, Some("Took 9s")),
+        (false, false, Value::Null, None),
+    ] {
+        let renderers = create_all_tool_renderers();
+        let renderer = renderers.get("bash").unwrap();
+        let mut context = ToolRenderContext {
+            args: &args,
+            tool_call_id: "call-1",
+            cwd: "/tmp/project",
+            execution_started: live,
+            args_complete: true,
+            is_partial: partial,
+            expanded: false,
+            show_images: false,
+            is_error: false,
+            has_result: true,
+            spinner_frame: None,
+            now_ms: 1_000.,
+            invalidate: Rc::new(|| {}),
+        };
+        let _ = renderer.borrow_mut().render_call(&theme, &context);
+        context.now_ms = 10_000.;
+        let result = result_from(&serde_json::json!({"content": [], "details": details}));
+        let options = ToolRenderResultOptions {
+            expanded: false,
+            is_partial: partial,
+        };
+        let component = renderer
+            .borrow_mut()
+            .render_result(&result, options, &theme, &context)
+            .unwrap();
+        let lines = normalize("bash", render_lines(&component));
+        assert_eq!(
+            lines
+                .iter()
+                .find(|line| line.starts_with("Took ") || line.starts_with("Elapsed "))
+                .map(String::as_str),
+            expected
+        );
+        if partial {
+            // Finish the live card so its UI interval is released.
+            context.is_partial = false;
+            let _ = renderer.borrow_mut().render_result(
+                &result,
+                ToolRenderResultOptions {
+                    expanded: false,
+                    is_partial: false,
+                },
+                &theme,
+                &context,
+            );
+        }
+    }
+}
+
+#[test]
 fn built_in_renderers_match_pinned_senpi_calls_and_results() {
     let theme = theme();
     let renderers = create_all_tool_renderers();
