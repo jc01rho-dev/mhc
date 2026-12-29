@@ -438,13 +438,11 @@ mod tests {
             env: Some(stored),
             ..Default::default()
         };
+        let (mut values, file) = gcloud_user();
+        values.insert("GOOGLE_CLOUD_LOCATION".to_owned(), "us-central1".to_owned());
         let ctx = Env {
-            values: [
-                ("GOOGLE_CLOUD_PROJECT".to_owned(), "proj".to_owned()),
-                ("GOOGLE_CLOUD_LOCATION".to_owned(), "us-central1".to_owned()),
-            ]
-            .into(),
-            files: vec![VERTEX_ADC_PATH.into()],
+            values,
+            files: vec![file],
         };
         let resolved = VertexAuth
             .resolve(&ctx, Some(&credential), &signal)
