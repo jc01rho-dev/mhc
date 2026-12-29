@@ -197,3 +197,34 @@ pub fn report_problems(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn combined_rules_keep_the_deny_and_its_exception() {
+        let combined = combine_permission_flag("permission", "bash=deny", "bash:git *=allow")
+            .expect("combined");
+        assert_eq!(combined, "bash=deny,bash:git *=allow");
+        let rules: Ruleset = parse_permission_flag(&combined);
+        assert_eq!(
+            evaluate("bash", "git status", &[&rules]).action,
+            Action::Allow
+        );
+        assert_eq!(evaluate("bash", "rm -rf /", &[&rules]).action, Action::Deny);
+    }
+
+    #[test]
+    fn a_class_pattern_deny_is_still_checked_for_a_later_lift() {
+        assert!(combine_permission_flag("permission", "bash:[ab]=deny", "*=allow").is_err());
+        assert_eq!(
+            combine_permission_flag("permission", " bash=deny ", " edit=deny ").expect("trimmed"),
+            "bash=deny,edit=deny"
+        );
+        assert_eq!(
+            combine_permission_flag("permission", "bash=deny", "  ").expect("empty later"),
+            "bash=deny"
+        );
+    }
+}
