@@ -30,6 +30,10 @@ pub struct IsolationDetails {
     pub manual_command: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retained_dir: Option<String>,
 }
 
 /// `IsolationStartedDetails`: what a launch announces before any merge result exists.
@@ -57,17 +61,22 @@ pub fn isolation_details(record: &TaskRecord) -> Option<IsolationDetails> {
         conflict: merge.conflict.clone(),
         manual_command: merge.manual_command.clone(),
         reason: merge.reason.clone(),
+        error: merge.error.clone(),
+        retained_dir: merge.retained_dir.clone(),
     })
 }
 
-/// `isolationLine(details)`: `isolation: <kind> via <backend>[ -> <patch>]`.
+/// `isolationLine(details)`: `isolation: <kind> via <backend>[ -> <patch>][; the child's checkout is kept in <dir>]`.
 pub fn isolation_line(details: &IsolationDetails) -> String {
     let target = details
         .patch_path
         .as_ref()
         .map_or(String::new(), |path| format!(" -> {path}"));
+    let kept = details.retained_dir.as_ref().map_or(String::new(), |dir| {
+        format!("; the child's checkout is kept in {dir}")
+    });
     format!(
-        "isolation: {} via {}{target}",
+        "isolation: {} via {}{target}{kept}",
         details.kind.as_str(),
         details.backend
     )

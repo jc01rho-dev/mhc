@@ -3,14 +3,14 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
-use isolation_core::{IsolationHandle, WorktreeBaseline};
+use isolation_core::{IsolationError, IsolationHandle, WorktreeBaseline};
 
 use crate::isolation::baseline_store::read_baseline;
 use crate::isolation::runtime::IsolationRuntime;
 use crate::state::{IsolationMergeKind, IsolationMergeResult, TaskIsolationSpec};
 
-/// Kinds whose clone is the user's only copy of the work, so it is renamed aside, never deleted.
-fn retaining_kind(kind: IsolationMergeKind) -> bool {
+/// Merge kinds whose changes did not land: the clone is the only copy of the work, so it is renamed aside, never deleted.
+pub(crate) fn unlanded_kind(kind: IsolationMergeKind) -> bool {
     matches!(
         kind,
         IsolationMergeKind::NotApplied | IsolationMergeKind::BranchMergeFailed
@@ -35,28 +35,27 @@ pub struct SettleIsolationInput<'a> {
 pub fn settle_isolation(input: &SettleIsolationInput<'_>) -> IsolationMergeResult {
     let started = crate::state::system_now_ms();
     let elapsed = |now: u64| now.saturating_sub(started);
+    // Nothing was saved from the clone, so it stays, marked so that no later sweep takes it.
+    let unsettled = |error: String| {
+        let result = IsolationMergeResult::retained(
+            Some(error),
+            input.reason.map(str::to_string),
+            elapsed(crate::state::system_now_ms()),
+        );
+        dispose(input, result, Some("unsettled"))
+    };
 
     let baseline = match input.baseline {
         Some(baseline) => Cow::Borrowed(baseline),
         None => match read_baseline(input.state_dir, input.task_id) {
             Ok(Some(baseline)) => Cow::Owned(baseline),
             Ok(None) => {
-                return IsolationMergeResult::retained(
-                    Some(
-                        "isolation baseline is unavailable; the clone is left for manual inspection"
-                            .to_string(),
-                    ),
-                    input.reason.map(str::to_string),
-                    elapsed(crate::state::system_now_ms()),
+                return unsettled(
+                    "isolation baseline is unavailable; the clone is left for manual inspection"
+                        .to_string(),
                 );
             }
-            Err(error) => {
-                return IsolationMergeResult::retained(
-                    Some(error.to_string()),
-                    input.reason.map(str::to_string),
-                    elapsed(crate::state::system_now_ms()),
-                );
-            }
+            Err(error) => return unsettled(error.to_string()),
         },
     };
 
@@ -65,13 +64,7 @@ pub fn settle_isolation(input: &SettleIsolationInput<'_>) -> IsolationMergeResul
         .capture_delta(Path::new(&input.isolation.merged_dir), &baseline)
     {
         Ok(delta) => delta,
-        Err(error) => {
-            return IsolationMergeResult::retained(
-                Some(error.to_string()),
-                input.reason.map(str::to_string),
-                elapsed(crate::state::system_now_ms()),
-            );
-        }
+        Err(error) => return unsettled(error.to_string()),
     };
 
     let options = isolation_core::IsolationMergeOptions {
@@ -88,23 +81,34 @@ pub fn settle_isolation(input: &SettleIsolationInput<'_>) -> IsolationMergeResul
     };
     let core = match input.runtime.merge(options) {
         Ok(core) => core,
-        Err(error) => {
-            return IsolationMergeResult::retained(
-                Some(error.to_string()),
-                input.reason.map(str::to_string),
-                elapsed(crate::state::system_now_ms()),
-            );
-        }
+        Err(error) => return unsettled(error.to_string()),
     };
 
-    let mut result = project(&core, elapsed(crate::state::system_now_ms()), input.reason);
-    if let Err(error) = dispose_workspace(input, &result) {
-        // The merge already finished. A busy workspace cannot undo changes in the parent.
-        let warning = format!("Workspace disposal failed: {error}");
-        result.error = Some(match result.error.filter(|existing| !existing.is_empty()) {
-            Some(existing) => format!("{existing}\n{warning}"),
-            None => warning,
-        });
+    let result = project(&core, elapsed(crate::state::system_now_ms()), input.reason);
+    let keep = unlanded_kind(result.kind).then(|| result.kind.as_str());
+    dispose(input, result, keep)
+}
+
+/// Without `keep`, the reason to keep the clone, it is removed.
+fn dispose(
+    input: &SettleIsolationInput<'_>,
+    mut result: IsolationMergeResult,
+    keep: Option<&str>,
+) -> IsolationMergeResult {
+    match dispose_workspace(input, keep) {
+        Ok(retained_dir) => result.retained_dir = retained_dir,
+        Err(error) => {
+            // The merge already finished. A busy workspace cannot undo changes in the parent.
+            let merged_dir = &input.isolation.merged_dir;
+            if keep.is_some() && Path::new(merged_dir).exists() {
+                result.retained_dir = Some(merged_dir.clone());
+            }
+            let warning = format!("Workspace disposal failed: {error}");
+            result.error = Some(match result.error.filter(|existing| !existing.is_empty()) {
+                Some(existing) => format!("{existing}\n{warning}"),
+                None => warning,
+            });
+        }
     }
     result
 }
@@ -129,28 +133,32 @@ fn project(
         partial: core.state.partial,
         conflict: core.state.conflict.clone(),
         manual_command: core.state.manual_command.clone(),
+        retained_dir: None,
     }
 }
 
-/// A clone whose changes could not land is renamed aside instead of deleted. Without a handle (a
-/// crash salvaged by a later process) nothing is touched: the startup sweep owns reclamation once
-/// the dead owner is proven.
+/// A clone whose changes could not land is renamed aside instead of deleted, and the new place of the checkout is
+/// returned. Without a handle (a crash salvaged by a later process) any other clone is only marked saved: the startup
+/// sweep owns reclamation once the dead owner is proven.
 fn dispose_workspace(
     input: &SettleIsolationInput<'_>,
-    result: &IsolationMergeResult,
-) -> Result<(), String> {
-    let Some(handle) = input.handle else {
-        return Ok(());
-    };
-    if retaining_kind(result.kind) {
-        input
+    keep: Option<&str>,
+) -> Result<Option<String>, IsolationError> {
+    let base_dir = Path::new(&input.isolation.base_dir);
+    if let Some(reason) = keep {
+        let retained = input
             .runtime
-            .retain(handle, result.kind.as_str())
-            .map_err(|error| error.to_string())?;
-        return Ok(());
+            .retain(base_dir, input.isolation.backend, reason)?;
+        let checkout = Path::new(&input.isolation.merged_dir)
+            .strip_prefix(base_dir)
+            .map_or_else(|_| retained.clone(), |inside| retained.join(inside));
+        return Ok(Some(checkout.to_string_lossy().into_owned()));
     }
-    input
-        .runtime
-        .cleanup(handle)
-        .map_err(|error| error.to_string())
+    let marked = input.runtime.mark_saved(base_dir);
+    match input.handle {
+        // On a full disk the mark fails, and removing the clone is what helps.
+        Some(handle) => input.runtime.cleanup(handle)?,
+        None => marked?,
+    }
+    Ok(None)
 }

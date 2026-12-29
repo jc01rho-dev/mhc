@@ -42,6 +42,8 @@ pub trait LifecycleStore: Send + Sync {
         should_retain: &mut RetainPredicate<'_>,
     ) -> Result<TombstoneResult, StoreError>;
     fn complete_expunge(&self, task_id: &str) -> Result<(), StoreError>;
+    /// Puts a tombstoned record back so that a later sweep judges it again.
+    fn restore_expunging(&self, task_id: &str) -> Result<(), StoreError>;
     fn list_expunging(&self) -> Result<Vec<String>, StoreError>;
     /// The tombstoned record an interrupted expunge left behind; wrappers without tombstone
     /// visibility report none.
@@ -104,6 +106,10 @@ impl LifecycleStore for TaskRecordStore {
 
     fn complete_expunge(&self, task_id: &str) -> Result<(), StoreError> {
         TaskRecordStore::complete_expunge(self, task_id)
+    }
+
+    fn restore_expunging(&self, task_id: &str) -> Result<(), StoreError> {
+        TaskRecordStore::restore_expunging(self, task_id)
     }
 
     fn list_expunging(&self) -> Result<Vec<String>, StoreError> {

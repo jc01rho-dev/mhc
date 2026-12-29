@@ -1,9 +1,13 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::backend::{BACKEND_FILE, BackendKind, IsolationBackend, Result};
-use crate::owner::{OwnerLiveness, OwnerProbe, read_owner_liveness};
+use crate::backends::btrfs::remove_dir_all_force;
+use crate::owner::{
+    OwnerLiveness, OwnerProbe, RETAINED_FILE, SAVED_FILE, hostname, read_owner_liveness,
+    read_owner_marker,
+};
 use crate::process_identity::process_owner_probe;
 use crate::util::now_ms;
 
@@ -14,6 +18,8 @@ pub struct SweepOptions {
     pub backends: Vec<BackendRef>,
     pub probe: Option<Arc<dyn OwnerProbe>>,
     pub now: Option<u64>,
+    /// Clones whose work the caller's own records prove saved, each with the id of the task it was made for.
+    pub saved: HashMap<PathBuf, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,41 +64,79 @@ fn is_isolation_dir_name(name: &str) -> bool {
     false
 }
 
+fn stop_and_remove(path: &Path, backends: &[BackendRef]) -> Result<()> {
+    let text = std::fs::read_to_string(path.join(BACKEND_FILE))?;
+    let record: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|error| crate::backend::IsolationError::other(error.to_string()))?;
+    let kind = record
+        .get("backend")
+        .and_then(|backend| backend.as_str())
+        .and_then(BackendKind::parse)
+        .ok_or_else(|| crate::backend::IsolationError::other("invalid backend marker"))?;
+    let backend = backends
+        .iter()
+        .find(|backend| backend.kind() == kind)
+        .ok_or_else(|| {
+            crate::backend::IsolationError::other(format!(
+                "No implementation for {}",
+                kind.as_str()
+            ))
+        })?;
+    backend.stop(&path.join("m"))?;
+    remove_dir_all_force(path)
+}
+
+/// Removes one published clone whose owner the CALLER has proven finished and whose work it has proven saved. Only a
+/// clone still stamped with `id` on this host is touched: a path that is gone, retained or claimed by another task is
+/// left alone.
+pub fn reclaim_isolation(base_dir: &Path, id: &str, backends: &[BackendRef]) -> Result<()> {
+    let published = base_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.len() == 11 && is_isolation_dir_name(name));
+    if !published || base_dir.join(RETAINED_FILE).try_exists()? {
+        return Ok(());
+    }
+    match read_owner_marker(base_dir)? {
+        Some(owner) if owner.id == id && owner.hostname == hostname() => {
+            stop_and_remove(base_dir, backends)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// A clone may be the only copy of a child's work, so a dead owner alone never condemns it.
+fn is_proven_saved(path: &Path, saved: &HashMap<PathBuf, String>) -> Result<bool> {
+    // Before it is published, no child has run in it.
+    let unpublished = path
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().contains(".creating-"));
+    if unpublished || path.join(SAVED_FILE).try_exists()? {
+        return Ok(true);
+    }
+    // A record speaks for its own clone only, not for one another task made at the same path.
+    let Some(id) = saved.get(path) else {
+        return Ok(false);
+    };
+    Ok(read_owner_marker(path)?.is_some_and(|owner| owner.id == *id))
+}
+
 fn sweep_entry(
     path: &Path,
     probe: &dyn OwnerProbe,
     now: u64,
-    backends: &[BackendRef],
+    options: &SweepOptions,
     result: &mut SweepResult,
 ) -> Result<()> {
-    let liveness = read_owner_liveness(path, probe, now)?;
-    if liveness != OwnerLiveness::Dead && liveness != OwnerLiveness::Reclaimable {
+    let abandoned = matches!(
+        read_owner_liveness(path, probe, now)?,
+        OwnerLiveness::Dead | OwnerLiveness::Reclaimable
+    );
+    if !abandoned || !is_proven_saved(path, &options.saved)? {
         result.kept.push(path.to_path_buf());
         return Ok(());
     }
-    let text = std::fs::read_to_string(path.join(BACKEND_FILE))?;
-    let record: serde_json::Value = serde_json::from_str(&text)
-        .map_err(|error| crate::backend::IsolationError::other(error.to_string()))?;
-    let Some(kind) = record
-        .get("backend")
-        .and_then(|backend| backend.as_str())
-        .and_then(BackendKind::parse)
-    else {
-        result.skipped.push(SkippedEntry {
-            path: path.to_path_buf(),
-            reason: "invalid backend marker".to_string(),
-        });
-        return Ok(());
-    };
-    let Some(backend) = backends.iter().find(|backend| backend.kind() == kind) else {
-        result.skipped.push(SkippedEntry {
-            path: path.to_path_buf(),
-            reason: format!("No implementation for {}", kind.as_str()),
-        });
-        return Ok(());
-    };
-    backend.stop(&path.join("m"))?;
-    std::fs::remove_dir_all(path)?;
+    stop_and_remove(path, &options.backends)?;
     result.reclaimed.push(path.to_path_buf());
     Ok(())
 }
@@ -139,7 +183,7 @@ pub fn sweep_stale_isolations(
                 });
                 continue;
             }
-            if let Err(error) = sweep_entry(&path, probe, now, &options.backends, &mut result) {
+            if let Err(error) = sweep_entry(&path, probe, now, options, &mut result) {
                 result.skipped.push(SkippedEntry {
                     path,
                     reason: error.to_string(),

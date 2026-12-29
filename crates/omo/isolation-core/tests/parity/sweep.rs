@@ -2,7 +2,8 @@ use std::sync::Arc;
 
 use isolation_core::test_support::{TestBackend, backend, fixture};
 use isolation_core::{
-    BackendRef, OwnerProbe, OwnerStatus, SweepOptions, hostname, sweep_stale_isolations,
+    BackendRef, OwnerProbe, OwnerStatus, RETAINED_FILE, SweepOptions, hostname,
+    mark_isolation_saved, reclaim_isolation, sweep_stale_isolations,
 };
 
 struct DeadUnless {
@@ -44,7 +45,7 @@ fn sweep_stops_dead_backends_and_retains_live_foreign_unknown_retained_and_skips
     let f = fixture();
     let sweep_root = f.root.join("wt");
     std::fs::create_dir_all(&sweep_root).expect("sweep root");
-    for (index, kind) in ["dead", "live", "foreign", "unknown", "retained"]
+    for (index, kind) in ["dead", "live", "foreign", "unknown", "retained", "unsaved"]
         .iter()
         .enumerate()
     {
@@ -61,6 +62,9 @@ fn sweep_stops_dead_backends_and_retains_live_foreign_unknown_retained_and_skips
             hostname()
         };
         write_marker(&base, kind, (index + 1) as u32, &host);
+        if *kind != "unsaved" {
+            mark_isolation_saved(&base).expect("saved mark");
+        }
     }
     std::os::unix::fs::symlink(&f.repo_root, sweep_root.join("t9999999999")).expect("symlink");
     let stopped: Arc<std::sync::Mutex<Vec<std::path::PathBuf>>> =
@@ -85,7 +89,7 @@ fn sweep_stops_dead_backends_and_retains_live_foreign_unknown_retained_and_skips
                 alive_pid: 2,
                 unknown_pid: 4,
             })),
-            now: None,
+            ..SweepOptions::default()
         },
     )
     .expect("sweep");
@@ -94,7 +98,8 @@ fn sweep_stops_dead_backends_and_retains_live_foreign_unknown_retained_and_skips
         *stopped.lock().unwrap_or_else(|poison| poison.into_inner()),
         vec![sweep_root.join("t0000000000").join("m")]
     );
-    assert_eq!(result.kept.len(), 4);
+    assert_eq!(result.kept.len(), 5);
+    assert!(result.kept.contains(&sweep_root.join("t0000000005")));
     assert_eq!(result.skipped.len(), 1);
     assert_eq!(result.skipped[0].path, sweep_root.join("t9999999999"));
     assert_eq!(result.skipped[0].reason, "not a directory");
@@ -106,6 +111,7 @@ fn sweep_keeps_dead_trees_when_backend_teardown_fails() {
     let f = fixture();
     let base = f.root.join("t0123456789");
     write_marker(&base, "dead", 1, &hostname());
+    mark_isolation_saved(&base).expect("saved mark");
     let sweeper: BackendRef = Arc::new(TestBackend {
         stop_fn: Arc::new(|_merged| Err(isolation_core::IsolationError::other("unmount denied"))),
         ..TestBackend::new()
@@ -118,7 +124,7 @@ fn sweep_keeps_dead_trees_when_backend_teardown_fails() {
                 alive_pid: 0,
                 unknown_pid: 0,
             })),
-            now: None,
+            ..SweepOptions::default()
         },
     )
     .expect("sweep");
@@ -143,7 +149,7 @@ fn sweep_reports_nothing_for_a_root_that_does_not_exist() {
                 alive_pid: 0,
                 unknown_pid: 0,
             })),
-            now: None,
+            ..SweepOptions::default()
         },
     )
     .expect("sweep");
@@ -151,4 +157,53 @@ fn sweep_reports_nothing_for_a_root_that_does_not_exist() {
     assert!(result.kept.is_empty());
     assert!(result.skipped.is_empty());
     let _ = backend();
+}
+
+/// omo#17820: the clone root is shared, so a dead owner alone never condemns a clone another project may still need.
+#[test]
+fn sweep_takes_a_callers_record_as_proof_and_keeps_a_clone_marked_retained() {
+    let f = fixture();
+    let recorded = f.root.join("t0000000001");
+    let retained = f.root.join("t0000000002");
+    for base in [&recorded, &retained] {
+        write_marker(base, "dead", 1, &hostname());
+    }
+    std::fs::write(retained.join(RETAINED_FILE), "{}").expect("retained mark");
+    let reused = f.root.join("t0000000003");
+    write_marker(&reused, "another-task", 1, &hostname());
+    let result = sweep_stale_isolations(
+        std::slice::from_ref(&f.root),
+        &SweepOptions {
+            backends: vec![Arc::new(TestBackend::new())],
+            probe: Some(Arc::new(DeadUnless {
+                alive_pid: 0,
+                unknown_pid: 0,
+            })),
+            saved: [&recorded, &retained, &reused]
+                .map(|base| (base.clone(), "dead".to_owned()))
+                .into(),
+            ..SweepOptions::default()
+        },
+    )
+    .expect("sweep");
+    assert_eq!(result.reclaimed, [recorded]);
+    assert_eq!(result.kept.len(), 2);
+    assert!(result.kept.contains(&retained) && result.kept.contains(&reused));
+}
+
+#[test]
+fn reclaim_removes_only_the_clone_stamped_for_the_task() {
+    let f = fixture();
+    let backends: Vec<BackendRef> = vec![Arc::new(TestBackend::new())];
+    let base = f.root.join("t0123456789");
+    write_marker(&base, "st_1", 1, &hostname());
+    reclaim_isolation(&base, "st_2", &backends).expect("another task's clone");
+    assert!(base.exists());
+    std::fs::write(base.join(RETAINED_FILE), "{}").expect("retained mark");
+    reclaim_isolation(&base, "st_1", &backends).expect("a retained clone");
+    assert!(base.exists());
+    std::fs::remove_file(base.join(RETAINED_FILE)).expect("unmark");
+    reclaim_isolation(&base, "st_1", &backends).expect("reclaim");
+    assert!(!base.exists());
+    reclaim_isolation(&base, "st_1", &backends).expect("a clone that is gone");
 }

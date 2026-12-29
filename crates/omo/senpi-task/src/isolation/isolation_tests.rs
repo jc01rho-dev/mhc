@@ -20,7 +20,7 @@ use isolation_core::{
 use crate::isolation::details::{isolation_details, isolation_line};
 use crate::isolation::prepare::{IsolationPreparation, PrepareIsolationInput, prepare_isolation};
 use crate::isolation::runtime::{EnsureInput, IsolationRuntime};
-use crate::isolation::salvage::{needs_crash_salvage, sweep_roots_for};
+use crate::isolation::salvage::{needs_crash_salvage, owes_isolated_work, sweep_roots_for};
 use crate::isolation::settle::{SettleIsolationInput, settle_isolation};
 use crate::manager::isolation_wiring::IsolationSettings;
 use crate::state::{
@@ -128,12 +128,32 @@ impl IsolationRuntime for FakeRuntime {
         Ok(())
     }
 
-    fn retain(&self, handle: &IsolationHandle, reason: &str) -> Result<PathBuf, IsolationError> {
+    fn retain(
+        &self,
+        base_dir: &Path,
+        _backend: BackendKind,
+        reason: &str,
+    ) -> Result<PathBuf, IsolationError> {
         self.recording(&format!("retain:{reason}"));
-        Ok(PathBuf::from(format!(
-            "{}.retained-1",
-            handle.base_dir.display()
-        )))
+        Ok(PathBuf::from(format!("{}.retained-1", base_dir.display())))
+    }
+
+    fn mark_saved(&self, _base_dir: &Path) -> Result<(), IsolationError> {
+        self.recording("mark_saved");
+        Ok(())
+    }
+
+    fn may_still_write(
+        &self,
+        _base_dir: &Path,
+        _probe: &dyn OwnerProbe,
+    ) -> Result<bool, IsolationError> {
+        Ok(false)
+    }
+
+    fn reclaim(&self, _base_dir: &Path, _id: &str) -> Result<(), IsolationError> {
+        self.recording("reclaim");
+        Ok(())
     }
 
     fn write_owner(&self, _base_dir: &Path, _id: &str, _owner: &IsolationOwner) {
@@ -144,6 +164,7 @@ impl IsolationRuntime for FakeRuntime {
         &self,
         roots: &[PathBuf],
         _probe: Arc<dyn OwnerProbe>,
+        _saved: std::collections::HashMap<PathBuf, String>,
     ) -> Result<SweepResult, IsolationError> {
         self.recording(&format!("sweep:{}", roots.len()));
         Ok(SweepResult::default())
@@ -304,6 +325,37 @@ fn settle_retains_when_the_merge_fails() {
     assert_eq!(result.kind, MergeKind::Retained);
     assert!(!result.changes_applied);
     assert_eq!(result.reason.as_deref(), Some("host_crashed"));
+    // The clone is the only copy of the work: it is renamed aside, and the result says where.
+    assert!(runtime.calls().contains(&"retain:unsettled".to_string()));
+    let kept = Path::new("/iso/t1.retained-1").join("m");
+    assert_eq!(result.retained_dir.as_deref(), kept.to_str());
+}
+
+#[test]
+fn a_finished_tasks_work_is_owed_until_its_delta_reached_the_artifacts() {
+    let terminal = |record: &TaskRecord| record.status.is_terminal();
+    let settled = |kind, summary: Option<&str>| {
+        record_with(Some(IsolationRecord {
+            merge_result: Some(TaskMergeResult {
+                kind,
+                summary_path: summary.map(str::to_owned),
+                ..TaskMergeResult::retained(None, None, 1)
+            }),
+            ..IsolationRecord::new(spec())
+        }))
+    };
+    for (record, owed) in [
+        (record_with(None), false),
+        (record_with(Some(IsolationRecord::new(spec()))), true),
+        (settled(MergeKind::Retained, None), true),
+        (settled(MergeKind::NotApplied, Some("summary.md")), true),
+        (settled(MergeKind::Retained, Some("summary.md")), false),
+        (settled(MergeKind::Applied, Some("summary.md")), false),
+    ] {
+        assert_eq!(owes_isolated_work(&record, &terminal), owed);
+    }
+    let applied = settled(MergeKind::Applied, Some("summary.md"));
+    assert!(owes_isolated_work(&applied, &|_| false));
 }
 
 #[test]

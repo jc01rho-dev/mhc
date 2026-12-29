@@ -20,18 +20,21 @@ pub use backend::{
 pub use backend_marker::mark_started;
 pub use base_dir::{BaseDirIo, BaseDirSelection, FilesystemBaseDirIo, choose_base_dir};
 pub use ensure::{
-    EnsureIsolationOptions, IsolationHandle, cleanup_isolation, ensure_isolation, relocate_sandbox,
-    retain_isolation,
+    EnsureIsolationOptions, IsolationHandle, cleanup_isolation, ensure_isolation,
+    mark_isolation_saved, relocate_sandbox, retain_clone, retain_isolation,
 };
 pub use owner::{
     HostOwner, IsolationOwner, OWNER_FILE, OwnerChild, OwnerLiveness, OwnerMarker,
-    OwnerMarkerChild, OwnerProbe, OwnerStatus, ProcessOwner, hostname, read_owner_liveness,
-    read_owner_liveness_now, write_owner_marker, write_owner_marker_default,
+    OwnerMarkerChild, OwnerProbe, OwnerStatus, ProcessOwner, RETAINED_FILE, SAVED_FILE, hostname,
+    read_owner_liveness, read_owner_liveness_now, read_owner_marker, write_owner_marker,
+    write_owner_marker_default,
 };
 pub use process_identity::{
     ProcessOwnerProbe, get_process_start_identity, process_owner_probe, start_identities_conflict,
 };
-pub use sweep::{BackendRef, SkippedEntry, SweepOptions, SweepResult, sweep_stale_isolations};
+pub use sweep::{
+    BackendRef, SkippedEntry, SweepOptions, SweepResult, reclaim_isolation, sweep_stale_isolations,
+};
 
 pub use backends::NativeLoadError;
 pub use backends::apfs::{ApfsBackend, CLONE_NOFOLLOW, CloneSymbols, LoadApfs, clone_with_symbols};

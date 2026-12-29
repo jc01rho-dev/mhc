@@ -92,7 +92,28 @@ impl IsolationRuntime for RecordingRuntime {
         Ok(())
     }
 
-    fn retain(&self, _handle: &IsolationHandle, _reason: &str) -> Result<PathBuf, IsolationError> {
+    fn mark_saved(&self, _base_dir: &Path) -> Result<(), IsolationError> {
+        Ok(())
+    }
+
+    fn may_still_write(
+        &self,
+        _base_dir: &Path,
+        _probe: &dyn OwnerProbe,
+    ) -> Result<bool, IsolationError> {
+        Ok(false)
+    }
+
+    fn reclaim(&self, _base_dir: &Path, _id: &str) -> Result<(), IsolationError> {
+        Ok(())
+    }
+
+    fn retain(
+        &self,
+        _base_dir: &Path,
+        _backend: isolation_core::BackendKind,
+        _reason: &str,
+    ) -> Result<PathBuf, IsolationError> {
         Err(IsolationError::other(
             "unused in the cancellation regression",
         ))
@@ -104,6 +125,7 @@ impl IsolationRuntime for RecordingRuntime {
         &self,
         _roots: &[PathBuf],
         _probe: Arc<dyn OwnerProbe>,
+        _saved: std::collections::HashMap<PathBuf, String>,
     ) -> Result<SweepResult, IsolationError> {
         Ok(SweepResult::default())
     }
@@ -171,7 +193,28 @@ impl IsolationRuntime for BlockingMergeRuntime {
         Ok(())
     }
 
-    fn retain(&self, _handle: &IsolationHandle, _reason: &str) -> Result<PathBuf, IsolationError> {
+    fn mark_saved(&self, _base_dir: &Path) -> Result<(), IsolationError> {
+        Ok(())
+    }
+
+    fn may_still_write(
+        &self,
+        _base_dir: &Path,
+        _probe: &dyn OwnerProbe,
+    ) -> Result<bool, IsolationError> {
+        Ok(false)
+    }
+
+    fn reclaim(&self, _base_dir: &Path, _id: &str) -> Result<(), IsolationError> {
+        Ok(())
+    }
+
+    fn retain(
+        &self,
+        _base_dir: &Path,
+        _backend: isolation_core::BackendKind,
+        _reason: &str,
+    ) -> Result<PathBuf, IsolationError> {
         Err(IsolationError::other("no handle to retain"))
     }
 
@@ -181,6 +224,7 @@ impl IsolationRuntime for BlockingMergeRuntime {
         &self,
         _roots: &[PathBuf],
         _probe: Arc<dyn OwnerProbe>,
+        _saved: std::collections::HashMap<PathBuf, String>,
     ) -> Result<SweepResult, IsolationError> {
         Ok(SweepResult::default())
     }

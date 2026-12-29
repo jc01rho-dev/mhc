@@ -489,3 +489,72 @@ fn live_orphan_is_destroyed_before_artifacts_are_deleted() {
     assert!(!record_path(&temp.store, "st_00000026").exists());
     assert!(!artifacts.child_dir.exists());
 }
+
+/// omo#17820: a finished task's clone goes with its record, unless the clone is the only copy of the work.
+#[test]
+fn an_expired_record_takes_its_saved_clone_along_and_stays_with_an_unsaved_one() {
+    let temp = temp_store();
+    let clones = tempfile::tempdir().expect("clones");
+    let mut bases = Vec::new();
+    for (task_id, segment, summary) in [
+        ("st_00000021", "t0000000021", Some("summary.md".to_owned())),
+        ("st_00000022", "t0000000022", None),
+    ] {
+        simple(
+            &temp,
+            Seed {
+                task_id,
+                status: Some(Completed),
+                updated_at: age(TTL + 1),
+                ..Seed::default()
+            },
+        );
+        let base = clones.path().join(segment);
+        std::fs::create_dir_all(base.join("m")).expect("clone");
+        isolation_core::write_owner_marker_default(&base, task_id, &Default::default())
+            .expect("owner marker");
+        std::fs::write(
+            base.join(".omo-isolation-backend.json"),
+            "{\"backend\":\"rcopy\"}",
+        )
+        .expect("backend marker");
+        let isolation = crate::state::IsolationRecord {
+            spec: crate::state::TaskIsolationSpec {
+                backend: isolation_core::BackendKind::Rcopy,
+                fell_back: None,
+                merged_dir: base.join("m").to_string_lossy().into_owned(),
+                base_dir: base.to_string_lossy().into_owned(),
+                mode: crate::state::IsolationMergeMode::Patch,
+                apply: false,
+            },
+            merge_result: Some(crate::state::IsolationMergeResult {
+                summary_path: summary,
+                ..crate::state::IsolationMergeResult::retained(None, None, 1)
+            }),
+        };
+        temp.store
+            .mutate(task_id, |record| TaskRecord {
+                isolation: Some(isolation.clone()),
+                ..record.clone()
+            })
+            .expect("isolated record");
+        bases.push(base);
+    }
+    let sweep = || {
+        let mut deps = deps(temp.store.clone(), Arc::new(FakeRegistry::default()));
+        deps.isolation = Some(crate::isolation::create_isolation_runtime(
+            &crate::isolation::IsolationRuntimeOptions {
+                home_dir: Some(clones.path().to_path_buf()),
+            },
+        ));
+        cleanup(deps)
+    };
+    let first = sweep();
+    assert!(has(&first.deleted, "st_00000021"));
+    assert!(!bases[0].exists());
+    assert!(has(&first.retained, "st_00000022"));
+    assert!(bases[1].exists());
+
+    std::fs::remove_dir_all(&bases[1]).expect("removed by hand");
+    assert!(has(&sweep().deleted, "st_00000022"));
+}
