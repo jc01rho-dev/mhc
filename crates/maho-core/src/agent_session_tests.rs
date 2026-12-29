@@ -22852,7 +22852,8 @@ async fn input_queued_while_the_settle_boundary_runs_starts_its_turn() {
 
 #[tokio::test]
 async fn input_behind_an_answer_stays_queued_after_a_stop_a_refused_compaction_or_a_hold() {
-    let keep: [(&str, fn(&AgentSession)); 3] = [
+    type Arrange = fn(&AgentSession);
+    let keep: [(&str, Arrange); 3] = [
         ("stop", |session| session.state().user_aborted = true),
         ("refused compaction", |session| {
             session.state().required_compaction_admission_error =
