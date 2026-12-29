@@ -245,6 +245,25 @@ impl From<maho_ext_api::ExtensionFailure> for AgentSessionRuntimeError {
     }
 }
 
+/// Owns only the copy this import exclusively created. If opening or applying it fails,
+/// release the writer (including outstanding blob spills) before unlinking that copy.
+#[derive(Default)]
+struct PendingImport {
+    copy: Option<std::path::PathBuf>,
+    release_writer: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl Drop for PendingImport {
+    fn drop(&mut self) {
+        if let Some(release) = self.release_writer.take() {
+            release();
+        }
+        if let Some(path) = &self.copy {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// Options of senpi `AgentSessionRuntime.switchSession`.
 #[derive(Clone, Default)]
 pub struct SwitchSessionOptions {
@@ -1082,25 +1101,36 @@ impl AgentSessionRuntime {
             }
             // senpi takes the shared host's write grant for the destination before copying into it.
             crate::session_write_reservation::reserve_session_write(&destination);
-            if !stored {
-                let (source, target) = (source.to_path_buf(), destination.clone());
-                tokio::task::spawn_blocking(move || -> std::io::Result<u64> {
+            let mut pending = if stored {
+                PendingImport::default()
+            } else {
+                let (source, target) =
+                    (source.to_path_buf(), std::path::PathBuf::from(&destination));
+                tokio::task::spawn_blocking(move || -> std::io::Result<PendingImport> {
                     let mut input = std::fs::File::open(source)?;
                     let mut output = std::fs::OpenOptions::new()
                         .write(true)
                         .create_new(true)
                         .open(&target)?;
-                    std::io::copy(&mut input, &mut output)
+                    let pending = PendingImport {
+                        copy: Some(target),
+                        release_writer: None,
+                    };
+                    let copied = std::io::copy(&mut input, &mut output);
+                    drop(output);
+                    copied?;
+                    Ok(pending)
                 })
                 .await
-                .map_err(std::io::Error::other)??;
-            }
+                .map_err(std::io::Error::other)??
+            };
             let manager = crate::session_manager::SessionManager::open(
                 &destination,
                 Some(&directory),
                 cwd_override,
                 None,
             )?;
+            pending.release_writer = Some(Box::new(manager.writer_cleanup()));
             self.check_switch_target(&manager)?;
             assert_session_cwd_exists(&manager, &self.services.cwd)?;
             if let Some(error) =
@@ -1112,6 +1142,9 @@ impl AgentSessionRuntime {
             let cwd = manager.cwd().to_owned();
             self.apply_replacement(manager, cwd, maho_ext_api::SessionReason::Resume)
                 .await?;
+            // The runtime now owns the imported session; keep its copy and its writer.
+            pending.copy = None;
+            pending.release_writer = None;
             Ok(true)
         }
         .await;
@@ -2169,6 +2202,75 @@ mod tests {
                 .unwrap()
                 .ends_with("import-fixture-1.jsonl")
         );
+    }
+
+    #[tokio::test]
+    async fn failed_import_releases_only_its_new_copy_and_can_retry_without_a_suffix() {
+        let (dir, mut runtime) = runtime_fixture().await;
+        let cwd = runtime.cwd().to_owned();
+        let imports = dir.path().join("imports");
+        runtime.session().with_session_manager_mut(|manager| {
+            *manager = crate::session_manager::SessionManager::create(&cwd, imports.to_str(), None);
+        });
+        let source = dir.path().join("export.jsonl");
+        let copy = imports.join("export.jsonl");
+        let id = "0199bbbb-0000-7000-8000-00000000abcd";
+        let header = serde_json::json!({
+            "type": "session", "version": 3, "id": id,
+            "timestamp":"2026-12-25T00:00:00Z", "cwd": dir.path().join("gone")
+        });
+        let original = format!("{header}\n");
+        std::fs::write(&source, &original).expect("fixture");
+
+        let error = runtime
+            .import_from_jsonl(source.to_str().unwrap(), None)
+            .await
+            .expect_err("missing cwd");
+        assert!(matches!(
+            error,
+            AgentSessionRuntimeError::MissingSessionCwd(_)
+        ));
+        assert!(!copy.exists());
+        assert!(!imports.join("resident-blobs").join(id).exists());
+        assert!(
+            !crate::session_write_reservation::live_session_write_paths()
+                .contains(&copy.to_string_lossy().into_owned())
+        );
+        assert_eq!(
+            std::fs::read_to_string(&source).expect("original"),
+            original
+        );
+
+        std::fs::write(&copy, &original).expect("stored source");
+        runtime
+            .import_from_jsonl(copy.to_str().unwrap(), None)
+            .await
+            .expect_err("missing cwd");
+        assert_eq!(
+            std::fs::read_to_string(&copy).expect("stored original"),
+            original
+        );
+        std::fs::remove_file(&copy).expect("remove fixture");
+
+        assert!(
+            runtime
+                .import_from_jsonl(source.to_str().unwrap(), Some(&cwd))
+                .await
+                .expect("retry")
+        );
+        assert_eq!(runtime.session().session_file().as_deref(), copy.to_str());
+        let suffixed = imports.join("export-1.jsonl");
+        assert!(!suffixed.exists());
+
+        runtime.fail_replacement_after_teardown = true;
+        let error = runtime
+            .import_from_jsonl(source.to_str().unwrap(), Some(&cwd))
+            .await
+            .expect_err("apply fails");
+        assert_eq!(error.to_string(), "replacement build failed");
+        assert!(!suffixed.exists());
+        assert!(copy.exists());
+        assert!(source.exists());
     }
 
     fn recording_extension(
