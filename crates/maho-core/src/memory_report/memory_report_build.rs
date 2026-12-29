@@ -11,12 +11,19 @@ use super::memory_report_registry::{
     MemoryReportSessionSource, RESERVED_MEMORY_REPORT_KEYS, tui_render_cache_totals,
 };
 
-/// What one report request shares across its sessions: one heap snapshot (never written natively) and one region
+/// What one report request shares across its sessions: one reading of the process footprint, one heap snapshot (never written natively) and one region
 /// reading (darwin, with the regions flag).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct MemoryReportShared<'a> {
+    pub main: Option<&'a Value>,
     pub heap_snapshot: Option<&'a str>,
     pub regions: Option<&'a FootprintRegionsReading>,
+}
+
+/// The process footprint; each report written changes it, so one request reads it once.
+pub fn read_main_memory() -> Value {
+    let footprint = crate::process_footprint::read_own_footprint();
+    json!({"heapUsed":0,"external":0,"footprint":{"bytes":footprint.bytes,"measure":footprint.measure.as_str()}})
 }
 
 /// One report: the core sections plus one section per extension reporter, keyed by the reporter's name.
@@ -27,14 +34,13 @@ pub fn build_memory_report(
 ) -> Value {
     let (sections, errors) = reporter_sections(&source.reporters());
     let mut report = sections;
-    let footprint = crate::process_footprint::read_own_footprint();
     let resident = source.resident_store();
     report.insert("sessionId".into(), source.session_id().into());
     report.insert("takenAt".into(), taken_at.into());
     report.insert("pid".into(), std::process::id().into());
     report.insert(
         "main".into(),
-        json!({"heapUsed":0,"external":0,"footprint":{"bytes":footprint.bytes,"measure":footprint.measure.as_str()}}),
+        shared.main.cloned().unwrap_or_else(read_main_memory),
     );
     report.insert(
         "kernels".into(),
@@ -206,6 +212,7 @@ mod tests {
         let report = build_memory_report(
             &Source(Vec::new()),
             MemoryReportShared {
+                main: None,
                 heap_snapshot: None,
                 regions: Some(
                     &super::super::memory_report_regions::FootprintRegionsReading::Error(

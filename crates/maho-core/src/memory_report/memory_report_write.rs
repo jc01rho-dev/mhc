@@ -4,7 +4,7 @@
 //! `SENPI_MEMORY_REPORT_SNAPSHOT=1` adds nothing and no report names a `heapSnapshot`.
 use std::path::PathBuf;
 
-use super::memory_report_build::{MemoryReportShared, build_memory_report};
+use super::memory_report_build::{MemoryReportShared, build_memory_report, read_main_memory};
 use super::memory_report_regions::read_footprint_regions;
 use super::memory_report_registry::{MemoryReportSessionSource, memory_report_regions_enabled};
 
@@ -55,6 +55,7 @@ pub async fn write_memory_reports(
     } else {
         None
     };
+    let main = (!sources.is_empty()).then(read_main_memory);
     let mut outcomes = Vec::new();
     for source in sources {
         let dir = memory_report_dir(source.session_file().as_deref(), Some(&source.session_id()));
@@ -62,6 +63,7 @@ pub async fn write_memory_reports(
         let report = build_memory_report(
             source.as_ref(),
             MemoryReportShared {
+                main: main.as_ref(),
                 heap_snapshot: None,
                 regions: regions.as_ref(),
             },
@@ -160,5 +162,57 @@ mod tests {
         let report: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         assert_eq!(report["sessionId"], "s");
+    }
+
+    /// A session whose reporter grows the process by 32 MiB, so a footprint read for each report would differ.
+    struct Growing(String, std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>);
+    impl MemoryReportSessionSource for Growing {
+        fn session_id(&self) -> String {
+            "s".into()
+        }
+        fn session_file(&self) -> Option<String> {
+            Some(self.0.clone())
+        }
+        fn resident_store(&self) -> ResidentStoreSize {
+            ResidentStoreSize::default()
+        }
+        fn reporters(&self) -> Vec<maho_ext_api::NamedMemoryReporter> {
+            let held = self.1.clone();
+            vec![maho_ext_api::NamedMemoryReporter {
+                name: "growing".into(),
+                reporter: std::sync::Arc::new(move || {
+                    let mut held = held.lock().unwrap();
+                    held.push(vec![1; 32 << 20]);
+                    [("blocks".to_owned(), held.len())].into_iter().collect()
+                }),
+            }]
+        }
+    }
+
+    /// senpi#9359: the reports of one request describe one moment of the process.
+    #[tokio::test]
+    async fn the_reports_of_one_request_share_one_footprint() {
+        let temp = tempfile::tempdir().unwrap();
+        let held = std::sync::Arc::default();
+        let sources = ["a.jsonl", "b.jsonl"].map(|name| {
+            let file = temp.path().join(name).to_string_lossy().into_owned();
+            std::sync::Arc::new(Growing(file, std::sync::Arc::clone(&held)))
+                as std::sync::Arc<dyn MemoryReportSessionSource>
+        });
+        let mains = write_memory_reports(&sources)
+            .await
+            .iter()
+            .map(|outcome| {
+                let MemoryReportOutcome::Written { path, .. } = outcome else {
+                    panic!("a written report: {outcome:?}");
+                };
+                let report: serde_json::Value =
+                    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+                report["main"].clone()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(held.lock().unwrap().len(), 2);
+        assert!(mains[0]["footprint"]["bytes"].is_u64(), "{mains:?}");
+        assert_eq!(mains[0], mains[1]);
     }
 }

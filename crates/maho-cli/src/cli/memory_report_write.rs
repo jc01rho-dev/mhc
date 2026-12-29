@@ -69,6 +69,11 @@ pub fn write_memory_reports(
             "mhc memory report: no live session to report\n",
         );
     }
+    let main = if sessions.is_empty() {
+        Ok(serde_json::Value::Null)
+    } else {
+        super::memory_report_build::read_main_memory()
+    };
     for session in sessions {
         let result = (|| -> Result<PathBuf, String> {
             let elapsed = SystemTime::now()
@@ -77,7 +82,9 @@ pub fn write_memory_reports(
             let stamp = maho_ext_goal::format::iso_timestamp(elapsed.as_secs())
                 .ok_or("Invalid report time")?
                 .replace(".000Z", &format!(".{:03}Z", elapsed.subsec_millis()));
-            let report = super::memory_report_build::build_memory_report(session, &stamp, regions)?;
+            let main = main.as_ref().map_err(String::clone)?;
+            let report =
+                super::memory_report_build::build_memory_report(session, &stamp, main, regions);
             write_report(
                 &memory_report_dir(session.session_file().as_deref(), &session.session_id()),
                 &stamp,

@@ -5,16 +5,37 @@ use serde_json::{Value, json};
 #[path = "memory_report_windows.rs"]
 mod windows;
 
+/// The process footprint, read once for every report of one request: each report written changes it.
+pub fn read_main_memory() -> Result<Value, String> {
+    #[cfg(target_os = "linux")]
+    let footprint = {
+        let status =
+            std::fs::read_to_string("/proc/self/status").map_err(|error| error.to_string())?;
+        linux_footprint(&status)?
+    };
+    #[cfg(windows)]
+    let footprint = windows::read_own_footprint()?;
+    #[cfg(target_os = "macos")]
+    let footprint = {
+        let pid = i32::try_from(std::process::id()).map_err(|error| error.to_string())?;
+        macos_footprint(libproc::libproc::pid_rusage::pidrusage::<
+            libproc::libproc::pid_rusage::RUsageInfoV2,
+        >(pid))?
+    };
+    Ok(json!({ "footprint": footprint }))
+}
+
 pub fn build_memory_report(
     session: &AgentSession,
     stamp: &str,
+    main: &Value,
     regions: Option<&maho_core::memory_report::memory_report_regions::FootprintRegionsReading>,
-) -> Result<Value, String> {
+) -> Value {
     let (resident, index) = session
         .with_session_manager(|manager| (manager.resident_store().size(), manager.index_figures()));
     let messages = session.runtime_message_figures();
     let mut report = json!({
-        "sessionId":session.session_id(), "takenAt":stamp, "pid":std::process::id(),
+        "sessionId":session.session_id(), "takenAt":stamp, "pid":std::process::id(), "main":main,
         "kernels": kernel_listings(),
         "residentStore":{"entries":resident.entries,"approxBytes":resident.approx_bytes,"utf8Bytes":resident.utf8_bytes},
         "runtimeMessages":{"count":messages.count,"utf16Units":messages.utf16_units,"representationBytes":messages.representation_bytes},
@@ -39,26 +60,7 @@ pub fn build_memory_report(
             "metadata": heap.metadata
         });
     }
-    #[cfg(target_os = "linux")]
-    let report = {
-        let mut report = report;
-        let status =
-            std::fs::read_to_string("/proc/self/status").map_err(|error| error.to_string())?;
-        report["main"] = json!({"footprint": linux_footprint(&status)?});
-        report
-    };
-    #[cfg(windows)]
-    {
-        report["main"] = json!({"footprint": windows::read_own_footprint()?});
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let pid = i32::try_from(std::process::id()).map_err(|error| error.to_string())?;
-        report["main"] = json!({"footprint": macos_footprint(
-            libproc::libproc::pid_rusage::pidrusage::<libproc::libproc::pid_rusage::RUsageInfoV2>(pid)
-        )?});
-    }
-    Ok(report)
+    report
 }
 
 #[cfg(target_os = "macos")]
