@@ -111,6 +111,7 @@ async fn an_ended_sessions_continuity_state_is_released_and_a_reloaded_ones_is_k
                     let handler = handler.clone();
                     let removed_handler = removed_handler.clone();
                     let checked = checked.clone();
+                    let own_path = own_path.clone();
                     Box::pin(async move {
                         use maho_ext_anthropic_subscription::guidance::PRESET_APPEND_DEPRECATION;
                         let session = ctx.session_manager.session_id().to_owned();
