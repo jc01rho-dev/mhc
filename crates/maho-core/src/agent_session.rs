@@ -18699,6 +18699,22 @@ impl AgentSession {
             == Some(true))
     }
 
+    /// Closes an announced switch that left this session in place (senpi#9725); no `error` means it was refused.
+    pub(crate) async fn emit_switch_failed(
+        &self,
+        reason: maho_ext_api::SessionReason,
+        target_session_file: Option<String>,
+        error: Option<String>,
+    ) {
+        self.runtime_emit_attachment(maho_ext_api::ExtensionEvent::SessionSwitchFailed {
+            reason,
+            target_session_file,
+            cancelled: error.is_none(),
+            error_message: error,
+        })
+        .await;
+    }
+
     pub async fn runtime_shutdown(&self, reason: maho_ext_api::SessionReason) {
         self.emit_session_shutdown(reason).await;
     }
@@ -18918,18 +18934,27 @@ impl AgentSession {
         options: Option<crate::session_manager::NewSessionOptions>,
     ) -> Result<bool, String> {
         self.prompt_cache_prefix_builds.cancel_all();
-        if self
-            .session_before(maho_ext_api::ExtensionEvent::SessionBeforeSwitch {
-                reason: maho_ext_api::SessionReason::New,
-                target_session_file: None,
-            })
-            .await?
-            .cancel
-            == Some(true)
-        {
-            return Ok(false);
+        let reason = maho_ext_api::SessionReason::New;
+        let announced = async {
+            let cancelled = self
+                .session_before(maho_ext_api::ExtensionEvent::SessionBeforeSwitch {
+                    reason,
+                    target_session_file: None,
+                })
+                .await?
+                .cancel
+                == Some(true);
+            if !cancelled {
+                self.ensure_extension_recreation().await?;
+            }
+            Ok::<_, String>(!cancelled)
         }
-        self.ensure_extension_recreation().await?;
+        .await;
+        if !matches!(announced, Ok(true)) {
+            self.emit_switch_failed(reason, None, announced.as_ref().err().cloned())
+                .await;
+            return announced;
+        }
         self.abort().await;
         let previous = self.session_file();
         let previous_id = self.session_id();
@@ -18958,6 +18983,82 @@ impl AgentSession {
             .map_err(|error| error.message)
     }
 
+    /// Announces a switch to `path` and opens it with the running session untouched; `None` when a handler refused.
+    async fn open_switch_target(
+        &self,
+        path: &str,
+        cwd_override: Option<&str>,
+    ) -> Result<Option<SessionManager>, SessionSwitchFailure> {
+        if self
+            .session_before(maho_ext_api::ExtensionEvent::SessionBeforeSwitch {
+                reason: maho_ext_api::SessionReason::Resume,
+                target_session_file: Some(path.to_owned()),
+            })
+            .await?
+            .cancel
+            == Some(true)
+        {
+            return Ok(None);
+        }
+        // senpi opens the target for its stored (or overridden) cwd and refuses one that is gone
+        // before tearing anything down.
+        // PERF-DIVERGENCE(core/agent-session.ts): upstream `SessionManager.open` reads and parses the whole
+        // target file inline; the open and the stored-cwd check run on the blocking pool here, so the
+        // runtime that also draws the TUI keeps painting while a large session loads.
+        let open_path = path.to_owned();
+        let open_cwd_override = cwd_override.map(str::to_owned);
+        let fallback_cwd = self.cwd();
+        let opened =
+            // The failure is boxed across the thread hop: it is too large to return unboxed (clippy result_large_err).
+            tokio::task::spawn_blocking(move || -> Result<SessionManager, Box<SessionSwitchFailure>> {
+                let session_dir = Path::new(&open_path)
+                    .parent()
+                    .map(|parent| parent.to_string_lossy().into_owned());
+                let mut target = SessionManager::open(
+                    &open_path,
+                    session_dir.as_deref(),
+                    open_cwd_override.as_deref(),
+                    None,
+                )
+                .map_err(|error| Box::new(SessionSwitchFailure::from(error)))?;
+                if let Err(error) =
+                    crate::session_cwd::assert_session_cwd_exists(&target, &fallback_cwd)
+                {
+                    target.dispose();
+                    return Err(Box::new(SessionSwitchFailure::from(error)));
+                }
+                Ok(target)
+            })
+            .await;
+        let mut target = match opened {
+            Ok(opened) => opened.map_err(|failure| *failure)?,
+            // The inline open would have panicked on this thread; keep that. A cancelled task only
+            // happens while the runtime shuts down.
+            Err(error) => match error.try_into_panic() {
+                Ok(panic) => std::panic::resume_unwind(panic),
+                Err(error) => return Err(error.to_string().into()),
+            },
+        };
+        let refusal = match crate::session_cwd::session_cwd_not_directory(
+            target.cwd(),
+            target.session_file(),
+        )
+        .await
+        {
+            Some(not_directory) => Some(SessionSwitchFailure::from(not_directory)),
+            None => self
+                .ensure_extension_recreation()
+                .await
+                .err()
+                .map(SessionSwitchFailure::from),
+        };
+        if let Some(refusal) = refusal {
+            target.dispose();
+            return Err(refusal);
+        }
+        Ok(Some(target))
+    }
+
     /// `switch_session_with_cwd` keeping senpi's typed `MissingSessionCwdError`.
     pub async fn switch_session_with_cwd_coded(
         &self,
@@ -18977,59 +19078,21 @@ impl AgentSession {
         {
             return Err(format!("Invalid session file: {path}").into());
         }
-        if self
-            .session_before(maho_ext_api::ExtensionEvent::SessionBeforeSwitch {
-                reason: maho_ext_api::SessionReason::Resume,
-                target_session_file: Some(path.to_owned()),
-            })
-            .await?
-            .cancel
-            == Some(true)
-        {
-            return Ok(false);
-        }
-        // senpi opens the target for its stored (or overridden) cwd and refuses one that is gone
-        // before tearing anything down.
-        // PERF-DIVERGENCE(core/agent-session.ts): upstream `SessionManager.open` reads and parses the whole
-        // target file inline; the open and the stored-cwd check run on the blocking pool here, so the
-        // runtime that also draws the TUI keeps painting while a large session loads.
-        let open_path = path.to_owned();
-        let open_cwd_override = cwd_override.map(str::to_owned);
-        let fallback_cwd = self.cwd();
-        let opened =
-            // The failure is boxed across the thread hop: it is too large to return unboxed (clippy result_large_err).
-            tokio::task::spawn_blocking(move || -> Result<SessionManager, Box<SessionSwitchFailure>> {
-                let session_dir = Path::new(&open_path)
-                    .parent()
-                    .map(|parent| parent.to_string_lossy().into_owned());
-                let target = SessionManager::open(
-                    &open_path,
-                    session_dir.as_deref(),
-                    open_cwd_override.as_deref(),
-                    None,
-                )
-                .map_err(|error| Box::new(SessionSwitchFailure::from(error)))?;
-                crate::session_cwd::assert_session_cwd_exists(&target, &fallback_cwd)
-                    .map_err(|error| Box::new(SessionSwitchFailure::from(error)))?;
-                Ok(target)
-            })
-            .await;
+        let opened = self.open_switch_target(path, cwd_override).await;
         let target = match opened {
-            Ok(opened) => opened.map_err(|failure| *failure)?,
-            // The inline open would have panicked on this thread; keep that. A cancelled task only
-            // happens while the runtime shuts down.
-            Err(error) => match error.try_into_panic() {
-                Ok(panic) => std::panic::resume_unwind(panic),
-                Err(error) => return Err(error.to_string().into()),
-            },
+            Ok(Some(target)) => target,
+            refused => {
+                let error = refused.err();
+                self.emit_switch_failed(
+                    maho_ext_api::SessionReason::Resume,
+                    Some(path.to_owned()),
+                    error.as_ref().map(|error| error.message.clone()),
+                )
+                .await;
+                return error.map_or(Ok(false), Err);
+            }
         };
-        if let Some(not_directory) =
-            crate::session_cwd::session_cwd_not_directory(target.cwd(), target.session_file()).await
-        {
-            return Err(not_directory.into());
-        }
 
-        self.ensure_extension_recreation().await?;
         self.abort().await;
         let previous = self.session_file();
         let previous_id = self.session_id();
@@ -19359,21 +19422,22 @@ impl AgentSession {
         }
         let destination = destination.to_string_lossy().into_owned();
         if !stored {
-            let (source, target) = (source.to_path_buf(), destination.clone());
-            tokio::task::spawn_blocking(move || -> std::io::Result<u64> {
-                let mut input = std::fs::File::open(source)?;
-                let mut output = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&target)?;
-                std::io::copy(&mut input, &mut output)
-            })
-            .await
-            .map_err(|error| error.to_string())?
-            .map_err(|error| error.to_string())?;
+            crate::agent_session_runtime::PendingImport::copy(source, Path::new(&destination))
+                .await
+                .map_err(|error| error.to_string())?
+                .keep();
         }
-        self.switch_session_with_cwd_coded(&destination, cwd_override)
-            .await
+        let result = self
+            .switch_session_with_cwd_coded(&destination, cwd_override)
+            .await;
+        // A copy no session took over would show up as a session of its own, and a retry would add a second one.
+        if !stored
+            && !matches!(result, Ok(true))
+            && self.session_file().as_deref() != Some(destination.as_str())
+        {
+            let _ = std::fs::remove_file(&destination);
+        }
+        result
     }
 
     pub async fn fork(

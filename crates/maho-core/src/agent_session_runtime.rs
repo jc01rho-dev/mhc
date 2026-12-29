@@ -248,9 +248,41 @@ impl From<maho_ext_api::ExtensionFailure> for AgentSessionRuntimeError {
 /// Owns only the copy this import exclusively created. If opening or applying it fails,
 /// release the writer (including outstanding blob spills) before unlinking that copy.
 #[derive(Default)]
-struct PendingImport {
+pub(crate) struct PendingImport {
     copy: Option<std::path::PathBuf>,
     release_writer: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl PendingImport {
+    pub(crate) async fn copy(
+        source: &std::path::Path,
+        target: &std::path::Path,
+    ) -> std::io::Result<Self> {
+        let (source, target) = (source.to_path_buf(), target.to_path_buf());
+        tokio::task::spawn_blocking(move || {
+            let mut input = std::fs::File::open(source)?;
+            let mut output = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&target)?;
+            let pending = Self {
+                copy: Some(target),
+                release_writer: None,
+            };
+            let copied = std::io::copy(&mut input, &mut output);
+            drop(output);
+            copied?;
+            Ok(pending)
+        })
+        .await
+        .map_err(std::io::Error::other)?
+    }
+
+    /// The imported session has an owner now: its copy and its writer stay.
+    pub(crate) fn keep(mut self) {
+        self.copy = None;
+        self.release_writer = None;
+    }
 }
 
 impl Drop for PendingImport {
@@ -806,13 +838,9 @@ impl AgentSessionRuntime {
         result: Result<bool, AgentSessionRuntimeError>,
     ) -> Result<bool, AgentSessionRuntimeError> {
         if !self.session_disposed && !matches!(result, Ok(true)) {
+            let error = result.as_ref().err().map(ToString::to_string);
             self.session
-                .runtime_emit_attachment(maho_ext_api::ExtensionEvent::SessionSwitchFailed {
-                    reason,
-                    target_session_file: target.map(str::to_owned),
-                    cancelled: result.is_ok(),
-                    error_message: result.as_ref().err().map(ToString::to_string),
-                })
+                .emit_switch_failed(reason, target.map(str::to_owned), error)
                 .await;
         }
         result
@@ -1104,25 +1132,7 @@ impl AgentSessionRuntime {
             let mut pending = if stored {
                 PendingImport::default()
             } else {
-                let (source, target) =
-                    (source.to_path_buf(), std::path::PathBuf::from(&destination));
-                tokio::task::spawn_blocking(move || -> std::io::Result<PendingImport> {
-                    let mut input = std::fs::File::open(source)?;
-                    let mut output = std::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&target)?;
-                    let pending = PendingImport {
-                        copy: Some(target),
-                        release_writer: None,
-                    };
-                    let copied = std::io::copy(&mut input, &mut output);
-                    drop(output);
-                    copied?;
-                    Ok(pending)
-                })
-                .await
-                .map_err(std::io::Error::other)??
+                PendingImport::copy(source, std::path::Path::new(&destination)).await?
             };
             let manager = crate::session_manager::SessionManager::open(
                 &destination,
@@ -1142,9 +1152,7 @@ impl AgentSessionRuntime {
             let cwd = manager.cwd().to_owned();
             self.apply_replacement(manager, cwd, maho_ext_api::SessionReason::Resume)
                 .await?;
-            // The runtime now owns the imported session; keep its copy and its writer.
-            pending.copy = None;
-            pending.release_writer = None;
+            pending.keep();
             Ok(true)
         }
         .await;
