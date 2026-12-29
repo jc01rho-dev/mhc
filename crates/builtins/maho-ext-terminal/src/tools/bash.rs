@@ -9,6 +9,7 @@ use crate::shared::FOREGROUND_ENV_OVERRIDES;
 use maho_pty::PtyExit;
 use maho_tools::definition::ToolCall;
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 pub fn pty_bash_schema() -> Value {
@@ -32,8 +33,9 @@ impl Drop for ForegroundSessionGuard {
         {
             if let Err(error) = runtime.kill() {
                 maho_ext_api::diagnostic(&format!("terminal foreground cleanup failed: {error}"));
+            } else {
+                runtime.settle_cancelled();
             }
-            runtime.settle_cancelled();
         }
     }
 }
@@ -421,9 +423,12 @@ pub async fn execute_configured_bash_with_launch(
     // worker and other terminal sessions never stall on `/proc` or `ps`.
     let stop_manager = manager.clone();
     let stop_id = id.clone();
+    let kill_refused = Arc::new(AtomicBool::new(false));
+    let refused = Arc::clone(&kill_refused);
     let tree_kill = move || {
         let stop_manager = stop_manager.clone();
         let stop_id = stop_id.clone();
+        let refused = Arc::clone(&refused);
         async move {
             let probe = {
                 let mut manager = stop_manager
@@ -451,6 +456,7 @@ pub async fn execute_configured_bash_with_launch(
             if let Some(runtime) = manager.get(&stop_id)
                 && let Err(error) = runtime.kill_with_snapshot(root_live, snapshot, table)
             {
+                refused.store(true, Ordering::SeqCst);
                 maho_ext_api::diagnostic(&format!("terminal tree kill failed: {error}"));
             }
         }
@@ -567,8 +573,10 @@ pub async fn execute_configured_bash_with_launch(
     let sweep_manager = manager.clone();
     // The tree kill already went out at the instant the abort or the timeout landed (see `tree_kill` above);
     // this sweep only settles the session as cancelled. Killing again here would be a second group signal with
-    // no tree snapshot, because the command's shell is gone by now.
+    // no tree snapshot, because the command's shell is gone by now. A command that refused the kill still runs, so
+    // its session stays live for `kill_bash`.
     if sweep
+        && !kill_refused.load(Ordering::SeqCst)
         && let Some(runtime) = manager
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

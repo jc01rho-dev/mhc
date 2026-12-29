@@ -333,7 +333,7 @@ impl PtySession {
     }
 
     pub fn kill(&mut self) -> PtyResult<()> {
-        self.cancelled.store(true, Ordering::SeqCst);
+        let cancelled_before = self.cancelled.swap(true, Ordering::SeqCst);
         let result = match self.signal_number(kill_signal()) {
             Ok(()) => Ok(()),
             Err(error) if error.to_string().contains("No such process") => Ok(()),
@@ -363,6 +363,9 @@ impl PtySession {
         };
         if result.is_ok() {
             self.timeout = None;
+        } else {
+            // Still running, so a later exit of its own is not a cancelled one.
+            self.cancelled.store(cancelled_before, Ordering::SeqCst);
         }
         result
     }

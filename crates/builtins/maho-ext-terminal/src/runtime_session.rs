@@ -434,6 +434,8 @@ pub struct TerminalRuntimeSession {
     argv: Vec<String>,
     session: TerminalSessionBackend,
     kill_requested: Arc<AtomicBool>,
+    #[cfg(test)]
+    pub(crate) refuse_signals: bool,
     output: Arc<Mutex<OutputState>>,
     exit: ExitState,
     exit_thread: Option<std::thread::JoinHandle<()>>,
@@ -670,6 +672,8 @@ impl TerminalRuntimeSession {
             argv,
             session,
             kill_requested,
+            #[cfg(test)]
+            refuse_signals: false,
             output,
             exit,
             exit_thread: Some(exit_thread),
@@ -1026,7 +1030,11 @@ impl TerminalRuntimeSession {
         result
     }
     fn signal(&mut self, signal: &str) -> Result<(), RuntimeError> {
-        self.kill_requested.store(true, Ordering::SeqCst);
+        #[cfg(test)]
+        if self.refuse_signals {
+            return Err(maho_pty::PtyError::from(std::io::Error::other("refused")).into());
+        }
+        let requested_before = self.kill_requested.swap(true, Ordering::SeqCst);
         let result = match &mut self.session {
             TerminalSessionBackend::Native(session) if signal == "SIGKILL" => session.kill(),
             TerminalSessionBackend::Native(session) => session.signal(signal),
@@ -1048,7 +1056,12 @@ impl TerminalRuntimeSession {
                 Ok(())
             }
             Err(_) if self.exited()? => Ok(()),
-            Err(error) => Err(error.into()),
+            Err(error) => {
+                // Still running: a later exit of its own is not a cancelled one.
+                self.kill_requested
+                    .store(requested_before, Ordering::SeqCst);
+                Err(error.into())
+            }
         }
     }
     pub fn dispose(mut self) -> Result<(), RuntimeError> {
