@@ -1333,7 +1333,7 @@ pub struct InteractiveMode {
     /// senpi `handleReloadCommand`'s `reloadBox`, mounted in place of the editor while a reload runs.
     reload_box: Option<Container>,
     /// Keys the reload box got, for the composer that comes back (senpi#9882).
-    reload_typed: Vec<String>,
+    reload_typed: Vec<(String, u64)>,
     /// senpi `anthropicSubscriptionWarningShown`.
     anthropic_subscription_warning_shown: bool,
     /// senpi `externalOwnerCompactionNoticeShown`: one external-owner compaction notice per delegation episode.
@@ -6444,7 +6444,7 @@ impl InteractiveMode {
     fn handle_filtered_input_at(&mut self, data: &str, now_ms: u64) {
         // senpi `ui.setFocus(reloadBox)`: the box owns input while a reload runs.
         if self.reload_box.is_some() {
-            self.reload_typed.push(data.to_owned());
+            self.reload_typed.push((data.to_owned(), now_ms));
             return;
         }
         if self.async_question_widget.is_some()
@@ -6971,9 +6971,10 @@ impl InteractiveMode {
         self.handle_filtered_runtime_input(&data, now_ms).await
     }
 
-    /// Hands the composer what was typed while a reload ran. A question or dialog the reload opened never gets
-    /// those keys: they wait until it closes.
-    pub async fn deliver_reload_input(&mut self, now_ms: u64) -> Result<(), String> {
+    /// Hands the composer what was typed while a reload ran, each key with the time it was pressed. A question or
+    /// dialog that holds the keyboard never gets those keys: they wait until it closes. The question widget
+    /// (`async_question_widget`) leaves the keyboard with the composer, so it does not hold them back.
+    pub async fn deliver_reload_input(&mut self) -> Result<(), String> {
         if self.reload_typed.is_empty()
             || self.reload_box.is_some()
             || (self.async_question_widget.is_none() && self.question.is_some())
@@ -6984,7 +6985,7 @@ impl InteractiveMode {
         {
             return Ok(());
         }
-        for data in std::mem::take(&mut self.reload_typed) {
+        for (data, now_ms) in std::mem::take(&mut self.reload_typed) {
             self.handle_filtered_runtime_input(&data, now_ms).await?;
         }
         self.mark_frame_dirty();
@@ -6998,7 +6999,7 @@ impl InteractiveMode {
         now_ms: u64,
     ) -> Result<(), String> {
         if self.reload_box.is_some() {
-            self.reload_typed.push(data.to_owned());
+            self.reload_typed.push((data.to_owned(), now_ms));
             return Ok(());
         }
         if self.share.is_some()
