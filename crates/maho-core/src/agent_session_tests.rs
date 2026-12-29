@@ -27122,6 +27122,7 @@ async fn a_message_that_starts_no_turn_keeps_the_history_append_only() {
         ]);
         let session = test_session_with_stream_function(true);
         session.install_default_stream_function();
+        keep_custom_messages(&session);
         session
             .agent
             .set_model(provider.get_model(Some("faux-1")).expect("model"));
