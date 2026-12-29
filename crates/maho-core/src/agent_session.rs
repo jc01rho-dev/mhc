@@ -16578,7 +16578,7 @@ impl AgentSession {
                             );
                         self.state().compaction_skipped_too_small = too_small;
                         self.settle_failed_auto_compaction(error);
-                        return Ok(());
+                        return Ok(TurnRetryOutcome::Settled);
                     }
                     if !will_retry {
                         return Ok(TurnRetryOutcome::Settled);
@@ -26288,7 +26288,7 @@ impl AgentSession {
         if let Some(error) = finish_error {
             return Err(ContinueSessionError::Failed(error));
         }
-        required_compaction_error.map_or(Ok(()), Err)
+        required_compaction_error.map_or(Ok(()), |error| Err(ContinueSessionError::Failed(error)))
     }
 
     async fn revalidate_scheduled_continuation_admission(&self) -> Result<(), String> {
