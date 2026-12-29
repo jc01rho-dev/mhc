@@ -50,6 +50,49 @@ fn required_question_flag_is_optional_boolean() {
     }
 }
 #[test]
+/// senpi#9850: the old `required` name still means the same thing, and the present name wins when a
+/// call carries both.
+#[test]
+fn present_and_old_required_names_carry_the_same_flag() {
+    let question = |variant| {
+        if variant == AskUserVariant::Codex {
+            json!({"id":"choice","header":"Choice","question":"Proceed?","options":[{"label":"Yes","description":"Proceed"},{"label":"No","description":"Stop"}]})
+        } else {
+            json!({"header":"Choice","question":"Proceed?","multiSelect":false,"options":[{"label":"Yes","description":"Proceed"},{"label":"No","description":"Stop"}]})
+        }
+    };
+    for variant in [AskUserVariant::Codex, AskUserVariant::Claude] {
+        let wait = if variant == AskUserVariant::Codex {
+            "wait_for_answer"
+        } else {
+            "waitForAnswer"
+        };
+        let present = answer_required_name(variant);
+        let mut args = json!({"questions":[question(variant)]});
+        args[wait] = json!(true);
+        assert!(!answer_required(variant, &args));
+        args[present] = json!(true);
+        let renamed = with_present_names(variant, &args);
+        assert_eq!(renamed[present], json!(true));
+        assert!(renamed.get("required").is_none());
+        assert!(answer_required(variant, &renamed));
+        // Both names: the present one decides, and the old value is dropped.
+        args["required"] = json!("yes");
+        let renamed = with_present_names(variant, &args);
+        assert_eq!(renamed[present], json!(true));
+        assert!(renamed.get("required").is_none());
+        let mut stored = json!({"questions":[question(variant)]});
+        stored[wait] = json!(true);
+        stored["required"] = json!(true);
+        assert!(answer_required(variant, &stored));
+        assert!(
+            restore_canonical(variant, &stored, "r".into(), None)
+                .unwrap()
+                .required
+        );
+    }
+}
+#[test]
 fn claude_generated_ids_and_required_options() {
     let question = json!({"header":" Auth ","question":" Pick? ","multiSelect":false,"options":[{"label":" A ","description":" Alpha "},{"label":"B"}]});
     let request = to_canonical(
