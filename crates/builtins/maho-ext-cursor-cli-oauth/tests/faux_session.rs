@@ -165,6 +165,7 @@ async fn retired_native_import_cannot_write_after_waiting_for_store_lock() {
             router: None,
             shutdown: None,
             catalog_refresh: None,
+            project_trusted: Default::default(),
         };
         let session = FauxSession::new(FauxScript {
             name: "retired-import".into(),
@@ -679,6 +680,7 @@ async fn native_builtin_account_commands_mutate_bound_credentials_without_stream
                 router: None,
                 shutdown: None,
                 catalog_refresh: None,
+                project_trusted: Default::default(),
             }),
         });
         let result = tokio::time::timeout(std::time::Duration::from_secs(10), session.run_native())
