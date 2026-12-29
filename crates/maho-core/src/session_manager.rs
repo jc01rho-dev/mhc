@@ -1328,6 +1328,36 @@ fn is_conversation_entry(entry: &Value) -> bool {
         )
 }
 
+/// The header another manager wrote at `session_file`, when that line is all the file holds and it names session `id`;
+/// `None` for a file that is missing or empty. Anything else is an error: those entries belong to another writer.
+fn written_header(session_file: &str, id: &str) -> std::io::Result<Option<Value>> {
+    // No header is near this long, so more is never read.
+    const LIMIT: u64 = 1024 * 1024;
+    let mut content = Vec::new();
+    match std::fs::File::open(session_file) {
+        Ok(file) => file.take(LIMIT).read_to_end(&mut content)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if content.is_empty() {
+        return Ok(None);
+    }
+    let line = content.strip_suffix(b"\n").unwrap_or(&content);
+    serde_json::from_slice::<Value>(line)
+        .ok()
+        .filter(|_| !line.contains(&b'\n'))
+        .filter(|header| {
+            entry_type(header) == "session" && header.get("id").and_then(Value::as_str) == Some(id)
+        })
+        .map(Some)
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "another writer already saved a session there; its entries were left untouched",
+            )
+        })
+}
+
 fn is_replace_committed(error: &std::io::Error) -> bool {
     error
         .get_ref()
@@ -2390,12 +2420,9 @@ impl SessionManager {
         if !self.persist || self.session_file.is_none() || self.flushed {
             return Ok(());
         }
-        self.rewrite_file();
-        if let Some(error) = self.last_write_error.take() {
-            return Err(error);
+        if self.first_flush().map_err(|error| error.to_string())? {
+            self.owned_header_file = self.session_file.clone();
         }
-        self.flushed = true;
-        self.owned_header_file = self.session_file.clone();
         Ok(())
     }
 
@@ -2447,6 +2474,48 @@ impl SessionManager {
         self.first_unpersisted_entry = None;
         self.transcript_file.reset();
         true
+    }
+
+    /// Writes the buffered entries for the first time; true when this manager created the file. A second manager that
+    /// opened the minted path may have written it first (senpi#3904): a file holding just this session's header is taken
+    /// over, and any other content is left alone, because writing the buffered entries over it would lose it.
+    ///
+    /// SAFETY-DIVERGENCE(packages/coding-agent/src/core/session-manager.ts): upstream's writers share no lock, so it
+    /// appends after the header and checks where its bytes landed. Every writer here takes the transcript lock, which
+    /// covers the check and the write.
+    fn first_flush(&mut self) -> std::io::Result<bool> {
+        let Some(session_file) = self.session_file.clone() else {
+            return Ok(false);
+        };
+        let mut created = false;
+        if self.deferred_migration_hash.is_some() {
+            // The file this session was opened from; the rewrite compares it with what was read.
+            self.rewrite_file();
+            if let Some(error) = self.last_write_error.take() {
+                return Err(std::io::Error::other(error));
+            }
+        } else {
+            self.check_session_hold().map_err(std::io::Error::other)?;
+            let _lock = crate::session_file_lock::lock_transcript(&session_file)?;
+            self.assert_complete_transcript()
+                .map_err(std::io::Error::other)?;
+            match written_header(&session_file, self.session_id())? {
+                Some(header) => {
+                    self.invalidate_entries_cache();
+                    self.file_entries[0] = header;
+                }
+                None => created = true,
+            }
+            let written = self.rewrite_file_locked(&session_file);
+            self.last_write_error = None;
+            if let Err(error) = written {
+                // The file is in place; only the directory sync failed.
+                self.flushed = is_replace_committed(&error);
+                return Err(error);
+            }
+        }
+        self.flushed = true;
+        Ok(created)
     }
 
     /// Whether the current session file still waits for its version migration (senpi#8483). A session branched off it
@@ -2833,14 +2902,10 @@ impl SessionManager {
                         == Some("assistant")
             });
         if has_assistant {
-            self.rewrite_file();
-            if let Some(error) = self.last_write_error.take() {
-                return Err(std::io::Error::other(error));
-            }
-            self.flushed = true;
+            let created = self.first_flush()?;
             // Lifecycle bookkeeping created this file before any conversation, so an empty session
             // can still discard it (senpi#3864).
-            if !self.file_entries.iter().any(is_conversation_entry) {
+            if created && !self.file_entries.iter().any(is_conversation_entry) {
                 self.owned_header_file = Some(session_file);
             }
         }
@@ -10705,6 +10770,54 @@ mod discard_header_only_file_tests {
         assert!(manager.discard_header_only_file());
         assert!(!exists(&file));
         assert!(!manager.is_flushed());
+    }
+
+    fn converse(manager: &mut SessionManager) {
+        manager.append_message(json!({"role": "user", "content": "question", "timestamp": 1}));
+        manager.append_message(json!({"role": "assistant", "content": [], "timestamp": 2}));
+    }
+
+    /// senpi#3904: another manager opened the minted path first and wrote just the header.
+    #[test]
+    fn the_first_flush_takes_over_a_file_that_holds_only_this_sessions_header() {
+        let (_dir, mut manager, file) = started();
+        let mut header = manager.header().expect("header");
+        header["peer"] = json!(true);
+        std::fs::write(&file, format!("{}\n", serialize_entry(&header))).expect("peer header");
+        converse(&mut manager);
+        assert_eq!(manager.last_persistence_error(), None);
+        let lines: Vec<Value> = std::fs::read_to_string(&file)
+            .expect("session file")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("entry"))
+            .collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0], header);
+        assert_eq!(lines[2]["message"]["role"], "assistant");
+        assert!(!manager.discard_header_only_file());
+        assert!(exists(&file));
+    }
+
+    /// senpi#3904: the first flush replaced the whole file, and with it what the other manager had saved.
+    #[test]
+    fn the_first_flush_leaves_a_file_with_another_writers_entries_alone() {
+        for (id, entry) in [
+            (None, "{\"type\":\"message\",\"id\":\"peer\"}\n"),
+            (Some("another-session"), ""),
+        ] {
+            let (_dir, mut manager, file) = started();
+            let mut header = manager.header().expect("header");
+            if let Some(id) = id {
+                header["id"] = json!(id);
+            }
+            let saved = format!("{}\n{entry}", serialize_entry(&header));
+            std::fs::write(&file, &saved).expect("peer session");
+            converse(&mut manager);
+            assert!(manager.last_persistence_error().is_some());
+            assert!(!manager.is_flushed());
+            assert!(manager.persist_header_now().is_err());
+            assert_eq!(std::fs::read_to_string(&file).expect("file"), saved);
+        }
     }
 
     // A string past the resident store's threshold is a token in the mirror and the text in the file.
