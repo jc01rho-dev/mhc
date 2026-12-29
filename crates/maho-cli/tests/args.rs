@@ -756,3 +756,29 @@ fn a_permission_flag_without_a_value_stays_an_error() {
         assert!(parse(values).unknown_flags["permission"] == FlagValue::Boolean(true));
     }
 }
+
+#[test]
+fn permission_flags_that_cannot_be_combined_exit_two() {
+    let root = tempfile::tempdir().expect("home");
+    for args in [
+        ["--permission", "bash=deny", "--permission", "bash=allow"],
+        [
+            "--permission-preset",
+            "read-only",
+            "--permission-preset",
+            "full-access",
+        ],
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_mhc"))
+            .env_clear()
+            .env("HOME", root.path())
+            .env("PATH", "/usr/bin:/bin")
+            .args(args)
+            .args(["-p", "hello"])
+            .output()
+            .expect("CLI");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains(&format!("Error: {} ", args[0])), "{stderr}");
+    }
+}

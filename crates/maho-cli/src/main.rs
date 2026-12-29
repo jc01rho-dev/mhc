@@ -771,7 +771,7 @@ fn run(mut argv: Vec<String>) -> Result<i32, String> {
     }
     if let Some(message) = &parsed.permission_conflict {
         eprintln!("Error: {message}");
-        std::process::exit(2);
+        return Ok(2);
     }
     for diagnostic in &parsed.diagnostics {
         eprintln!(

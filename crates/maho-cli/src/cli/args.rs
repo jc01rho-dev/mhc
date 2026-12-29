@@ -160,7 +160,7 @@ impl Args {
                 match combine_permission_flag(name, earlier, &later) {
                     Ok(combined) => FlagValue::String(combined),
                     Err(message) => {
-                        self.permission_conflict = Some(message);
+                        self.permission_conflict.get_or_insert(message);
                         return;
                     }
                 }
