@@ -217,6 +217,8 @@ pub mod observer_link;
 pub mod open_session_model;
 pub mod ownership_safe_lock;
 pub mod pause_command_validation;
+#[cfg(unix)]
+mod pinned_entry;
 pub mod print_mode;
 pub mod process_start_identity;
 pub mod prompt_answerer;

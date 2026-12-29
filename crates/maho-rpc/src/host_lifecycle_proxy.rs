@@ -226,31 +226,6 @@ pub async fn run_public_proxy(
     Ok(())
 }
 
-/// One entry's identity including its change time: a rebind at the same inode still moves ctime.
-#[cfg(unix)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct EntryStamp {
-    dev: u64,
-    ino: u64,
-    ctime_ns: i128,
-    socket: bool,
-}
-
-#[cfg(unix)]
-fn stamp_of(socket_path: &str) -> std::io::Result<Option<EntryStamp>> {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
-    match std::fs::metadata(socket_path) {
-        Ok(entry) => Ok(Some(EntryStamp {
-            dev: entry.dev(),
-            ino: entry.ino(),
-            ctime_ns: i128::from(entry.ctime()) * 1_000_000_000 + i128::from(entry.ctime_nsec()),
-            socket: entry.file_type().is_socket(),
-        })),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
 /// senpi `prepareSocketPath`: makes `socket_path` bindable without ever removing a live listener's entry. A path the
 /// kernel would truncate is refused; a dead socket entry is unlinked only while it is still the entry probed dead.
 #[cfg(unix)]
@@ -296,8 +271,11 @@ pub async fn prepare_socket_path_with(
             .mode(0o700)
             .create(parent)?;
     }
-    let Some(probed) = stamp_of(socket_path)? else {
-        return Ok(());
+    use std::os::unix::fs::FileTypeExt;
+    let is_socket = match std::fs::metadata(socket_path) {
+        Ok(entry) => entry.file_type().is_socket(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
     };
     let in_use = |evidence: &str| {
         std::io::Error::new(
@@ -306,9 +284,12 @@ pub async fn prepare_socket_path_with(
         )
     };
     // Linux refuses a connect to a regular file too; never remove what is not a socket.
-    if !probed.socket {
+    if !is_socket {
         return Err(in_use("the entry is not a socket"));
     }
+    // Held before the probe, so that no socket bound meanwhile can pass for the one probed dead. Whether it could be
+    // held matters only for a removal.
+    let pinned = crate::pinned_entry::PinnedEntry::new(std::path::Path::new(socket_path));
     let state = listener_state(socket_path).await;
     match state.verdict {
         ListenerVerdict::Gone => return Ok(()),
@@ -316,15 +297,13 @@ pub async fn prepare_socket_path_with(
         ListenerVerdict::Dead => {}
     }
     after_stale_probe().await;
-    // Something may have replaced the entry since the probe; unlink only the entry probed dead.
-    let Some(current) = stamp_of(socket_path)? else {
+    let Some(pinned) = pinned? else {
         return Ok(());
     };
-    if (probed.dev, probed.ino, probed.ctime_ns) != (current.dev, current.ino, current.ctime_ns) {
-        return Err(in_use("the entry changed after it was probed"));
-    }
-    match std::fs::remove_file(socket_path) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+    match pinned.remove()? {
+        crate::pinned_entry::PinnedEntryState::Replaced => {
+            Err(in_use("the entry changed after it was probed"))
+        }
         _ => Ok(()),
     }
 }

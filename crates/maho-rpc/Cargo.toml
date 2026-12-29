@@ -30,6 +30,7 @@ hmac = "=0.12.1"
 aes-gcm = { version = "=0.10.3", default-features = false, features = ["aes", "alloc"] }
 hex.workspace = true
 libc.workspace = true
+tempfile.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["preserve_order"] }
@@ -52,7 +53,6 @@ libproc = "=0.14.11"
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading"] }
 
 [dev-dependencies]
-tempfile.workspace = true
 maho-ext-host = { path = "../maho-ext-host" }
 maho-test-support = { path = "../maho-test-support", features = ["sdk"] }
 tokio = { workspace = true, features = ["test-util"] }
