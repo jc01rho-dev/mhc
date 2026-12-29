@@ -91,20 +91,17 @@ impl TodoOwedBackstop {
         } else if !sources.is_empty()
             || pending
             || ctx.has_pending_messages()?
-            || goal.is_some_and(|goal| {
-                goal.status == GoalStatus::Active && goal.continuation_stopped_at.is_none()
-            })
+            || goal
+                .is_some_and(|goal| crate::types::goal_display_status(goal) == GoalStatus::Active)
         {
             Some("waiting")
         } else if goal.is_some_and(|goal| {
-            // `goalDisplayStatus`: an active goal whose automatic continuation stopped reads as
-            // paused. A stopped goal already shows its own stop notice and resume action; a todo
-            // nudge on top would contradict it, and the model could only repeat why it stopped
-            // (senpi#9922).
-            let stopped = goal.status == GoalStatus::Paused
-                || goal.status == GoalStatus::Blocked
-                || (goal.status == GoalStatus::Active && goal.continuation_stopped_at.is_some());
-            stopped
+            // A stopped goal already shows its own stop notice and resume action; a todo nudge on
+            // top would contradict it, and the model could only repeat why it stopped (senpi#9922).
+            match crate::types::goal_display_status(goal) {
+                GoalStatus::Paused | GoalStatus::Blocked => true,
+                GoalStatus::Active | GoalStatus::Complete => false,
+            }
         }) {
             Some("goal-stopped")
         } else if called_ask_user(&event.messages) {
@@ -122,7 +119,7 @@ impl TodoOwedBackstop {
             if reason == "waiting" {
                 let mut on_duty = sources.to_vec();
                 if goal.is_some_and(|goal| {
-                    goal.status == GoalStatus::Active && goal.continuation_stopped_at.is_none()
+                    crate::types::goal_display_status(goal) == GoalStatus::Active
                 }) {
                     on_duty.push("active-goal".into());
                 }

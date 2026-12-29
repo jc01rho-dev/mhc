@@ -1238,11 +1238,7 @@ mod tests {
     #[tokio::test]
     async fn a_paused_or_blocked_goal_suppresses_the_todo_reminder() {
         use maho_ext_api::*;
-        let mut ctx = crate::test_context::context();
-        let session = crate::test_context::bind_session(&mut ctx);
-        let branch =
-            CountingBranch::new(vec![todo_entry(true)], session.extension_context_actions());
-        ctx.session_manager = branch.clone();
+        let ctx = crate::test_context::context();
         let todos = vec![todo_entry(true)];
         let capture = Arc::new(Capture::new());
         let transport = ExtensionRuntime::default();
@@ -1296,6 +1292,10 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(outcome, "goal-stopped", "{status:?}");
+            assert!(
+                capture.messages.lock().unwrap().is_empty(),
+                "no todo reminder is sent for a stopped goal: {status:?}"
+            );
         }
         // An on-duty active goal is a live reason to wait, not a stop.
         let outcome = crate::todo_owed_backstop::TodoOwedBackstop::default()
