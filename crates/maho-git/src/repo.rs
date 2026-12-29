@@ -479,12 +479,18 @@ impl Git {
 
     /// Writes the tree of `HEAD` (or the empty tree on an unborn branch) plus every change in the
     /// work tree, ignored files excepted, through a temporary index; returns the tree id. The real
-    /// index and work tree are not touched. Changes at or below the paths in `leave_out` (relative
-    /// to this directory, with `/`) are not read.
+    /// index and work tree are not touched. What is at or below the paths in `leave_out` (relative to
+    /// this directory, with `/`) is not read. The tree has it as in `HEAD`, or as in the tree `base`
+    /// when given: `HEAD` may be a later commit that looked through them.
     ///
     /// # Errors
     /// Any git step fails or the temporary index cannot be created.
-    pub fn snapshot_tree(&self, scratch: &Path, leave_out: &[String]) -> GitResult<String> {
+    pub fn snapshot_tree(
+        &self,
+        scratch: &Path,
+        leave_out: &[String],
+        base: Option<&str>,
+    ) -> GitResult<String> {
         std::fs::create_dir_all(scratch)
             .map_err(|error| GitError::Io(format!("create {}: {error}", scratch.display())))?;
         let index = scratch.join(format!("index-{}-{}", std::process::id(), unique()));
@@ -495,15 +501,28 @@ impl Git {
             } else {
                 temp.run(&["read-tree", "--empty"])?;
             }
-            // By way of stdin: a command line holds only so many paths.
-            let mut pathspec = b".\0".to_vec();
-            for path in temp.addable(leave_out)? {
-                pathspec.extend(format!(":(exclude,literal){path}\0").into_bytes());
+            let leave_out = temp.addable(leave_out)?;
+            if leave_out.is_empty() {
+                temp.run(&["add", "-A", "--", "."])?;
+                return temp.line(&["write-tree"]);
             }
-            temp.run_with_input(
-                &["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"],
-                Some(&pathspec),
-            )?;
+            // By way of stdin: a command line holds only so many paths.
+            let listed = |magic: &str| -> Vec<u8> {
+                leave_out
+                    .iter()
+                    .flat_map(|path| format!(":({magic}){path}\0").into_bytes())
+                    .collect()
+            };
+            let mut others = b".\0".to_vec();
+            others.extend(listed("exclude,literal"));
+            let from_stdin = ["--pathspec-from-file=-", "--pathspec-file-nul"];
+            temp.run_with_input(&["add", "-A", from_stdin[0], from_stdin[1]], Some(&others))?;
+            if let Some(base) = base {
+                temp.run_with_input(
+                    &["reset", "-q", base, from_stdin[0], from_stdin[1]],
+                    Some(&listed("literal")),
+                )?;
+            }
             temp.line(&["write-tree"])
         })();
         let _ = std::fs::remove_file(&index);

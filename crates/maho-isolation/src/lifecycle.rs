@@ -9,6 +9,7 @@ use crate::owner;
 use crate::settings::{IsolationSettings, MergeMode};
 use crate::tree::{self, EntryMeta, Manifest, Roots};
 use maho_git::{ApplyOptions, Git};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Name of the materialised directory inside an isolation's base directory.
@@ -23,8 +24,9 @@ pub enum Baseline {
     Git {
         tree: String,
         head: String,
-        /// Junctions the copy holds for links of the parent; no snapshot looks through them.
-        junctions: Vec<String>,
+        /// Junctions the copy holds for links of the parent, with their targets; no snapshot looks
+        /// through them.
+        junctions: BTreeMap<String, PathBuf>,
     },
     /// Manifests of the copy right after it was made.
     Plain {
@@ -185,11 +187,16 @@ pub fn prepare(
 
 fn git_baseline(merged: &Path, base: &Path) -> Result<Baseline, String> {
     let git = Git::new(merged);
-    let junctions =
-        tree::junctions(merged).map_err(|e| format!("scan {}: {e}", merged.display()))?;
+    let scan = |e: std::io::Error| format!("scan {}: {e}", merged.display());
+    let links = tree::junctions(merged).map_err(scan)?;
     let tree = git
-        .snapshot_tree(&base.join("scratch"), &junctions)
+        .snapshot_tree(&base.join("scratch"), &links, None)
         .map_err(|e| e.to_string())?;
+    let junctions = links
+        .into_iter()
+        .map(|rel| std::fs::read_link(merged.join(&rel)).map(|target| (rel, target)))
+        .collect::<std::io::Result<_>>()
+        .map_err(scan)?;
     Ok(Baseline::Git {
         tree,
         head: git.head().unwrap_or_default(),
@@ -363,7 +370,7 @@ pub fn finish(prepared: &Prepared, succeeded: bool) -> String {
             junctions,
         } => {
             // First: once the changes are applied, nothing may be reported as a failed capture.
-            removed_links(prepared, junctions).and_then(|links| {
+            changed_links(prepared, tree, junctions).and_then(|links| {
                 let (text, keep) = finish_git(prepared, tree, head, junctions, succeeded)?;
                 Ok((text + &links, keep))
             })
@@ -406,26 +413,37 @@ fn unapplied(files: usize, path: &Path) -> String {
     )
 }
 
-/// The note for junctions that the child deleted: no snapshot holds them, so no patch does either.
-fn removed_links(prepared: &Prepared, junctions: &[String]) -> Result<String, String> {
-    let gone: Vec<String> = junctions
-        .iter()
-        .filter(|rel| {
-            std::fs::symlink_metadata(prepared.merged.join(rel))
-                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-        })
-        .cloned()
-        .collect();
-    let gone = Git::new(&prepared.merged)
-        .addable(&gone)
-        .map_err(|e| e.to_string())?;
-    Ok(if gone.is_empty() {
+/// The note for junctions that the child deleted or led elsewhere, as far as no patch holds that.
+fn changed_links(
+    prepared: &Prepared,
+    base_tree: &str,
+    junctions: &BTreeMap<String, PathBuf>,
+) -> Result<String, String> {
+    let git = Git::new(&prepared.merged);
+    let mut changed = Vec::new();
+    for (rel, target) in junctions {
+        let differs = match std::fs::read_link(prepared.merged.join(rel)) {
+            Ok(now) => now != *target,
+            // The patch deletes a link that the project tracks.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => git
+                .run(&["ls-tree", "-z", base_tree, "--", rel])
+                .map_err(|e| e.to_string())?
+                .is_empty(),
+            // Something else is in its place, which the patch holds.
+            Err(_) => false,
+        };
+        if differs {
+            changed.push(rel.clone());
+        }
+    }
+    let changed = git.addable(&changed).map_err(|e| e.to_string())?;
+    Ok(if changed.is_empty() {
         String::new()
     } else {
         format!(
-            " The task also deleted {} ({}), which the workspace still has.",
-            plural(gone.len(), "link", "links"),
-            gone.join(", ")
+            " The task also deleted or changed {} ({}), which the workspace still has as before.",
+            plural(changed.len(), "link", "links"),
+            changed.join(", ")
         )
     })
 }
@@ -434,18 +452,18 @@ fn finish_git(
     prepared: &Prepared,
     base_tree: &str,
     head: &str,
-    junctions: &[String],
+    junctions: &BTreeMap<String, PathBuf>,
     succeeded: bool,
 ) -> Outcome {
     let isolated = Git::new(&prepared.merged);
     // What the child put in the place of a junction is its work.
     let kept: Vec<String> = junctions
-        .iter()
+        .keys()
         .filter(|rel| maho_support::is_symlink(&prepared.merged.join(rel)))
         .cloned()
         .collect();
     let current = isolated
-        .snapshot_tree(&prepared.base.join("scratch"), &kept)
+        .snapshot_tree(&prepared.base.join("scratch"), &kept, Some(base_tree))
         .map_err(|e| e.to_string())?;
     if current == base_tree {
         return Ok(("no changes.".into(), false));
@@ -1264,22 +1282,44 @@ mod tests {
     }
 
     #[test]
-    fn a_deleted_replacement_link_is_reported() {
+    fn a_replacement_link_that_the_child_deleted_or_led_elsewhere_is_reported() {
+        let (_dir, source, wt) = repo_dirs();
+        for led_elsewhere in [false, true] {
+            let mut prepared =
+                prepare(&wt, "T", &source, &IsolationSettings::default()).expect("prepare");
+            let Baseline::Git { junctions, .. } = &mut prepared.baseline else {
+                panic!("git baseline");
+            };
+            // The copy had a link here.
+            junctions.insert("link".into(), "gone".into());
+            if led_elsewhere {
+                let link = prepared.merged.join("link");
+                maho_support::create_dir_link(&prepared.merged.join("real"), &link).expect("link");
+            }
+            let note = finish(&prepared, true);
+            assert!(
+                note.ends_with(
+                    "no changes. The task also deleted or changed 1 link (link), which the workspace still has as before."
+                ),
+                "{note}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_deleted_link_that_the_project_tracks_is_in_the_patch() {
         let (_dir, source, wt) = repo_dirs();
         let mut prepared =
             prepare(&wt, "T", &source, &IsolationSettings::default()).expect("prepare");
         let Baseline::Git { junctions, .. } = &mut prepared.baseline else {
             panic!("git baseline");
         };
-        // The copy had a link here that the child deleted.
-        junctions.push("link".into());
+        junctions.insert("a.txt".into(), "real".into());
+        std::fs::remove_file(prepared.merged.join("a.txt")).expect("remove");
         let note = finish(&prepared, true);
-        assert!(
-            note.ends_with(
-                "no changes. The task also deleted 1 link (link), which the workspace still has."
-            ),
-            "{note}"
-        );
+        assert!(note.contains("applied 1 changed file "), "{note}");
+        assert!(!note.contains("link"), "{note}");
+        assert!(!source.join("a.txt").exists());
     }
 
     /// The junction stands for a symlink of the parent. Making that symlink needs the right whose
@@ -1297,7 +1337,7 @@ mod tests {
         let Baseline::Git { junctions, .. } = &prepared.baseline else {
             panic!("git baseline");
         };
-        assert_eq!(junctions, &["link"]);
+        assert!(junctions.keys().eq(["link"]));
         std::fs::write(prepared.merged.join("real/f.txt"), "new\n").expect("write");
         let note = finish(&prepared, true);
         assert!(note.contains("applied 1 changed file "), "{note}");
