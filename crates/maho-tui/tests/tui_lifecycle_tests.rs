@@ -291,6 +291,145 @@ fn frame_line_bytes_track_cjk_tail_replacements_growth_shrink_and_stop() {
     assert_eq!(base.previous_lines_bytes(), 0);
 }
 
+/// Records writes into `out` with a terminal size a test can change.
+struct SizedTerminal {
+    out: String,
+    columns: u16,
+    rows: u16,
+}
+
+impl SizedTerminal {
+    fn new(columns: u16, rows: u16) -> Self {
+        Self {
+            out: String::new(),
+            columns,
+            rows,
+        }
+    }
+}
+
+impl Terminal for SizedTerminal {
+    fn start(&mut self, _on_input: InputHandler, _on_resize: ResizeHandler) {}
+    fn stop(&mut self) -> Result<(), TerminalError> {
+        Ok(())
+    }
+    fn drain_input(&mut self, _max_ms: u64, _idle_ms: u64) {}
+    fn write(&mut self, data: &str) {
+        self.out.push_str(data);
+    }
+    fn columns(&self) -> u16 {
+        self.columns
+    }
+    fn rows(&self) -> u16 {
+        self.rows
+    }
+    fn kitty_protocol_active(&self) -> bool {
+        true
+    }
+    fn move_by(&mut self, _lines: i64) {}
+    fn hide_cursor(&mut self) {
+        self.write("\x1b[?25l");
+    }
+    fn show_cursor(&mut self) {
+        self.write("\x1b[?25h");
+    }
+    fn clear_line(&mut self) {}
+    fn clear_from_cursor(&mut self) {}
+    fn clear_screen(&mut self) {}
+    fn set_title(&mut self, _title: &str) {}
+    fn set_progress(&mut self, _active: bool) {}
+}
+
+/// senpi#9133: an empty first frame still commits its size, so the frame after it is not
+/// mistaken for a first render and a painted screen is never left over it.
+#[test]
+fn an_empty_frame_still_commits_its_size() {
+    let mut base = TuiBase::new();
+    let mut terminal = SizedTerminal::new(20, 3);
+    let lines = Rc::new(RefCell::new(Vec::<String>::new()));
+    base.add_child(Rc::new(RefCell::new(LinesComponent(Rc::clone(&lines)))));
+    base.prepare_start();
+    base.after_terminal_start(&mut terminal);
+
+    // The first, empty frame is painted: `full_render` always carries its frame markers.
+    terminal.out.clear();
+    base.do_render(&mut terminal);
+    assert!(!terminal.out.is_empty(), "the first frame is painted");
+    // Painting the same empty frame again writes nothing: the first one committed its size.
+    terminal.out.clear();
+    base.do_render(&mut terminal);
+    assert!(terminal.out.is_empty(), "{:?}", terminal.out);
+
+    // Content paints, and the empty frame after it clears the rows it painted.
+    *lines.borrow_mut() = vec!["one".to_owned(), "two".to_owned()];
+    terminal.out.clear();
+    base.do_render(&mut terminal);
+    assert!(
+        terminal.out.contains("one") && terminal.out.contains("two"),
+        "{}",
+        terminal.out
+    );
+    lines.borrow_mut().clear();
+    terminal.out.clear();
+    base.do_render(&mut terminal);
+    assert!(
+        terminal.out.contains("\x1b[2K"),
+        "an emptied frame clears the rows it painted: {:?}",
+        terminal.out
+    );
+    terminal.out.clear();
+    base.do_render(&mut terminal);
+    assert!(terminal.out.is_empty(), "{:?}", terminal.out);
+
+    // Content after an empty frame is a diff, not a first render: the row joins the screen as it
+    // is, without clearing it.
+    *lines.borrow_mut() = vec!["three".to_owned()];
+    terminal.out.clear();
+    base.do_render(&mut terminal);
+    assert!(terminal.out.contains("three"), "{}", terminal.out);
+    assert!(!terminal.out.contains("\x1b[2J"), "{}", terminal.out);
+    terminal.out.clear();
+    base.do_render(&mut terminal);
+    assert!(terminal.out.is_empty(), "{:?}", terminal.out);
+}
+
+#[test]
+fn an_empty_first_frame_still_repaints_on_a_resize_or_a_forced_redraw() {
+    let mut base = TuiBase::new();
+    let mut terminal = SizedTerminal::new(20, 3);
+    let lines = Rc::new(RefCell::new(Vec::<String>::new()));
+    base.add_child(Rc::new(RefCell::new(LinesComponent(Rc::clone(&lines)))));
+    base.prepare_start();
+    base.after_terminal_start(&mut terminal);
+    terminal.out.clear();
+    base.do_render(&mut terminal);
+
+    terminal.columns = 25;
+    terminal.out.clear();
+    base.do_render(&mut terminal);
+    assert!(
+        terminal.out.contains("\x1b[2J"),
+        "a resize repaints the whole screen: {:?}",
+        terminal.out
+    );
+    terminal.out.clear();
+    base.do_render(&mut terminal);
+    assert!(terminal.out.is_empty(), "{:?}", terminal.out);
+
+    // The forced redraw path marks the size -1; it must repaint from a clean slate too.
+    base.reset_forced_render_state();
+    terminal.out.clear();
+    base.do_render(&mut terminal);
+    assert!(
+        terminal.out.contains("\x1b[2J"),
+        "a forced repaint clears the screen: {:?}",
+        terminal.out
+    );
+    terminal.out.clear();
+    base.do_render(&mut terminal);
+    assert!(terminal.out.is_empty(), "{:?}", terminal.out);
+}
+
 #[test]
 fn unchanged_prefix_reuses_the_held_total() {
     let mut base = TuiBase::new();
