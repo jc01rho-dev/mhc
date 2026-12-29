@@ -238,6 +238,7 @@ pub fn cleanup_isolation(handle: &IsolationHandle) -> Result<()> {
 
 /// Records in the clone itself that the child's work reached the artifacts and nothing was left behind. The clone root
 /// is shared by every project, and only the project that ran the child has its record, so any other sweep goes by this.
+/// Changes inside a submodule are not captured yet, and nothing here reports them (omo#17810).
 pub fn mark_isolation_saved(base_dir: &Path) -> Result<()> {
     std::fs::write(
         base_dir.join(SAVED_FILE),

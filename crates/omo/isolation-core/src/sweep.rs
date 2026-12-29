@@ -1,8 +1,9 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::backend::{BACKEND_FILE, BackendKind, IsolationBackend, Result};
+use crate::backends::btrfs::remove_dir_all_force;
 use crate::owner::{
     OwnerLiveness, OwnerProbe, RETAINED_FILE, SAVED_FILE, hostname, read_owner_liveness,
     read_owner_marker,
@@ -17,8 +18,8 @@ pub struct SweepOptions {
     pub backends: Vec<BackendRef>,
     pub probe: Option<Arc<dyn OwnerProbe>>,
     pub now: Option<u64>,
-    /// Clones whose work the caller's own records prove saved.
-    pub saved: HashSet<PathBuf>,
+    /// Clones whose work the caller's own records prove saved, each with the id of the task it was made for.
+    pub saved: HashMap<PathBuf, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,8 +83,7 @@ fn stop_and_remove(path: &Path, backends: &[BackendRef]) -> Result<()> {
             ))
         })?;
     backend.stop(&path.join("m"))?;
-    std::fs::remove_dir_all(path)?;
-    Ok(())
+    remove_dir_all_force(path)
 }
 
 /// Removes one published clone whose owner the CALLER has proven finished and whose work it has proven saved. Only a
@@ -106,12 +106,19 @@ pub fn reclaim_isolation(base_dir: &Path, id: &str, backends: &[BackendRef]) -> 
 }
 
 /// A clone may be the only copy of a child's work, so a dead owner alone never condemns it.
-fn is_proven_saved(path: &Path, saved: &HashSet<PathBuf>) -> Result<bool> {
+fn is_proven_saved(path: &Path, saved: &HashMap<PathBuf, String>) -> Result<bool> {
     // Before it is published, no child has run in it.
     let unpublished = path
         .file_name()
         .is_some_and(|name| name.to_string_lossy().contains(".creating-"));
-    Ok(unpublished || saved.contains(path) || path.join(SAVED_FILE).try_exists()?)
+    if unpublished || path.join(SAVED_FILE).try_exists()? {
+        return Ok(true);
+    }
+    // A record speaks for its own clone only, not for one another task made at the same path.
+    let Some(id) = saved.get(path) else {
+        return Ok(false);
+    };
+    Ok(read_owner_marker(path)?.is_some_and(|owner| owner.id == *id))
 }
 
 fn sweep_entry(

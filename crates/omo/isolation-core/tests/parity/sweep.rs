@@ -169,6 +169,8 @@ fn sweep_takes_a_callers_record_as_proof_and_keeps_a_clone_marked_retained() {
         write_marker(base, "dead", 1, &hostname());
     }
     std::fs::write(retained.join(RETAINED_FILE), "{}").expect("retained mark");
+    let reused = f.root.join("t0000000003");
+    write_marker(&reused, "another-task", 1, &hostname());
     let result = sweep_stale_isolations(
         std::slice::from_ref(&f.root),
         &SweepOptions {
@@ -177,13 +179,16 @@ fn sweep_takes_a_callers_record_as_proof_and_keeps_a_clone_marked_retained() {
                 alive_pid: 0,
                 unknown_pid: 0,
             })),
-            saved: [recorded.clone(), retained.clone()].into(),
+            saved: [&recorded, &retained, &reused]
+                .map(|base| (base.clone(), "dead".to_owned()))
+                .into(),
             ..SweepOptions::default()
         },
     )
     .expect("sweep");
     assert_eq!(result.reclaimed, [recorded]);
-    assert_eq!(result.kept, [retained]);
+    assert_eq!(result.kept.len(), 2);
+    assert!(result.kept.contains(&retained) && result.kept.contains(&reused));
 }
 
 #[test]

@@ -125,7 +125,7 @@ impl IsolationRuntime for RecordingRuntime {
         &self,
         _roots: &[PathBuf],
         _probe: Arc<dyn OwnerProbe>,
-        _saved: std::collections::HashSet<PathBuf>,
+        _saved: std::collections::HashMap<PathBuf, String>,
     ) -> Result<SweepResult, IsolationError> {
         Ok(SweepResult::default())
     }
@@ -224,7 +224,7 @@ impl IsolationRuntime for BlockingMergeRuntime {
         &self,
         _roots: &[PathBuf],
         _probe: Arc<dyn OwnerProbe>,
-        _saved: std::collections::HashSet<PathBuf>,
+        _saved: std::collections::HashMap<PathBuf, String>,
     ) -> Result<SweepResult, IsolationError> {
         Ok(SweepResult::default())
     }

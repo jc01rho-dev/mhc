@@ -38,6 +38,10 @@ pub fn cleanup_expired_records(
     let cutoff = (context.now)() - context.config.ttl_ms;
     let mut owner_liveness: HashMap<i64, bool> = HashMap::new();
     for record in context.store.list()?.records {
+        // Put back above.
+        if has_id(&result.retained, &record.task_id) {
+            continue;
+        }
         if should_retain(context, &record, cutoff, &mut owner_liveness) {
             result.retained.push(record.task_id);
             continue;
@@ -68,6 +72,10 @@ pub fn cleanup_expired_records(
         }
     }
     Ok(result)
+}
+
+fn has_id(ids: &[String], task_id: &str) -> bool {
+    ids.iter().any(|id| id == task_id)
 }
 
 /// Deletes a tombstoned record and the clone of its finished child. The record is the only proof that its clone is
@@ -108,10 +116,15 @@ fn complete_expired_record(
 /// it. Removing the clone by hand lets the record expire.
 fn holds_only_copy(record: &TaskRecord) -> bool {
     record.isolation.as_ref().is_some_and(|isolation| {
+        let renamed_aside = isolation
+            .merge_result
+            .as_ref()
+            .and_then(|merge| merge.retained_dir.as_deref());
         owes_isolated_work(record, &|candidate| is_terminal(candidate.status))
-            && Path::new(&isolation.spec.base_dir)
+            && (Path::new(&isolation.spec.base_dir)
                 .join(isolation_core::OWNER_FILE)
                 .exists()
+                || renamed_aside.is_some_and(|dir| Path::new(dir).exists()))
     })
 }
 

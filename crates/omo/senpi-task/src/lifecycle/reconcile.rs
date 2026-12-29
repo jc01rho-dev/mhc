@@ -261,7 +261,7 @@ fn reconcile_inputs_in_background(context: &LifecycleContext, task_id: &str) {
 /// Crash salvage FIRST, then the sweep: a dead host's clone must have its delta captured while the
 /// clone still exists, and only then may the sweep reclaim clones whose owner is provably gone.
 /// Reversing salvage and sweep would delete unreviewed work.
-fn reclaim_isolations(context: &LifecycleContext) {
+pub(super) fn reclaim_isolations(context: &LifecycleContext) {
     let Some(runtime) = context.isolation.as_deref() else {
         return;
     };
@@ -273,7 +273,12 @@ fn reclaim_isolations(context: &LifecycleContext) {
     let probe = LifecycleOwnerProbe::new(context, &records);
     let mutate = |task_id: &str, mutation: &dyn Fn(&TaskRecord) -> TaskRecord| {
         let mut apply = |record: &TaskRecord| mutation(record);
-        let _ = context.store.mutate(task_id, &mut apply);
+        if let Err(error) = context.store.mutate(task_id, &mut apply) {
+            utils::logger::log(
+                "senpi-task isolation salvage could not be recorded",
+                Some(&json!({ "taskId": task_id, "error": error.to_string() })),
+            );
+        }
     };
     for record in &records {
         let Some(isolation) = record

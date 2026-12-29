@@ -8,7 +8,7 @@
 //!
 //! Bound to the ACTUAL published crate root (src/lib.rs):
 //!   - ensure::{ensure_isolation(EnsureIsolationOptions) -> Result<IsolationHandle>,
-//!     cleanup_isolation(&IsolationHandle) -> Result<()>, retain_clone(&IsolationHandle, &str)
+//!     cleanup_isolation(&IsolationHandle) -> Result<()>, retain_clone(&Path, relocate, &str)
 //!     -> Result<PathBuf>, relocate_sandbox, EnsureIsolationOptions, IsolationHandle}
 //!   - merge::{merge_isolated_changes(IsolationMergeOptions) -> Result<IsolationMergeResult>,
 //!     IsolationMergeOptions, MergeMode}
@@ -26,7 +26,7 @@
 //! caller retains the sandbox on an artifact-write or replay failure. The delta is optional; when
 //! absent the producer captures it from isolation_dir against the baseline.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -91,7 +91,7 @@ pub trait IsolationRuntime: Send + Sync {
         &self,
         roots: &[PathBuf],
         probe: Arc<dyn OwnerProbe>,
-        saved: HashSet<PathBuf>,
+        saved: HashMap<PathBuf, String>,
     ) -> Result<SweepResult, IsolationError>;
     /// Where THIS runtime places clones; the startup sweep scans these plus any root on a record.
     fn sweep_roots(&self) -> Vec<PathBuf>;
@@ -210,11 +210,18 @@ impl IsolationRuntime for CoreIsolationRuntime {
         base_dir: &Path,
         probe: &dyn OwnerProbe,
     ) -> Result<bool, IsolationError> {
-        Ok(base_dir.try_exists()?
-            && matches!(
-                isolation_core::read_owner_liveness_now(base_dir, probe)?,
-                isolation_core::OwnerLiveness::Live | isolation_core::OwnerLiveness::Unknown
-            ))
+        use isolation_core::OwnerLiveness::{
+            Creating, Dead, Foreign, Live, Reclaimable, Retained, Unknown,
+        };
+        if !base_dir.try_exists()? {
+            return Ok(false);
+        }
+        Ok(
+            match isolation_core::read_owner_liveness_now(base_dir, probe)? {
+                Live | Unknown | Foreign => true,
+                Dead | Reclaimable | Retained | Creating => false,
+            },
+        )
     }
 
     fn reclaim(&self, base_dir: &Path, id: &str) -> Result<(), IsolationError> {
@@ -230,7 +237,7 @@ impl IsolationRuntime for CoreIsolationRuntime {
         &self,
         roots: &[PathBuf],
         probe: Arc<dyn OwnerProbe>,
-        saved: HashSet<PathBuf>,
+        saved: HashMap<PathBuf, String>,
     ) -> Result<SweepResult, IsolationError> {
         isolation_core::sweep_stale_isolations(
             roots,

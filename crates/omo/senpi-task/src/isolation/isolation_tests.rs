@@ -164,7 +164,7 @@ impl IsolationRuntime for FakeRuntime {
         &self,
         roots: &[PathBuf],
         _probe: Arc<dyn OwnerProbe>,
-        _saved: std::collections::HashSet<PathBuf>,
+        _saved: std::collections::HashMap<PathBuf, String>,
     ) -> Result<SweepResult, IsolationError> {
         self.recording(&format!("sweep:{}", roots.len()));
         Ok(SweepResult::default())

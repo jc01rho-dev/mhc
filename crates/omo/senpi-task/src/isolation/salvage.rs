@@ -61,14 +61,15 @@ pub fn salvage_crashed_isolation(ports: &SalvagePorts<'_>, record: &TaskRecord) 
     (ports.mutate)(
         &record.task_id,
         &|fresh: &TaskRecord| match fresh.isolation.as_ref() {
-            None => fresh.clone(),
-            Some(current) => TaskRecord {
+            // Another start may have settled it meanwhile.
+            Some(current) if current.merge_result.is_none() => TaskRecord {
                 isolation: Some(IsolationRecord {
                     spec: current.spec.clone(),
                     merge_result: Some(merge_result.clone()),
                 }),
                 ..fresh.clone()
             },
+            _ => fresh.clone(),
         },
     );
 }
@@ -97,8 +98,8 @@ pub fn sweep_isolations(
     let saved = records
         .iter()
         .filter(|record| !owes_isolated_work(record, terminal))
-        .filter_map(|record| record.isolation.as_ref())
-        .map(|isolation| PathBuf::from(&isolation.spec.base_dir))
+        .filter_map(|record| Some((&record.task_id, record.isolation.as_ref()?)))
+        .map(|(id, isolation)| (PathBuf::from(&isolation.spec.base_dir), id.clone()))
         .collect();
     runtime.sweep(&roots, probe, saved)
 }
