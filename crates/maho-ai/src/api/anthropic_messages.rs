@@ -211,6 +211,7 @@ fn effort_option(options: &StreamOptions) -> Option<String> {
 fn resolve_cache_retention(
     cache_retention: Option<CacheRetention>,
     env: Option<&ProviderEnv>,
+    fallback: CacheRetention,
 ) -> CacheRetention {
     if let Some(cache_retention) = cache_retention {
         return cache_retention;
@@ -218,18 +219,62 @@ fn resolve_cache_retention(
     if get_provider_env_value("PI_CACHE_RETENTION", env).as_deref() == Some("long") {
         return CacheRetention::Long;
     }
-    if std::env::var_os("PI_CACHE_RETENTION").is_some() {
+    if env.is_some_and(|env| env.contains_key("PI_CACHE_RETENTION"))
+        || std::env::var_os("PI_CACHE_RETENTION").is_some()
+    {
         return CacheRetention::Short;
     }
-    CacheRetention::Short
+    fallback
+}
+
+/// A turn sized to outlive the 5-minute default cache TTL: high/xhigh/max effort, a high thinking budget, or an
+/// explicit expected output of at least this many tokens (senpi#3280). 18k-60k-token responses were measured
+/// missing the 5-minute cache, so the floor sits just under that band.
+const AUTO_LONG_CACHE_MIN_OUTPUT_TOKENS: u64 = 16_384;
+
+/// The output cap the caller of [`stream_simple`] asked for, null when it asked for none: the options it builds
+/// carry the model's ceiling or a budget-expanded cap in `max_tokens` instead.
+const SIMPLE_EXPLICIT_MAX_TOKENS: &str = "simpleExplicitMaxTokens";
+
+/// The retention of a turn nobody configured one for.
+fn default_cache_retention(model: &Model, options: &StreamOptions) -> CacheRetention {
+    if turn_can_outlive_short_cache(model, options) {
+        CacheRetention::Long
+    } else {
+        CacheRetention::Short
+    }
+}
+
+fn turn_can_outlive_short_cache(model: &Model, options: &StreamOptions) -> bool {
+    if thinking_enabled(options) != Some(false) {
+        let managed_effort = model.compat.as_ref().is_some_and(|compat| {
+            compat.anthropic_messages().supports_mid_convo_effort == Some(true)
+        });
+        let effort = effort_option(options).or_else(|| managed_effort.then(|| "high".to_owned()));
+        if matches!(effort.as_deref(), Some("high" | "xhigh" | "max")) {
+            return true;
+        }
+        if thinking_enabled(options) == Some(true)
+            && option_u64(options, "thinkingBudgetTokens")
+                .is_some_and(|budget| budget >= AUTO_LONG_CACHE_MIN_OUTPUT_TOKENS)
+        {
+            return true;
+        }
+    }
+    let explicit_max_tokens = match options.extra.get(SIMPLE_EXPLICIT_MAX_TOKENS) {
+        Some(max_tokens) => max_tokens.as_u64(),
+        None => options.max_tokens,
+    };
+    explicit_max_tokens.is_some_and(|max_tokens| max_tokens >= AUTO_LONG_CACHE_MIN_OUTPUT_TOKENS)
 }
 
 fn get_cache_control(
     model: &Model,
     cache_retention: Option<CacheRetention>,
     env: Option<&ProviderEnv>,
+    fallback: CacheRetention,
 ) -> (CacheRetention, Option<Value>) {
-    let retention = resolve_cache_retention(cache_retention, env);
+    let retention = resolve_cache_retention(cache_retention, env, fallback);
     if retention == CacheRetention::None {
         return (retention, None);
     }
@@ -1963,6 +2008,7 @@ fn build_params(
         model,
         options.cache_retention.or(model.cache_retention),
         options.request.env.as_ref(),
+        default_cache_retention(model, options),
     );
     let transformed_messages = transform_messages(
         &context.messages,
@@ -3888,6 +3934,7 @@ async fn drive(
     let cache_retention = resolve_cache_retention(
         options.cache_retention.or(model.cache_retention),
         options.request.env.as_ref(),
+        default_cache_retention(model, options),
     );
     let affinity_key = if cache_retention == CacheRetention::None {
         None
@@ -4412,6 +4459,10 @@ pub fn stream_simple(
             Ok(stream_options) => stream_options,
             Err(error) => return crate::utils::lazy::error_stream(model, &error.to_string()),
         };
+    stream_options.extra.insert(
+        SIMPLE_EXPLICIT_MAX_TOKENS.into(),
+        simple.stream.max_tokens.map_or(Value::Null, Value::from),
+    );
     if let Some(tool_choice) = &simple.tool_choice {
         stream_options.extra.insert(
             "toolChoice".into(),

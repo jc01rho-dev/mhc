@@ -256,3 +256,203 @@ fn glm_server_result_replay_requires_a_paired_use() {
     pairing.valid_result_ids.insert("server1".into());
     assert!(!is_unpaired_provider_native_tool_block(&result, &pairing));
 }
+
+/// The cache TTL of every block a request marks.
+fn cache_ttls(body: &Value) -> Vec<Option<String>> {
+    fn collect(value: &Value, ttls: &mut Vec<Option<String>>) {
+        match value {
+            Value::Object(object) => {
+                if let Some(control) = object.get("cache_control") {
+                    ttls.push(control["ttl"].as_str().map(str::to_owned));
+                }
+                object.values().for_each(|value| collect(value, ttls));
+            }
+            Value::Array(values) => values.iter().for_each(|value| collect(value, ttls)),
+            _ => {}
+        }
+    }
+    let mut ttls = Vec::new();
+    collect(body, &mut ttls);
+    ttls
+}
+
+fn long_turn_context() -> Context {
+    Context {
+        system_prompt: Some("You are concise.".into()),
+        messages: serde_json::from_value(json!([
+            {"role": "user", "content": "Hello", "timestamp": 1}
+        ]))
+        .expect("messages"),
+        ..Default::default()
+    }
+}
+
+/// A budget-thinking model, an adaptive one and one with managed effort, each with a 32k output ceiling.
+fn long_turn_model(compat: Value) -> Model {
+    serde_json::from_value(json!({
+        "id": "claude-test", "name": "claude-test", "api": "anthropic-messages", "provider": "anthropic",
+        "baseUrl": "https://api.anthropic.com", "reasoning": true, "input": ["text"],
+        "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+        "contextWindow": 200_000, "maxTokens": 32_000, "compat": compat,
+    }))
+    .expect("model")
+}
+
+/// senpi#3280: with no retention configured, a turn that can outlive the 5-minute cache asks for the 1-hour one.
+#[test]
+fn a_long_turn_selects_the_one_hour_cache_when_no_retention_is_configured() {
+    let budget = long_turn_model(json!({}));
+    let managed = long_turn_model(json!({"supportsMidConvoEffort": true}));
+    let env = |value: &str| {
+        Some(crate::types::ProviderEnv::from([(
+            "PI_CACHE_RETENTION".into(),
+            value.into(),
+        )]))
+    };
+    let options = |max_tokens: Option<u64>, extra: Value| StreamOptions {
+        max_tokens,
+        extra: extra.as_object().expect("extra").clone(),
+        ..Default::default()
+    };
+    let mut configured_short = options(None, json!({"effort": "high"}));
+    configured_short.cache_retention = Some(CacheRetention::Short);
+    let mut env_short = options(None, json!({"effort": "high"}));
+    env_short.request.env = env("short");
+    let mut env_long = options(None, json!({}));
+    env_long.request.env = env("long");
+    for (name, model, options, long) in [
+        ("plain", &budget, options(None, json!({})), false),
+        (
+            "short output",
+            &budget,
+            options(Some(4_096), json!({})),
+            false,
+        ),
+        (
+            "long output",
+            &budget,
+            options(Some(16_384), json!({})),
+            true,
+        ),
+        (
+            "medium effort",
+            &budget,
+            options(None, json!({"effort": "medium"})),
+            false,
+        ),
+        (
+            "high effort",
+            &budget,
+            options(None, json!({"effort": "high"})),
+            true,
+        ),
+        (
+            "max effort",
+            &budget,
+            options(None, json!({"effort": "max"})),
+            true,
+        ),
+        (
+            "high effort without thinking",
+            &budget,
+            options(None, json!({"thinkingEnabled": false, "effort": "high"})),
+            false,
+        ),
+        (
+            "low budget",
+            &budget,
+            options(
+                None,
+                json!({"thinkingEnabled": true, "thinkingBudgetTokens": 2_048}),
+            ),
+            false,
+        ),
+        (
+            "high budget",
+            &budget,
+            options(
+                None,
+                json!({"thinkingEnabled": true, "thinkingBudgetTokens": 16_384}),
+            ),
+            true,
+        ),
+        (
+            "managed effort defaults to high",
+            &managed,
+            options(None, json!({})),
+            true,
+        ),
+        (
+            "managed low effort",
+            &managed,
+            options(None, json!({"effort": "low"})),
+            false,
+        ),
+        (
+            "managed without thinking",
+            &managed,
+            options(None, json!({"thinkingEnabled": false})),
+            false,
+        ),
+        ("configured short", &budget, configured_short, false),
+        ("environment short", &budget, env_short, false),
+        ("environment long", &budget, env_long, true),
+    ] {
+        let body = build_params(
+            model,
+            &long_turn_context(),
+            &options,
+            "text",
+            BuildReplay::default(),
+            false,
+        )
+        .expect("payload");
+        let ttls = cache_ttls(&Value::Object(body));
+        assert!(!ttls.is_empty(), "{name}: nothing is cached");
+        let expected = long.then(|| "1h".to_owned());
+        assert!(ttls.iter().all(|ttl| *ttl == expected), "{name}: {ttls:?}");
+    }
+}
+
+/// `stream_simple` fills in the model's output ceiling, which must not pass for a long output the caller asked for.
+#[tokio::test]
+async fn a_simple_stream_selects_the_cache_by_what_its_caller_asked_for() {
+    let model = Model {
+        base_url: "http://127.0.0.1:0".into(),
+        ..long_turn_model(json!({"supportsLongCacheRetention": true}))
+    };
+    for (max_tokens, reasoning, long) in [
+        (None, None, false),
+        (None, Some(crate::types::ThinkingLevel::Low), false),
+        (None, Some(crate::types::ThinkingLevel::High), true),
+        (Some(4_096), None, false),
+        (Some(32_000), None, true),
+    ] {
+        let bodies = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let seen = bodies.clone();
+        let mut options = SimpleStreamOptions {
+            reasoning,
+            ..Default::default()
+        };
+        options.stream.max_tokens = max_tokens;
+        options.stream.request.api_key = Some("test-key".into());
+        options.stream.request.max_retries = Some(0);
+        options.stream.request.on_payload = Some(std::sync::Arc::new(move |payload, _, _| {
+            seen.lock().expect("bodies").push(payload.clone());
+            None
+        }));
+        let stream = stream_simple(&model, &long_turn_context(), Some(options));
+        tokio::time::timeout(std::time::Duration::from_secs(5), stream.result())
+            .await
+            .expect("request must settle")
+            .expect("assistant message");
+        let body = bodies.lock().expect("bodies").remove(0);
+        let ttls = cache_ttls(&body);
+        let expected = long.then(|| "1h".to_owned());
+        assert!(!ttls.is_empty(), "{max_tokens:?} {reasoning:?}");
+        assert!(
+            ttls.iter().all(|ttl| *ttl == expected),
+            "{max_tokens:?} {reasoning:?}: {ttls:?}"
+        );
+    }
+}
