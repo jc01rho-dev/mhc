@@ -86,6 +86,8 @@ struct Inner {
     host: Option<Arc<dyn WorkerHost>>,
     io: Mutex<()>,
     runtime: Mutex<Runtime>,
+    /// The workers of cancelled pools that are not stopped yet, by pool id.
+    unstopped: Mutex<HashMap<String, Vec<String>>>,
     events: tokio::sync::broadcast::Sender<PoolEvent>,
 }
 
@@ -307,6 +309,7 @@ impl PoolEngine {
                 host,
                 io: Mutex::default(),
                 runtime: Mutex::default(),
+                unstopped: Mutex::default(),
                 events,
             }),
         }
@@ -523,16 +526,22 @@ impl PoolEngine {
         Ok(record)
     }
 
-    /// `cancel` (spec §3).
+    /// `cancel` (spec §3). Returns the record and why workers could not be stopped; another cancel
+    /// tries those again.
     ///
     /// # Errors
     /// `pool_not_found`, `scope_denied`, `store_corrupt`.
-    pub fn cancel(&self, session: &str, pool_id: &str) -> Result<PoolRecord, PoolError> {
-        let (record, cancel) = {
-            let _io = lock(&self.inner.io);
+    pub fn cancel(
+        &self,
+        session: &str,
+        pool_id: &str,
+    ) -> Result<(PoolRecord, Vec<String>), PoolError> {
+        let record = {
+            let io = lock(&self.inner.io);
             let mut record = self.load_owned(session, pool_id)?;
             if record.status == PoolStatus::Cancelled {
-                return Ok(record);
+                drop(io);
+                return Ok((record, self.stop_workers(pool_id)));
             }
             self.fold_logs(&mut record);
             record.status = PoolStatus::Cancelled;
@@ -552,14 +561,43 @@ impl PoolEngine {
                 worker.retired = true;
             }
             self.commit(&mut record)?;
-            (record, cancel)
+            // Known before the lock is released, so that a cancel at the same time reports them too.
+            self.to_stop(pool_id, cancel);
+            record
         };
-        if let Some(host) = &self.inner.host {
-            for task_id in cancel {
-                host.cancel(&task_id);
-            }
+        Ok((record, self.stop_workers(pool_id)))
+    }
+
+    /// Notes `tasks` as workers of the cancelled pool that [`Self::stop_workers`] has to stop.
+    fn to_stop(&self, pool_id: &str, tasks: Vec<String>) {
+        if self.inner.host.is_some() && !tasks.is_empty() {
+            lock(&self.inner.unstopped)
+                .entry(pool_id.to_owned())
+                .or_default()
+                .extend(tasks);
         }
-        Ok(record)
+    }
+
+    /// Stops the noted workers of the cancelled pool. Returns the refusals; those workers stay noted.
+    /// The lock is held meanwhile, so that a second caller waits for the outcome.
+    fn stop_workers(&self, pool_id: &str) -> Vec<String> {
+        let Some(host) = &self.inner.host else {
+            return Vec::new();
+        };
+        let mut unstopped = lock(&self.inner.unstopped);
+        let mut refusals = Vec::new();
+        let mut left = unstopped.remove(pool_id).unwrap_or_default();
+        left.retain(|task_id| match host.cancel(task_id) {
+            Ok(()) => false,
+            Err(refused) => {
+                refusals.push(refused);
+                true
+            }
+        });
+        if !left.is_empty() {
+            unstopped.insert(pool_id.to_owned(), left);
+        }
+        refusals
     }
 
     /// `inspect` (spec §1): the record with every worker log folded in.
@@ -1181,6 +1219,7 @@ impl PoolEngine {
             .iter()
             .map(|w| (w.task_id.clone(), w.status))
             .collect();
+        let mut still_running = Vec::new();
         for (task_id, status) in tasks {
             if status == WorkerStatus::Idle {
                 continue;
@@ -1196,7 +1235,7 @@ impl PoolEngine {
                     }
                     self.watch(&record.pool_id.clone(), &task_id);
                 }
-                Some(true) => host.cancel(&task_id),
+                Some(true) => still_running.push(task_id),
                 Some(false) => Self::end_run(record, &task_id),
                 None => {
                     for item in &mut record.items {
@@ -1211,6 +1250,12 @@ impl PoolEngine {
                         worker.retired = true;
                     }
                 }
+            }
+        }
+        if !still_running.is_empty() {
+            self.to_stop(&record.pool_id, still_running);
+            for refused in self.stop_workers(&record.pool_id) {
+                maho_ext_api::diagnostic(&format!("workpool: {refused}"));
             }
         }
     }

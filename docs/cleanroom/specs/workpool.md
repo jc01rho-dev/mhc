@@ -42,7 +42,8 @@ Responses are JSON objects (also returned as the tool's text content):
 - `create` → `{pool_id, mode, generation, status}`.
 - `push` → `{pool_id, item_ids: [{key, item_id}, ...]}` in request order. Item ids are
   `wi_` + 32 lowercase hex digits and never change.
-- `close` and `cancel` → `{pool_id, status, generation}`.
+- `close` and `cancel` → `{pool_id, status, generation}`. `cancel` adds `not_stopped`, a list of
+  reasons, when workers could not be told to stop.
 - `inspect` → `{pool_id, name, mode, status, generation, revision, items, workers, aggregate}`.
   Each item: `key`, `input`, `item_id`, `status`, plus `data` (completed) or `error {code,message}`
   (error/cancelled). Each worker: `task_id`, `run_epoch`, `status` (`busy|idle|paused`),
@@ -84,8 +85,9 @@ Pool status: `open` → `closing` (after `close`) or `cancelled` (after `cancel`
 - **close**: `open` → `closing`; already closing/cancelled is a no-op. Remaining items still run.
 - **cancel**: marks the pool `cancelled`, increments `generation`, turns every `queued`/`assigned`
   item into `cancelled` with error code `cancelled`, drops pending admissions, revokes extra
-  tools, and cancels every worker task. Repeating cancel is a no-op. Cancel does not deliver an
-  aggregate; its response is the final word.
+  tools, and cancels every worker task. Repeating cancel changes no record and only tries the
+  workers again that could not be stopped before. Cancel does not deliver an aggregate; its
+  response is the final word.
 - **revision** increases by one on every stored change; a no-op change does not bump it.
 
 ## 4. Dispatch and modes
