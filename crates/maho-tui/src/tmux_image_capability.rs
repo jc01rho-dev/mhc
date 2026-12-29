@@ -9,6 +9,7 @@ pub enum TmuxKittyTerminal {
     Kitty,
     Ghostty,
     Warp,
+    Rex,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,6 +19,12 @@ pub enum TmuxKittyPlacement {
 }
 
 pub type TmuxKittyTerminalOverride = Option<TmuxKittyTerminal>;
+
+/// A Rex terminal names itself `rex` or `xterm-rex` (with an optional suffix) in the client termname.
+pub fn is_rex_term_name(termname: &str) -> bool {
+    let term = termname.trim().to_lowercase();
+    term == "rex" || term == "xterm-rex" || term.starts_with("xterm-rex-")
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TmuxImageDisabledReason {
@@ -49,6 +56,7 @@ pub fn parse_tmux_kitty_terminal_override(raw: Option<&str>) -> TmuxKittyTermina
         Some("kitty") => Some(TmuxKittyTerminal::Kitty),
         Some("ghostty") => Some(TmuxKittyTerminal::Ghostty),
         Some("warp") => Some(TmuxKittyTerminal::Warp),
+        Some("rex") => Some(TmuxKittyTerminal::Rex),
         _ => None,
     }
 }
@@ -78,6 +86,9 @@ fn identify_tmux_kitty_client(
     }
     if term.contains("warp") {
         return Some(identity_for_terminal(TmuxKittyTerminal::Warp));
+    }
+    if is_rex_term_name(&term) {
+        return Some(identity_for_terminal(TmuxKittyTerminal::Rex));
     }
     None
 }

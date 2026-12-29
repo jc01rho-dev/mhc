@@ -99,6 +99,41 @@ fn supports_warp_from_live_identity_or_explicit_override() {
 }
 
 #[test]
+fn supports_rex_from_live_identity_or_explicit_override() {
+    let with_client = |client: &str| {
+        with_base(TmuxBaseState {
+            client_termname: client.to_string(),
+            ..ready_base()
+        })
+    };
+    let expected = TmuxImageDecision::Enabled {
+        placement: TmuxKittyPlacement::Placeholder,
+        terminal: TmuxKittyTerminal::Rex,
+    };
+    assert_eq!(
+        decide_tmux_image_capability(&with_client("xterm-rex"), None),
+        expected
+    );
+    let passthrough_all = with_base(TmuxBaseState {
+        client_termname: "xterm-rex".to_string(),
+        allow_passthrough: TmuxAllowPassthrough::All,
+        ..ready_base()
+    });
+    assert_eq!(
+        decide_tmux_image_capability(&passthrough_all, None),
+        expected
+    );
+    assert_eq!(
+        decide_tmux_image_capability(&with_client("xterm-256color"), Some(TmuxKittyTerminal::Rex)),
+        expected
+    );
+    assert_eq!(
+        decide_tmux_image_capability(&with_client("xterm-terex"), None),
+        disabled(TmuxImageDisabledReason::UnknownClient)
+    );
+}
+
+#[test]
 fn keeps_wezterm_direct_placement_disabled() {
     let decision = decide_tmux_image_capability(
         &with_base(TmuxBaseState {
@@ -211,6 +246,10 @@ fn parses_terminal_overrides() {
     assert_eq!(
         parse_tmux_kitty_terminal_override(Some("warp")),
         Some(TmuxKittyTerminal::Warp)
+    );
+    assert_eq!(
+        parse_tmux_kitty_terminal_override(Some("rex")),
+        Some(TmuxKittyTerminal::Rex)
     );
     assert_eq!(parse_tmux_kitty_terminal_override(Some("wezterm")), None);
     assert_eq!(parse_tmux_kitty_terminal_override(Some("KITTY")), None);

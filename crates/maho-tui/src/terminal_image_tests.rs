@@ -53,6 +53,36 @@ fn detect(env: &Env) -> DetectedTerminalCapabilities {
 }
 
 #[test]
+fn rex_terminal_gets_kitty_images_from_its_program_or_term_name() {
+    for pairs in [
+        &[("TERM_PROGRAM", "rex"), ("TERM", "xterm-256color")][..],
+        &[("TERM", "xterm-rex")][..],
+        &[("TERM", "xterm-rex-256color")][..],
+    ] {
+        let caps = detect(&crate::process_env::env_from(pairs));
+        assert_eq!(caps.images, Some(ImageProtocol::Kitty), "{pairs:?}");
+        assert!(caps.true_color, "{pairs:?}");
+        assert!(caps.hyperlinks, "{pairs:?}");
+    }
+    for pairs in [
+        &[
+            ("REX_SESSION", "session:1"),
+            ("REX_BLOCK", "block:2"),
+            ("TERM", "xterm-256color"),
+        ][..],
+        &[("TERM", "xterm-terex")][..],
+        // A screen session inside Rex is not Rex, matching the capabilities detector.
+        &[("TERM_PROGRAM", "rex"), ("TERM", "screen-256color")][..],
+    ] {
+        assert_eq!(
+            detect(&crate::process_env::env_from(pairs)).images,
+            None,
+            "{pairs:?}"
+        );
+    }
+}
+
+#[test]
 fn old_windows_wezterm_drops_images_and_new_builds_keep_them() {
     let wezterm = |version: &str| {
         crate::process_env::env_from(&[
