@@ -28019,25 +28019,23 @@ impl AgentSession {
         options: maho_ext_api::SendMessageOptions,
         items: Vec<crate::extensions::types::SendMessageItem>,
     ) -> Result<Vec<crate::extensions::types::SendMessageReceipt>, String> {
-        let generation = self.user_abort_generation.load(Ordering::SeqCst);
         let admitted = self
             .admit_itemized(message.clone(), options.clone(), items.clone(), false)
             .await;
-        let overtaken = options.trigger_turn
-            && generation != self.user_abort_generation.load(Ordering::SeqCst)
-            && !self.state().disposed
+        // senpi#9659: only a batch the settle window dropped on its way out (a stop or a cancellation) is admitted
+        // again, without a turn. Anything that already reached the transcript or a queue keeps its own failure.
+        let overtaken = !self.state().disposed
             && admitted
                 .as_ref()
                 .is_err_and(|error| crate::itemized_send::dropped_before_its_turn(error));
         if !overtaken {
             return admitted;
         }
-        self.wait_for_settled_work().await;
         self.admit_itemized(message, options, items, true).await
     }
 
-    /// Admits one itemized batch whole. One a person's stop overtook (senpi#9659) is kept but starts no turn: it is
-    /// held as notices under the Stop, or written for the next turn to see.
+    /// Admits one itemized batch whole. One a person's stop overtook (senpi#9659) is kept but starts no turn: written
+    /// without one, or queued until the turn that is ending flushes it, which also writes it without a turn.
     async fn admit_itemized(
         &self,
         message: maho_ext_api::CustomMessage,
@@ -28415,7 +28413,7 @@ impl AgentSession {
                 let mut delivery_guard = receipt.clone().map(|receipt| {
                     maho_ext_api::MessageDeliveryGuard::new(
                         receipt,
-                        crate::itemized_send::HELD_WAKE_DROPPED,
+                        "held engine wake dropped before release",
                     )
                 });
                 let generation = self.user_abort_generation.load(Ordering::SeqCst);
@@ -28431,7 +28429,7 @@ impl AgentSession {
                     {
                         if let Some(receipt) = &receipt {
                             receipt.resolve_failed(
-                                crate::itemized_send::HELD_WAKE_CANCELLED.to_owned(),
+                                "held engine wake cancelled before turn started".to_owned(),
                             );
                         }
                         if let Some(guard) = &mut delivery_guard {

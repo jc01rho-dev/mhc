@@ -21881,10 +21881,10 @@ async fn rate_limit_body_hint_drives_tier_delay_without_marker() {
 #[tokio::test]
 async fn an_itemized_batch_a_stop_overtakes_in_the_settle_window_is_kept_without_a_turn() {
     let session = retry_session(
-        vec![maho_ai::providers::faux::faux_assistant_message(
-            "first",
-            Default::default(),
-        )],
+        vec![
+            maho_ai::providers::faux::faux_assistant_message("first", Default::default()),
+            maho_ai::providers::faux::faux_assistant_message("second", Default::default()),
+        ],
         0,
     );
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
@@ -21924,37 +21924,47 @@ async fn an_itemized_batch_a_stop_overtakes_in_the_settle_window_is_kept_without
         .expect("first prompt reached agent_settled")
         .expect("settle handler entered");
 
-    let sender = session.clone();
-    let sending = tokio::spawn(async move {
-        sender
-            .send_itemized_message(
-                maho_ext_api::CustomMessage {
-                    custom_type: "child_result".to_owned(),
-                    content: vec![maho_tools::definition::ToolContent::text("child result")],
-                    display: false,
-                    details: None,
-                },
-                maho_ext_api::SendMessageOptions {
-                    trigger_turn: true,
-                    ..Default::default()
-                },
-                vec![crate::extensions::types::SendMessageItem {
-                    item_id: "child-1".to_owned(),
-                    producer: "child".to_owned(),
-                    run_ref: None,
-                    content: None,
-                    details: None,
-                }],
-            )
-            .await
-    });
+    let generation = session.user_abort_generation.load(Ordering::SeqCst);
+    let mut sending = Box::pin(session.send_itemized_message(
+        maho_ext_api::CustomMessage {
+            custom_type: "child_result".to_owned(),
+            content: vec![maho_tools::definition::ToolContent::text("child result")],
+            display: false,
+            details: None,
+        },
+        maho_ext_api::SendMessageOptions {
+            trigger_turn: true,
+            ..Default::default()
+        },
+        vec![crate::extensions::types::SendMessageItem {
+            item_id: "child-1".to_owned(),
+            producer: "child".to_owned(),
+            run_ref: None,
+            content: None,
+            details: None,
+        }],
+    ));
+    // One poll registers the batch in the open settle window; the receipt waits for the window to close.
+    {
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(
+            std::future::Future::poll(sending.as_mut(), &mut context).is_pending(),
+            "the batch waits in the settle window"
+        );
+    }
     let stopping = session.clone();
     tokio::spawn(async move { stopping.abort().await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while session.user_abort_generation.load(Ordering::SeqCst) == generation {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the abort begins");
     let _ = release_tx.send(());
     let receipts = tokio::time::timeout(std::time::Duration::from_secs(5), sending)
         .await
         .expect("bounded send")
-        .expect("join")
         .expect("the overtaken batch is kept");
     assert_eq!(receipts[0].item_id, "child-1");
     tokio::time::timeout(std::time::Duration::from_secs(5), first)
@@ -21963,6 +21973,7 @@ async fn an_itemized_batch_a_stop_overtakes_in_the_settle_window_is_kept_without
         .expect("join")
         .expect("first prompt");
 
+    // The second response was never asked for: the overtaken batch started no turn.
     assert_eq!(session.get_last_assistant_text().as_deref(), Some("first"));
     let written = session.with_session_manager(|manager| {
         manager
