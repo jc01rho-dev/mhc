@@ -1018,6 +1018,7 @@ struct PendingMessageRow {
 }
 
 const QUIT_WINDOW_MS: u64 = 500;
+const QUIT_WINDOW_GRACE_MS: u64 = 50;
 
 /// senpi `quitPressTimer` (senpi#9645): running frames close the window, not the clock. A second press made while
 /// the event loop was blocked is read late and still quits; the first frame past the window can run before that
@@ -1030,15 +1031,23 @@ struct QuitWindow {
 }
 
 impl QuitWindow {
-    fn observe_frame(&mut self, now_ms: u64) {
-        if self.due_seen_ms.is_none() && now_ms.saturating_sub(self.opened_ms) >= QUIT_WINDOW_MS {
-            self.due_seen_ms = Some(now_ms);
-        }
+    fn closes_at_ms(self) -> u64 {
+        self.due_seen_ms
+            .map_or(self.opened_ms + QUIT_WINDOW_MS, |seen| {
+                seen + QUIT_WINDOW_GRACE_MS
+            })
     }
 
-    fn is_open(self, now_ms: u64) -> bool {
-        self.due_seen_ms
-            .is_none_or(|seen| now_ms.saturating_sub(seen) < 50)
+    /// The window as this frame leaves it. Input is read between two frames, so the frame that first sees it due
+    /// never closes it.
+    fn after_frame(self, now_ms: u64) -> Option<Self> {
+        if now_ms < self.closes_at_ms() {
+            return Some(self);
+        }
+        self.due_seen_ms.is_none().then_some(Self {
+            due_seen_ms: Some(now_ms),
+            ..self
+        })
     }
 }
 
@@ -1672,8 +1681,7 @@ impl InteractiveMode {
     /// How long the host may wait for input before the double-press quit window needs a frame to close it.
     pub fn quit_window_wait_ms(&self, now_ms: u64) -> Option<u64> {
         self.quit_window
-            .filter(|window| window.due_seen_ms.is_none())
-            .map(|window| (window.opened_ms + QUIT_WINDOW_MS).saturating_sub(now_ms))
+            .map(|window| window.closes_at_ms().saturating_sub(now_ms))
     }
 
     /// Whether an editor autocomplete request is debouncing or awaiting its worker. The host keeps
@@ -1716,9 +1724,9 @@ impl InteractiveMode {
                 self.show_status(notice);
             }
         }
-        if let Some(window) = &mut self.quit_window {
-            window.observe_frame(now_ms.max(0.0) as u64);
-        }
+        self.quit_window = self
+            .quit_window
+            .and_then(|window| window.after_frame(now_ms.max(0.0) as u64));
         if self.poll_footer_sources(now_ms) {
             self.frame_dirty = true;
         }
@@ -6614,11 +6622,8 @@ impl InteractiveMode {
             return;
         }
         if keys.matches(data, "app.clear") {
-            let armed = self
-                .quit_window
-                .is_some_and(|window| window.is_open(now_ms));
             // The first press emptied the editor, so input in it now came between the presses: this press clears it.
-            if armed && self.editor.editor.get_text().is_empty() {
+            if self.quit_window.is_some() && self.editor.editor.get_text().is_empty() {
                 self.shutdown_requested = true;
             } else {
                 self.editor.editor.set_text("");
