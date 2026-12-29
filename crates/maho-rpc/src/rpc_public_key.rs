@@ -67,6 +67,48 @@ fn check_parents(root: &Path) -> Result<(), RpcIdentityError> {
     check_directory(&root.join("rpc"), false)
 }
 
+/// Creates a file that must not exist yet, and returns once the record in it is synced and its mode is checked. A file
+/// that fails after its creation is removed again.
+fn create_record(path: &Path, record: &str) -> Result<(), RpcIdentityError> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|error| unsafe_record(path, error.to_string()))?;
+    let written = file
+        .write_all(record.as_bytes())
+        .and_then(|()| file.sync_all())
+        .and_then(|()| file.metadata());
+    let checked = match written {
+        Ok(info)
+            if info.is_file()
+                && info.uid() == rustix::process::getuid().as_raw()
+                && info.mode() & 0o7777 == 0o600 =>
+        {
+            return Ok(());
+        }
+        Ok(_) => "not a 0600 regular file owned by this user".to_owned(),
+        Err(error) => error.to_string(),
+    };
+    let _ = std::fs::remove_file(path);
+    Err(unsafe_record(path, checked))
+}
+
+/// The pid in the name of a staged record, `.<launch id>.<pid>.tmp`.
+fn staged_record_writer(name: &str) -> Option<u32> {
+    let (launch_id, pid) = name
+        .strip_prefix('.')?
+        .strip_suffix(".tmp")?
+        .split_once('.')?;
+    if !is_launch_id(launch_id) {
+        return None;
+    }
+    pid.parse().ok()
+}
+
 /// One public binder owns one in-memory key; it never reads a key back from disk (senpi `RpcPublicEndpoint`).
 pub struct RpcPublicEndpoint {
     pub key: [u8; 32],
@@ -114,7 +156,6 @@ impl RpcPublicEndpoint {
     }
 
     fn write_record(&self) -> Result<(), RpcIdentityError> {
-        use std::io::Write;
         fn io(path: &Path) -> impl FnOnce(std::io::Error) -> RpcIdentityError + '_ {
             move |error| unsafe_record(path, error.to_string())
         }
@@ -141,16 +182,6 @@ impl RpcPublicEndpoint {
                 .map_err(io(&keys))?;
         }
         check_directory(&keys, true)?;
-        let path = &self.record_path;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)
-            .map_err(io(path))?;
-        self.created
-            .store(true, std::sync::atomic::Ordering::SeqCst);
         let record = json!({
             "version": 1,
             "launch_id": self.launch_id,
@@ -159,21 +190,33 @@ impl RpcPublicEndpoint {
             "process_start": crate::host_reservations::read_process_start_time(std::process::id()),
             "endpoint": self.endpoint,
             "created_at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-        });
-        file.write_all(record.to_string().as_bytes())
-            .and_then(|()| file.sync_all())
-            .map_err(io(path))?;
-        let info = file.metadata().map_err(io(path))?;
-        if !info.is_file()
-            || info.uid() != rustix::process::getuid().as_raw()
-            || info.mode() & 0o7777 != 0o600
-        {
-            return Err(unsafe_record(
-                path,
-                "not a 0600 regular file owned by this user",
-            ));
-        }
+        })
+        .to_string();
+        self.place(&keys, &record)?;
+        self.created
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        // Some file systems refuse to sync a directory; every running reader sees the record either way.
+        let _ = std::fs::File::open(&keys).and_then(|directory| directory.sync_all());
         Ok(())
+    }
+
+    /// Gives the record its name in one step, so a reader of `rpc/keys` finds all of it or nothing (senpi#7739). The
+    /// link never replaces a file that is already there. A file system without hard links gets the record created in
+    /// place.
+    fn place(&self, keys: &Path, record: &str) -> Result<(), RpcIdentityError> {
+        let path = &self.record_path;
+        let staged = keys.join(format!(".{}.{}.tmp", self.launch_id, std::process::id()));
+        create_record(&staged, record)?;
+        let placed = match std::fs::hard_link(&staged, path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(unsafe_record(path, error.to_string()))
+            }
+            Err(_) => create_record(path, record),
+        };
+        // A staged file that cannot be removed now is left to gc.
+        let _ = std::fs::remove_file(&staged);
+        placed
     }
 
     /// Removes this launch's own record (senpi `dispose`); a record already gone is fine.
@@ -354,6 +397,13 @@ pub fn gc_rpc_public_keys_with(
         {
             break;
         }
+        // A host killed while it published leaves its staged file behind.
+        if staged_record_writer(&name).is_some_and(|writer| !(probes.is_live)(writer)) {
+            match std::fs::remove_file(keys.join(&name)) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+                _ => {}
+            }
+        }
         if !is_launch_id(&name) {
             continue;
         }
@@ -443,6 +493,48 @@ mod tests {
         assert!(endpoint.record_path.exists());
         endpoint.dispose().unwrap();
         assert!(!endpoint.record_path.exists());
+    }
+    fn names(root: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(root.join("rpc/keys"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+    #[test]
+    fn publication_never_replaces_a_file_and_leaves_no_staged_one() {
+        let temp = root();
+        let endpoint = RpcPublicEndpoint::new(temp.path(), "/tmp/host.sock").unwrap();
+        endpoint.publish().unwrap();
+        assert_eq!(names(temp.path()), [endpoint.launch_id.clone()]);
+
+        let taken = RpcPublicEndpoint::new(temp.path(), "/tmp/other.sock").unwrap();
+        std::fs::write(&taken.record_path, "sentinel").unwrap();
+        assert_eq!(taken.publish().unwrap_err().code, "key_publication_failed");
+        taken.dispose().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&taken.record_path).unwrap(),
+            "sentinel"
+        );
+        let mut expected = [endpoint.launch_id.clone(), taken.launch_id.clone()];
+        expected.sort();
+        assert_eq!(names(temp.path()), expected);
+    }
+    /// A host killed while it published leaves its staged file; one whose writer still runs is about to be linked.
+    #[test]
+    fn gc_removes_a_staged_record_only_once_its_writer_is_gone() {
+        let temp = root();
+        let endpoint = RpcPublicEndpoint::new(temp.path(), "/tmp/host.sock").unwrap();
+        endpoint.publish().unwrap();
+        let launch_id = "00000000-0000-4000-8000-000000000007";
+        let staging = format!(".{launch_id}.{}.tmp", std::process::id());
+        // A pid no process holds.
+        for name in [&staging, &format!(".{launch_id}.2147483646.tmp")] {
+            std::fs::write(temp.path().join("rpc/keys").join(name), "").unwrap();
+        }
+        gc_rpc_public_keys(temp.path(), KeyGcBudget::default()).unwrap();
+        assert_eq!(names(temp.path()), [staging, endpoint.launch_id.clone()]);
     }
     /// A recorded start that parses to a different instant from the live pid's (a recycled pid) still collects the
     /// record, while one that does not parse at all keeps it: unknown identity is never proof of reuse (senpi
