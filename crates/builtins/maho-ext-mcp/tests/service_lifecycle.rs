@@ -112,6 +112,17 @@ fn seed_cache_with_tools(
     declaration: &maho_ext_api::RegisteredMcpServerDeclaration,
     tools: usize,
 ) {
+    seed_cache_with(agent_dir, name, declaration, tools, 0);
+}
+
+/// A seeded catalog with the given tool and prompt counts; the rest stays empty.
+fn seed_cache_with(
+    agent_dir: &std::path::Path,
+    name: &str,
+    declaration: &maho_ext_api::RegisteredMcpServerDeclaration,
+    tools: usize,
+    prompts: usize,
+) {
     let mut wire = maho_ext_mcp::config_schema::ServerConfigWire::from(&declaration.config);
     wire.cwd
         .get_or_insert_with(|| declaration.registration_cwd.to_string_lossy().into_owned());
@@ -135,7 +146,9 @@ fn seed_cache_with_tools(
                 .collect(),
             resources: vec![],
             resource_templates: Vec::new(),
-            prompts: vec![],
+            prompts: (0..prompts)
+                .map(|index| serde_json::json!({"name": format!("prompt_{}", index + 1)}))
+                .collect(),
             instructions: None,
             list_cache_hints: None,
         },
@@ -595,10 +608,22 @@ async fn lazy_server_with_a_valid_cache_skips_the_startup_race() {
 async fn lazy_server_with_an_empty_cached_catalog_races_at_attach() {
     let root = tempfile::tempdir().unwrap();
     let registry = Arc::new(HostMcpRegistry::default());
-    let mut service = McpService::new(registry.clone(), 1);
+    let handle = Arc::new(tokio::sync::Mutex::new(McpService::new(
+        registry.clone(),
+        1,
+    )));
+    let recording = Arc::new(RecordingRegistrar::default());
+    let registrar: Arc<dyn McpToolRegistrar> = recording.clone();
+    {
+        let mut service = handle.lock().await;
+        service.bind_self(Arc::downgrade(&handle));
+        service.bind_registration(registrar, None);
+    }
     let declaration = declaration("fx", root.path(), &[]);
-    seed_cache_with_tools(root.path(), "fx", &declaration, 0);
-    service
+    seed_cache_with(root.path(), "fx", &declaration, 0, 0);
+    handle
+        .lock()
+        .await
         .attach_session(
             root.path(),
             root.path(),
@@ -609,26 +634,58 @@ async fn lazy_server_with_an_empty_cached_catalog_races_at_attach() {
         .await
         .unwrap();
     assert_eq!(
-        service
+        handle
+            .lock()
+            .await
             .wait_for_deferred_attach(std::time::Duration::from_secs(15))
             .await,
         McpStartupRaceResult::Settled
     );
-    let entry = service.connections["fx"].entry.clone();
+    handle
+        .lock()
+        .await
+        .deferred_registration()
+        .wait(std::time::Duration::from_secs(15))
+        .await;
+    let entry = handle.lock().await.connections["fx"].entry.clone();
     assert_eq!(
         entry.lock().await.connection.state(),
         ServerConnectionState::Connected
     );
     assert!(
-        !entry
+        recording
+            .registered
             .lock()
-            .await
-            .cached_catalog
-            .as_ref()
-            .expect("refreshed catalog")
-            .tools
-            .is_empty()
+            .unwrap()
+            .contains(&"mcp_fx_tool_1".to_owned()),
+        "the tools the fresh catalog brought are published to the host"
     );
+    handle.lock().await.dispose().await.unwrap();
+    registry.dispose().await.unwrap();
+}
+
+// A cache holding only prompts is not empty: its cached entries serve, so the lazy server stays asleep.
+#[tokio::test]
+async fn lazy_server_with_a_prompt_only_cache_skips_the_startup_race() {
+    let root = tempfile::tempdir().unwrap();
+    let registry = Arc::new(HostMcpRegistry::default());
+    let mut service = McpService::new(registry.clone(), 1);
+    let declaration = declaration("fx", root.path(), &[]);
+    seed_cache_with(root.path(), "fx", &declaration, 0, 1);
+    service
+        .attach_session(
+            root.path(),
+            root.path(),
+            &Default::default(),
+            true,
+            &[declaration],
+        )
+        .await
+        .unwrap();
+    let entry = service.connections["fx"].entry.clone();
+    let connection = entry.lock().await.connection.clone();
+    assert_eq!(connection.state(), ServerConnectionState::Idle);
+    assert!(connection.get_root_pid().is_none());
     service.dispose().await.unwrap();
     registry.dispose().await.unwrap();
 }

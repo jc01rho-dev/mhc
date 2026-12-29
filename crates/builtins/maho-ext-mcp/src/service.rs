@@ -923,16 +923,19 @@ impl McpService {
             // lazy server with no cached catalog also races so its catalog lands and the
             // deferred registration below publishes its tools. A cached lazy server needs
             // no startup connect: its tools come from the cache and it connects on demand.
-            // senpi#7940: a cached list with no tools does not keep it asleep, because no call could ever
-            // trigger the connect; it would stay without tools until the catalog ages out.
+            // senpi#7940: an empty cached catalog does not keep it asleep, because no call could ever trigger the
+            // connect; it would stay without anything until the catalog ages out. A catalog holding only resources or
+            // prompts is not empty: its cached entries serve and connect on demand as before.
             if crate::startup_race::should_race_mcp_startup(
                 server_config
                     .lifecycle
                     .unwrap_or(crate::config_schema::Lifecycle::Lazy),
-            ) || cached_catalog
-                .as_ref()
-                .is_none_or(|cached| cached.tools.is_empty())
-            {
+            ) || cached_catalog.as_ref().is_none_or(|cached| {
+                cached.tools.is_empty()
+                    && cached.resources.is_empty()
+                    && cached.resource_templates.is_empty()
+                    && cached.prompts.is_empty()
+            }) {
                 let entry = entry_handle;
                 let server_config = server_config.clone();
                 let shared = shared_handle;
