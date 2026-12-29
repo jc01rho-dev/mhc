@@ -598,11 +598,13 @@ mod tests {
         );
         assert_eq!(crate::path_facts::longest_lookup(start), start);
         if long.as_os_str().len() >= limit {
-            let parent = start.parent().unwrap_or(start);
+            // The next name below the start is the first path over the limit: the start is the
+            // longest one still under it.
+            let child = start.join("name");
             assert!(
-                parent.as_os_str().len() >= limit,
+                child.as_os_str().len() >= limit,
                 "the start is the longest under the limit: {}",
-                parent.display()
+                start.display()
             );
         }
     }
