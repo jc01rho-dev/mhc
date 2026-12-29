@@ -32,17 +32,11 @@ pub fn frames_apply(messages: &[Message]) -> bool {
     let Some(final_message) = messages.last() else {
         return false;
     };
-    let is_user = matches!(final_message, Message::User(_));
-    let is_tool_result = matches!(final_message, Message::ToolResult(_));
-    if !is_user && !is_tool_result {
+    if !matches!(final_message, Message::User(_) | Message::ToolResult(_)) {
         return false;
     }
-    let history_len = if is_user {
-        messages.len() - 1
-    } else {
-        messages.len()
-    };
-    messages[..history_len].iter().any(|message| {
+    let history_length = crate::new_turn::history_length(messages.iter().map(Message::role));
+    messages[..history_length].iter().any(|message| {
         matches!(
             message,
             Message::User(_) | Message::Assistant(_) | Message::ToolResult(_)
@@ -144,19 +138,16 @@ fn seeded_text(entries: &[SeedTranscriptEntry]) -> Vec<Value> {
 }
 
 /// Builds a native-frame cold seed (senpi#1977). The history, with the frame image policy applied, becomes a seeded
-/// transcript; the querying frame is the final user message, or `CONTINUE_TURN_INSTRUCTION` when the history ends on
+/// transcript; the querying frame is the new turn, or `CONTINUE_TURN_INSTRUCTION` when the history ends on
 /// tool results (Claude Code inserts its own one-line assistant before it). The tool-watch note rides on that frame.
 pub fn build_cold_seed_frames(
     messages: &[Message],
     options: &ColdSeedFramesOptions<'_>,
 ) -> ColdSeedFrames {
-    let final_user = matches!(messages.last(), Some(Message::User(_)));
-    let history_length = if final_user {
-        messages.len() - 1
-    } else {
-        messages.len()
-    };
-    let history_messages: Vec<Value> = messages[..history_length]
+    let (history, new_turn) = messages.split_at(crate::new_turn::history_length(
+        messages.iter().map(Message::role),
+    ));
+    let history_messages: Vec<Value> = history
         .iter()
         .map(|message| serde_json::to_value(message).expect("message serialization"))
         .collect();
@@ -164,8 +155,8 @@ pub fn build_cold_seed_frames(
         &history_messages,
         options.custom_tool_name_to_sdk,
     );
-    // Upstream hands `buildSeedTranscript` every message, the history's images rewritten; it alone leaves the final
-    // user out, so a history that itself ends on a user message (consecutive user turns) keeps that turn.
+    // Upstream hands `buildSeedTranscript` every message, the history's images rewritten; it alone leaves the new
+    // turn out.
     let mut seed_history: Vec<Message> = messages.to_vec();
     for (index, content) in &rewritten {
         // `content` is the replacement block array for that history index; swap it into the
@@ -202,12 +193,16 @@ pub fn build_cold_seed_frames(
         assistant_uuid_by_sent_count.insert(sent, uuid.clone());
     }
     let mut prompt: Vec<Value> = Vec::new();
-    if !final_user {
+    if new_turn.is_empty() {
         prompt.push(json!({
             "type": "text",
             "text": crate::prompt_bridge::CONTINUE_TURN_INSTRUCTION,
         }));
-    } else if let Some(Message::User(user)) = messages.last() {
+    }
+    for message in new_turn {
+        let Message::User(user) = message else {
+            continue;
+        };
         let content = serde_json::to_value(&user.content).unwrap_or(Value::Null);
         if !append_sdk_content_blocks(&mut prompt, &content) {
             prompt.push(json!({"type": "text", "text": "(see attached image)"}));
@@ -284,7 +279,7 @@ mod tests {
     }
 
     #[test]
-    fn a_history_ending_on_a_user_turn_keeps_it_and_prompts_with_the_final_user() {
+    fn every_user_message_after_the_last_answer_is_prompted_and_none_is_seeded() {
         let mut model = maho_ai::models_generated::MODELS["anthropic"]
             .values()
             .next()
@@ -302,13 +297,17 @@ mod tests {
         answer.api = "anthropic-messages".into();
         answer.provider = "anthropic".into();
         answer.model = "claude-test".into();
-        // Consecutive user turns: `second` is history, `prompt` is the querying frame.
         let messages = vec![
             user(1_000, "first"),
             Message::Assistant(std::sync::Arc::new(answer)),
-            user(3_000, "second"),
-            user(4_000, "prompt"),
+            user(3_000, "request"),
+            user(4_000, "reminder"),
         ];
+        assert!(frames_apply(&messages));
+        assert!(
+            !frames_apply(&messages[2..]),
+            "a first turn has no history to seed"
+        );
         let custom = BTreeMap::new();
         let frames = build_cold_seed_frames(
             &messages,
@@ -329,21 +328,14 @@ mod tests {
                 SeedMessage::Assistant(_) => None,
             })
             .collect();
-        assert_eq!(seeded_users.len(), 2, "{seeded_users:?}");
+        assert_eq!(seeded_users.len(), 1, "{seeded_users:?}");
         assert!(seeded_users[0].contains("first"), "{seeded_users:?}");
-        assert!(
-            seeded_users[1].contains("second"),
-            "the history's own last user turn is seeded: {seeded_users:?}"
-        );
-        assert!(
-            !seeded_users
-                .iter()
-                .any(|content| content.contains("prompt")),
-            "the final user is the prompt, not seeded"
-        );
         assert_eq!(
             frames.prompt,
-            vec![json!({"type": "text", "text": "prompt"})]
+            vec![
+                json!({"type": "text", "text": "request"}),
+                json!({"type": "text", "text": "reminder"}),
+            ]
         );
     }
 }

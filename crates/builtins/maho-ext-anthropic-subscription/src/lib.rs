@@ -53,6 +53,7 @@ pub mod limit_recheck;
 pub mod long_context;
 pub mod long_context_retry;
 pub mod model_blocks;
+mod new_turn;
 pub mod oauth_login;
 mod oauth_login_cli;
 pub mod options;

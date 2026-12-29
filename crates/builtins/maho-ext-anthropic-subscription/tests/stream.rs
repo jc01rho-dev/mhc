@@ -892,6 +892,11 @@ async fn managed_turn(
         .next()
         .expect("model")
         .clone();
+    let mut answer =
+        maho_ai::providers::faux::faux_assistant_message("earlier answer", Default::default());
+    answer.api = "anthropic-messages".into();
+    answer.provider = "anthropic".into();
+    answer.model = "claude-test".into();
     let stream = (extension.stream)(
         &model,
         &Context {
@@ -904,6 +909,7 @@ async fn managed_turn(
                     details: None,
                     prompt_cache_breakpoint: None,
                 }),
+                Message::Assistant(std::sync::Arc::new(answer)),
                 Message::User(UserMessage {
                     content: UserContent::Text("hello".into()),
                     timestamp: 2,
