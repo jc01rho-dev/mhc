@@ -433,7 +433,8 @@ mod tests {
             calls: std::sync::Mutex::new(Vec::new()),
         };
         let canonical = canonical_path_with(&probe, &long).expect("the start answers");
-        assert_eq!(canonical.path, comparable(&start));
+        // The start resolves, so its real path is spelled out and the tail below it joins back on.
+        assert_eq!(canonical.path, comparable(&long));
         let calls = probe.calls.lock().expect("calls");
         assert_eq!(calls.first().map(PathBuf::as_path), Some(start.as_path()));
         assert_eq!(
