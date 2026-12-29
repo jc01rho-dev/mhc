@@ -253,7 +253,45 @@ fn kill_tracked_detached_group(entry: &TrackedDetachedChild) {
     if kill(Pid::from_raw(-entry.pgid), Signal::SIGKILL).is_ok() || entry.leader_exited {
         return;
     }
-    let _already_dead = kill(Pid::from_raw(entry.pid), Signal::SIGKILL);
+    kill_ungrouped_tree(entry.pid);
+}
+
+/// End `pid` and the processes below it one by one, for a child that is in the process group of mhc and so cannot be
+/// ended as a group. `pid` must not have been waited for.
+#[cfg(unix)]
+fn kill_ungrouped_tree(pid: i32) {
+    use crate::process_descendants::{
+        DESCENDANT_SNAPSHOT_TIMEOUT_MS, DescendantSnapshot, signal_descendants,
+        snapshot_descendants,
+    };
+    use nix::{
+        sys::signal::{Signal, kill},
+        unistd::Pid,
+    };
+    /// Only a process that cannot be stopped, such as one of another user, starts more after this.
+    const STOP_ROUNDS: usize = 16;
+    let root = Pid::from_raw(pid);
+    // A stopped process starts no other one, and its children keep it as their parent.
+    if kill(root, Signal::SIGSTOP).is_err() {
+        return;
+    }
+    let mut tree = DescendantSnapshot::default();
+    for _ in 0..STOP_ROUNDS {
+        let Some(mut found) = u32::try_from(pid)
+            .ok()
+            .and_then(|pid| snapshot_descendants(pid, DESCENDANT_SNAPSHOT_TIMEOUT_MS))
+        else {
+            break;
+        };
+        found.pids.retain(|pid, _| !tree.pids.contains_key(pid));
+        if found.pids.is_empty() {
+            break;
+        }
+        signal_descendants(&found, "SIGSTOP");
+        tree.pids.append(&mut found.pids);
+    }
+    signal_descendants(&tree, "SIGKILL");
+    let _already_dead = kill(root, Signal::SIGKILL);
 }
 
 /// Ordered `taskkill` launchers to try, most reliable first.
@@ -344,7 +382,7 @@ pub fn kill_process_tree(pid: i32) {
             unistd::Pid,
         };
         if kill(Pid::from_raw(-pid), Signal::SIGKILL).is_err() {
-            let _already_dead = kill(Pid::from_raw(pid), Signal::SIGKILL);
+            kill_ungrouped_tree(pid);
         }
     }
     #[cfg(not(unix))]

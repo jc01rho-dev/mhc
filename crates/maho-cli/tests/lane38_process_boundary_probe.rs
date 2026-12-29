@@ -29,7 +29,7 @@ fn role_consumption_does_not_leak_to_ordinary_descendants() {
         ));
         let config = runtime.block_on(maho_core::resolve_config_command::run_config_command(
             "!printf '%s' \"${__PI_INTERNAL_SPAWN-unset}\"",
-            &[],
+            None,
         ));
         assert_eq!(result.code, 0);
         assert_eq!(
@@ -45,15 +45,6 @@ fn role_consumption_does_not_leak_to_ordinary_descendants() {
             std::env::var("__PI_INTERNAL_SPAWN").as_deref(),
             Ok("coordinator"),
             "child filtering must not mutate the parent environment"
-        );
-        let config_value = runtime.block_on(maho_core::resolve_config_value::run_config_command(
-            "!printf '%s' \"${__PI_INTERNAL_SPAWN-unset}\"",
-            None,
-        ));
-        assert_eq!(
-            config_value.as_deref(),
-            Some("unset"),
-            "config value helpers must not inherit role"
         );
         return;
     }

@@ -258,6 +258,7 @@ fn signal_pid(pid: u32, signal: &str) {
         let signal = match signal {
             "SIGKILL" => Signal::SIGKILL,
             "SIGINT" => Signal::SIGINT,
+            "SIGSTOP" => Signal::SIGSTOP,
             _ => Signal::SIGTERM,
         };
         // ESRCH: it exited since the snapshot.

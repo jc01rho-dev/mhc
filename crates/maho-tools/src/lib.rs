@@ -33,6 +33,7 @@ pub mod model_only_text;
 pub mod output_accumulator;
 pub mod path_utils;
 pub mod powershell;
+pub mod process_descendants;
 pub mod read;
 pub mod read_classifiers;
 pub mod secret_output_redactor;
