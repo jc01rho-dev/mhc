@@ -688,7 +688,9 @@ fn read_settings_file(path: &str) -> Result<Option<String>, String> {
     }
 }
 
-fn with_path_lock(
+/// Applies `update` to the settings file at `path` and publishes the result under the file's lock. `update` runs again
+/// when the file changed before the lock was taken.
+pub fn with_path_lock(
     path: &str,
     update: &mut dyn FnMut(Option<&str>) -> Option<String>,
 ) -> Result<(), String> {

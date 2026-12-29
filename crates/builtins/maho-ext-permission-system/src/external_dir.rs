@@ -296,8 +296,26 @@ pub fn resolve_external_path(input: &str, cwd: &Path, home: &Path) -> Option<Str
 pub fn is_external_path(input: &str, cwd: &Path, home: &Path) -> bool {
     resolve_external_path(input, cwd, home).is_some()
 }
-const CREDENTIAL_FILES: [&str; 2] = ["auth.json", "auth.json.lock"];
-/// True when `input` opens one of mhc's credential files (`auth.json`, `auth.json.lock`) in `agent_dir`, under any
+/// The files in the agent dir that hold credentials: `auth.json`, and the `oauth.json` of older versions with the
+/// archive the move into `auth.json` (maho-cli `migrations.rs`) leaves beside it. Not `settings.json`: its `apiKeys`
+/// are moved out at the first start, and agents read and edit the settings for the user.
+const CREDENTIAL_FILES: [&str; 4] = [
+    "auth.json",
+    "auth.json.lock",
+    "oauth.json",
+    "oauth.json.migrated",
+];
+/// A credential file by its name: one of [`CREDENTIAL_FILES`], or a numbered archive (`oauth.json.migrated.1`).
+fn is_credential_file_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    CREDENTIAL_FILES.contains(&name.as_str())
+        || name
+            .strip_prefix("oauth.json.migrated.")
+            .is_some_and(|number| {
+                !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+            })
+}
+/// True when `input` opens one of mhc's credential files ([`is_credential_file_name`]) in `agent_dir`, under any
 /// name, independent of whether the path is inside the working directory.
 pub fn is_credential_path(input: &str, cwd: &Path, home: &Path, agent_dir: &Path) -> bool {
     let cwd = resolve_without_open(cwd);
@@ -308,6 +326,10 @@ pub fn is_credential_path(input: &str, cwd: &Path, home: &Path, agent_dir: &Path
     CREDENTIAL_FILES
         .iter()
         .any(|name| is_same_file(&target, &agent_dir.join(name)))
+        || target.file_name().is_some_and(|name| {
+            is_credential_file_name(&name.to_string_lossy())
+                && is_same_file(&target, &agent_dir.join(name))
+        })
 }
 /// The same file on disk (a hard link, another case), or the same name for one that does not exist yet. A path nothing
 /// can answer for is taken as the credential file.
@@ -529,10 +551,7 @@ pub fn extract_command_paths(command: &str) -> Vec<String> {
                 || token.starts_with("..\\")
                 || token.contains('/')
                 || token.contains('\\');
-            let credential_name = index > 0
-                && CREDENTIAL_FILES
-                    .iter()
-                    .any(|name| windows_file_name(&token).eq_ignore_ascii_case(name));
+            let credential_name = index > 0 && is_credential_file_name(windows_file_name(&token));
             if index == 0 && !pathlike {
                 return None;
             }

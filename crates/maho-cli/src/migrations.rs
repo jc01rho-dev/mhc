@@ -165,8 +165,8 @@ fn invalid(path: &Path, error: impl std::fmt::Display) -> std::io::Error {
 }
 /// `auth.json` is being published from the legacy files.
 const AUTH_MIGRATION_PENDING: &str = ".auth-migration-in-progress";
-/// A legacy file could not be read. Every start opens the store, which creates an empty `auth.json`, so its presence
-/// does not say that the credentials were moved.
+/// A legacy file could not be read, or the moved keys could not be taken out of the settings. Every start opens the
+/// store, which creates an empty `auth.json`, so its presence does not say that the credentials were moved.
 const AUTH_MIGRATION_SKIPPED: &str = ".auth-migration-skipped";
 
 fn remove_if_present(path: &Path) -> std::io::Result<()> {
@@ -180,7 +180,8 @@ fn remove_if_present(path: &Path) -> std::io::Result<()> {
 struct LegacyCredentials {
     migrated: Map<String, Value>,
     providers: Vec<String>,
-    cleaned_settings: Option<Value>,
+    /// The keys to take out of the settings. Empty when only an empty `apiKeys` is left to remove.
+    settings_keys: Option<Map<String, Value>>,
     archive_oauth: bool,
 }
 
@@ -195,8 +196,9 @@ pub fn migrate_auth_to_auth_json(agent: &Path) -> std::io::Result<Vec<String>> {
         }
         let mut legacy = read_legacy_credentials(agent)?;
         let added = add_missing_credentials(&auth, std::mem::take(&mut legacy.migrated))?;
-        retire_legacy_credentials(agent, legacy)?;
-        remove_if_present(&skipped)?;
+        if retire_legacy_credentials(agent, legacy)? {
+            remove_if_present(&skipped)?;
+        }
         return Ok(added);
     }
     let mut legacy = read_legacy_credentials(agent)?;
@@ -240,9 +242,12 @@ pub fn migrate_auth_to_auth_json(agent: &Path) -> std::io::Result<Vec<String>> {
         staged.persist_noclobber(&auth)?;
     }
     let providers = std::mem::take(&mut legacy.providers);
-    retire_legacy_credentials(agent, legacy)?;
+    if retire_legacy_credentials(agent, legacy)? {
+        remove_if_present(&skipped)?;
+    } else {
+        fs::write(&skipped, "")?;
+    }
     fs::remove_file(pending)?;
-    remove_if_present(&skipped)?;
     Ok(providers)
 }
 
@@ -317,17 +322,14 @@ fn read_legacy_credentials(agent: &Path) -> std::io::Result<LegacyCredentials> {
             migrated.insert(provider, Value::Object(entry));
         }
     }
-    let mut cleaned_settings = None;
-    if let Some(mut settings_object) = settings_data
-        && let Some(keys) = settings_object
-            .get_mut("apiKeys")
-            .and_then(Value::as_object_mut)
+    let mut settings_keys = None;
+    if let Some(keys) = settings_data
+        .as_ref()
+        .and_then(|settings| settings.get("apiKeys"))
+        .and_then(Value::as_object)
     {
-        let before = keys.len();
-        keys.retain(|provider, key| {
-            if !key.is_string() {
-                return true;
-            }
+        let mut moved = Map::new();
+        for (provider, key) in keys.iter().filter(|(_, key)| key.is_string()) {
             if !migrated.contains_key(provider) {
                 providers.push(provider.clone());
                 migrated.insert(
@@ -335,33 +337,61 @@ fn read_legacy_credentials(agent: &Path) -> std::io::Result<LegacyCredentials> {
                     serde_json::json!({"type":"api_key", "key":key}),
                 );
             }
-            false
-        });
-        let empty = keys.is_empty();
-        let changed = keys.len() != before;
-        if empty {
-            settings_object.remove("apiKeys");
+            moved.insert(provider.clone(), key.clone());
         }
-        if empty || changed {
-            cleaned_settings = Some(Value::Object(settings_object));
+        if keys.is_empty() || !moved.is_empty() {
+            settings_keys = Some(moved);
         }
     }
     Ok(LegacyCredentials {
         migrated,
         providers,
-        cleaned_settings,
+        settings_keys,
         archive_oauth,
     })
 }
 
-/// Takes the moved credentials out of the legacy files.
-fn retire_legacy_credentials(agent: &Path, legacy: LegacyCredentials) -> std::io::Result<()> {
-    if let Some(value) = legacy.cleaned_settings {
-        maho_support::replace_file(
-            &agent.join("settings.json"),
-            &serde_json::to_vec_pretty(&value)?,
-            None,
-        )?;
+/// Takes `moved` out of the `apiKeys` of the settings, under the lock of the file. A key that was added or changed
+/// since they were read stays.
+fn remove_api_keys(settings: &Path, moved: &Map<String, Value>) -> Result<(), String> {
+    let mut parsed = Ok(());
+    maho_core::settings_manager::with_path_lock(&settings.to_string_lossy(), &mut |current| {
+        parsed = Ok(());
+        let mut object = match maho_core::settings_manager::parse_settings_json(current?) {
+            Ok(object) => object,
+            Err(error) => {
+                parsed = Err(error);
+                return None;
+            }
+        };
+        let keys = object.get_mut("apiKeys")?.as_object_mut()?;
+        let before = keys.len();
+        keys.retain(|provider, key| moved.get(provider) != Some(key));
+        let empty = keys.is_empty();
+        if !empty && keys.len() == before {
+            return None;
+        }
+        if empty {
+            object.remove("apiKeys");
+        }
+        Some(format!("{:#}", Value::Object(object)))
+    })?;
+    parsed
+}
+
+/// Takes the moved credentials out of the legacy files. `false` when the settings could not be changed, for example
+/// because another process holds their lock: the next start tries again.
+fn retire_legacy_credentials(agent: &Path, legacy: LegacyCredentials) -> std::io::Result<bool> {
+    let settings = agent.join("settings.json");
+    let cleaned = legacy
+        .settings_keys
+        .map_or(Ok(()), |moved| remove_api_keys(&settings, &moved));
+    if let Err(error) = &cleaned {
+        maho_core::output_guard::maho_write_stderr(&format!(
+            "Warning: the API keys in {} were copied to auth.json but not removed there: {error}. The next start of {} tries again.\n",
+            settings.display(),
+            maho_core::config::app_command()
+        ));
     }
     if legacy.archive_oauth {
         let mut archive = agent.join("oauth.json.migrated");
@@ -376,7 +406,7 @@ fn retire_legacy_credentials(agent: &Path, legacy: LegacyCredentials) -> std::io
         }
         maho_support::rename_over(&agent.join("oauth.json"), &archive)?;
     }
-    Ok(())
+    Ok(cleaned.is_ok())
 }
 pub fn migrate_sessions_from_agent_root(agent: &Path) -> std::io::Result<()> {
     let entries = match fs::read_dir(agent) {
@@ -470,4 +500,27 @@ pub fn migrate_keybindings_config_file(agent: &Path) -> std::io::Result<()> {
         let _ = write_json(&path, &Value::Object(result.config), true);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_moved_keys_leave_the_settings() {
+        let agent = tempfile::tempdir().expect("agent dir");
+        let settings = agent.path().join("settings.json");
+        // Changed since the keys were read: openai has a new key, xai is new.
+        fs::write(
+            &settings,
+            r#"{"apiKeys":{"groq":"gsk","openai":"new","xai":"x"},"theme":"dark"}"#,
+        )
+        .expect("settings.json");
+        let moved = serde_json::json!({"groq": "gsk", "openai": "old"});
+        remove_api_keys(&settings, moved.as_object().expect("keys")).expect("removed");
+        assert_eq!(
+            read_source(&settings).expect("settings.json"),
+            Some(serde_json::json!({"apiKeys": {"openai": "new", "xai": "x"}, "theme": "dark"}))
+        );
+    }
 }

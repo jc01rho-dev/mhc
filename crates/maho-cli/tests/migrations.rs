@@ -294,6 +294,33 @@ fn auth_migration_reads_commented_settings() {
     }
 }
 
+/// Another process that saves its settings must not lose them, and a busy file must not stop the start.
+#[test]
+fn keys_leave_the_settings_only_under_their_lock() {
+    const KEYS: &str = r#"{"apiKeys":{"groq":"gsk"},"theme":"dark"}"#;
+    let (_root, _home, _cwd, agent) = fixture();
+    let settings = agent.join("settings.json");
+    fs::write(&settings, KEYS).expect("settings fixture");
+    let held = maho_core::lockfile_policy::acquire_lock_sync(&settings.to_string_lossy(), 0)
+        .expect("settings lock");
+
+    let migrated = maho_cli::migrations::migrate_auth_to_auth_json(&agent).expect("start goes on");
+    assert_eq!(migrated, ["groq"]);
+    assert_eq!(fs::read_to_string(&settings).unwrap(), KEYS);
+    let read_auth = || -> serde_json::Value {
+        serde_json::from_slice(&fs::read(agent.join("auth.json")).unwrap()).unwrap()
+    };
+    assert_eq!(read_auth()["groq"]["key"], "gsk");
+
+    drop(held);
+    let migrated = maho_cli::migrations::migrate_auth_to_auth_json(&agent).expect("next start");
+    assert!(migrated.is_empty());
+    assert_eq!(read_auth()["groq"]["key"], "gsk");
+    let cleaned: serde_json::Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+    assert_eq!(cleaned, serde_json::json!({"theme": "dark"}));
+    assert!(!agent.join(".auth-migration-skipped").exists());
+}
+
 #[test]
 fn auth_migration_without_credentials_clears_a_stale_marker() {
     let (_root, _home, _cwd, agent) = fixture();
