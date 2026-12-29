@@ -12,7 +12,7 @@ use crate::terminal_text::{ImageDimensions, sanitize_terminal_label, shorten_ima
 use crate::tmux_cursor_query::{TmuxExecFile, exec_file_sync};
 use crate::tmux_image_capability::{
     TmuxImageDecision, TmuxKittyPlacement, TmuxKittyTerminal, TmuxKittyTerminalOverride,
-    decide_tmux_image_capability, parse_tmux_kitty_terminal_override,
+    decide_tmux_image_capability, is_rex_term_name, parse_tmux_kitty_terminal_override,
 };
 use crate::tmux_image_probe::{TmuxAllowPassthrough, TmuxImageState, probe_tmux_image_state};
 
@@ -359,6 +359,10 @@ fn detect_capabilities_from_environment(
         || term.contains("ghostty")
         || process_env::truthy(env, "GHOSTTY_RESOURCES_DIR")
     {
+        return plain(Some(ImageProtocol::Kitty), true, true);
+    }
+
+    if term_program == "rex" || is_rex_term_name(&term) {
         return plain(Some(ImageProtocol::Kitty), true, true);
     }
 

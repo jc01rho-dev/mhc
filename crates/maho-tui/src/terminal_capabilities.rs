@@ -8,6 +8,7 @@ use std::sync::RwLock;
 
 use crate::process_env::{self, Env};
 use crate::tmux_cursor_query::TmuxExecFile;
+use crate::tmux_image_capability::is_rex_term_name;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageProtocol {
@@ -61,8 +62,11 @@ pub fn set_tmux_image_detector(detector: TmuxImageDetector) {
 
 pub fn outer_kitty_graphics_mode(client_termname: &str) -> Option<&'static str> {
     let term = client_termname.trim().to_lowercase();
-    (term.contains("kitty") || term.contains("ghostty") || term.contains("warp"))
-        .then_some("placeholder")
+    (term.contains("kitty")
+        || term.contains("ghostty")
+        || term.contains("warp")
+        || is_rex_term_name(&term))
+    .then_some("placeholder")
 }
 
 /// VS Code's integrated terminal normally sets `TERM_PROGRAM=vscode`, but a terminal reached through
@@ -134,6 +138,12 @@ pub fn detect_terminal_capabilities_in(
         return caps(Some(ImageProtocol::Kitty), true, true);
     }
     if term_program == "ghostty" {
+        return DetectedTerminalCapabilities {
+            kitty_unicode_placeholders: Some(true),
+            ..caps(Some(ImageProtocol::Kitty), true, true)
+        };
+    }
+    if (term_program == "rex" && !term.starts_with("screen")) || is_rex_term_name(&term) {
         return DetectedTerminalCapabilities {
             kitty_unicode_placeholders: Some(true),
             ..caps(Some(ImageProtocol::Kitty), true, true)
@@ -266,6 +276,35 @@ mod tests {
     #[test]
     fn outer_kitty_graphics_mode_matches_placeholder_terminals() {
         assert_eq!(outer_kitty_graphics_mode(" Ghostty "), Some("placeholder"));
+        assert_eq!(outer_kitty_graphics_mode("xterm-rex"), Some("placeholder"));
+        assert_eq!(outer_kitty_graphics_mode("xterm-terex"), None);
         assert_eq!(outer_kitty_graphics_mode("xterm-256color"), None);
+    }
+
+    #[test]
+    fn rex_terminal_is_detected_by_program_or_term_name() {
+        let d = |pairs: &[(&str, &str)]| {
+            detect_terminal_capabilities_in(&env_from(pairs), "linux", None)
+        };
+        for pairs in [
+            &[("TERM_PROGRAM", "rex"), ("TERM", "xterm-256color")][..],
+            &[("TERM", "xterm-rex")][..],
+            &[("TERM", "xterm-rex-256color")][..],
+        ] {
+            let caps = d(pairs);
+            assert_eq!(caps.images, Some(ImageProtocol::Kitty), "{pairs:?}");
+            assert!(caps.true_color, "{pairs:?}");
+            assert!(caps.hyperlinks, "{pairs:?}");
+            assert_eq!(caps.kitty_unicode_placeholders, Some(true), "{pairs:?}");
+        }
+        // A screen inside Rex is not Rex, and the REX_* variables are inherited, not a terminal mark.
+        assert_ne!(
+            d(&[("TERM_PROGRAM", "rex"), ("TERM", "screen-256color")]).images,
+            Some(ImageProtocol::Kitty)
+        );
+        assert_ne!(
+            d(&[("REX_SESSION", "session:1"), ("TERM", "xterm-256color")]).images,
+            Some(ImageProtocol::Kitty)
+        );
     }
 }
