@@ -39575,3 +39575,64 @@ async fn a_limit_spent_run_settles_with_fallback_exhausted_once() {
     );
     session.dispose().await;
 }
+
+#[tokio::test]
+async fn a_wake_sent_during_a_retry_backoff_rides_the_retry_request() {
+    let failed = maho_ai::providers::faux::faux_assistant_message(
+        "",
+        maho_ai::providers::faux::FauxAssistantMessageOptions {
+            stop_reason: Some(StopReason::Error),
+            error_message: Some("overloaded_error".to_owned()),
+            ..Default::default()
+        },
+    );
+    let session = retry_session(
+        vec![
+            failed,
+            maho_ai::providers::faux::faux_assistant_message("recovered", Default::default()),
+        ],
+        1,
+    );
+    let actions = SessionExtensionActions(Arc::downgrade(&session.inner));
+    let receipts = Arc::new(Mutex::new(Vec::new()));
+    let captured = receipts.clone();
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if matches!(event, AgentSessionEvent::AutoRetryStart { .. }) {
+            let receipt = maho_ext_api::ExtensionActions::send_message_with_receipt(
+                &actions,
+                maho_ext_api::CustomMessage {
+                    custom_type: "senpi-terminal:notification".to_owned(),
+                    content: vec![maho_tools::definition::ToolContent::text("bash_1 finished")],
+                    display: false,
+                    details: None,
+                },
+                maho_ext_api::SendMessageOptions {
+                    trigger_turn: true,
+                    deliver_as: Some(maho_ext_api::DeliverAs::Steer),
+                },
+            )
+            .expect("accepted wake");
+            lock(&captured).push(receipt);
+        }
+    }));
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.prompt("input", Default::default()),
+    )
+    .await
+    .expect("bounded prompt")
+    .expect("prompt");
+    let receipts = lock(&receipts).clone();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].outcome(), Some(Ok(())));
+    let entries = session.with_session_manager(|manager| manager.entries());
+    let wake = entries
+        .iter()
+        .position(|entry| entry["customType"] == "senpi-terminal:notification")
+        .expect("wake entry");
+    let recovered = entries
+        .iter()
+        .rposition(|entry| entry["message"]["role"] == "assistant")
+        .expect("retried answer");
+    assert!(wake < recovered, "the retry request carries the wake");
+}

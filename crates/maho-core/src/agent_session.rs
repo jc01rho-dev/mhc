@@ -28360,7 +28360,11 @@ impl AgentSession {
             }
             return Ok(());
         }
-        if (self.is_streaming() || self.is_compacting()) && options.trigger_turn {
+        // senpi's `isStreaming` spans the whole run. During a retry backoff the agent itself is idle but
+        // the prompt still holds `prompt_admission`: a new turn would wait for that whole prompt to
+        // end, while a queued message rides the retry request.
+        let retry_backoff = self.state().retry_abort_controller.is_some();
+        if (self.is_streaming() || self.is_compacting() || retry_backoff) && options.trigger_turn {
             if let Some(receipt) = receipt {
                 self.track_queued_custom_receipt(message, receipt);
             }
