@@ -219,6 +219,9 @@ static RETRYABLE_PROVIDER_ERROR_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
         "please retry your request",
         r"the model request was rejected\.\s*check the request and try again\.?",
         "was found without a corresponding `",
+        // Devin's agent backend answers transient incidents with this catch-all `invalid_argument`; the
+        // same request succeeds minutes later, and the sentence is the only sign it gives.
+        "there is an issue with this request, please try a different model",
     ]);
     patterns.push(regex::escape(FORWARDED_EMPTY_RESPONSE_ERROR));
     patterns.push(regex::escape(FORWARDED_EMPTY_TOOL_USE_ERROR));
@@ -1238,6 +1241,17 @@ mod tests {
         )));
         assert!(is_retryable_assistant_error(&error_message(
             "522: Connection timed out"
+        )));
+    }
+
+    /// Devin's catch-all for a transient incident; other validation text stays final.
+    #[test]
+    fn classifies_the_devin_try_a_different_model_answer_as_retryable() {
+        assert!(is_retryable_assistant_error(&error_message(
+            "There is an issue with this request, please try a different model."
+        )));
+        assert!(!is_retryable_assistant_error(&error_message(
+            "invalid_argument: please try a different model"
         )));
     }
 

@@ -521,11 +521,11 @@ pub async fn run(mut parsed: Args, resume_token: Option<String>) -> Result<(), S
             indicator.stop();
             std::process::exit(0);
         };
-        manager = SessionManager::open(
+        manager = reopen_in_cwd(
+            manager,
             &session_file,
             session_dir.as_deref(),
-            Some(issue.fallback_cwd.as_str()),
-            None,
+            &issue.fallback_cwd,
         )?;
     }
     let session_cwd = manager.cwd().to_owned();
@@ -1775,6 +1775,51 @@ pub fn fork_session(
             ..Default::default()
         }),
     )
+}
+
+/// Opens the session of `manager` again, to continue in `cwd`. `manager` goes first: it holds the session's lock,
+/// and the new one would report this very process as another one that has the session open.
+fn reopen_in_cwd(
+    manager: SessionManager,
+    path: &str,
+    session_dir: Option<&str>,
+    cwd: &str,
+) -> Result<SessionManager, String> {
+    drop(manager);
+    SessionManager::open(path, session_dir, Some(cwd), None)
+}
+
+#[cfg(test)]
+mod reopen_in_cwd_tests {
+    use super::reopen_in_cwd;
+    use maho_core::session_manager::SessionManager;
+
+    #[test]
+    fn a_session_whose_folder_is_gone_reports_a_lock_only_when_another_holds_it() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let text = |name: &str| temp.path().join(name).to_string_lossy().into_owned();
+        let (gone, here, sessions) = (text("gone"), text("here"), text("sessions"));
+        let mut manager = SessionManager::create(&gone, Some(&sessions), None);
+        manager.append_message(serde_json::json!({"role": "user", "content": "a"}));
+        manager.append_message(serde_json::json!({"role": "assistant", "content": []}));
+        let file = manager.session_file().expect("session file").to_owned();
+        let issue = maho_core::session_cwd::get_missing_session_cwd_issue(&manager, &here)
+            .expect("the folder is gone");
+        assert_eq!(issue.session_cwd, gone);
+
+        let reopened = reopen_in_cwd(manager, &file, Some(&sessions), &here).expect("reopen");
+        assert_eq!(reopened.cwd(), here);
+        assert_eq!(reopened.retention_lock_error(), None);
+
+        // `reopened` still holds the lock here, as another mhc would.
+        let second = SessionManager::open(&file, Some(&sessions), None, None).expect("open");
+        let second = reopen_in_cwd(second, &file, Some(&sessions), &here).expect("reopen");
+        let warning = second.retention_lock_error().expect("the lock is taken");
+        assert!(
+            warning.contains("session lock is held by another process"),
+            "{warning}"
+        );
+    }
 }
 
 #[cfg(test)]
