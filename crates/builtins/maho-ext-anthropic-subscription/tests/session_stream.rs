@@ -502,8 +502,15 @@ async fn frames_rejection_turn(
     let custom = BTreeMap::new();
     let mut registry = SessionRegistry::default();
     let options = json!({"cwd":directory.path()});
+    let mut first_answer =
+        maho_ai::providers::faux::faux_assistant_message("first answer", Default::default());
+    first_answer.api = "anthropic-messages".into();
+    first_answer.provider = "anthropic".into();
+    first_answer.model = "claude-test".into();
     let context = json!({"messages":[
         {"role":"user","content":"first","timestamp":1},
+        serde_json::to_value(maho_ai::types::Message::Assistant(std::sync::Arc::new(first_answer)))
+            .expect("assistant"),
         {"role":"user","content":"second","timestamp":2}
     ]});
     let seed_model = maho_ai::models_generated::MODELS["anthropic"]
