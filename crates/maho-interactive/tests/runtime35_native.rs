@@ -2100,6 +2100,116 @@ async fn reload_reports_the_upstream_resource_message() {
     );
 }
 
+// senpi#9882: keys typed while the reload box stood in for the composer were dropped.
+#[tokio::test]
+async fn the_composer_gets_what_was_typed_while_a_reload_ran() {
+    let (mut mode, _directory) = native_mode();
+    mode.submit("/reload", Default::default())
+        .await
+        .expect("reload");
+    for key in ["h", "i"] {
+        mode.handle_runtime_input(key, 0).await.expect("held key");
+    }
+    mode.deliver_reload_input().await.expect("still reloading");
+    assert_eq!(mode.editor.editor.get_text(), "");
+    mode.submit_editor().await.expect("queued reload");
+
+    mode.deliver_reload_input().await.expect("delivered");
+    assert_eq!(mode.editor.editor.get_text(), "hi");
+    mode.deliver_reload_input().await.expect("nothing left");
+    assert_eq!(mode.editor.editor.get_text(), "hi");
+}
+
+#[tokio::test]
+async fn a_dialog_open_after_a_reload_does_not_get_the_keys_typed_during_it() {
+    let (mut mode, _directory) = native_mode();
+    mode.submit("/reload", Default::default())
+        .await
+        .expect("reload");
+    mode.handle_runtime_input("y", 0).await.expect("held key");
+    mode.submit_editor().await.expect("queued reload");
+    let (reply, mut answer) = tokio::sync::oneshot::channel();
+    mode.handle_ui_request(
+        maho_interactive::interactive_extension_ui::UiRequest::Input {
+            title: "Trust?".into(),
+            timeout_ms: None,
+            reply,
+            private: Default::default(),
+            secret: false,
+        },
+    );
+    mode.deliver_reload_input().await.expect("held back");
+    assert_eq!(mode.editor.editor.get_text(), "");
+
+    for key in ["n", "\r"] {
+        mode.handle_runtime_input(key, 1).await.expect("answer");
+    }
+    assert_eq!(
+        answer.try_recv().expect("the dialog answered").as_deref(),
+        Some("n"),
+        "the held key is not part of the answer"
+    );
+    mode.deliver_reload_input().await.expect("delivered");
+    assert_eq!(mode.editor.editor.get_text(), "y");
+}
+
+#[tokio::test]
+async fn the_composer_gets_what_was_typed_before_a_reload_was_refused() {
+    let (mut mode, _directory, session) = native_mode_with_session_and_provider_retaining_session(
+        None,
+        |cwd| maho_core::session_manager::SessionManager::in_memory(cwd, None, None),
+        "faux",
+        "faux-1",
+        false,
+    );
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:refuse-reload>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::SessionBeforeReload,
+        vec![std::sync::Arc::new(|_, _| {
+            Box::pin(async {
+                Ok(maho_ext_api::EventResult::SessionBefore(
+                    maho_ext_api::SessionBeforeEventResult {
+                        cancel: Some(true),
+                        ..Default::default()
+                    },
+                ))
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            session.extension_context(mode.extension_ui.clone()),
+        ))
+        .await;
+    mode.enqueue_submission("/reload", None);
+    assert!(poll_dispatch(&mut mode).is_ready());
+    mode.handle_runtime_input("k", 0).await.expect("held key");
+    assert_eq!(mode.editor.editor.get_text(), "");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        std::future::poll_fn(|context| {
+            mode.poll_after_paint(context.waker());
+            if mode.has_parked_action_for_test() {
+                std::task::Poll::Pending
+            } else {
+                std::task::Poll::Ready(())
+            }
+        }),
+    )
+    .await
+    .expect("the veto settles");
+
+    mode.deliver_reload_input().await.expect("delivered");
+    assert_eq!(mode.editor.editor.get_text(), "k");
+}
+
 struct RestoreKeybindings(maho_tui::keybindings::KeybindingsManager);
 impl Drop for RestoreKeybindings {
     fn drop(&mut self) {

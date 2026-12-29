@@ -700,12 +700,15 @@ pub async fn run(
             }
             host.rows.set(usize::from(terminal.rows()));
             let now = u64::try_from(clock.elapsed().as_millis()).map_err(|error| error.to_string())?;
+            mode.deliver_reload_input().await?;
             let chunks = std::mem::take(&mut *input.borrow_mut());
             let had_input = input_has_content(&chunks);
             for chunk in chunks {
                 if let Some(data) = route_terminal_input(&mut screen, &mut terminal, &mut mode, &component, &chunk, now) {
                     mode.set_selection_copy_available(!screen.get_copy_on_select() && screen.has_active_selection());
                     mode.handle_filtered_runtime_input(&data, now).await?;
+                    // The key may have closed the dialog that held back what was typed during a reload.
+                    mode.deliver_reload_input().await?;
                 }
             }
             // senpi `handleRightClickPaste`: paste into the component that was focused at the
