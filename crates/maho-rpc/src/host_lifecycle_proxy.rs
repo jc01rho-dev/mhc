@@ -272,24 +272,28 @@ pub async fn prepare_socket_path_with(
             .create(parent)?;
     }
     use std::os::unix::fs::FileTypeExt;
-    let is_socket = match std::fs::metadata(socket_path) {
-        Ok(entry) => entry.file_type().is_socket(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
     let in_use = |evidence: &str| {
         std::io::Error::new(
             std::io::ErrorKind::AddrInUse,
             format!("{socket_path}: address already in use by a live server ({evidence})."),
         )
     };
-    // Linux refuses a connect to a regular file too; never remove what is not a socket.
-    if !is_socket {
-        return Err(in_use("the entry is not a socket"));
-    }
-    // Held before the probe, so that no socket bound meanwhile can pass for the one probed dead. Whether it could be
-    // held matters only for a removal.
+    // Held before anything is read, so that every look and the removal mean the one entry. Whether it could be held
+    // matters only for a removal.
     let pinned = crate::pinned_entry::PinnedEntry::new(std::path::Path::new(socket_path));
+    let kind = match &pinned {
+        Ok(Some(entry)) => entry.metadata(),
+        Ok(None) => return Ok(()),
+        Err(_) => std::fs::symlink_metadata(socket_path),
+    };
+    // Linux refuses a connect to a regular file too; never remove what is not a socket. A symlink is not one either:
+    // a socket bound at its target would be the one removed.
+    match kind {
+        Ok(entry) if entry.file_type().is_socket() => {}
+        Ok(_) => return Err(in_use("the entry is not a socket")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    }
     let state = listener_state(socket_path).await;
     match state.verdict {
         ListenerVerdict::Gone => return Ok(()),
@@ -298,7 +302,8 @@ pub async fn prepare_socket_path_with(
     }
     after_stale_probe().await;
     let Some(pinned) = pinned? else {
-        return Ok(());
+        // One bound after the pin was refused was not probed.
+        return Err(in_use("the entry changed after it was probed"));
     };
     match pinned.remove()? {
         crate::pinned_entry::PinnedEntryState::Replaced => {
@@ -456,6 +461,20 @@ mod tests {
         .await
         .expect("gone");
         assert!(gone.exists());
+    }
+
+    /// A socket bound at a symlink's target is a live listener; the link is never taken for the entry to clear.
+    #[tokio::test]
+    async fn refuses_a_symlink_so_a_listener_at_its_target_keeps_its_name() {
+        let dir = tempfile::tempdir().expect("dir");
+        let target = dir.path().join("target.sock");
+        let _listener = tokio::net::UnixListener::bind(&target).expect("bind");
+        let path = dir.path().join("rpc.sock");
+        std::os::unix::fs::symlink(&target, &path).expect("symlink");
+        let error = prepare(&path).await.expect_err("symlink");
+        assert!(error.to_string().contains("not a socket"), "{error}");
+        assert!(path.symlink_metadata().is_ok());
+        assert!(tokio::net::UnixStream::connect(&target).await.is_ok());
     }
 
     #[tokio::test]

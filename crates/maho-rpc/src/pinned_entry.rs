@@ -3,8 +3,6 @@
 //! A file system may give a new file the inode number of a deleted one, and on XFS the change time too when both happen
 //! within one clock tick. So equal numbers prove "still the same entry" only while something keeps the first inode
 //! alive. The hard link made here does that.
-#![cfg(unix)]
-
 use std::fs::Metadata;
 use std::io;
 use std::os::unix::fs::MetadataExt;
@@ -57,9 +55,28 @@ impl PinnedEntry {
         }
     }
 
-    /// Removes the pinned entry's name and answers what was there. The entry is moved aside and looked at before it is
-    /// deleted, so one that took the name meanwhile is put back instead.
+    /// The pinned entry itself: what the link refers to, never what it points at.
+    pub(crate) fn metadata(&self) -> io::Result<Metadata> {
+        std::fs::symlink_metadata(self.dir.path().join(PIN))
+    }
+
+    /// Whether the name still refers to the pinned entry.
+    pub(crate) fn state(&self) -> io::Result<PinnedEntryState> {
+        match std::fs::symlink_metadata(&self.path) {
+            Ok(current) => self.compare(&current),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(PinnedEntryState::Gone),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Removes the pinned entry's name and answers what was there. An entry that took the name is never moved: the
+    /// name is checked first, and what was moved is checked again before it is deleted and put back when it was not
+    /// the pinned entry.
     pub(crate) fn remove(self) -> io::Result<PinnedEntryState> {
+        let state = self.state()?;
+        if state != PinnedEntryState::Pinned {
+            return Ok(state);
+        }
         let aside = self.dir.path().join(ASIDE);
         match std::fs::rename(&self.path, &aside) {
             Ok(()) => {}
@@ -88,7 +105,7 @@ impl PinnedEntry {
     }
 
     fn compare(&self, entry: &Metadata) -> io::Result<PinnedEntryState> {
-        let pinned = std::fs::symlink_metadata(self.dir.path().join(PIN))?;
+        let pinned = self.metadata()?;
         Ok(
             if (pinned.dev(), pinned.ino()) == (entry.dev(), entry.ino()) {
                 PinnedEntryState::Pinned
@@ -99,12 +116,10 @@ impl PinnedEntry {
     }
 }
 
-/// Gives `aside` its name back, unless a still newer entry has it: a link, unlike a rename, never overwrites.
+/// Gives `aside` its name back. A link never overwrites: when a still newer entry took the name meanwhile, that is an
+/// error, and the entry moved aside keeps its name in the private folder.
 fn put_back(aside: &Path, path: &Path) -> io::Result<()> {
-    match std::fs::hard_link(aside, path) {
-        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => Err(error),
-        _ => Ok(()),
-    }
+    std::fs::hard_link(aside, path)
 }
 
 #[cfg(test)]
@@ -120,6 +135,7 @@ mod tests {
         let pinned = PinnedEntry::new(&path).expect("pin").expect("present");
         std::fs::remove_file(&path).expect("unlink");
         let _listener = UnixListener::bind(&path).expect("rebind");
+        assert_eq!(pinned.state().expect("state"), PinnedEntryState::Replaced);
         assert_eq!(pinned.remove().expect("remove"), PinnedEntryState::Replaced);
         UnixStream::connect(&path).expect("still served");
         assert_eq!(std::fs::read_dir(root.path()).expect("list").count(), 1);
@@ -140,14 +156,19 @@ mod tests {
         assert_eq!(std::fs::read_dir(root.path()).expect("list").count(), 0);
     }
 
+    /// An entry that took the name while the pinned one was being moved aside is neither overwritten nor lost.
     #[test]
     fn putting_an_entry_back_never_overwrites_a_newer_one() {
         let root = tempfile::tempdir().expect("tempdir");
         let (aside, path) = (root.path().join("aside"), root.path().join("name"));
         std::fs::write(&aside, "older").expect("write");
         std::fs::write(&path, "newest").expect("write");
-        put_back(&aside, &path).expect("kept");
+        assert_eq!(
+            put_back(&aside, &path).expect_err("not replaced").kind(),
+            io::ErrorKind::AlreadyExists
+        );
         assert_eq!(std::fs::read(&path).expect("read"), b"newest");
+        assert_eq!(std::fs::read(&aside).expect("read"), b"older");
         std::fs::remove_file(&path).expect("unlink");
         put_back(&aside, &path).expect("restored");
         assert_eq!(std::fs::read(&path).expect("read"), b"older");
