@@ -1802,7 +1802,7 @@ impl WebSocketStreamFailure {
 pub type WebSocketFailureSlot = Arc<Mutex<Option<WebSocketStreamFailure>>>;
 
 /// The per-API differences between senpi's two `parseWebSocket` generators.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ParseWebSocketOptions {
     /// Event types that complete the response.
     pub completion_types: &'static [&'static str],
