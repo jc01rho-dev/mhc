@@ -809,9 +809,12 @@ pub fn create_shell_tool_definition(
                             "{text}\n\nCommand terminated without an exit code"
                         ))
                     })?;
+                    let elapsed = started_at.elapsed();
+                    result.details.get_or_insert_with(|| json!({}))["durationMs"] =
+                        json!((elapsed.as_secs_f64() * 1000.0).round() as u64);
                     let full_output = output.read_full_output(1024 * 1024)?;
                     result.structured_content = Some(
-                        json!({"output":full_output.content,"truncated":full_output.truncated,"full_output_path":if full_output.truncated { snapshot.full_output_path.as_ref() } else { None },"exit_code":code,"wall_time_seconds":(started_at.elapsed().as_secs_f64()*10.0).round()/10.0}),
+                        json!({"output":full_output.content,"truncated":full_output.truncated,"full_output_path":if full_output.truncated { snapshot.full_output_path.as_ref() } else { None },"exit_code":code,"wall_time_seconds":(elapsed.as_secs_f64()*10.0).round()/10.0}),
                     );
                     if code != 0 {
                         result.is_error = Some(true);

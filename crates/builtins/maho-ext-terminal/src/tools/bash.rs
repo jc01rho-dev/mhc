@@ -611,12 +611,14 @@ pub async fn execute_configured_bash_with_launch(
         if exit.timed_out {
             return Ok(timed_out_after());
         }
+        let duration_ms = spawned_at.elapsed().as_millis();
         if let Some(code) = exit.exit_code
             && code != 0
         {
-            return Ok(error_result(format!(
-                "{output_prefix}Command exited with code {code}"
-            )));
+            let mut result =
+                error_result(format!("{output_prefix}Command exited with code {code}"));
+            result.details = json!({"durationMs":duration_ms}).as_object().cloned();
+            return Ok(result);
         }
         // senpi#7209: a silent success carries the model-only placeholder, not output, so a programmatic
         // caller sees empty text while the model still receives `(no output)`.
@@ -630,7 +632,7 @@ pub async fn execute_configured_bash_with_launch(
             noticed_result(&formatted.text, &[formatted.marker.as_deref()])
         };
         result.details = Some(
-            json!({"status":describe_exit(Some(&exit))})
+            json!({"status":describe_exit(Some(&exit)), "durationMs":duration_ms})
                 .as_object()
                 .ok_or("exit details missing")?
                 .clone(),
@@ -1102,6 +1104,7 @@ mod tests {
         .unwrap();
         assert_eq!(failed.is_error, Some(true));
         assert_eq!(text_of(&failed), "Command exited with code 3");
+        assert!(failed.details.as_ref().unwrap()["durationMs"].is_u64());
         let printed = execute_bash(
             manager.clone(),
             call(json!({"command":"printf 'partial'; exit 4","timeout":10})),
@@ -1118,6 +1121,7 @@ mod tests {
         .unwrap();
         assert_eq!(timed_out.is_error, Some(true));
         assert_eq!(text_of(&timed_out), "Command timed out after 0.2 seconds");
+        assert!(timed_out.details.is_none());
         let completed = execute_bash(
             manager.clone(),
             call(json!({"command":"true","timeout":10})),
@@ -1132,6 +1136,7 @@ mod tests {
             Some(maho_ai::types::TextAudience::Model)
         );
         assert_eq!(completed.details.as_ref().unwrap()["status"], "completed");
+        assert!(completed.details.as_ref().unwrap()["durationMs"].is_u64());
         crate::manager::teardown_shared(&manager).await.unwrap();
     }
     /// "never hands a process deadline to an explicit background session": the timeout is ignored.

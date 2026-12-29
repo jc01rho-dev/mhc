@@ -210,19 +210,27 @@ impl ToolRenderers for ShellRenderers {
             }
         }
 
-        if let Some(started_at) = self.started_at {
-            let label = if options.is_partial {
-                "Elapsed"
-            } else {
-                "Took"
-            };
-            let end_time = self.ended_at.unwrap_or(context.now_ms);
+        let live_duration = self
+            .started_at
+            .map(|start| self.ended_at.unwrap_or(context.now_ms) - start);
+        let duration = if options.is_partial {
+            live_duration.map(|ms| ("Elapsed", ms))
+        } else {
+            result
+                .details
+                .as_ref()
+                .and_then(|details| details.get("durationMs"))
+                .and_then(Value::as_f64)
+                .or(live_duration)
+                .map(|ms| ("Took", ms))
+        };
+        if let Some((label, ms)) = duration {
             component.add_child(Rc::new(RefCell::new(Text::with_padding(
                 format!(
                     "\n{}",
                     theme.fg(
                         ThemeColor::Muted,
-                        &format!("{label} {}", format_duration(end_time - started_at))
+                        &format!("{label} {}", format_duration(ms))
                     )
                 ),
                 0,
