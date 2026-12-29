@@ -20,7 +20,12 @@ pub const BRANCH_PREFIX: &str = "mhc/task/";
 #[derive(Clone, Debug)]
 pub enum Baseline {
     /// Snapshot tree of the isolation right after it was made, and its `HEAD`.
-    Git { tree: String, head: String },
+    Git {
+        tree: String,
+        head: String,
+        /// Junctions the copy holds for links of the parent; no snapshot looks through them.
+        junctions: Vec<String>,
+    },
     /// Manifests of the copy right after it was made.
     Plain {
         /// As copied: what the parent's files looked like (write-back conflict check).
@@ -118,13 +123,9 @@ pub fn prepare(
             ));
         }
         if let Some(previous) = owner::read_owner(&base) {
-            backend::stop(
-                BackendKind::from_label(&previous.backend).unwrap_or(BackendKind::Copy),
-                &previous.source,
-                &merged,
-            );
+            owner::release(&previous, &merged);
         }
-        tree::remove_existing(&base).map_err(|e| format!("clear {}: {e}", base.display()))?;
+        owner::remove_slot(&base).map_err(|e| format!("clear {}: {e}", base.display()))?;
     }
     std::fs::create_dir_all(&base).map_err(|e| format!("create {}: {e}", base.display()))?;
     let mut kind = requested;
@@ -152,14 +153,7 @@ pub fn prepare(
             let copy = if refreshed { scan()? } else { source.clone() };
             Baseline::Plain { source, copy }
         } else {
-            let git = Git::new(&merged);
-            let tree = git
-                .snapshot_tree(&base.join("scratch"))
-                .map_err(|e| e.to_string())?;
-            Baseline::Git {
-                tree,
-                head: git.head().unwrap_or_default(),
-            }
+            git_baseline(&merged, &base)?
         };
         Ok(baseline)
     })();
@@ -167,7 +161,7 @@ pub fn prepare(
         Ok(baseline) => baseline,
         Err(error) => {
             backend::stop(kind, &source, &merged);
-            let _ = tree::remove_existing(&base);
+            let _ = owner::remove_slot(&base);
             return Err(error);
         }
     };
@@ -186,6 +180,20 @@ pub fn prepare(
         baseline,
         patches: wt.join("patches"),
         fallback,
+    })
+}
+
+fn git_baseline(merged: &Path, base: &Path) -> Result<Baseline, String> {
+    let git = Git::new(merged);
+    let junctions =
+        tree::junctions(merged).map_err(|e| format!("scan {}: {e}", merged.display()))?;
+    let tree = git
+        .snapshot_tree(&base.join("scratch"), &junctions)
+        .map_err(|e| e.to_string())?;
+    Ok(Baseline::Git {
+        tree,
+        head: git.head().unwrap_or_default(),
+        junctions,
     })
 }
 
@@ -247,7 +255,7 @@ fn retain(prepared: &Prepared) -> PathBuf {
             target.join(owner::OWNER_FILE),
         );
     }
-    let _ = tree::remove_existing(&prepared.base);
+    let _ = owner::remove_slot(&prepared.base);
     new_merged
 }
 
@@ -281,7 +289,7 @@ fn copy_out(prepared: &Prepared, target: &Path, new_merged: &Path) -> bool {
 
 fn cleanup(prepared: &Prepared) {
     backend::stop(prepared.kind, &prepared.source, &prepared.merged);
-    let _ = tree::remove_existing(&prepared.base);
+    let _ = owner::remove_slot(&prepared.base);
 }
 
 /// The name of the `attempt`th patch of this task (a resumed task finishes more than once).
@@ -349,7 +357,17 @@ pub fn finish(prepared: &Prepared, succeeded: bool) -> String {
         note.push_str("the task did not succeed; ");
     }
     let outcome = match &prepared.baseline {
-        Baseline::Git { tree, head } => finish_git(prepared, tree, head, succeeded),
+        Baseline::Git {
+            tree,
+            head,
+            junctions,
+        } => {
+            // First: once the changes are applied, nothing may be reported as a failed capture.
+            removed_links(prepared, junctions).and_then(|links| {
+                let (text, keep) = finish_git(prepared, tree, head, junctions, succeeded)?;
+                Ok((text + &links, keep))
+            })
+        }
         Baseline::Plain { source, copy } => finish_plain(prepared, source, copy, succeeded),
     };
     match outcome {
@@ -388,10 +406,46 @@ fn unapplied(files: usize, path: &Path) -> String {
     )
 }
 
-fn finish_git(prepared: &Prepared, base_tree: &str, head: &str, succeeded: bool) -> Outcome {
+/// The note for junctions that the child deleted: no snapshot holds them, so no patch does either.
+fn removed_links(prepared: &Prepared, junctions: &[String]) -> Result<String, String> {
+    let gone: Vec<String> = junctions
+        .iter()
+        .filter(|rel| {
+            std::fs::symlink_metadata(prepared.merged.join(rel))
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        })
+        .cloned()
+        .collect();
+    let gone = Git::new(&prepared.merged)
+        .addable(&gone)
+        .map_err(|e| e.to_string())?;
+    Ok(if gone.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " The task also deleted {} ({}), which the workspace still has.",
+            plural(gone.len(), "link", "links"),
+            gone.join(", ")
+        )
+    })
+}
+
+fn finish_git(
+    prepared: &Prepared,
+    base_tree: &str,
+    head: &str,
+    junctions: &[String],
+    succeeded: bool,
+) -> Outcome {
     let isolated = Git::new(&prepared.merged);
+    // What the child put in the place of a junction is its work.
+    let kept: Vec<String> = junctions
+        .iter()
+        .filter(|rel| maho_support::is_symlink(&prepared.merged.join(rel)))
+        .cloned()
+        .collect();
     let current = isolated
-        .snapshot_tree(&prepared.base.join("scratch"))
+        .snapshot_tree(&prepared.base.join("scratch"), &kept)
         .map_err(|e| e.to_string())?;
     if current == base_tree {
         return Ok(("no changes.".into(), false));
@@ -1099,6 +1153,159 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        Git::new(dir).line(args).expect("git")
+    }
+
+    /// [`dirs`] with the source committed to a repository.
+    fn repo_dirs() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let (dir, source, wt) = dirs();
+        git(&source, &["init", "-q"]);
+        git(&source, &["config", "core.autocrlf", "false"]);
+        std::fs::create_dir(source.join("real")).expect("mkdir");
+        std::fs::write(source.join("real/f.txt"), "old\n").expect("write");
+        git(&source, &["add", "."]);
+        Git::new(&source)
+            .run_committing(&["commit", "-q", "--no-gpg-sign", "-m", "init"])
+            .expect("commit");
+        (dir, source, wt)
+    }
+
+    /// Every way a worktree is removed: Git for Windows would delete what a junction leads to.
+    #[test]
+    fn removing_a_worktree_keeps_the_files_its_links_lead_to() {
+        let (dir, source, wt) = repo_dirs();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).expect("mkdir");
+        std::fs::write(outside.join("keep.txt"), "keep\n").expect("write");
+        let link = |merged: &Path| {
+            maho_support::create_dir_link(&outside, &merged.join("data")).expect("link");
+        };
+        let check = |merged: &Path| {
+            assert_eq!(
+                std::fs::read_to_string(outside.join("keep.txt")).expect("kept"),
+                "keep\n"
+            );
+            assert!(!merged.exists());
+            let list = git(&source, &["worktree", "list", "--porcelain"]);
+            assert_eq!(list.matches("worktree ").count(), 1, "{list}");
+        };
+        let settings = IsolationSettings::default();
+
+        let ended = prepare(&wt, "Ended", &source, &settings).expect("prepare");
+        assert_eq!(ended.kind, BackendKind::Worktree);
+        link(&ended.merged);
+        finish(&ended, false);
+        check(&ended.merged);
+
+        let left = prepare(&wt, "Left", &source, &settings).expect("prepare");
+        link(&left.merged);
+        let mut marker = owner::read_owner(&left.base).expect("marker");
+        marker.pid = u32::MAX - 7;
+        std::fs::write(
+            left.base.join(owner::OWNER_FILE),
+            serde_json::to_vec(&marker).expect("json"),
+        )
+        .expect("write");
+        assert_eq!(owner::clear_stale(&wt, false), [left.base.clone()]);
+        check(&left.merged);
+
+        let rcopy = crate::iso::backend(crate::iso::BackendKind::Rcopy);
+        let merged = dir.path().join("rcopy/m");
+        rcopy.start(&source, &merged).expect("start");
+        link(&merged);
+        rcopy.stop(&merged).expect("stop");
+        check(&merged);
+    }
+
+    /// What a cleanup or a `git worktree add` that was killed leaves in the repository does not stop
+    /// the next run of the task.
+    #[test]
+    fn a_worktree_that_is_gone_but_registered_does_not_block_the_task() {
+        let (_dir, source, wt) = repo_dirs();
+        let settings = IsolationSettings::default();
+        for locked in [false, true] {
+            let first = prepare(&wt, "T", &source, &settings).expect("prepare");
+            assert_eq!(first.kind, BackendKind::Worktree);
+            if locked {
+                git(
+                    &source,
+                    &["worktree", "lock", &first.merged.to_string_lossy()],
+                );
+            }
+            tree::remove_existing(&first.base).expect("remove");
+            let again = prepare(&wt, "T", &source, &settings).expect("prepare again");
+            assert!(again.merged.join("a.txt").exists());
+            cleanup(&again);
+            let list = git(&source, &["worktree", "list", "--porcelain"]);
+            assert_eq!(list.matches("worktree ").count(), 1, "{list}");
+        }
+    }
+
+    /// The marker outlives a view that could not be removed, so a sweep can finish the work.
+    #[cfg(windows)]
+    #[test]
+    fn a_cleanup_stopped_by_an_open_file_keeps_the_marker() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (_dir, source, wt) = repo_dirs();
+        let settings = IsolationSettings::default();
+        let first = prepare(&wt, "T", &source, &settings).expect("prepare");
+        let open = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(first.merged.join("a.txt"))
+            .expect("open");
+        cleanup(&first);
+        assert!(owner::read_owner(&first.base).is_some());
+        drop(open);
+        prepare(&wt, "T", &source, &settings).expect("prepare again");
+    }
+
+    #[test]
+    fn a_deleted_replacement_link_is_reported() {
+        let (_dir, source, wt) = repo_dirs();
+        let mut prepared =
+            prepare(&wt, "T", &source, &IsolationSettings::default()).expect("prepare");
+        let Baseline::Git { junctions, .. } = &mut prepared.baseline else {
+            panic!("git baseline");
+        };
+        // The copy had a link here that the child deleted.
+        junctions.push("link".into());
+        let note = finish(&prepared, true);
+        assert!(
+            note.ends_with(
+                "no changes. The task also deleted 1 link (link), which the workspace still has."
+            ),
+            "{note}"
+        );
+    }
+
+    /// The junction stands for a symlink of the parent. Making that symlink needs the right whose
+    /// absence makes the junction, so the test puts the junction there itself.
+    #[cfg(windows)]
+    #[test]
+    fn an_edit_in_a_folder_that_a_junction_leads_to_is_applied_once() {
+        let (_dir, source, wt) = repo_dirs();
+        let mut prepared =
+            prepare(&wt, "T", &source, &IsolationSettings::default()).expect("prepare");
+        assert_eq!(prepared.kind, BackendKind::Worktree);
+        maho_support::create_dir_link(Path::new("real"), &prepared.merged.join("link"))
+            .expect("junction");
+        prepared.baseline = git_baseline(&prepared.merged, &prepared.base).expect("baseline");
+        let Baseline::Git { junctions, .. } = &prepared.baseline else {
+            panic!("git baseline");
+        };
+        assert_eq!(junctions, &["link"]);
+        std::fs::write(prepared.merged.join("real/f.txt"), "new\n").expect("write");
+        let note = finish(&prepared, true);
+        assert!(note.contains("applied 1 changed file "), "{note}");
+        assert_eq!(
+            std::fs::read_to_string(source.join("real/f.txt")).expect("read"),
+            "new\n"
+        );
+        assert!(!source.join("link").exists());
     }
 
     #[test]
