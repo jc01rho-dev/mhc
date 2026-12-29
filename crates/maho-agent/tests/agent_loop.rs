@@ -13,6 +13,7 @@ use maho_ai::types::{
     ToolResultMessage,
 };
 use maho_ai::utils::abort::AbortController;
+use maho_ai::utils::empty_response_errors::{EMPTY_THINKING_RUN_ERROR, MAX_EMPTY_THINKING_BLOCKS};
 use maho_ai::utils::event_stream::AssistantMessageEventStream;
 use serde_json::json;
 use support::{
@@ -1195,4 +1196,160 @@ async fn marks_only_the_provider_stream_start_as_streaming() {
         })
         .collect();
     assert_eq!(starts, vec![("user", None), ("assistant", Some(true))]);
+}
+
+fn empty_thinking(count: usize) -> Vec<ContentBlock> {
+    vec![ContentBlock::Thinking(ThinkingContent::default()); count]
+}
+
+fn block_events(blocks: &[ContentBlock]) -> Vec<AssistantMessageEvent> {
+    let mut events = vec![AssistantMessageEvent::Start {
+        partial: assistant(Vec::new(), StopReason::Pending),
+    }];
+    for (content_index, block) in blocks.iter().enumerate() {
+        let partial = assistant(blocks[..=content_index].to_vec(), StopReason::Pending);
+        match block {
+            ContentBlock::Thinking(thinking) => events.extend([
+                AssistantMessageEvent::ThinkingStart {
+                    content_index,
+                    partial: partial.clone(),
+                },
+                AssistantMessageEvent::ThinkingEnd {
+                    content_index,
+                    content: thinking.thinking.clone(),
+                    partial,
+                },
+            ]),
+            ContentBlock::Text(text) => events.extend([
+                AssistantMessageEvent::TextStart {
+                    content_index,
+                    partial: partial.clone(),
+                },
+                AssistantMessageEvent::TextDelta {
+                    content_index,
+                    delta: text.text.clone(),
+                    partial: partial.clone(),
+                },
+                AssistantMessageEvent::TextEnd {
+                    content_index,
+                    content: text.text.clone(),
+                    partial,
+                },
+            ]),
+            ContentBlock::ToolCall(call) => events.extend([
+                AssistantMessageEvent::ToolcallStart {
+                    content_index,
+                    partial: partial.clone(),
+                },
+                AssistantMessageEvent::ToolcallEnd {
+                    content_index,
+                    tool_call: call.clone(),
+                    partial,
+                },
+            ]),
+            other => panic!("unexpected block {}", other.type_name()),
+        }
+    }
+    events
+}
+
+/// The first reply the loop made of `first`, and whether its request was cancelled; later requests answer with text.
+async fn first_reply(
+    model: maho_ai::types::Model,
+    first: Vec<AssistantMessageEvent>,
+) -> (AssistantMessage, bool) {
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = Arc::clone(&cancelled);
+    let calls = AtomicUsize::new(0);
+    let stream_fn: StreamFn = Arc::new(move |_model, _context, _options| {
+        if calls.fetch_add(1, Ordering::SeqCst) > 0 {
+            return message_stream(assistant(vec![text_block("done")], StopReason::Stop));
+        }
+        let stream = event_stream(first.clone(), None);
+        let seen = Arc::clone(&seen);
+        stream.set_cancellation_handler(Box::new(move || {
+            seen.store(true, Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        }));
+        stream
+    });
+    let stream = agent_loop(
+        vec![user_message("go")],
+        context_with(Vec::new()),
+        AgentLoopConfig::new(model, identity_convert_to_llm()),
+        None,
+        Some(stream_fn),
+    );
+    collect_with_timeout(&stream).await;
+    let messages = stream.result().await.expect("result");
+    let reply = messages
+        .iter()
+        .find_map(AgentMessage::as_assistant)
+        .expect("assistant message")
+        .clone();
+    (reply, cancelled.load(Ordering::SeqCst))
+}
+
+/// A model whose empty replies are recovered: its replies are held back until they say something.
+fn recovered_model() -> maho_ai::types::Model {
+    let mut model = test_model();
+    model.id = "kimi-test".to_owned();
+    model.api = "openai-completions".to_owned();
+    model.recover_text_tool_calls = Some(true);
+    model
+}
+
+/// oh-my-openagent#18035: a model produced more than 1,300 empty thinking blocks, and nothing ended the reply. The
+/// second model's replies are held back until they say something, so the loop alone would see the blocks too late.
+#[tokio::test]
+async fn ends_a_reply_at_the_limit_of_empty_thinking_blocks_in_a_row() {
+    for model in [test_model(), recovered_model()] {
+        let id = model.id.clone();
+        // The provider never ends this reply.
+        let events = block_events(&empty_thinking(MAX_EMPTY_THINKING_BLOCKS));
+        let (reply, cancelled) = first_reply(model, events).await;
+
+        assert_eq!(reply.stop_reason, StopReason::Error, "{id}");
+        assert_eq!(
+            reply.error_message.as_deref(),
+            Some(EMPTY_THINKING_RUN_ERROR),
+            "{id}"
+        );
+        assert!(cancelled, "{id}: the request goes on");
+    }
+}
+
+#[tokio::test]
+async fn counts_empty_thinking_blocks_from_the_start_again_after_other_content() {
+    for block in [
+        text_block("the answer"),
+        tool_call("c1", "missing", json!({})),
+        ContentBlock::Thinking(ThinkingContent {
+            thinking: "a real thought".to_owned(),
+            ..Default::default()
+        }),
+    ] {
+        let most = empty_thinking(MAX_EMPTY_THINKING_BLOCKS - 1);
+        let blocks = [most.clone(), vec![block], most, vec![text_block("end")]].concat();
+        let stop_reason = if blocks
+            .iter()
+            .any(|block| matches!(block, ContentBlock::ToolCall(_)))
+        {
+            StopReason::ToolUse
+        } else {
+            StopReason::Stop
+        };
+        let mut events = block_events(&blocks);
+        events.push(AssistantMessageEvent::Done {
+            reason: support::done_reason(stop_reason),
+            message: assistant(blocks.clone(), stop_reason),
+        });
+        for model in [test_model(), recovered_model()] {
+            let id = model.id.clone();
+            let (reply, _) = first_reply(model, events.clone()).await;
+
+            assert_eq!(reply.error_message, None, "{id}");
+            assert_eq!(reply.content.len(), blocks.len(), "{id}");
+        }
+    }
 }
