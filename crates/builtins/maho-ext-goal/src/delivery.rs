@@ -1236,6 +1236,82 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn a_paused_or_blocked_goal_suppresses_the_todo_reminder() {
+        use maho_ext_api::*;
+        let mut ctx = crate::test_context::context();
+        let session = crate::test_context::bind_session(&mut ctx);
+        let branch =
+            CountingBranch::new(vec![todo_entry(true)], session.extension_context_actions());
+        ctx.session_manager = branch.clone();
+        let todos = vec![todo_entry(true)];
+        let capture = Arc::new(Capture::new());
+        let transport = ExtensionRuntime::default();
+        transport.bind(capture.clone());
+        let api = ExtensionApi::new(
+            LoadedExtension::new("goal", "/tmp".into(), Default::default()),
+            Default::default(),
+            Default::default(),
+            transport,
+        );
+        let event = maho_core::agent_abort_provenance::AgentEndEvent {
+            messages: vec![maho_agent::types::AgentMessage::Llm(
+                maho_ai::types::Message::Assistant(std::sync::Arc::new(
+                    maho_ai::providers::faux::faux_assistant_message(
+                        "Continuing parser work.",
+                        Default::default(),
+                    ),
+                )),
+            )],
+            aborted: false,
+            abort_source: None,
+            will_retry: false,
+        };
+        let goal = |status: crate::types::GoalStatus, stopped: Option<u64>| {
+            serde_json::from_value::<crate::types::Goal>(serde_json::json!({
+                "id": "g",
+                "threadId": "s",
+                "objective": "work",
+                "status": status,
+                "continuationStoppedAt": stopped,
+                "tokensUsed": 0,
+                "timeUsedSeconds": 0,
+                "createdAt": 0,
+                "updatedAt": 0
+            }))
+            .expect("goal")
+        };
+        for (status, stopped) in [
+            (crate::types::GoalStatus::Paused, None),
+            (crate::types::GoalStatus::Blocked, None),
+            (crate::types::GoalStatus::Active, Some(1)),
+        ] {
+            let outcome = crate::todo_owed_backstop::TodoOwedBackstop::default()
+                .after_agent_end(
+                    &api,
+                    &ctx,
+                    (&event, &todos),
+                    Some(&goal(status, stopped)),
+                    (false, &[]),
+                    true,
+                )
+                .unwrap();
+            assert_eq!(outcome, "goal-stopped", "{status:?}");
+        }
+        // An on-duty active goal is a live reason to wait, not a stop.
+        let outcome = crate::todo_owed_backstop::TodoOwedBackstop::default()
+            .after_agent_end(
+                &api,
+                &ctx,
+                (&event, &todos),
+                Some(&goal(crate::types::GoalStatus::Active, None)),
+                (false, &[]),
+                true,
+            )
+            .unwrap();
+        assert_eq!(outcome, "waiting");
+        assert!(capture.messages.lock().unwrap().is_empty());
+    }
+    #[tokio::test]
     async fn backstop_real_branch_delivers_caps_and_resets_on_progress() {
         use maho_ext_api::*;
         let mut ctx = crate::test_context::context();

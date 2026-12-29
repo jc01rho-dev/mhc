@@ -97,7 +97,14 @@ impl TodoOwedBackstop {
         {
             Some("waiting")
         } else if goal.is_some_and(|goal| {
-            goal.status == GoalStatus::Active && goal.continuation_stopped_at.is_some()
+            // `goalDisplayStatus`: an active goal whose automatic continuation stopped reads as
+            // paused. A stopped goal already shows its own stop notice and resume action; a todo
+            // nudge on top would contradict it, and the model could only repeat why it stopped
+            // (senpi#9922).
+            let stopped = goal.status == GoalStatus::Paused
+                || goal.status == GoalStatus::Blocked
+                || (goal.status == GoalStatus::Active && goal.continuation_stopped_at.is_some());
+            stopped
         }) {
             Some("goal-stopped")
         } else if called_ask_user(&event.messages) {
