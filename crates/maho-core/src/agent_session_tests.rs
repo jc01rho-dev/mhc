@@ -22851,26 +22851,116 @@ async fn input_queued_while_the_settle_boundary_runs_starts_its_turn() {
 }
 
 #[tokio::test]
-async fn input_behind_an_answer_stays_queued_after_a_stop_or_a_refused_compaction() {
-    for stopped in [true, false] {
+async fn input_behind_an_answer_stays_queued_after_a_stop_a_refused_compaction_or_a_hold() {
+    let keep: [(&str, fn(&AgentSession)); 3] = [
+        ("stop", |session| session.state().user_aborted = true),
+        ("refused compaction", |session| {
+            session.state().required_compaction_admission_error =
+                Some(RequiredCompactionError.to_string());
+        }),
+        ("hold", |session| {
+            session.engine_turn_hold.lock().add_hold(
+                crate::engine_turn_hold::HoldKind::SessionHold,
+                Some("session_hold:1"),
+                None,
+            );
+        }),
+    ];
+    for (reason, arrange) in keep {
         let session = answered_session(10, &["must not run"]);
         queue_late_input(&session);
-        {
-            let mut state = session.state();
-            state.user_aborted = stopped;
-            state.required_compaction_admission_error =
-                (!stopped).then(|| RequiredCompactionError.to_string());
-        }
+        arrange(&session);
 
         finish_bounded(&session).await;
 
-        assert!(session.agent.has_queued_messages(), "stopped: {stopped}");
+        assert!(session.agent.has_queued_messages(), "{reason}");
         assert_eq!(
             session.get_last_assistant_text().as_deref(),
             Some("answered"),
-            "stopped: {stopped}"
+            "{reason}"
         );
     }
+}
+
+/// Runs one prompt whose first `agent_end` handler outlives the agent's listener budget, then queues input; it
+/// ends after that, or hangs. The input arrives while the run's end waits for its detached listener.
+async fn queue_from_a_detached_listener(hangs: bool) -> AgentSession {
+    let session = retry_session(
+        ["first reply", "late reply"]
+            .map(|reply| {
+                maho_ai::providers::faux::faux_assistant_message(reply, Default::default())
+            })
+            .into(),
+        0,
+    );
+    handler_budget_settings(&session, 0, 0);
+    session.with_settings_manager_mut(|manager| {
+        manager.apply_overrides(&Map::from_iter([
+            ("turn_inactivity_ms".to_owned(), json!(0)),
+            ("turn_max_runtime_ms".to_owned(), json!(0)),
+        ]))
+    });
+    let slow = std::time::Duration::from_millis(session.agent.listener_timeout_ms() * 3 / 2);
+    let first = Arc::new(AtomicBool::new(true));
+    let queued_on = session.clone();
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:slow-end>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::AgentEnd,
+        vec![Arc::new(move |_, _| {
+            let late = first
+                .swap(false, Ordering::SeqCst)
+                .then(|| queued_on.clone());
+            Box::pin(async move {
+                if let Some(session) = late {
+                    tokio::time::sleep(slow).await;
+                    queue_late_input(&session);
+                    if hangs {
+                        std::future::pending::<()>().await;
+                    }
+                }
+                Ok(maho_ext_api::EventResult::None)
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    session
+        .prompt("start", Default::default())
+        .await
+        .expect("prompt admitted");
+    session
+}
+
+#[tokio::test(start_paused = true)]
+async fn input_queued_by_a_detached_listener_runs_once_the_listener_ends() {
+    let session = queue_from_a_detached_listener(false).await;
+
+    assert!(!session.agent.has_queued_messages());
+    assert_eq!(
+        session.get_last_assistant_text().as_deref(),
+        Some("late reply")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn input_queued_by_a_listener_that_had_to_be_released_stays_queued() {
+    let session = queue_from_a_detached_listener(true).await;
+
+    assert!(session.agent.has_queued_messages());
+    assert_eq!(
+        session.get_last_assistant_text().as_deref(),
+        Some("first reply")
+    );
 }
 
 #[tokio::test]

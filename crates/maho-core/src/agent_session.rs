@@ -1164,6 +1164,8 @@ struct AgentSessionState {
     agent_end_continuation: Option<&'static str>,
     /// senpi `_resumeQueueAfterAbort`: a `keepQueued` abort lets the kept queue start once the run settled.
     resume_queue_after_abort: bool,
+    /// This run's end already gave up waiting for its detached listeners, so its settle does not wait again.
+    listener_wait_given_up: bool,
     /// True when the last `AgentEnd` finished with an unretried `StopReason::Error`.
     last_turn_ended_with_error: bool,
     probe_phase: crate::retry_fallback::hint_policy::ProbePhase,
@@ -6497,6 +6499,7 @@ impl AgentSession {
             pending_agent_end: None,
             agent_end_continuation: None,
             resume_queue_after_abort: false,
+            listener_wait_given_up: false,
             last_turn_ended_with_error: false,
             probe_phase: crate::retry_fallback::hint_policy::ProbePhase::Idle,
             hint_deadline_ms: None,
@@ -16198,8 +16201,9 @@ impl AgentSession {
 
     /// senpi `queueMayContinue` (senpi#9618): the generation of the answer that queued input may follow now. The
     /// agent loop reads the queue before its run ends, so input that joins it later (while an automatic
-    /// compaction or the settle boundary works) has no other reader. A stop, a hold, a refused compaction and a
-    /// failed answer keep it waiting; the last has its own decision, with the usage check.
+    /// compaction or the settle boundary works) has no other reader. A stop, a hold and a refused compaction keep
+    /// it waiting. A failed answer and a run its deadline stopped have their own decision below: the first checks
+    /// the usage hold, the second (`current_deadline` is the stop, not the limit) arms a new deadline.
     fn queue_may_follow_answer(&self, ran_behind: Option<u64>) -> Option<u64> {
         if self.agent.signal().is_some()
             || !self.agent.has_queued_messages()
@@ -16240,6 +16244,7 @@ impl AgentSession {
     async fn finish_provider_turn(&self) -> Result<(), String> {
         let mut ran_behind = None;
         loop {
+            self.state().listener_wait_given_up = false;
             let outcome = heap_future(|| self.finish_provider_turn_retrying()).await;
             self.end_unhandled_retry();
             let retry_cancelled = outcome? == TurnRetryOutcome::RetryCancelled;
@@ -16342,11 +16347,15 @@ impl AgentSession {
                 && !retry_cancelled
                 && self.agent.signal().is_none()
                 && !self.state().user_aborted;
-            if may_continue && self.settle_own_listener_work().await {
-                match self.run_queue_behind_answer(&mut ran_behind).await {
-                    QueueBehindAnswer::Waits => {}
-                    QueueBehindAnswer::Ran => continue,
-                    QueueBehindAnswer::Refused => return Ok(()),
+            if may_continue {
+                let drained = self.settle_own_listener_work().await;
+                self.state().listener_wait_given_up = !drained;
+                if drained {
+                    match self.run_queue_behind_answer(&mut ran_behind).await {
+                        QueueBehindAnswer::Waits => {}
+                        QueueBehindAnswer::Ran => continue,
+                        QueueBehindAnswer::Refused => return Ok(()),
+                    }
                 }
             }
             // senpi `retryExhaustionAllowsQueuedContinuation` (senpi#6868): a terminal provider error ends the agent
@@ -26513,7 +26522,10 @@ impl AgentSession {
         if self.is_streaming() {
             self.agent.wait_for_idle().await;
         }
-        self.settle_own_listener_work().await;
+        let given_up = std::mem::take(&mut self.state().listener_wait_given_up);
+        if !given_up {
+            self.settle_own_listener_work().await;
+        }
         let required_compaction = self
             .state()
             .required_compaction_admission_error
