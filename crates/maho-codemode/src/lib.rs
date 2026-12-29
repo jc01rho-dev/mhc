@@ -489,23 +489,29 @@ fn themed_status(tui_theme: Option<&maho_ext_api::Theme>, status: Option<&str>) 
 /// A reload disposes the kernels together with every live cell, so it must wait for detached
 /// cells to settle instead of cancelling them and the completion wake they owe the session.
 fn reload_veto(cells: &EvalDetachedCellManager) -> Option<maho_ext_api::SessionBeforeEventResult> {
-    let live = cells.live_cells(None, None);
-    if live.is_empty() {
+    let unfinished = cells.unfinished_cells();
+    if unfinished.is_empty() {
         return None;
     }
-    let ids = live
+    let names = unfinished
         .iter()
-        .map(|cell| cell.cell_id.as_str())
+        .map(|(cell_id, language)| format!("{cell_id} ({})", language_name(*language)))
         .collect::<Vec<_>>()
         .join(", ");
     Some(maho_ext_api::SessionBeforeEventResult {
         cancel: Some(true),
         reason: Some(format!(
-            "{} eval cell(s) still running: {ids} - wait for them to finish or stop them (eval action \"stop\") before reloading.",
-            live.len()
+            "{} eval cell(s) not finished: {names} - wait for them to finish or stop them (eval action \"stop\") before reloading.",
+            unfinished.len()
         )),
         ..Default::default()
     })
+}
+
+fn language_name(language: crate::tool::types::EvalLanguage) -> &'static str {
+    match language {
+        crate::tool::types::EvalLanguage::Js => "js",
+    }
 }
 
 fn create_extension_cells(
@@ -1166,7 +1172,55 @@ mod reload_veto_tests {
         assert_eq!(veto.cancel, Some(true));
         assert!(veto.reason.expect("veto reason").contains("cell-1"));
         assert!(cells.cancel_without_interrupt(&cell));
+        // The cell ended, but its completion notice is still owed: the reload waits for it too.
+        let owed =
+            reload_veto(&cells).expect("an ended cell with its notice owed still vetoes reload");
+        assert!(
+            owed.reason.expect("veto reason").contains("cell-1 (js)"),
+            "the veto names the cell and its language"
+        );
+        cells
+            .flush_notifications()
+            .await
+            .expect("notification flush");
         assert!(reload_veto(&cells).is_none());
+    }
+
+    #[tokio::test]
+    async fn an_owed_notice_stops_holding_the_reload_after_the_pause_grace() {
+        let clock = Arc::new(std::sync::Mutex::new(1_000.0_f64));
+        let read_clock = Arc::clone(&clock);
+        let mut cells = EvalDetachedCellManager::new(DetachedCellManagerOptions {
+            now: Arc::new(move || *read_clock.lock().expect("clock")),
+            ..Default::default()
+        });
+        let input = EvalToolInput {
+            language: EvalLanguage::Js,
+            code: "1".into(),
+            summary: "check".into(),
+            action: None,
+            timeout: None,
+            on_timeout: None,
+            reset: None,
+            isolate: None,
+        };
+        let cell = cells.create("cell-1".into(), input).expect("create cell");
+        cells.bind_kernel(
+            &cell,
+            Arc::new(|| maho_ext_api::AgentToolResult::text("")),
+            Arc::new(|| (None, vec![])),
+        );
+        assert!(cells.detach(&cell));
+        assert!(cells.cancel_without_interrupt(&cell));
+        assert!(reload_veto(&cells).is_some());
+
+        *clock.lock().expect("clock") +=
+            crate::timeouts::idle_timeout::DEFAULT_MAX_PAUSE_GRACE_MS as f64 + 1.0;
+
+        assert!(
+            reload_veto(&cells).is_none(),
+            "a notice owed for longer than the grace no longer holds the reload"
+        );
         cells
             .flush_notifications()
             .await

@@ -37,6 +37,7 @@ async fn concurrent_snapshots_are_delivered_in_enqueue_order() {
             })
         }),
         spill_path: None,
+        on_delivered: None,
     });
     queue.enqueue(PendingDetachedNotification {
         snapshot: Box::new(move || {
@@ -46,6 +47,7 @@ async fn concurrent_snapshots_are_delivered_in_enqueue_order() {
             })
         }),
         spill_path: None,
+        on_delivered: None,
     });
     tokio::time::timeout(Duration::from_secs(2), second_started_rx)
         .await
@@ -83,6 +85,7 @@ async fn flush_propagates_current_batch_failure() {
             })
         }),
         spill_path: None,
+        on_delivered: None,
     });
     let flush = queue.flush();
     tokio::pin!(flush);

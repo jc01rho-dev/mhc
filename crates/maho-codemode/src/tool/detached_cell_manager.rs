@@ -82,6 +82,9 @@ pub struct EvalDetachedCellManager {
     detached: Vec<(String, ManagedCellHandle)>,
     terminal_snapshots: TerminalSnapshotStore,
     notification_queue: DetachedNotificationQueue,
+    /// Ended detached cells whose completion notice was not handed to the notifier yet: cell id, language,
+    /// start time and the time it ended, in the order they ended.
+    unannounced: Arc<Mutex<Vec<(String, EvalLanguage, f64, f64)>>>,
 }
 
 impl EvalDetachedCellManager {
@@ -104,6 +107,7 @@ impl EvalDetachedCellManager {
             detached: Vec::new(),
             terminal_snapshots,
             notification_queue,
+            unannounced: Arc::default(),
         }
     }
 
@@ -276,9 +280,27 @@ impl EvalDetachedCellManager {
                 managed.notification_queued = true;
                 let cell = cell.clone();
                 let now = self.options.now.clone();
+                let ended_at_ms = now();
+                let unannounced = Arc::clone(&self.unannounced);
+                let delivered_id = managed.source.cell_id.clone();
+                self.unannounced
+                    .lock()
+                    .expect("unannounced cells poisoned")
+                    .push((
+                        managed.source.cell_id.clone(),
+                        managed.source.input.language,
+                        managed.source.started_at_ms,
+                        ended_at_ms,
+                    ));
                 self.notification_queue
                     .enqueue(PendingDetachedNotification {
                         spill_path: managed.spill_path.clone(),
+                        on_delivered: Some(Box::new(move || {
+                            unannounced
+                                .lock()
+                                .expect("unannounced cells poisoned")
+                                .retain(|(cell_id, _, _, _)| cell_id != &delivered_id);
+                        })),
                         snapshot: Box::new(move || {
                             Box::pin(async move {
                                 let outcome = cell
@@ -506,6 +528,43 @@ impl EvalDetachedCellManager {
             .collect();
         live.sort_by(|left, right| left.started_at_ms.total_cmp(&right.started_at_ms));
         live
+    }
+
+    /// Cells a teardown would cut short: live, being interrupted, or ended with their completion notice still owed. An
+    /// ended cell counts for a bounded time only: a write hook that never returns would keep its notice back forever.
+    pub fn unfinished_cells(&self) -> Vec<(String, EvalLanguage)> {
+        let now = (self.options.now)();
+        let mut unfinished: Vec<(f64, String, EvalLanguage)> = self
+            .cells
+            .iter()
+            .filter_map(|(_, cell)| {
+                let cell = cell.lock().expect("managed cell poisoned");
+                (detached_cell_is_active(cell.source.state) || cell.interrupt_outcome.is_some())
+                    .then(|| {
+                        (
+                            cell.source.started_at_ms,
+                            cell.source.cell_id.clone(),
+                            cell.source.input.language,
+                        )
+                    })
+            })
+            .collect();
+        for (cell_id, language, started_at_ms, ended_at_ms) in self
+            .unannounced
+            .lock()
+            .expect("unannounced cells poisoned")
+            .iter()
+        {
+            if now - ended_at_ms < crate::timeouts::idle_timeout::DEFAULT_MAX_PAUSE_GRACE_MS as f64
+            {
+                unfinished.push((*started_at_ms, cell_id.clone(), *language));
+            }
+        }
+        unfinished.sort_by(|left, right| left.0.total_cmp(&right.0));
+        unfinished
+            .into_iter()
+            .map(|(_, cell_id, language)| (cell_id, language))
+            .collect()
     }
 
     pub fn list(&self) -> (Vec<EvalDetachedCellSnapshot>, Vec<EvalDetachedCellSnapshot>) {
