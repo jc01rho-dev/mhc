@@ -14,7 +14,7 @@ static BINDING: OnceLock<Option<HostWatchdogConfig>> = OnceLock::new();
 pub fn host_watchdog_binding() -> Option<HostWatchdogConfig> {
     // Outside the OnceLock: reading the supervisor's stdin must not happen while another caller waits on this
     // initializer, and `init_internal_host_bootstrap` keeps its own OnceLock and never re-enters this getter.
-    let snapshot: HashMap<String, String> = std::env::vars().collect();
+    let snapshot: HashMap<String, String> = maho_support::env_vars().collect();
     let candidate = !cfg!(windows)
         && crate::host_watchdog::read_host_watchdog_config_from_brand_env(&snapshot).is_some();
     if candidate {
@@ -76,7 +76,7 @@ pub fn internal_host_transport(
 ) -> std::io::Result<InternalHostTransport> {
     // senpi runs the bootstrap at import time; the CLI entry should call it first (and scrub the marker). A socket
     // host reads nothing from stdin, so running it here, once, is equivalent when the entry has not.
-    crate::internal_bootstrap::init_internal_host_bootstrap(&std::env::vars().collect())
+    crate::internal_bootstrap::init_internal_host_bootstrap(&maho_support::env_vars().collect())
         .map_err(std::io::Error::other)?;
     let bootstrap = crate::internal_bootstrap::get_internal_host_bootstrap();
     let watchdog_config = configured.map(|mut config| {

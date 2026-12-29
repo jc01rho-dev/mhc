@@ -79,7 +79,9 @@ impl AmbientAuthStatusReader {
 pub async fn probe_ambient_claude_auth_status(executable: &Path, timeout_ms: u64) -> bool {
     // The probe sees the ambient lane's own environment, so a host key the turn would never see cannot read as a login.
     let ambient = crate::auth_environment::without_bare_mode(
-        &crate::auth_environment::strip_ambient_auth_environment(&std::env::vars().collect()),
+        &crate::auth_environment::strip_ambient_auth_environment(
+            &maho_support::env_vars().collect(),
+        ),
     );
     let Ok(mut child) = tokio::process::Command::new(executable)
         .args(["auth", "status"])

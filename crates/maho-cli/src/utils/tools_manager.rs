@@ -165,7 +165,7 @@ pub fn get_tool_path(tool: Tool) -> Option<String> {
     get_tool_path_in(
         tool,
         Path::new(&crate::config::get_bin_dir()),
-        &std::env::vars().collect(),
+        &maho_support::env_vars().collect(),
         if cfg!(windows) {
             "win32"
         } else if cfg!(target_os = "macos") {
@@ -473,7 +473,7 @@ pub async fn ensure_tool(tool: Tool, on_status: impl FnMut(ToolStatus)) -> Optio
     ensure_tool_in(
         tool,
         Path::new(&crate::config::get_bin_dir()),
-        &std::env::vars().collect(),
+        &maho_support::env_vars().collect(),
         platform,
         architecture,
         on_status,

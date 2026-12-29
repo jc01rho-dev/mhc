@@ -79,7 +79,8 @@ impl HostDrainChannels {
 }
 
 pub fn arm_host_drain_channels(hooks: HostDrainChannelHooks) -> HostDrainChannels {
-    let generation = crate::host_stop_intent::host_child_generation(&std::env::vars().collect());
+    let generation =
+        crate::host_stop_intent::host_child_generation(&maho_support::env_vars().collect());
     let watch_file = generation
         .as_ref()
         .map(|generation| generation.child_drain_request_file.clone());
@@ -236,7 +237,7 @@ pub fn arm_host_drain_channels(hooks: HostDrainChannelHooks) -> HostDrainChannel
 
 /// The endpoint daemon directory a supervised host child was told at spawn; a host started bare has none.
 fn endpoint_daemon_paths() -> Option<crate::host_daemon_paths::HostDaemonPaths> {
-    let env: std::collections::HashMap<String, String> = std::env::vars().collect();
+    let env: std::collections::HashMap<String, String> = maho_support::env_vars().collect();
     let daemon_dir = env
         .get(crate::host_daemon_paths::HOST_DAEMON_DIR_ENV)
         .filter(|value| !value.is_empty())?;

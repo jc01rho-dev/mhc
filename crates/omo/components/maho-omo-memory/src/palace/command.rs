@@ -60,7 +60,7 @@ impl PalaceCommandContext {
             ui: Some(Arc::new(ExtensionUiPalace {
                 ui: Arc::clone(&context.ui),
             })),
-            env: std::env::vars().collect(),
+            env: maho_support::env_vars().collect(),
             platform: host_platform(),
             output: Some(Arc::new(|text: &str| println!("{text}"))),
             exec: Some(system_palace_exec()),

@@ -336,7 +336,7 @@ async fn local_packages_accumulate_and_resolve_in_the_persistent_kernel() {
         artifacts_dir: root.path().join("artifacts"),
         cwd: cwd.clone(),
         runtime: "bun".into(),
-        env: std::env::vars().collect(),
+        env: maho_support::env_vars().collect(),
         settings: Default::default(),
     }));
     let kernel = JavaScriptKernel::start(&cwd, "managed-installs", 2, None)

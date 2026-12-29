@@ -104,7 +104,7 @@ impl ExtensionUi for Ui {
 }
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let source = std::env::args()
+    let source = maho_support::args_lossy()
         .nth(1)
         .ok_or("expected installed package source path")?;
     let fixture = tempfile::tempdir()?;

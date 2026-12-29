@@ -74,7 +74,7 @@ fn begin_handover_command(
         std::env::consts::OS
     };
     let mut env = std::collections::BTreeMap::<String, String>::new();
-    for (name, value) in std::env::vars() {
+    for (name, value) in maho_support::env_vars() {
         if crate::host_daemon_env::daemon_env_is_allowed(&name, platform) {
             env.insert(name, value);
         }

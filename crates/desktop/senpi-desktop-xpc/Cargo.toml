@@ -8,6 +8,7 @@ license = "MIT"
 name = "senpi_desktop_xpc"
 
 [dependencies]
+maho-support = { path = "../../maho-support" }
 sha2.workspace = true
 thiserror.workspace = true
 

@@ -335,7 +335,7 @@ impl MemoryCommandDeps {
     pub fn environment(&self) -> BTreeMap<String, String> {
         self.env
             .clone()
-            .unwrap_or_else(|| std::env::vars().collect())
+            .unwrap_or_else(|| maho_support::env_vars().collect())
     }
 
     /// Sessions directory resolved for a context: the configured root or `<agentDir>/sessions`.

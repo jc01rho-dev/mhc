@@ -48,7 +48,7 @@ impl Ic8Harness {
         let clock = super::supervisor_test_signals::create_test_clock(&path, 1000.0)
             .map_err(|error| error.to_string())?;
         let exit = self.exit_resources.open_server().await?;
-        let mut env: BTreeMap<String, String> = std::env::vars().collect();
+        let mut env: BTreeMap<String, String> = maho_support::env_vars().collect();
         env.insert(
             "OMO_MEMORY_SUPERVISOR_EXIT_PORT".into(),
             exit.port.to_string(),

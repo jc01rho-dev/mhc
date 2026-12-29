@@ -115,7 +115,7 @@ async fn resolve_stored_reference_with_reader(
         env: None,
     });
     let env = env.map(|overlay| {
-        let mut merged: HashMap<String, String> = std::env::vars().collect();
+        let mut merged: HashMap<String, String> = maho_support::env_vars().collect();
         merged.extend(overlay);
         merged
     });
@@ -215,7 +215,7 @@ fn resolve_stored_reference(
     });
     // `{ ...process.env, ...credential.env }` when the credential carries env, else the process env.
     let env = env.map(|overlay| {
-        let mut merged: HashMap<String, String> = std::env::vars().collect();
+        let mut merged: HashMap<String, String> = maho_support::env_vars().collect();
         merged.extend(overlay);
         merged
     });

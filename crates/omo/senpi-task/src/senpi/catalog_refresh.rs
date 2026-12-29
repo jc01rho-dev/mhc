@@ -60,7 +60,7 @@ pub fn recheck_after_catalog_refresh<T>(
         Some(env) => OFFLINE_ENV_NAMES
             .iter()
             .any(|name| env.get(*name).is_some_and(|value| is_offline(value))),
-        None => std::env::vars()
+        None => maho_support::env_vars()
             .any(|(key, value)| OFFLINE_ENV_NAMES.contains(&key.as_str()) && is_offline(&value)),
     };
     let options = CatalogRefreshOptions {

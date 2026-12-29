@@ -1301,7 +1301,7 @@ mod shell_lifecycle_tests {
                     redact_secrets_in_output: false,
                     signal: AbortSignal::default(),
                     timeout: None,
-                    env: std::env::vars().collect(),
+                    env: maho_support::env_vars().collect(),
                     session_id: None,
                 },
             ),

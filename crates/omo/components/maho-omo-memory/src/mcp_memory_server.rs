@@ -93,7 +93,7 @@ impl MemoryMcpRequestOptions {
     pub fn from_process() -> std::io::Result<Self> {
         Ok(Self {
             cwd: std::env::current_dir()?,
-            env: std::env::vars().collect(),
+            env: maho_support::env_vars().collect(),
         })
     }
 }

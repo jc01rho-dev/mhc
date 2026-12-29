@@ -13,7 +13,7 @@ pub const CLAUDE_SDK_ROOT_ENV: &str = "MAHO_CLAUDE_AGENT_SDK_ROOT";
 pub const CURSOR_PROVIDER: &str = "cursor-cli-oauth";
 
 pub fn environment_from_process() -> BTreeMap<String, String> {
-    std::env::vars().collect()
+    maho_support::env_vars().collect()
 }
 
 fn settings_json(settings: &SettingsManager) -> (serde_json::Value, serde_json::Value) {

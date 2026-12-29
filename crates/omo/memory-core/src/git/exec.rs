@@ -365,7 +365,7 @@ fn run_git_command_raw(
 fn environment_value(options: &GitExecOptions, name: &str) -> Option<String> {
     let has_caller_env = options.env.keys().any(|key| key != "GIT_OPTIONAL_LOCKS");
     let value = if !has_caller_env {
-        std::env::vars()
+        maho_support::env_vars()
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v)
     } else {

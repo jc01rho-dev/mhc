@@ -16,6 +16,7 @@ name = "omo-git-bash"
 path = "src/main.rs"
 
 [dependencies]
+maho-support = { path = "../../maho-support" }
 maho-mcp-stdio-core.workspace = true
 maho-utils.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }

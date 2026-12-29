@@ -1,7 +1,7 @@
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    let mut args = std::env::args().skip(1);
+    let mut args = maho_support::args_lossy().skip(1);
     let mut scenario = None;
     let mut out = None;
     let mut omo = false;

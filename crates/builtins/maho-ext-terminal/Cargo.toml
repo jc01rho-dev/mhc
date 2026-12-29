@@ -7,6 +7,7 @@ license = "MIT"
 autotests = false
 
 [dependencies]
+maho-support = { path = "../../maho-support" }
 sha2 = "=0.10.9"
 indexmap = "=2.14.0"
 fancy-regex = "=0.16.2"

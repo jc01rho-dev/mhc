@@ -62,7 +62,8 @@ pub async fn ensure_prepared_host(
     use crate::host_decision::{HostDecision, RefuseReason};
     let socket = normalize_socket_path(socket);
     // senpi `stopDeadline`: one budget for every stopping generation this ensure waits out.
-    let budget_ms = crate::host_ensure_stop::stop_wait_budget_ms(&std::env::vars().collect());
+    let budget_ms =
+        crate::host_ensure_stop::stop_wait_budget_ms(&maho_support::env_vars().collect());
     let stop_deadline = tokio::time::Instant::now()
         + std::time::Duration::from_millis(
             prepared
@@ -232,7 +233,7 @@ pub async fn ensure_prepared_host(
                 pid: owner.pid,
                 process_start_time: owner.process_start_time.clone(),
             },
-            crate::host_ensure_stop::default_stop_timeout_ms(&std::env::vars().collect()),
+            crate::host_ensure_stop::default_stop_timeout_ms(&maho_support::env_vars().collect()),
             &crate::host_ensure_stop::StopTarget {
                 daemon_dir: prepared.paths.dir.clone(),
                 generation: crate::host_daemon_paths::generation_paths(
@@ -998,7 +999,7 @@ async fn ensure_host_in_key_root(
         instance_id: instance_id.clone(),
     };
     let env = host_env(
-        std::env::vars().collect(),
+        maho_support::env_vars().collect(),
         &options.env,
         &agent_dir.to_string_lossy(),
         &daemon_dir.to_string_lossy(),
@@ -1230,7 +1231,8 @@ mod tests {
             },
             |_| {},
         );
-        let budget = crate::host_ensure_stop::stop_wait_budget_ms(&std::env::vars().collect());
+        let budget =
+            crate::host_ensure_stop::stop_wait_budget_ms(&maho_support::env_vars().collect());
         let started = tokio::time::Instant::now();
 
         let outcome = ensure_prepared_host(

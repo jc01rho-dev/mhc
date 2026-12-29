@@ -196,7 +196,7 @@ pub fn mount_team_runtime(
                 entry_path: maho_omo_task::engine::MEMBER_EXTENSION_ENTRY.into(),
                 inherited_extensions: Some(
                     senpi_task::runners::rpc::parent_extensions::parse_extension_entries(
-                        &std::env::args().collect::<Vec<_>>(),
+                        &maho_support::args_lossy().collect::<Vec<_>>(),
                     ),
                 ),
             },
@@ -209,7 +209,7 @@ pub fn mount_team_runtime(
             component.engine.manager.clone(),
             senpi_task::runners::rpc_host::session_role::read_session_ancestry(
                 &serde_json::json!({"sessionContext": api.profile.session_context}),
-                &std::env::vars().collect(),
+                &maho_support::env_vars().collect(),
             )
             .map(|ancestry| maho_omo_task::team_service::TeamLeadAncestry {
                 depth: ancestry.depth,

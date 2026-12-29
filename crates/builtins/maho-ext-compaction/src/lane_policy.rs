@@ -106,7 +106,7 @@ fn provider_settings(
     Ok(maho_ext_anthropic_subscription::settings::load(
         &provider_blocks(snapshot.get_global()),
         &provider_blocks(snapshot.get_project()),
-        &provider_environment(std::env::vars()),
+        &provider_environment(maho_support::env_vars()),
     ))
 }
 

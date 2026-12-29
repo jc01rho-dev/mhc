@@ -166,7 +166,7 @@ impl SupervisorDrain {
         }
         (self.begin_stopping)();
         supervisor_log("draining into the next generation");
-        let env: std::collections::HashMap<String, String> = std::env::vars().collect();
+        let env: std::collections::HashMap<String, String> = maho_support::env_vars().collect();
         let grace_ms = crate::host_lifecycle::resolve_handoff_grace_ms(&env);
         self.arm_grace(grace_ms, grace_ms);
         self.arm_retirement(crate::host_lifecycle::resolve_handoff_retire_ms(&env));

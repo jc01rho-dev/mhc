@@ -482,7 +482,7 @@ fn trusted_respawn_launch(
                 entry_path: MEMBER_EXTENSION_ENTRY.into(),
                 inherited_extensions: Some(
                     senpi_task::runners::rpc::parent_extensions::parse_extension_entries(
-                        &std::env::args().collect::<Vec<_>>(),
+                        &maho_support::args_lossy().collect::<Vec<_>>(),
                     ),
                 ),
             },

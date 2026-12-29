@@ -94,7 +94,7 @@ fn run_with_timeout(command: &[String], timeout_ms: u64) -> TmuxCommandResult {
         command: program.clone(),
         args: args.to_vec(),
         cwd: std::env::current_dir().unwrap_or_else(|_| ".".into()),
-        env: std::env::vars().collect(),
+        env: maho_support::env_vars().collect(),
         max_buffer: usize::MAX / 2,
         timeout_ms,
         termination_grace_ms: Some(100),

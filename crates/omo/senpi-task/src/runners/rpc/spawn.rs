@@ -55,7 +55,7 @@ impl Default for RpcSpawnRuntime {
             is_bun_binary: false,
             exec_path: "node".to_string(),
             platform: node_platform().to_string(),
-            parent_env: std::env::vars().collect(),
+            parent_env: maho_support::env_vars().collect(),
             resolve_rpc_entry: Arc::new(default_rpc_entry),
             resolve_senpi_executable: None,
             on_warning: None,

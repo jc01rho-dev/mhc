@@ -7,6 +7,7 @@ license = "MIT"
 autotests = false
 
 [dependencies]
+maho-support = { path = "../../maho-support" }
 maho-ai = { path = "../../maho-ai" }
 maho-agent = { path = "../../maho-agent" }
 maho-interactive = { path = "../../maho-interactive" }

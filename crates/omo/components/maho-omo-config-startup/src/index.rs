@@ -438,11 +438,11 @@ impl Extension for ConfigStartupComponent {
     fn register(&self, api: &mut ExtensionApi) {
         // senpi loads every extension even for a launch that only prints metadata; those must not
         // touch the user's config, so the migration is skipped for them.
-        if crate::is_metadata_only_launch(&std::env::args().skip(1).collect::<Vec<_>>()) {
+        if crate::is_metadata_only_launch(&maho_support::args_lossy().skip(1).collect::<Vec<_>>()) {
             return;
         }
         let cwd = api.cwd.to_string_lossy().into_owned();
-        let mut env: BTreeMap<_, _> = std::env::vars().collect();
+        let mut env: BTreeMap<_, _> = maho_support::env_vars().collect();
         let home = env
             .get("HOME")
             .or_else(|| env.get("USERPROFILE"))

@@ -67,7 +67,7 @@ impl Drop for ClosesTap {
 
 pub(crate) fn run() -> Result<(), String> {
     signals::ignore_group_signals();
-    let args: Vec<String> = std::env::args().skip(2).collect();
+    let args: Vec<String> = maho_support::args_lossy().skip(2).collect();
     let spawner = parse_args(&args)?;
     // SAFETY: [FFI] getppid takes no arguments and cannot fail.
     let parent = unsafe { libc::getppid() };
@@ -94,7 +94,7 @@ pub(crate) fn run() -> Result<(), String> {
             return Err(
                 "refusing to run: the stream does not open with this helper's spawn token"
                     .to_owned(),
-            )
+            );
         }
     }
     let seam = Seam::from_env()?;

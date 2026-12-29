@@ -320,7 +320,7 @@ pub fn assembled_factories_with_mcp_registry(
     // `omo` feature; the MIT profile mounts the builtins alone.
     #[cfg(feature = "omo")]
     {
-        let env = std::env::vars().collect();
+        let env = maho_support::env_vars().collect();
         let process_cwd = std::env::current_dir().unwrap_or_default();
         // The mount belongs to the session whose agent dir the caller injected, not to the
         // process-global default: on reload `agent_dir` is the live session's `context.agent_dir`.
@@ -1144,7 +1144,7 @@ impl Extension for Task {
                 let parent_registry = super::task_runners::live_parent_registry(weak.clone());
                 // pin `engine-runners.ts` `buildProcessChildRunner`: a process child starts with `--no-extensions`, so the
                 // parent's own `-e`/`--extension` entries (a provider extension among them) reach it and its task host.
-                let inherited_extensions = senpi_task::runners::rpc::parent_extensions::parse_extension_entries(&std::env::args().collect::<Vec<_>>());
+                let inherited_extensions = senpi_task::runners::rpc::parent_extensions::parse_extension_entries(&maho_support::args_lossy().collect::<Vec<_>>());
                 let native = super::task_runners::native_rpc_options(
                     std::env::current_exe().map_err(|error| ExtensionFailure::new(error.to_string()))?,
                     &maho_core::config::get_agent_dir(), environment.clone(), inherited_extensions.clone());
@@ -1226,7 +1226,7 @@ impl Extension for Task {
                             host_shard_prewarm: engine.config["task"]["host_shard_prewarm"].as_str().map(str::to_owned),
                             resume_children: engine.config["task"]["resume_children"].as_bool(), reattach_on_reconcile: engine.config["task"]["reattach_on_reconcile"].as_bool(), residency_max_children: None,
                             platform: if cfg!(windows) {"win32"} else {std::env::consts::OS}.into(), state_dir: engine.store.state_dir().to_string_lossy().into_owned(),
-                            session_role: Arc::new(move ||senpi_task::runners::rpc_host::session_role::read_session_role(&serde_json::json!({"sessionContext":role_context}), &std::env::vars().collect())),
+                            session_role: Arc::new(move ||senpi_task::runners::rpc_host::session_role::read_session_role(&serde_json::json!({"sessionContext":role_context}), &maho_support::env_vars().collect())),
                             session_id: Arc::new(move ||id_parent().map(|session|session.session_id())), cwd: Arc::new(move ||cwd_parent().map(|session|session.cwd()).unwrap_or_default()),
                             host: Arc::new(super::task_host::PrewarmHost(host_assembly.clone())),
                             admit_task_store: Arc::new(move |_,store|admission.admit(store.into()).map_err(|error|eprintln!("host prewarm admission: {error}")).is_ok()),
@@ -1310,7 +1310,7 @@ impl Extension for Task {
                         state_dir: ownership.state_dir.clone(), team_bounds: ownership.team_bounds, load_runtime_state: None,
                     };
                     let member = senpi_task::team::member_extension::identity::is_team_member_process_from_env();
-                    let sweep_env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+                    let sweep_env: std::collections::BTreeMap<String, String> = maho_support::env_vars().collect();
                     let packaged = lsp_daemon::paths::packaged_runtime_defaults();
                     let logger = shared.logger();
                     let info_log = logger.clone();
@@ -1554,9 +1554,9 @@ impl Extension for Codemode {
                     Box::pin(super::codemode_services::complete(request, context))
                 }),
                 home_dir: maho_core::config::home_dir().into(),
-                environment: std::env::vars().collect(),
+                environment: maho_support::env_vars().collect(),
                 js_runtime: maho_codemode::extension::runtime_info::probe_js_runtime_info(
-                    &std::env::vars().collect(),
+                    &maho_support::env_vars().collect(),
                 ),
                 env_passthrough,
                 kernel_shell_windows: None,

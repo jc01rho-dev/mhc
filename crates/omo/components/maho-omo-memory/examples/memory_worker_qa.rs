@@ -24,8 +24,8 @@ async fn main() {
 }
 
 async fn run() -> Result<i32, String> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let env: BTreeMap<String, String> = std::env::vars().collect();
+    let args: Vec<String> = maho_support::args_lossy().skip(1).collect();
+    let env: BTreeMap<String, String> = maho_support::env_vars().collect();
     let executable = std::env::current_exe().map_err(|error| error.to_string())?;
     match args.first().map(String::as_str) {
         Some("--qa") => qa(&executable).await,
@@ -1086,7 +1086,7 @@ async fn qa_bwrap_broker_writes(
         .ok_or("broker socket directory missing")?
         .to_owned();
     let mut owner = FactsLockBrokerTask::start(broker);
-    let mut env: BTreeMap<String, String> = std::env::vars().collect();
+    let mut env: BTreeMap<String, String> = maho_support::env_vars().collect();
     env.insert(
         "MAHO_FACTS_LOCK_BROKER".into(),
         endpoint.to_string_lossy().into_owned(),
@@ -1264,7 +1264,7 @@ async fn qa_reflection(executable: &Path, dream: bool) -> Result<(), String> {
         .run;
     let identity = maho_omo_memory::identity_runtime::as_memory_identity(&context);
     let config = serde_json::json!({"memory":settings});
-    let mut env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+    let mut env: std::collections::BTreeMap<String, String> = maho_support::env_vars().collect();
     if dream {
         env.insert("DREAM_FIXTURE_EMPTY_LEDGERS".into(), "1".into());
     }

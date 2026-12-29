@@ -376,7 +376,7 @@ pub fn keybindings() -> &'static KeybindingDefinitions {
 }
 
 fn current_env() -> HashMap<String, String> {
-    std::env::vars().collect()
+    maho_support::env_vars().collect()
 }
 
 /// `KEYBINDING_NAME_MIGRATIONS`: legacy flat names to their namespaced ids, in order.

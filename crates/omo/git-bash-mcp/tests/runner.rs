@@ -27,7 +27,7 @@ fn write_fake_bash(directory: &Path, body: &str) -> String {
 }
 
 fn inherited_env(extra: &[(&str, &str)]) -> HashMap<String, String> {
-    let mut env: HashMap<String, String> = std::env::vars().collect();
+    let mut env: HashMap<String, String> = maho_support::env_vars().collect();
     for (key, value) in extra {
         env.insert((*key).to_owned(), (*value).to_owned());
     }

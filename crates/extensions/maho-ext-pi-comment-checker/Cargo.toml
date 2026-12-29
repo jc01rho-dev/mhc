@@ -12,6 +12,7 @@ default = []
 omo-core = ["dep:maho-comment-checker-core"]
 
 [dependencies]
+maho-support = { path = "../../maho-support" }
 maho-ext-api = { path = "../../maho-ext-api" }
 maho-comment-checker = { path = "../../maho-comment-checker" }
 futures.workspace = true

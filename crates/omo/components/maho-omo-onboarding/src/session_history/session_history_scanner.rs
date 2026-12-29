@@ -77,7 +77,7 @@ pub fn create_session_history_scanner(options: SessionHistoryOptions) -> Session
     let env = options
         .env
         .clone()
-        .unwrap_or_else(|| std::env::vars().collect());
+        .unwrap_or_else(|| maho_support::env_vars().collect());
     let now: super::types::NowFn = options
         .now
         .clone()

@@ -26,7 +26,9 @@ impl Drop for ProcessCleanup {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let executable = std::env::args().nth(1).ok_or("native mhc path required")?;
+    let executable = maho_support::args_lossy()
+        .nth(1)
+        .ok_or("native mhc path required")?;
     let root = tempfile::tempdir()?;
     let descriptor = RpcSpawnDescriptor {
         command: executable,

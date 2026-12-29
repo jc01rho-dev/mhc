@@ -2,7 +2,7 @@ use maho_ext_api::{Theme, ToolRenderContext, ToolRenderResultOptions};
 use serde_json::json;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let width = std::env::args()
+    let width = maho_support::args_lossy()
         .nth(1)
         .unwrap_or_else(|| "80".into())
         .parse::<usize>()?;

@@ -601,7 +601,7 @@ impl<'a> DefaultPackageManager<'a> {
             progress_callback: None,
             global_npm_root: std::sync::Mutex::new(None),
             home_dir,
-            env: std::env::vars().collect(),
+            env: maho_support::env_vars().collect(),
             builtin_extensions: Vec::new(),
         }
     }

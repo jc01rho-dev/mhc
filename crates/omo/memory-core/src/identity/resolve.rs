@@ -175,7 +175,7 @@ pub fn resolve_memory_identity_with_process_env(
     config_agent_value: Option<&str>,
     cwd: &Path,
 ) -> Result<MemoryIdentity, IdentityError> {
-    let env: BTreeMap<String, String> = std::env::vars().collect();
+    let env: BTreeMap<String, String> = maho_support::env_vars().collect();
     resolve_memory_identity(config_agent_value, cwd, &env)
 }
 

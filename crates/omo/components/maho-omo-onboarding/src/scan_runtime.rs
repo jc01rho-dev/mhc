@@ -135,7 +135,7 @@ impl OnboardingScanEnvironment {
     pub(crate) fn env_map(&self) -> BTreeMap<String, String> {
         self.env
             .clone()
-            .unwrap_or_else(|| std::env::vars().collect())
+            .unwrap_or_else(|| maho_support::env_vars().collect())
     }
 }
 

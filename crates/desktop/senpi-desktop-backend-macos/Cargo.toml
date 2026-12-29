@@ -9,6 +9,7 @@ name = "senpi_desktop_backend_macos"
 crate-type = ["rlib"]
 
 [target.'cfg(target_os = "macos")'.dependencies]
+maho-support = { path = "../../maho-support" }
 block2 = "=0.6.2"
 core-graphics = { version = "=0.25.0", features = ["highsierra"] }
 foreign-types = "=0.5.0"

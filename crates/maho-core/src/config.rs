@@ -592,7 +592,7 @@ pub fn home_dir_path() -> PathBuf {
 }
 
 pub fn current_env() -> HashMap<String, String> {
-    std::env::vars().collect()
+    maho_support::env_vars().collect()
 }
 
 /// senpi `getShareViewerBase`: the configured share viewer base (`<PREFIX>_SHARE_VIEWER_URL`, trimmed),

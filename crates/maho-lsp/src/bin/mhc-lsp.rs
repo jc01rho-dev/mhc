@@ -8,7 +8,7 @@
 async fn main() -> std::process::ExitCode {
     use maho_lsp::daemon;
     use std::process::ExitCode;
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = maho_support::args_lossy().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("serve") => {
             let socket = daemon::socket_from_args(&args[1..]);

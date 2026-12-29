@@ -91,7 +91,7 @@ impl CodemodeSessionManager {
             maho_process_env::env_scrub::withhold_registered(overlay);
         }
         let mut environment = crate::kernels::session_env::apply_session_environment(
-            &std::env::vars().collect(),
+            &maho_support::env_vars().collect(),
             options.session_env.as_ref(),
         );
         // senpi#5635: an eval kernel never inherits the host's hand-off variables.

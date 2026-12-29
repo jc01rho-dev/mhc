@@ -265,7 +265,7 @@ fn register_onboarding(
     let runtime = api.runtime.clone();
     let session_kind = api.profile.session_kind;
     let state_dir = component.state_dir.clone();
-    let skills_root = tour_skills_root(&std::env::vars().collect(), &component.skills_root);
+    let skills_root = tour_skills_root(&maho_support::env_vars().collect(), &component.skills_root);
     let process_forced = Arc::new(Mutex::new(false));
     // None is unclaimed; Some(None) is a successfully completed turn.
     let pending: Pending = Arc::new(Mutex::new(None::<Option<PendingRun>>));
@@ -703,7 +703,7 @@ fn session_tour_pointer(runtime: &ExtensionRuntime, skills_root: &str, cwd: &Pat
         commands.as_deref(),
         skills_root,
         cwd,
-        &std::env::vars().collect(),
+        &maho_support::env_vars().collect(),
     )
 }
 

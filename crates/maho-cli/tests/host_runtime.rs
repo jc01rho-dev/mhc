@@ -1613,7 +1613,7 @@ mod supervisor_policy {
             })
             .and_then(|entry| entry["data"]["identity"].as_str().map(str::to_owned))
             .expect("memory binding entry");
-        let env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+        let env: std::collections::BTreeMap<String, String> = maho_support::env_vars().collect();
         let root =
             memory_core::identity::layout::resolve_memory_root(&env, &probe_root().join("project"));
         let paths = memory_core::identity::layout::build_identity_paths(&root, &identity);
