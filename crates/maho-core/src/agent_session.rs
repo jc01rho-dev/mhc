@@ -15963,23 +15963,6 @@ impl AgentSession {
         hinted
     }
 
-    /// senpi `agent_end`: a post-turn compaction that failed was already reported by its
-    /// `compaction_end` and leaves the turn's own answer or provider error as the outcome. Only input
-    /// queued behind it makes the originating prompt reject, since that input cannot be admitted.
-    fn settle_failed_auto_compaction(&self, error: String) {
-        self.session_logger.warn(
-            "auto_compaction_failed",
-            Some(&serde_json::Map::from_iter([(
-                "error".to_owned(),
-                Value::String(error),
-            )])),
-        );
-        if !self.state().user_aborted && self.agent.has_queued_messages() {
-            self.state().required_compaction_admission_error =
-                Some(RequiredCompactionError.to_string());
-        }
-    }
-
     /// senpi `_checkCompaction` rung step: spend one overflow recovery rung and return its
     /// `keepRecentTokensOverride`. The second rung keeps nothing but the summary and the turn being
     /// answered, because a re-send still too long after the configured tail needs a smaller one.
@@ -16284,7 +16267,6 @@ impl AgentSession {
                 }
                 if continues {
                     self.flush_model_switch_markers();
-                    self.state().required_compaction_admission_error = None;
                     if let Err(error) = heap_future(|| self.agent.continue_boundary()).await {
                         self.settle_refused_continuation(error);
                         return Ok(());
@@ -16353,8 +16335,6 @@ impl AgentSession {
             // Every caller of `finish_provider_turn` holds `prompt_admission` until it returns, so no other
             // admission can start a run between the checks above and the lease armed here.
             self.flush_model_switch_markers();
-            // senpi: the continuation owns the queue now, so a stored admission rejection is stale.
-            self.state().required_compaction_admission_error = None;
             if let Err(error) =
                 heap_future(|| self.agent.continue_with_queued_messages(Default::default())).await
             {
@@ -16577,8 +16557,7 @@ impl AgentSession {
                                 false, &error,
                             );
                         self.state().compaction_skipped_too_small = too_small;
-                        self.settle_failed_auto_compaction(error);
-                        return Ok(TurnRetryOutcome::Settled);
+                        return Err(error);
                     }
                     if !will_retry {
                         return Ok(TurnRetryOutcome::Settled);
@@ -16852,10 +16831,8 @@ impl AgentSession {
                             let _auto = self.begin_auto_compaction();
                             heap_future(|| self.compact_for_model(None, &model, "threshold")).await
                         };
-                        if let Err(error) = result
-                            && !self.is_compaction_delegated()
-                        {
-                            self.settle_failed_auto_compaction(error);
+                        if !self.is_compaction_delegated() {
+                            result?;
                         }
                     }
                 }
@@ -17298,14 +17275,12 @@ impl AgentSession {
                     && !self.is_compaction_delegated()
                 {
                     self.emit(self.take_retry_failure(RequiredCompactionError.to_string()));
-                    self.settle_failed_auto_compaction(RequiredCompactionError.to_string());
                     return Ok(TurnRetryOutcome::Settled);
                 }
             }
             if let Err(error) = heap_future(|| self.revalidate_continuation_admission(false)).await
             {
-                self.emit(self.take_retry_failure(error.clone()));
-                self.settle_failed_auto_compaction(error);
+                self.emit(self.take_retry_failure(error));
                 return Ok(TurnRetryOutcome::Settled);
             }
             // The refusal belongs to the model that failed: a turn that moved on while the retry waited
@@ -26263,7 +26238,6 @@ impl AgentSession {
         self.agent
             .set_abort_server_side_fallback(Some(self.abort_server_side_fallback_enabled()));
         self.flush_model_switch_markers();
-        self.state().required_compaction_admission_error = None;
         if let Err(error) = self
             .agent
             .continue_with_queued_messages(Default::default())
@@ -26274,9 +26248,7 @@ impl AgentSession {
             self.idle_holds.run_settled();
             return Err(ContinueSessionError::Refused(error));
         }
-        let outcome = self.finish_provider_turn().await;
-        let required_compaction_error = self.state().required_compaction_admission_error.take();
-        let finish_error = outcome.err();
+        let finish_error = self.finish_provider_turn().await.err();
         if finish_error.is_none() {
             self.flush_pending_bash_messages();
         }
@@ -26288,7 +26260,7 @@ impl AgentSession {
         if let Some(error) = finish_error {
             return Err(ContinueSessionError::Failed(error));
         }
-        required_compaction_error.map_or(Ok(()), |error| Err(ContinueSessionError::Failed(error)))
+        Ok(())
     }
 
     async fn revalidate_scheduled_continuation_admission(&self) -> Result<(), String> {
@@ -28925,7 +28897,6 @@ impl AgentSession {
         if !self.is_streaming() {
             self.flush_model_switch_markers();
         }
-        self.state().required_compaction_admission_error = None;
         // Boxed: the agent run and its retry/compaction recovery futures are large enough that
         // holding them inline in this frame overflows a 2 MiB runtime thread stack.
         let input = maho_agent::agent::AgentPromptInput::Messages(messages);
@@ -28942,10 +28913,7 @@ impl AgentSession {
             }
             None => Box::pin(self.agent.prompt(input)).await,
         }
-        let outcome = Box::pin(self.finish_provider_turn()).await;
-        // senpi `_promptAgent`: the stored admission rejection fails this turn too, once it settled.
-        let required_compaction_error = self.state().required_compaction_admission_error.take();
-        let finish_error = outcome.err();
+        let finish_error = Box::pin(self.finish_provider_turn()).await.err();
         if finish_error.is_none() {
             self.flush_pending_bash_messages();
         }
@@ -28957,7 +28925,7 @@ impl AgentSession {
         if let Some(error) = finish_error {
             return Err(error);
         }
-        required_compaction_error.map_or(Ok(true), Err)
+        Ok(true)
     }
 
     pub async fn send_custom_message_content(
