@@ -581,7 +581,7 @@ mod tests {
         let short = std::path::Path::new("/project/file");
         assert_eq!(crate::path_facts::longest_lookup(short), short);
         let long: std::path::PathBuf = std::iter::once("/senpi-no-such-folder".to_owned())
-            .chain(std::iter::repeat("/name".to_owned()).take(4000))
+            .chain(std::iter::repeat_n("/name".to_owned(), 4000))
             .collect::<String>()
             .into();
         let start = crate::path_facts::longest_lookup(&long);
