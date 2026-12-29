@@ -4392,6 +4392,7 @@ dependencies = [
  "maho-ext-api",
  "maho-omo-claude-code",
  "maho-test-support",
+ "maho-tools",
  "nix 0.28.0",
  "serde_json",
  "tempfile",
