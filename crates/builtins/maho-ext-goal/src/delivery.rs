@@ -1238,7 +1238,9 @@ mod tests {
     #[tokio::test]
     async fn a_paused_or_blocked_goal_suppresses_the_todo_reminder() {
         use maho_ext_api::*;
-        let ctx = crate::test_context::context();
+        let mut ctx = crate::test_context::context();
+        // `has_pending_messages` reads the bound session's context actions.
+        let _session = crate::test_context::bind_session(&mut ctx);
         let todos = vec![todo_entry(true)];
         let capture = Arc::new(Capture::new());
         let transport = ExtensionRuntime::default();
