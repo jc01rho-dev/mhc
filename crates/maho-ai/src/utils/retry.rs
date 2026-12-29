@@ -1248,10 +1248,10 @@ mod tests {
     #[test]
     fn classifies_the_devin_try_a_different_model_answer_as_retryable() {
         assert!(is_retryable_assistant_error(&error_message(
-            "There is an issue with this request, please try a different model."
+            "Devin stream error invalid_argument: There is an issue with this request, please try a different model."
         )));
         assert!(!is_retryable_assistant_error(&error_message(
-            "invalid_argument: please try a different model"
+            "Devin stream error invalid_argument: max_tokens must be greater than or equal to 1"
         )));
     }
 

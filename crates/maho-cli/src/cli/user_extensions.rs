@@ -269,7 +269,8 @@ const PI_GOAL: &str = "pi-goal";
 
 /// senpi `shadowVendoredBuiltinExtensionPaths`: drop non-CLI extension paths whose nearest package
 /// is a vendored copy of an active builtin.
-/// An installed or named `pi-goal` yields to an active builtin `goal` as well (divergence from senpi).
+/// A `pi-goal` path yields to an active builtin `goal` as well, also one named on the command line
+/// (divergence from senpi).
 pub fn shadow_vendored_builtin_extensions(
     resources: &mut Vec<ResolvedResource>,
     selection: &super::default_extensions::BuiltinExtensionSelection,
