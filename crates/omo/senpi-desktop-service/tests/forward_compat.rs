@@ -127,7 +127,7 @@ fn capabilities() -> Value {
 fn accepts_capabilities_with_and_without_intervention_watch_and_display_asleep() {
     let newer = with(
         capabilities(),
-        json!({ "interventionWatch": "on", "displayAsleep": false }),
+        json!({ "interventionWatch": "on", "displayAsleep": false, "screenLockState": "unknown" }),
     );
     assert_eq!(
         [
@@ -143,10 +143,11 @@ fn rejects_mistyped_intervention_watch_or_display_asleep() {
     let wrong = [
         with(capabilities(), json!({ "interventionWatch": true })),
         with(capabilities(), json!({ "displayAsleep": "no" })),
+        with(capabilities(), json!({ "screenLockState": "maybe" })),
     ];
     assert_eq!(
         wrong.map(|value| is_desktop_capabilities(&value)),
-        [false, false]
+        [false, false, false]
     );
 }
 

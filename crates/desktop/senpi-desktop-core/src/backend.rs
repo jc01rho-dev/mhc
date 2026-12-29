@@ -15,7 +15,7 @@ use crate::protocol_results::EpochReason;
 use crate::report::ReportMode;
 use crate::types::{
     CaptureCaps, DesktopCapabilities, DesktopDisplay, DesktopPoint, DesktopWindow, DisplaySelector,
-    FrontWindow, KeyPriming, ScreenState, Target,
+    FrontWindow, KeyPriming, ScreenLockState, ScreenState, Target,
 };
 use crate::user_input::{UserInputFeed, UserPresses};
 
@@ -370,6 +370,12 @@ pub trait EpochSource: Send + Sync {
 
 /// Live lock and display-sleep state, safe to read from any thread.
 pub trait ScreenProbe: Send + Sync {
+    /// The live lock probe, preserving an unavailable result instead of
+    /// treating a failed read as unlocked.
+    fn display_status(&self) -> (Option<ScreenLockState>, bool) {
+        (None, self.screen_state(None).display_asleep)
+    }
+
     /// `display` names the display a request aims at; `None` means every
     /// display of the session.
     fn screen_state(&self, display: Option<&DisplaySelector>) -> ScreenState;
