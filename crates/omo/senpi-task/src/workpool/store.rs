@@ -164,7 +164,7 @@ impl WorkpoolStore {
         }
         // The gate covers only clones of this store. The admission grant and a worker process open stores of
         // their own, and a write between this read and this write would be lost.
-        let lock = open_lock(&path.with_extension("lock"))?;
+        let lock = open_lock(&path.with_extension("json.lock"))?;
         lock_file(&lock)?;
         let prior = self.load_unlocked(pool_id)?;
         let next = update(&prior)?;
