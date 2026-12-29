@@ -30,10 +30,7 @@ pub fn memory_report_dir(session_file: Option<&str>, session_id: Option<&str>) -
                 std::process::id()
             ))
         }
-        Some(file) => {
-            let base = file.strip_suffix(".jsonl").unwrap_or(file);
-            PathBuf::from(format!("{base}-artifacts")).join("memory")
-        }
+        Some(file) => crate::session_artifacts::session_artifacts_dir(file).join("memory"),
     }
 }
 

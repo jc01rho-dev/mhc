@@ -6,11 +6,7 @@ use std::{
 
 pub fn memory_report_dir(session_file: Option<&str>, session_id: &str) -> PathBuf {
     match session_file {
-        Some(file) => PathBuf::from(format!(
-            "{}-artifacts",
-            file.strip_suffix(".jsonl").unwrap_or(file)
-        ))
-        .join("memory"),
+        Some(file) => maho_core::session_artifacts::session_artifacts_dir(file).join("memory"),
         None => std::env::temp_dir().join(format!(
             "senpi-memory-report-{}-{session_id}",
             std::process::id()

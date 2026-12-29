@@ -2,11 +2,11 @@
 //!
 //! senpi's SessionInfo/SessionTreeNode come from core/session-manager.ts (plan todo 21); the
 //! search module carries the same field subset, and this component builds its own display tree from
-//! parentSessionPath. Session loading and deletion are host callbacks, so the todo-35 mode owns
-//! the filesystem and trash integration.
+//! parentSessionPath. Session loading is a host callback.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -1082,7 +1082,69 @@ pub enum PendingAction {
     ToggleScope,
     ToggleSort,
     ToggleNameFilter,
+    TogglePath(bool),
     Rename(String),
+    ConfirmDelete(Option<String>),
+    Delete(String),
+    Error(String),
+}
+
+/// A deleted session: how it went, and what of its files could not be removed with it.
+struct DeletedSession {
+    trashed: bool,
+    leftovers: Vec<String>,
+}
+
+/// Delete a session file, trying the `trash` CLI first, then falling back to unlink. The session's tool images and its
+/// artifacts directory go with it; when either cannot be removed the session is still deleted (its id is gone with the
+/// file) and `leftovers` names what stayed.
+fn delete_session_file(session_path: &str) -> Result<DeletedSession, String> {
+    use maho_rpc::tool_media_store::{
+        remove_tool_media, tool_media_root, tool_media_scope_of_session_file,
+    };
+    let path = Path::new(session_path);
+    // The header is read before the file goes: the media directory is named after the session id.
+    let media = tool_media_scope_of_session_file(path);
+    let mut trash = std::process::Command::new("trash");
+    if session_path.starts_with('-') {
+        trash.arg("--");
+    }
+    let trash = trash
+        .arg(session_path)
+        .stdin(std::process::Stdio::null())
+        .output();
+    let trashed = trash.as_ref().is_ok_and(|output| output.status.success()) || !path.exists();
+    if !trashed && let Err(error) = std::fs::remove_file(path) {
+        let hint = match &trash {
+            Err(error) => error.to_string(),
+            Ok(output) => String::from_utf8_lossy(&output.stderr)
+                .trim()
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_owned(),
+        };
+        return Err(if hint.is_empty() {
+            error.to_string()
+        } else {
+            let hint: String = hint.chars().take(200).collect();
+            format!("{error} (trash: {hint})")
+        });
+    }
+    let mut leftovers = Vec::new();
+    if let Some(scope) = media
+        && let Err(error) = remove_tool_media(&scope)
+    {
+        let root = tool_media_root(&scope).unwrap_or_default();
+        leftovers.push(format!(
+            "its images were not removed: {}: {error}",
+            root.display()
+        ));
+    }
+    if let Some(error) = maho_core::session_artifacts::remove_session_artifacts(session_path) {
+        leftovers.push(format!("its eval output was not removed: {error}"));
+    }
+    Ok(DeletedSession { trashed, leftovers })
 }
 
 pub type SessionSelectHandler = SessionPathHandler;
@@ -1123,6 +1185,8 @@ pub struct SessionSelectorComponent {
     on_exit: SessionCancelHandler,
     request_render: RenderRequest,
     rename_session: Option<SessionRenameHandler>,
+    /// The sessions deleted here. A load that was running then may still bring one back.
+    deleted: HashSet<String>,
     pending: Rc<RefCell<Option<PendingAction>>>,
 }
 
@@ -1205,6 +1269,7 @@ impl SessionSelectorComponent {
             on_exit,
             request_render,
             rename_session,
+            deleted: HashSet::new(),
             pending: Rc::new(RefCell::new(None)),
         };
         component.wire_list_events();
@@ -1283,6 +1348,65 @@ impl SessionSelectorComponent {
         list.on_rename_session = Some(Box::new(move |path| {
             *pending_rename.borrow_mut() = Some(PendingAction::Rename(path.to_owned()));
         }));
+        let pending_path = Rc::clone(&self.pending);
+        list.on_toggle_path = Some(Box::new(move |show_path| {
+            *pending_path.borrow_mut() = Some(PendingAction::TogglePath(show_path));
+        }));
+        let pending_confirmation = Rc::clone(&self.pending);
+        list.on_delete_confirmation_change = Some(Box::new(move |path| {
+            *pending_confirmation.borrow_mut() =
+                Some(PendingAction::ConfirmDelete(path.map(str::to_owned)));
+        }));
+        let pending_delete = Rc::clone(&self.pending);
+        list.on_delete_session = Some(Box::new(move |path| {
+            *pending_delete.borrow_mut() = Some(PendingAction::Delete(path.to_owned()));
+        }));
+        let pending_error = Rc::clone(&self.pending);
+        list.on_error = Some(Box::new(move |message| {
+            *pending_error.borrow_mut() = Some(PendingAction::Error(message.to_owned()));
+        }));
+    }
+
+    fn delete_session(&mut self, path: &str) {
+        self.header.set_confirming_delete_path(None);
+        let status = match delete_session_file(path) {
+            Ok(deleted) => {
+                self.deleted.insert(path.to_owned());
+                for sessions in [&mut self.current_sessions, &mut self.all_sessions]
+                    .into_iter()
+                    .flatten()
+                {
+                    sessions.retain(|session| session.info.path != path);
+                }
+                let sessions = match self.scope {
+                    SessionScope::Current => &self.current_sessions,
+                    SessionScope::All => &self.all_sessions,
+                };
+                self.session_list.borrow_mut().set_loaded_sessions(
+                    sessions.clone().unwrap_or_default(),
+                    self.scope == SessionScope::All,
+                );
+                let message = if deleted.trashed {
+                    "Session moved to trash"
+                } else {
+                    "Session deleted"
+                };
+                SessionSelectorStatusMessage {
+                    is_error: !deleted.leftovers.is_empty(),
+                    message: if deleted.leftovers.is_empty() {
+                        message.to_owned()
+                    } else {
+                        format!("{message}, but {}", deleted.leftovers.join("; "))
+                    },
+                }
+            }
+            Err(error) => SessionSelectorStatusMessage {
+                is_error: true,
+                message: format!("Failed to delete: {error}"),
+            },
+        };
+        self.header.set_status_message(Some(status));
+        (self.request_render)();
     }
 
     fn drain_pending(&mut self) {
@@ -1293,6 +1417,13 @@ impl SessionSelectorComponent {
             Some(PendingAction::ToggleScope) => self.toggle_scope(),
             Some(PendingAction::ToggleSort) => self.toggle_sort_mode(),
             Some(PendingAction::ToggleNameFilter) => self.toggle_name_filter(),
+            Some(PendingAction::TogglePath(show_path)) => self.set_show_path(show_path),
+            Some(PendingAction::ConfirmDelete(path)) => {
+                self.header.set_confirming_delete_path(path);
+                (self.request_render)();
+            }
+            Some(PendingAction::Delete(path)) => self.delete_session(&path),
+            Some(PendingAction::Error(message)) => self.set_error_status(&message),
             Some(PendingAction::Rename(path)) => {
                 // senpi only enters rename while the scope's load is settled.
                 if self.load_inflight(self.scope) || !self.can_rename {
@@ -1417,7 +1548,8 @@ impl SessionSelectorComponent {
                     // files newest first (intentional mhc divergence, see
                     // maho_core::session_discovery::session_files_newest_first), so the first
                     // rows painted are the sessions most likely to be resumed.
-                    if let Some(rows) = rows {
+                    if let Some(mut rows) = rows {
+                        rows.retain(|row| !self.deleted.contains(&row.info.path));
                         let partial = match scope {
                             SessionScope::Current => {
                                 self.current_sessions.get_or_insert_with(Vec::new)
@@ -1441,8 +1573,9 @@ impl SessionSelectorComponent {
                 LoadUpdate::Finished {
                     scope,
                     seq,
-                    sessions,
+                    mut sessions,
                 } => {
+                    sessions.retain(|session| !self.deleted.contains(&session.info.path));
                     self.set_load_inflight(scope, false);
                     match scope {
                         SessionScope::Current => self.current_sessions = Some(sessions.clone()),
@@ -1637,6 +1770,9 @@ impl Component for SessionSelectorComponent {
             self.rename_input.handle_input(data);
             return;
         }
+        // senpi takes a status message down after a few seconds. Here the next key does, so that it does not depend on
+        // a frame being drawn at that time.
+        self.header.set_status_message(None);
         self.session_list.borrow_mut().handle_input(data);
         self.drain_pending();
     }
@@ -1807,6 +1943,69 @@ mod tests {
             "later frame did not apply the loader result: {loaded}"
         );
         assert!(!loaded.contains("Loading"), "{loaded}");
+    }
+
+    /// senpi#3508: `/resume` deletes the confirmed session with its artifacts and its tool images.
+    #[test]
+    fn a_confirmed_delete_removes_the_session_with_its_files() {
+        let dir = tempfile::tempdir().expect("dir");
+        let file = dir.path().join("2026-11-02_loaded.jsonl");
+        std::fs::write(&file, "{\"type\":\"session\",\"id\":\"loaded\"}\n").expect("session");
+        let path = file.to_string_lossy().into_owned();
+        let artifacts = maho_core::session_artifacts::session_artifacts_dir(&path);
+        let scope = maho_rpc::tool_media_store::tool_media_scope_of_session_file(&file);
+        let media = maho_rpc::tool_media_store::tool_media_root(&scope.expect("scope"));
+        let media = media.expect("media root");
+        for owned in [&artifacts, &media] {
+            std::fs::create_dir_all(owned).expect("owned directory");
+            std::fs::write(owned.join("output"), "x").expect("owned file");
+        }
+        let session = SessionInfo {
+            path: path.clone(),
+            ..loaded_session()
+        };
+        let mut picker = SessionSelectorComponent::new(
+            &theme(),
+            keybindings(),
+            Box::new(move |_progress| vec![session.clone()]),
+            idle_loader(),
+            Box::new(|_| {}),
+            Box::new(|| {}),
+            Box::new(|| {}),
+            Box::new(|| {}),
+            None,
+            None,
+            None,
+            None,
+        );
+        picker.wait_for_load();
+        assert!(
+            picker
+                .render(200)
+                .join("\n")
+                .contains("SESSION-LOADED-MARKER")
+        );
+
+        // Without a confirmation nothing goes.
+        picker.handle_input("\x04");
+        assert!(picker.render(200).join("\n").contains("Delete session?"));
+        picker.handle_input("\x1b");
+        let kept = picker.render(200).join("\n");
+        assert!(!kept.contains("Delete session?"), "{kept}");
+        assert!(file.exists());
+
+        picker.handle_input("\x04");
+        picker.handle_input("\r");
+        let deleted = picker.render(200).join("\n");
+        assert!(!deleted.contains("Delete session?"), "{deleted}");
+        assert!(!deleted.contains("SESSION-LOADED-MARKER"), "{deleted}");
+        assert!(
+            deleted.contains("Session deleted") || deleted.contains("Session moved to trash"),
+            "{deleted}"
+        );
+        for gone in [&file, &artifacts, &media] {
+            assert!(!gone.exists(), "{}", gone.display());
+        }
     }
 
     type WatchedSummary =
