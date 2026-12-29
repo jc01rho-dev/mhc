@@ -273,7 +273,6 @@ impl TerminalSessionBundle {
             routing.sinks.background_state = Some(state.clone());
             routing.sinks.background_exit = Some(exit.clone());
         }
-        state(&self.background_snapshot());
         let parked = {
             let mut routing = self.routing.lock().expect("terminal routing");
             if routing.torndown {
@@ -281,6 +280,7 @@ impl TerminalSessionBundle {
             }
             std::mem::take(&mut routing.parked_exits)
         };
+        // The notices first, as in `notify_background_exit`: a print run ends once nothing is awaited.
         for id in parked {
             let view = self
                 .manager
@@ -292,6 +292,7 @@ impl TerminalSessionBundle {
                 exit(&id, &view);
             }
         }
+        state(&self.background_snapshot());
     }
     pub fn publish_state(&self, snapshot: &[MonitorSnapshotEntry], transition: bool) {
         let sink = self
