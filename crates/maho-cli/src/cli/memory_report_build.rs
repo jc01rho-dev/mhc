@@ -5,8 +5,9 @@ use serde_json::{Value, json};
 #[path = "memory_report_windows.rs"]
 mod windows;
 
-/// The process footprint, read once for every report of one request: each report written changes it.
-pub fn read_main_memory() -> Result<Value, String> {
+/// The process figures (`main`, and `heap` where the allocator keeps statistics), read once for every report of one
+/// request: each report written changes them.
+pub fn read_process_memory() -> Result<Value, String> {
     #[cfg(target_os = "linux")]
     let footprint = {
         let status =
@@ -22,20 +23,28 @@ pub fn read_main_memory() -> Result<Value, String> {
             libproc::libproc::pid_rusage::RUsageInfoV2,
         >(pid))?
     };
-    Ok(json!({ "footprint": footprint }))
+    let mut process = json!({ "main": { "footprint": footprint } });
+    if let Some(heap) = maho_tool_child::allocator::heap_stats() {
+        process["heap"] = json!({
+            "allocator": "jemalloc", "allocated": heap.allocated, "active": heap.active,
+            "resident": heap.resident, "mapped": heap.mapped, "retained": heap.retained,
+            "metadata": heap.metadata
+        });
+    }
+    Ok(process)
 }
 
 pub fn build_memory_report(
     session: &AgentSession,
     stamp: &str,
-    main: &Value,
+    process: &Value,
     regions: Option<&maho_core::memory_report::memory_report_regions::FootprintRegionsReading>,
 ) -> Value {
     let (resident, index) = session
         .with_session_manager(|manager| (manager.resident_store().size(), manager.index_figures()));
     let messages = session.runtime_message_figures();
     let mut report = json!({
-        "sessionId":session.session_id(), "takenAt":stamp, "pid":std::process::id(), "main":main,
+        "sessionId":session.session_id(), "takenAt":stamp, "pid":std::process::id(), "main":process["main"],
         "kernels": kernel_listings(),
         "residentStore":{"entries":resident.entries,"approxBytes":resident.approx_bytes,"utf8Bytes":resident.utf8_bytes},
         "runtimeMessages":{"count":messages.count,"utf16Units":messages.utf16_units,"representationBytes":messages.representation_bytes},
@@ -53,12 +62,8 @@ pub fn build_memory_report(
     if let Some(bytes) = maho_interactive::tui_renderer::previous_lines_bytes() {
         report["tui"] = json!({"previousLinesBytes": bytes});
     }
-    if let Some(heap) = maho_tool_child::allocator::heap_stats() {
-        report["heap"] = json!({
-            "allocator": "jemalloc", "allocated": heap.allocated, "active": heap.active,
-            "resident": heap.resident, "mapped": heap.mapped, "retained": heap.retained,
-            "metadata": heap.metadata
-        });
+    if let Some(heap) = process.get("heap") {
+        report["heap"] = heap.clone();
     }
     report
 }
