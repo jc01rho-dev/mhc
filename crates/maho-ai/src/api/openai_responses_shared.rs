@@ -2528,6 +2528,11 @@ fn finalize_response(
         )),
         None => status.clone(),
     };
+    if let Some(refused) =
+        crate::utils::stop_details::policy_stop_details(output.raw_stop_reason.as_deref())
+    {
+        output.stop_details = Some(refused);
+    }
     let mapped = map_stop_reason(status.as_deref(), incomplete_reason.as_deref())?;
     output.stop_reason = mapped.stop_reason;
     output.error_message = mapped.error_message;

@@ -38,4 +38,8 @@ async fn preserves_raw_finish_reasons_for_provider_error_stops() {
         message.error_message.as_deref(),
         Some("Provider finish_reason: content_filter")
     );
+    assert_eq!(
+        message.stop_details,
+        Some(maho_ai::types::AssistantStopDetails::Refusal { explanation: None })
+    );
 }

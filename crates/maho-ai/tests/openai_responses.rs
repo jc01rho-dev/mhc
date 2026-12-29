@@ -2632,6 +2632,10 @@ fn terminal_events_finalize_content_filtered_incomplete_as_non_retryable_errors(
         message.error_message.as_deref(),
         Some("Response incomplete: content_filter")
     );
+    assert_eq!(
+        message.stop_details,
+        Some(maho_ai::types::AssistantStopDetails::Refusal { explanation: None })
+    );
 }
 
 #[test]

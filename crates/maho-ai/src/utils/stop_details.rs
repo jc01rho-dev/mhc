@@ -22,6 +22,26 @@ static CYBER_FLAG_REFUSAL_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap_or_else(|e| panic!("{e}"))
 });
 
+/// Typed details for a stop the provider's policy caused, from the reason as the provider reported it: OpenAI-compatible
+/// completions, Responses, Gemini, and Bedrock (senpi#9570). Reasons that say something else went wrong (a malformed
+/// call, recitation) are not here.
+pub fn policy_stop_details(raw_stop_reason: Option<&str>) -> Option<AssistantStopDetails> {
+    matches!(
+        raw_stop_reason,
+        Some(
+            "content_filter"
+                | "incomplete.content_filter"
+                | "SAFETY"
+                | "PROHIBITED_CONTENT"
+                | "BLOCKLIST"
+                | "SPII"
+                | "guardrail_intervened"
+                | "content_filtered"
+        )
+    )
+    .then_some(AssistantStopDetails::Refusal { explanation: None })
+}
+
 /// Error text of an OpenAI-compatible `finish_reason: content_filter` stop.
 pub const CONTENT_FILTER_STOP_MESSAGE: &str = "Provider finish_reason: content_filter";
 
@@ -60,6 +80,12 @@ pub fn is_classifier_refusal(message: &AssistantMessage) -> bool {
         message.stop_details,
         Some(AssistantStopDetails::Refusal { .. } | AssistantStopDetails::Sensitive)
     ) {
+        return true;
+    }
+    // Recorded before its route marked it.
+    if message.stop_reason == StopReason::Error
+        && policy_stop_details(message.raw_stop_reason.as_deref()).is_some()
+    {
         return true;
     }
     let Some(text) = message.error_message.as_deref() else {
@@ -252,6 +278,31 @@ mod tests {
             None,
         );
         assert!(!is_classifier_refusal(&ordinary_policy_error));
+    }
+
+    /// senpi#9570: a session written before its route marked the refusal holds only the provider's stop reason.
+    #[test]
+    fn recognizes_a_recorded_refusal_by_the_providers_stop_reason() {
+        let recorded = |raw: &str, stop| AssistantMessage {
+            raw_stop_reason: Some(raw.into()),
+            ..message(stop, None, None)
+        };
+        for raw in ["content_filter", "incomplete.content_filter", "SAFETY"] {
+            assert!(
+                is_classifier_refusal(&recorded(raw, StopReason::Error)),
+                "{raw}"
+            );
+        }
+        for raw in ["network_error", "RECITATION", "OTHER"] {
+            assert!(
+                !is_classifier_refusal(&recorded(raw, StopReason::Error)),
+                "{raw}"
+            );
+        }
+        assert!(!is_classifier_refusal(&recorded(
+            "content_filter",
+            StopReason::Stop
+        )));
     }
 
     /// Covers the `isClassifierRefusal` assertions of "leaves successful and length-limited
