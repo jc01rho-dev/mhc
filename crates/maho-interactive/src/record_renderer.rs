@@ -80,6 +80,9 @@ fn entry_message(entry: &Value) -> Option<Value> {
     match entry["type"].as_str() {
         Some("message") => Some(entry["message"].clone()),
         Some("custom_message") => {
+            // The entry stamps an ISO string; the streamed custom message carries milliseconds, and
+            // `message_key` pairs the two rows by that value. An unreadable string becomes 0, as the
+            // session reader makes it.
             let timestamp = match &entry["timestamp"] {
                 Value::String(text) => Value::from(
                     maho_agent::harness::session::jsonl::legacy_v3::parse_iso_millis(text),
@@ -102,10 +105,10 @@ fn entry_message(entry: &Value) -> Option<Value> {
     }
 }
 
-/// Written for the model only, for example the wake of a finished background terminal.
+/// Written for the model only, for example the wake of a finished background terminal. A custom message
+/// always records `display` (`CustomMessage.display` has no default), so only an explicit `false` hides.
 fn is_hidden(message: &Value) -> bool {
-    message["role"] == "system"
-        || (message["role"] == "custom" && !message["display"].as_bool().unwrap_or(false))
+    message["role"] == "system" || (message["role"] == "custom" && message["display"] == false)
 }
 
 fn message_text(content: &Value) -> String {
@@ -385,6 +388,7 @@ impl RecordRenderer {
                 built_in_message_renderer(message["customType"].as_str().unwrap_or_default()),
                 self.theme.clone(),
                 markdown_theme,
+                // `outputPad`: the attach renderer has no output-padding setting, so senpi's default.
                 1,
             ))),
             other => {
@@ -538,6 +542,57 @@ mod tests {
         let text = rendered(&mut renderer);
         assert!(text.contains("for the attached terminal"), "{text}");
         assert!(!text.contains("for the model only"), "{text}");
+    }
+
+    #[test]
+    fn a_custom_entry_pairs_with_its_streamed_message_by_timestamp() {
+        let entry = json!({
+            "type": "custom_message", "id": "shown", "parentId": null,
+            "timestamp": "2026-01-01T00:00:01Z", "customType": "note",
+            "content": "for the attached terminal", "display": true,
+            "details": {"kind": "wake"},
+        });
+        let message = entry_message(&entry).expect("custom message");
+        assert_eq!(message["timestamp"], 1_767_225_601_000_i64, "{message}");
+        assert_eq!(message["role"], "custom");
+        assert_eq!(message["details"]["kind"], "wake");
+        assert_eq!(
+            RecordRenderer::message_key(&message),
+            RecordRenderer::message_key(&json!({
+                "role": "custom", "customType": "note", "content": "for the attached terminal",
+                "display": true, "details": {"kind": "wake"}, "timestamp": 1_767_225_601_000_i64,
+            }))
+        );
+
+        let mut renderer = renderer();
+        renderer.prepend(&[entry]);
+        renderer.accept(&json!({
+            "type": "message_start",
+            "message": {
+                "role": "custom", "customType": "note", "content": "for the attached terminal",
+                "display": true, "details": {"kind": "wake"}, "timestamp": 1_767_225_601_000_i64,
+            },
+        }));
+        assert_eq!(renderer.row_count(), 1, "the streamed copy joins its row");
+        // An unreadable stamp keeps the session reader's zero rather than a missing field.
+        let unreadable = entry_message(&json!({
+            "type": "custom_message", "timestamp": "soon", "customType": "note",
+            "content": "x", "display": true,
+        }))
+        .expect("custom message");
+        assert_eq!(unreadable["timestamp"], 0);
+    }
+
+    #[test]
+    fn system_messages_stay_out_of_history_and_the_stream() {
+        let system = json!({"role": "system", "content": "for the model", "timestamp": 4});
+        let mut renderer = renderer();
+        renderer.prepend(&[json!({
+            "type": "message", "id": "sys", "parentId": null, "timestamp": "2026-01-01",
+            "message": system,
+        })]);
+        renderer.accept(&json!({"type": "message_start", "message": system}));
+        assert_eq!(renderer.row_count(), 0);
     }
 
     #[test]
