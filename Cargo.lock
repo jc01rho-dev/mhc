@@ -5167,6 +5167,7 @@ dependencies = [
  "chrono",
  "maho-config",
  "maho-ext-api",
+ "maho-support",
  "notify",
  "serde",
  "serde_json",
