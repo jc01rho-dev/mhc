@@ -159,6 +159,13 @@ impl WorkpoolStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let path = self.path(pool_id)?;
+        if !path.exists() {
+            return Err(error(WorkpoolErrorCode::PoolNotFound, "Pool not found."));
+        }
+        // The gate covers only clones of this store. The admission grant and a worker process open stores of
+        // their own, and a write between this read and this write would be lost.
+        let lock = open_lock(&path.with_extension("json.lock"))?;
+        lock_file(&lock)?;
         let prior = self.load_unlocked(pool_id)?;
         let next = update(&prior)?;
         if same_record(&next, &prior) {
@@ -167,6 +174,7 @@ impl WorkpoolStore {
         let mut saved = next;
         saved.revision = prior.revision.saturating_add(1);
         write_pool(&path, &saved)?;
+        unlock_file(&lock);
         drop(_guard);
         let listener = self
             .mutation_listener
@@ -559,7 +567,7 @@ fn open_lock(path: &Path) -> Result<File, WorkpoolError> {
 }
 fn lock_file(f: &File) -> Result<(), WorkpoolError> {
     f.lock()
-        .map_err(|e| io_error("Could not lock workpool names.", e))
+        .map_err(|e| io_error("Could not lock the workpool store.", e))
 }
 fn unlock_file(f: &File) {
     let _ = f.unlock();
@@ -711,6 +719,48 @@ mod tests {
             WorkpoolErrorCode::StoreCorrupt
         );
     }
+    #[test]
+    fn a_mutation_waits_for_one_another_store_instance_has_open() {
+        let root = tempdir().unwrap();
+        let first = WorkpoolStore::new(root.path());
+        let second = WorkpoolStore::new(root.path());
+        let pool = first
+            .create(&caller(), &input(), WorkpoolMode::Fresh, spec())
+            .unwrap();
+        let id = pool.pool_id.clone();
+        let (done, finished) = std::sync::mpsc::channel();
+        let mut writer = None;
+        first
+            .mutate(&id, |record| {
+                let id = id.clone();
+                writer = Some(std::thread::spawn(move || {
+                    let saved = second.mutate(&id, |record| {
+                        let mut next = record.clone();
+                        next.name = "renamed".into();
+                        next
+                    });
+                    let _ = done.send(());
+                    saved
+                }));
+                // Without the shared lock the other write lands here and this one then undoes it.
+                assert!(
+                    finished
+                        .recv_timeout(std::time::Duration::from_millis(200))
+                        .is_err()
+                );
+                let mut next = record.clone();
+                next.generation += 1;
+                next
+            })
+            .unwrap();
+        writer.expect("writer").join().unwrap().unwrap();
+
+        let saved = first.load(&pool.pool_id).unwrap();
+        assert_eq!(saved.name, "renamed");
+        assert_eq!(saved.generation, pool.generation + 1);
+        assert_eq!(saved.revision, pool.revision + 2);
+    }
+
     #[test]
     fn missing_pool_is_typed() {
         let root = tempdir().expect("tempdir");
