@@ -204,7 +204,7 @@ fn git_works_on_its_folder_inside_a_hook_of_another_repository() {
     }
     let repo = Git::new(".");
     let head = repo.head().expect("head");
-    let tree = repo.snapshot_tree(scratch.path(), &[]).expect("snapshot");
+    let tree = repo.snapshot_tree(scratch.path()).expect("snapshot");
     let commit = repo.commit_tree(&tree, &head, "m").expect("commit");
     assert_eq!(
         repo.line(&["log", "-1", "--format=%an", &commit])
@@ -252,11 +252,45 @@ fn a_korean_path_is_reported_and_found_however_it_is_written() {
 
 #[test]
 fn a_path_outside_the_repository_is_an_error() {
+    if !in_child() {
+        // Git's message is matched below: keep it in English on every machine.
+        run_in_child("a_path_outside_the_repository_is_an_error", |command| {
+            command.env("LC_ALL", "C");
+        });
+        return;
+    }
     let dir = repo();
     let outside = tempfile::NamedTempFile::new().expect("file");
     let path = outside.path().to_str().expect("utf-8");
     let error = tools::hunk(dir.path(), &json!({"file": path})).expect_err("outside");
     assert!(error.to_string().contains("outside repository"), "{error}");
+}
+
+#[test]
+fn a_broken_worktree_keeps_the_reason_of_git() {
+    let dir = repo();
+    let base = tempfile::tempdir().expect("tempdir");
+    let target = base.path().join("wt");
+    git(
+        dir.path(),
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            target.to_str().expect("utf-8"),
+        ],
+    );
+    let name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("name");
+    std::fs::remove_dir_all(dir.path().join(".git").join("worktrees").join(name))
+        .expect("break the worktree");
+    let error = tools::overview(&target, &json!({})).expect_err("broken");
+    assert!(
+        error.to_string().contains("not a git repository:"),
+        "{error}"
+    );
 }
 
 #[cfg(unix)]

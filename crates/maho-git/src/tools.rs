@@ -74,8 +74,11 @@ fn repository_path(root: &Path, input: &str, windows: bool) -> String {
 /// may be deleted.
 fn path_below<'a>(root: &Path, path: &'a Path) -> Option<&'a Path> {
     let root = root.canonicalize().ok()?;
+    // The path itself is not a folder to compare: a link inside the repository that points at
+    // its root is the repository's own entry, not the repository.
     let base = path
         .ancestors()
+        .skip(1)
         .find(|folder| folder.canonicalize().is_ok_and(|real| real == root))?;
     path.strip_prefix(base).ok()
 }
@@ -407,6 +410,20 @@ impl Extension for GitToolsExtension {
 mod tests {
     use super::{repository_path, scope_of, summary_of};
     use std::path::Path;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_the_repository_root_is_named_as_its_own_entry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("root");
+        let link = root.join("self");
+        std::os::unix::fs::symlink(&root, &link).expect("symlink");
+        assert_eq!(
+            repository_path(&root, link.to_str().expect("utf-8"), false),
+            "self"
+        );
+        assert_eq!(repository_path(&root, "self", false), "self");
+    }
 
     #[test]
     fn paths_are_named_as_git_names_them() {

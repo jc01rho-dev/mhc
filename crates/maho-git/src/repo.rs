@@ -248,7 +248,11 @@ impl Git {
         command.env("LC_ALL", "C");
         let root = match Self::execute(command, &args, None) {
             Ok(out) => String::from_utf8_lossy(&out).trim().to_owned(),
-            Err(GitError::Failed { stderr, .. }) if stderr.contains("not a git repository") => {
+            // Only "outside any repository" is NotARepository. A broken worktree or submodule
+            // says "not a git repository: <gitdir>", and that cause is kept.
+            Err(GitError::Failed { stderr, .. })
+                if stderr.contains("not a git repository (or any") =>
+            {
                 String::new()
             }
             Err(error) => return Err(error),

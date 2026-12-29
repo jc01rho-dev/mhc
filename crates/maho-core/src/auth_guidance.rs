@@ -43,7 +43,7 @@ fn vertex_credentials_help(lookup: impl Fn(&str) -> Option<String>) -> String {
         None => match adc_path(cfg!(windows), lookup) {
             Some(path) => (
                 path.display().to_string(),
-                "written by `gcloud auth application-default login`",
+                "written by `gcloud auth application-default login`; the folder follows CLOUDSDK_CONFIG, HOME and APPDATA of this environment",
             ),
             None => return String::new(),
         },
