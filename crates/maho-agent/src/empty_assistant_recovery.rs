@@ -21,6 +21,7 @@ use maho_ai::utils::event_stream::StreamError;
 use maho_ai::utils::visible_text::{has_visible_assistant_content, has_visible_text};
 
 use crate::assistant_terminal_state::now_ms;
+use crate::empty_thinking_run::EmptyThinkingRun;
 use crate::types::StreamFn;
 
 /// `BufferedRecord = { event } | { progress }`.
@@ -203,6 +204,8 @@ async fn run_retrying_stream(
         let mut buffered: Vec<BufferedRecord> = Vec::new();
         let mut forwarding = false;
         let mut retry = false;
+        // Held-back events reach the loop's own count only at the end, so they are counted here as they arrive.
+        let mut empty_thinking = EmptyThinkingRun::default();
         let progress: Arc<std::sync::Mutex<Vec<FrozenProgress>>> = Arc::default();
         let read_progress = progress.clone();
         let mut events = assistant_events(&stream, move |record| {
@@ -234,6 +237,10 @@ async fn run_retrying_stream(
                 }
             };
             let event = captured.value.clone();
+            if let Err(error) = empty_thinking.note(&event) {
+                outer_stream.fail(error);
+                return;
+            }
             match &event {
                 AssistantMessageEvent::Done {
                     message, reason, ..

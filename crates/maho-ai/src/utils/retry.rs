@@ -5,7 +5,7 @@ use crate::types::{
 };
 use crate::utils::abort::AbortSignal;
 use crate::utils::empty_response_errors::{
-    FORWARDED_EMPTY_RESPONSE_ERROR, FORWARDED_EMPTY_TOOL_USE_ERROR,
+    EMPTY_THINKING_RUN_ERROR, FORWARDED_EMPTY_RESPONSE_ERROR, FORWARDED_EMPTY_TOOL_USE_ERROR,
 };
 use crate::utils::sleep::sleep;
 use regex::{Regex, RegexBuilder};
@@ -222,6 +222,7 @@ static RETRYABLE_PROVIDER_ERROR_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     ]);
     patterns.push(regex::escape(FORWARDED_EMPTY_RESPONSE_ERROR));
     patterns.push(regex::escape(FORWARDED_EMPTY_TOOL_USE_ERROR));
+    patterns.push(regex::escape(EMPTY_THINKING_RUN_ERROR));
     patterns.extend(owned(&[
         "ResourceExhausted",
         "Lock file is already being held",
@@ -1398,6 +1399,7 @@ mod tests {
         for message in [
             FORWARDED_EMPTY_RESPONSE_ERROR,
             FORWARDED_EMPTY_TOOL_USE_ERROR,
+            EMPTY_THINKING_RUN_ERROR,
         ] {
             assert!(
                 is_retryable_assistant_error(&error_message(message)),

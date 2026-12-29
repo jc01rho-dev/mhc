@@ -6,3 +6,9 @@ pub const FORWARDED_EMPTY_RESPONSE_ERROR: &str =
     "Model returned an empty response after streaming thinking";
 pub const FORWARDED_EMPTY_TOOL_USE_ERROR: &str =
     "Model returned tool_use without a tool call after streaming thinking";
+
+/// A reply of nothing but empty thinking blocks is ended here. Real replies had at most 2 in a row
+/// (oh-my-openagent#18035).
+pub const MAX_EMPTY_THINKING_BLOCKS: usize = 100;
+pub const EMPTY_THINKING_RUN_ERROR: &str =
+    "The model produced 100 empty thinking blocks in a row, so this reply was stopped.";

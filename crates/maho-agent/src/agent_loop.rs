@@ -33,6 +33,7 @@ use crate::assistant_terminal_state::{
     should_finalize_idle_as_stop, should_terminate_assistant_turn,
 };
 use crate::empty_assistant_recovery::with_empty_assistant_recovery;
+use crate::empty_thinking_run::EmptyThinkingRun;
 use crate::internal_events::{CapturedEventSink, InternalLoopConfig};
 use crate::invocation_input::{InvocationInput, invoke_with_input};
 use crate::response_timing::create_response_timing_recorder;
@@ -1206,6 +1207,7 @@ async fn stream_assistant_response(
             event_reader.records = sink.is_some();
 
             let mut finalized: Option<(AssistantMessage, CapturedEvent)> = None;
+            let mut empty_thinking = EmptyThinkingRun::default();
             loop {
                 let next = match event_reader.next().await {
                     Ok(next) => next,
@@ -1230,6 +1232,7 @@ async fn stream_assistant_response(
                     AssistantRecord::Event(event) => event,
                 };
                 let event = &captured.value;
+                empty_thinking.note(event).map_err(stream_error)?;
                 let terminal = match event {
                     AssistantMessageEvent::Done { .. } => Some(TerminalAssistantMessageEvent::Done),
                     AssistantMessageEvent::Error { reason, .. } => {
