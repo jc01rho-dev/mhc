@@ -103,6 +103,15 @@ fn seed_cache(
     name: &str,
     declaration: &maho_ext_api::RegisteredMcpServerDeclaration,
 ) {
+    seed_cache_with_tools(agent_dir, name, declaration, 1);
+}
+
+fn seed_cache_with_tools(
+    agent_dir: &std::path::Path,
+    name: &str,
+    declaration: &maho_ext_api::RegisteredMcpServerDeclaration,
+    tools: usize,
+) {
     let mut wire = maho_ext_mcp::config_schema::ServerConfigWire::from(&declaration.config);
     wire.cwd
         .get_or_insert_with(|| declaration.registration_cwd.to_string_lossy().into_owned());
@@ -119,7 +128,11 @@ fn seed_cache(
             credential_identity: None,
             config_hash: hash,
             fetched_at: chrono::Utc::now().timestamp_millis() as f64,
-            tools: vec![serde_json::json!({"name":"tool_1","inputSchema":{"type":"object"}})],
+            tools: (0..tools)
+                .map(|index| {
+                    serde_json::json!({"name": format!("tool_{}", index + 1), "inputSchema": {"type": "object"}})
+                })
+                .collect(),
             resources: vec![],
             resource_templates: Vec::new(),
             prompts: vec![],
@@ -571,6 +584,50 @@ async fn lazy_server_with_a_valid_cache_skips_the_startup_race() {
     assert!(
         connection.get_root_pid().is_none(),
         "a cached lazy server must not spawn a process at attach"
+    );
+    service.dispose().await.unwrap();
+    registry.dispose().await.unwrap();
+}
+
+// senpi#7940: a fresh cached list with no tools does not keep a lazy server asleep: no call could ever trigger
+// the connect, so it would stay without tools until the catalog ages out.
+#[tokio::test]
+async fn lazy_server_with_an_empty_cached_catalog_races_at_attach() {
+    let root = tempfile::tempdir().unwrap();
+    let registry = Arc::new(HostMcpRegistry::default());
+    let mut service = McpService::new(registry.clone(), 1);
+    let declaration = declaration("fx", root.path(), &[]);
+    seed_cache_with_tools(root.path(), "fx", &declaration, 0);
+    service
+        .attach_session(
+            root.path(),
+            root.path(),
+            &Default::default(),
+            true,
+            &[declaration],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        service
+            .wait_for_deferred_attach(std::time::Duration::from_secs(15))
+            .await,
+        McpStartupRaceResult::Settled
+    );
+    let entry = service.connections["fx"].entry.clone();
+    assert_eq!(
+        entry.lock().await.connection.state(),
+        ServerConnectionState::Connected
+    );
+    assert!(
+        !entry
+            .lock()
+            .await
+            .cached_catalog
+            .as_ref()
+            .expect("refreshed catalog")
+            .tools
+            .is_empty()
     );
     service.dispose().await.unwrap();
     registry.dispose().await.unwrap();
