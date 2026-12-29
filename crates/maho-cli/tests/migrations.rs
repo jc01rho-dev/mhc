@@ -564,7 +564,10 @@ fn api_keys_move_out_of_a_utf16_settings_file_and_a_damaged_one_is_left_alone() 
     let settings = agent.join("settings.json");
     let damaged = b"{\"apiKeys\":{\"openai\":\"k\xff\"}}";
     fs::write(&settings, damaged).expect("write");
-    assert!(run_migrations(&cwd, &home, &agent).is_err());
+    // A credential file that cannot be read no longer stops the start: the file stays, and the
+    // credentials move once it is fixed.
+    let result = run_migrations(&cwd, &home, &agent).expect("start with a damaged settings file");
+    assert!(result.migrated_auth_providers.is_empty());
     assert_eq!(fs::read(&settings).expect("read"), damaged);
     assert!(!agent.join("auth.json").exists());
 
