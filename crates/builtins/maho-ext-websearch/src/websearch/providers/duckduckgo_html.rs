@@ -1,57 +1,12 @@
 use super::shared::{
     BuildContext, BuiltSearchRequest, FetchedPage, SearchResultItem, append_domain_filters,
-    browser_headers, result,
+    browser_headers, clean_text, collect, external_result_url, result,
 };
+use crate::websearch::html_document::{parse_html_document, query_selector, text_content};
 use crate::websearch::provider_endpoints::{SearchProvider, provider_url};
-use regex::Regex;
-use serde_json::Value;
-use std::{collections::BTreeMap, sync::LazyLock};
-static LINKS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"<a(?-u:\b)[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)</a>"#,
-    )
-    .expect("literal pattern")
-});
-static SNIPPETS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"<a(?-u:\b)[^>]*class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)</a>"#)
-        .expect("literal pattern")
-});
-static TAGS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[^>]*>").expect("literal pattern"));
-static SPACE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"[\x09-\x0d\x20\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}\x{feff}]+").expect("literal pattern")
-});
-static HEX_REFERENCE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)&#x([0-9a-f]+);").expect("literal pattern"));
-static DECIMAL_REFERENCE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"&#(\d+);").expect("literal pattern"));
-fn code_point(digits: &str, radix: u32, original: &str) -> String {
-    u32::from_str_radix(digits, radix)
-        .ok()
-        .and_then(char::from_u32)
-        .map_or_else(|| original.into(), String::from)
-}
-fn html_decode(value: &str) -> String {
-    let value = HEX_REFERENCE.replace_all(value, |captures: &regex::Captures<'_>| {
-        code_point(&captures[1], 16, &captures[0])
-    });
-    let value = DECIMAL_REFERENCE.replace_all(&value, |captures: &regex::Captures<'_>| {
-        code_point(&captures[1], 10, &captures[0])
-    });
-    value
-        .replace("&nbsp;", " ")
-        .replace("&amp;", "&")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-}
-fn strip_html(value: &str) -> String {
-    html_decode(
-        SPACE
-            .replace_all(&TAGS.replace_all(value, ""), " ")
-            .trim_matches(' '),
-    )
-}
+use std::collections::BTreeMap;
+const DUCKDUCKGO_HOME_URL: &str = "https://html.duckduckgo.com/";
+
 /// The no-JS frontend is a POST form; sending it the way its own form does keeps the request browser-shaped.
 pub fn build_request(ctx: &BuildContext<'_>) -> Result<BuiltSearchRequest, url::ParseError> {
     let query = append_domain_filters(ctx.query, ctx.allowed_domains, ctx.blocked_domains);
@@ -65,7 +20,7 @@ pub fn build_request(ctx: &BuildContext<'_>) -> Result<BuiltSearchRequest, url::
         url: provider_url(SearchProvider::DuckduckgoHtml, ctx.base_url).into(),
         method: "POST",
         headers: browser_headers(
-            Some("https://html.duckduckgo.com/"),
+            Some(DUCKDUCKGO_HOME_URL),
             BTreeMap::from([(
                 "Content-Type".into(),
                 "application/x-www-form-urlencoded".into(),
@@ -80,60 +35,99 @@ pub fn detect_challenge(page: &FetchedPage) -> Option<&'static str> {
     (page.body.contains("anomaly-modal") || page.body.contains("anomaly.js"))
         .then_some("anomaly page")
 }
-pub fn normalize_response(data: &Value) -> Vec<SearchResultItem> {
-    let html = data.get("html").and_then(Value::as_str).unwrap_or_default();
-    let snippets: Vec<_> = SNIPPETS
-        .captures_iter(html)
-        .map(|capture| strip_html(&capture[1]))
-        .collect();
-    LINKS
-        .captures_iter(html)
-        .enumerate()
-        .filter_map(|(index, capture)| {
-            let decoded = html_decode(&capture[1]);
-            let absolute = if decoded.starts_with("//") {
-                format!("https:{decoded}")
-            } else {
-                decoded
-            };
-            let parsed = url::Url::parse(&absolute).ok()?;
-            let destination = parsed
-                .query_pairs()
-                .find(|(key, _)| key == "uddg")
-                .map(|(_, value)| value.into_owned())
-                .unwrap_or(absolute);
-            result(
-                Some(&strip_html(&capture[2])),
-                Some(&destination),
-                snippets.get(index).map(String::as_str),
-                None,
-                None,
-            )
-        })
-        .take(50)
-        .collect()
+/// A result links through DuckDuckGo's own redirect, which carries the page's address in `uddg`.
+fn result_url(href: Option<&str>) -> Option<String> {
+    let url = url::Url::parse(DUCKDUCKGO_HOME_URL)
+        .ok()?
+        .join(href?)
+        .ok()?;
+    let target = url
+        .query_pairs()
+        .find(|(key, _)| key == "uddg")
+        .map(|(_, value)| value.into_owned());
+    external_result_url(
+        Some(target.as_deref().unwrap_or(url.as_str())),
+        DUCKDUCKGO_HOME_URL,
+        &["duckduckgo.com"],
+    )
 }
+
+/// Each result is read from its own row: one without a snippet must not take the next one's.
+pub fn normalize_html(html: &str) -> Vec<SearchResultItem> {
+    let document = parse_html_document(html);
+    let rows = document.select(".result__body");
+    collect(rows.nodes().iter().map(|row| {
+        let link = query_selector(row, "a.result__a");
+        let url = result_url(link.as_ref().and_then(|link| link.attr("href")).as_deref());
+        let snippet = query_selector(row, "a.result__snippet");
+        result(
+            clean_text(text_content(link.as_ref()).as_deref()).as_deref(),
+            url.as_deref(),
+            clean_text(text_content(snippet.as_ref()).as_deref()).as_deref(),
+            None,
+            None,
+        )
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use regex::Regex;
+    fn row(href: &str, title: &str, snippet: &str) -> String {
+        format!(
+            r#"<div class="result__body"><a class="result__a" href="{href}">{title}</a>{snippet}</div>"#
+        )
+    }
     #[test]
     fn redirect_entities_and_snippet() {
-        let results = normalize_response(
-            &json!({"html":"<a class=\"result__a\" href=\"//duckduckgo.com/l/?uddg=https%3A%2F%2Fa.test\">A &amp; <b>B</b></a><a class=\"result__snippet\">two   words</a>"}),
-        );
+        let results = normalize_html(&row(
+            "//duckduckgo.com/l/?uddg=https%3A%2F%2Fa.test%2Fpage",
+            "A &amp; <b>B</b>",
+            r#"<a class="result__snippet">two   words</a>"#,
+        ));
         assert_eq!(results[0].title, "A & B");
-        assert_eq!(results[0].url, "https://a.test");
+        assert_eq!(results[0].url, "https://a.test/page");
         assert_eq!(results[0].snippet.as_deref(), Some("two words"));
     }
     #[test]
-    fn invalid_links_are_discarded() {
-        assert!(
-            normalize_response(
-                &json!({"html":"<a class=\"result__a\" href=\"/relative\">Title</a>"})
+    fn a_result_without_a_snippet_does_not_take_the_next_one() {
+        let results = normalize_html(&format!(
+            "{}{}",
+            row("https://a.test/", "First", ""),
+            row(
+                "https://b.test/",
+                "Second",
+                r#"<a class="result__snippet">about the second</a>"#
+            ),
+        ));
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].snippet, None);
+        assert_eq!(results[1].snippet.as_deref(), Some("about the second"));
+    }
+    #[test]
+    fn keeps_only_web_links_to_other_sites() {
+        let html = [
+            "https://docs.example/a",
+            "data:text/plain,a",
+            "file:///tmp/a",
+            "https://duckduckgo.com/y.js?ad=1",
+        ]
+        .map(|target| {
+            let target: String = url::form_urlencoded::byte_serialize(target.as_bytes()).collect();
+            row(
+                &format!("//duckduckgo.com/l/?uddg={target}"),
+                "Title",
+                r#"<a class="result__snippet">Text</a>"#,
             )
-            .is_empty()
-        );
+        })
+        .concat()
+            + &row("/relative", "Title", "");
+        let urls: Vec<_> = normalize_html(&html)
+            .into_iter()
+            .map(|item| item.url)
+            .collect();
+        assert_eq!(urls, ["https://docs.example/a"]);
     }
     fn page(body: &str, status: u16) -> FetchedPage {
         FetchedPage {
@@ -174,9 +168,9 @@ mod tests {
     }
     #[test]
     fn normalizes_the_recorded_results_page_and_decodes_numeric_references() {
-        let results = normalize_response(
-            &json!({"html":include_str!("../../../tests/fixtures/websearch/duckduckgo-results.html")}),
-        );
+        let results = normalize_html(include_str!(
+            "../../../tests/fixtures/websearch/duckduckgo-results.html"
+        ));
         assert_eq!(results.len(), 3);
         assert_eq!(
             results[0].url,

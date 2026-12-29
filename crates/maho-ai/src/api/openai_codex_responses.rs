@@ -27,7 +27,7 @@ use crate::api::openai_responses::{
 use crate::api::openai_responses_shared::{
     ConvertResponsesMessagesOptions, ConvertResponsesToolsOptions, ResponsesStreamError,
     ResponsesStreamOptions, convert_responses_messages, convert_responses_tools, get_done_reason,
-    process_responses_stream,
+    process_responses_stream, record_responses_usage,
 };
 use crate::api::simple_options::{
     OPENAI_RESPONSES_RESERVED_BODY_KEYS, apply_extra_body, build_base_options, clamp_max_for_openai,
@@ -1198,6 +1198,7 @@ async fn run_web_socket_request(
         .error
         .take();
     if let Some(error) = adapter_error {
+        record_failed_codex_usage(&error, output, model, &stream_options);
         return Err(error);
     }
     let failure = failed
@@ -1683,6 +1684,26 @@ fn map_codex_frame(
             Value::Object(event)
         )))),
     }
+}
+
+/// Usage and cost of the `response.failed` frame behind `error` (senpi#7686).
+fn record_failed_codex_usage(
+    error: &CodexError,
+    output: &mut AssistantMessage,
+    model: &Model,
+    options: &ResponsesStreamOptions<'_>,
+) {
+    let CodexError::Api(error) = error else {
+        return;
+    };
+    let Some(event) = error
+        .payload
+        .as_ref()
+        .filter(|event| event["type"] == "response.failed")
+    else {
+        return;
+    };
+    record_responses_usage(&event["response"], output, model, options);
 }
 
 fn fail(
@@ -2249,6 +2270,7 @@ async fn drive(
         .error
         .clone();
     if let Some(error) = adapter_error {
+        record_failed_codex_usage(&error, output, model, &stream_options);
         return Err(match error {
             CodexError::Other(message) => CodexError::from(
                 super::openai_responses::responses_stream_error(message, &provenance),

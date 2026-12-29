@@ -512,7 +512,8 @@ pub fn refused_turn_indexes<M: Borrow<Value>>(messages: &[M]) -> std::collection
 }
 
 /// The refusal a recorded assistant message carries, read from its provider fields only: typed
-/// `stopDetails`, the error text of a provider error, and the local-failure mark (senpi#7989).
+/// `stopDetails`, the provider's own stop reason (senpi#9570), the error text of a provider error, and the
+/// local-failure mark (senpi#7989).
 fn is_classifier_refusal_json(message: &Value) -> bool {
     let stop_reason = message.get("stopReason").and_then(Value::as_str);
     let typed = message
@@ -522,6 +523,10 @@ fn is_classifier_refusal_json(message: &Value) -> bool {
         .is_some_and(|kind| matches!(kind, "refusal" | "sensitive"));
     if typed {
         return matches!(stop_reason, Some("error" | "toolUse"));
+    }
+    let raw_stop_reason = message.get("rawStopReason").and_then(Value::as_str);
+    if maho_ai::utils::stop_details::policy_stop_details(raw_stop_reason).is_some() {
+        return stop_reason == Some("error");
     }
     stop_reason == Some("error")
         && message.get("failureSource").and_then(Value::as_str) != Some("local")
@@ -11042,6 +11047,22 @@ mod policy_refusal_exchange_tests {
         ];
         let refused = refused_turn_indexes(&messages);
         assert_eq!(refused, [0, 1].into_iter().collect());
+    }
+
+    /// senpi#9570: a session written before its route marked the refusal holds only the provider's stop reason.
+    #[test]
+    fn a_recorded_policy_stop_reason_marks_its_turn() {
+        let turn = |raw: &str| {
+            [
+                user("flagged task"),
+                json!({"role": "assistant", "content": [], "stopReason": "error", "rawStopReason": raw, "timestamp": 1}),
+            ]
+        };
+        assert_eq!(
+            refused_turn_indexes(&turn("content_filter")),
+            [0, 1].into_iter().collect()
+        );
+        assert!(refused_turn_indexes(&turn("network_error")).is_empty());
     }
 
     /// The same wording on a locally-marked failure is local code reporting, not a classifier's

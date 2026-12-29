@@ -105,9 +105,20 @@ fn test_initializes_repository_idempotently_with_seed_files() {
         repo.config_get("gc.auto").expect("gc.auto"),
         Some("0".to_string())
     );
+    assert_eq!(
+        repo.config_get("core.fsync").expect("core.fsync"),
+        Some("committed".to_string())
+    );
 
+    // A value the owner sets stays through the next open.
+    repo.config_set("core.fsync", "committed,-loose-object")
+        .expect("set core.fsync");
     let second_sha = repo.init(None).expect("second init");
     assert_eq!(second_sha, sha);
+    assert_eq!(
+        repo.config_get("core.fsync").expect("core.fsync"),
+        Some("committed,-loose-object".to_string())
+    );
 }
 
 #[test]

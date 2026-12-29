@@ -1,5 +1,6 @@
 //! /computer slash command router matching upstream `src/command.ts`.
 
+use senpi_desktop_core::types::ScreenLockState;
 use senpi_desktop_protocol::{DesktopCapabilities, StopPathStatus};
 
 use crate::activation::ComputerHandle;
@@ -25,6 +26,29 @@ pub fn describe_stop_path(status: &StopPathStatus) -> String {
     )
 }
 
+/// `unknown` when the lock could not be read, or when an older engine says "unlocked" without having been able to look.
+fn describe_screen_lock(caps: &DesktopCapabilities) -> &'static str {
+    let reported = if caps.screen_locked {
+        ScreenLockState::Locked
+    } else {
+        ScreenLockState::Unlocked
+    };
+    let unreadable = match caps.screen_lock_state {
+        Some(state) => state != reported,
+        None => {
+            caps.backend == "unavailable"
+                || (caps.backend == "quartz"
+                    && caps.capture_permission == "denied"
+                    && !caps.screen_locked)
+        }
+    };
+    match (unreadable, caps.screen_locked) {
+        (true, _) => "unknown",
+        (false, true) => "true",
+        (false, false) => "false",
+    }
+}
+
 pub fn describe_capabilities(caps: Option<&DesktopCapabilities>) -> String {
     match caps {
         None => "stopPath=n/a focusGuard=n/a (engine not started)".to_string(),
@@ -43,7 +67,7 @@ pub fn describe_capabilities(caps: Option<&DesktopCapabilities>) -> String {
                 c.input_permission,
                 c.ax_permission,
                 c.background_window_input,
-                c.screen_locked
+                describe_screen_lock(c)
             )
         }
     }
@@ -112,5 +136,40 @@ pub async fn run_computer_command(
             _ => "Computer use is not running; nothing to resume.".to_string(),
         },
         _ => COMPUTER_COMMAND_USAGE.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lock_that_could_not_be_read_is_reported_as_unknown() {
+        let described = |backend: &str, permission: &str, locked, state| {
+            let caps = DesktopCapabilities {
+                backend: backend.to_owned(),
+                capture_permission: permission.to_owned(),
+                screen_locked: locked,
+                screen_lock_state: state,
+                ..DesktopCapabilities::unavailable()
+            };
+            describe_screen_lock(&caps)
+        };
+        for (state, locked, expected) in [
+            (ScreenLockState::Locked, true, "true"),
+            (ScreenLockState::Unlocked, false, "false"),
+            (ScreenLockState::Unknown, false, "unknown"),
+            (ScreenLockState::Locked, false, "unknown"),
+        ] {
+            assert_eq!(
+                described("quartz", "granted", locked, Some(state)),
+                expected
+            );
+        }
+        // Engines older than the explicit state.
+        assert_eq!(described("quartz", "denied", false, None), "unknown");
+        assert_eq!(described("quartz", "denied", true, None), "true");
+        assert_eq!(described("quartz", "granted", false, None), "false");
+        assert_eq!(described("x11", "denied", false, None), "false");
     }
 }

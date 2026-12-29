@@ -2243,6 +2243,9 @@ struct StreamState {
     deferred_tool_call_deltas: HashMap<usize, Vec<String>>,
     tool_call_blocks_by_index: HashMap<usize, usize>,
     tool_call_blocks_by_id: HashMap<String, usize>,
+    /// `reasoning_details` of unfinished thinking blocks: replay metadata, not visible deltas, so each block
+    /// serializes them once, when it ends (senpi#3934).
+    reasoning_details: HashMap<usize, Vec<Value>>,
 }
 
 impl StreamState {
@@ -2263,7 +2266,12 @@ impl StreamState {
 
         match self.blocks.get_mut(index) {
             Some(StreamBlock::Text(text)) => text_end = Some(text.text.clone()),
-            Some(StreamBlock::Thinking(thinking)) => thinking_end = Some(thinking.thinking.clone()),
+            Some(StreamBlock::Thinking(thinking)) => {
+                if let Some(details) = self.reasoning_details.remove(&index) {
+                    thinking.thinking_signature = Some(safe_json_stringify(&Value::Array(details)));
+                }
+                thinking_end = Some(thinking.thinking.clone());
+            }
             Some(StreamBlock::ToolCall(block)) => {
                 if block.custom_input.is_some() {
                     let next_input = get_custom_tool_call_input(block);
@@ -3076,6 +3084,11 @@ async fn run_stream_inner(
 
         if let Some(finish_reason) = choice.get("finish_reason").and_then(Value::as_str) {
             output.raw_stop_reason = Some(finish_reason.to_owned());
+            if let Some(refused) =
+                crate::utils::stop_details::policy_stop_details(output.raw_stop_reason.as_deref())
+            {
+                output.stop_details = Some(refused);
+            }
             let (stop_reason, error_message) = map_stop_reason(Some(finish_reason));
             output.stop_reason = stop_reason;
             if let Some(error_message) = error_message {
@@ -3256,14 +3269,8 @@ async fn run_stream_inner(
                         continue;
                     }
                     let index = state.ensure_thinking_block("", output, stream);
-                    if let Some(StreamBlock::Thinking(thinking)) = state.blocks.get_mut(index) {
-                        let mut preserved_details =
-                            parse_openai_reasoning_details(thinking.thinking_signature.as_deref())
-                                .unwrap_or_default();
-                        append_openai_reasoning_detail(&mut preserved_details, detail);
-                        thinking.thinking_signature =
-                            Some(safe_json_stringify(&Value::Array(preserved_details)));
-                    }
+                    let details = state.reasoning_details.entry(index).or_default();
+                    append_openai_reasoning_detail(details, detail);
                 }
             }
         }
@@ -3285,6 +3292,12 @@ async fn run_stream_inner(
             && let Some(parser) = &block.argument_parser
         {
             finalize_tool_arguments(&mut block.call, parser.raw());
+            needs_sync = true;
+        }
+    }
+    for (index, details) in state.reasoning_details.drain() {
+        if let Some(StreamBlock::Thinking(thinking)) = state.blocks.get_mut(index) {
+            thinking.thinking_signature = Some(safe_json_stringify(&Value::Array(details)));
             needs_sync = true;
         }
     }

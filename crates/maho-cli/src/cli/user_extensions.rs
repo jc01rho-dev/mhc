@@ -115,9 +115,11 @@ fn native_package_enabled(package: &serde_json::Value) -> bool {
     }
 }
 
-/// Native ports installed by bare package name instead of a TS file path.
+/// Native ports installed by bare package name instead of a TS file path. `pi-goal` yields to an active
+/// builtin `goal`, as in [`shadow_vendored_builtin_extensions`].
 fn configured_native_packages(
     settings_manager: &SettingsManager,
+    selection: &super::default_extensions::BuiltinExtensionSelection,
 ) -> Vec<(&'static extension_registry::NativeExtension, SourceScope)> {
     let mut scopes = Vec::new();
     if settings_manager.is_project_trusted() {
@@ -143,7 +145,7 @@ fn configured_native_packages(
             else {
                 continue;
             };
-            if seen.contains(native.id) {
+            if seen.contains(native.id) || (native.id == PI_GOAL && selection.is_active("goal")) {
                 continue;
             }
             // `dedupe_packages`: a project entry wins over the user entry unless it sets
@@ -261,8 +263,14 @@ pub const VENDORED_BUILTIN_EXTENSION_PACKAGES: [(&str, &str); 7] = [
     ("codemode", "@code-yeongyu/senpi-codemode"),
 ];
 
+/// The standalone goal port. Builtin `goal` takes over its stored goals, so beside it the port's tools
+/// would answer "no goal" for the goal that the builtin keeps continuing.
+const PI_GOAL: &str = "pi-goal";
+
 /// senpi `shadowVendoredBuiltinExtensionPaths`: drop non-CLI extension paths whose nearest package
 /// is a vendored copy of an active builtin.
+/// A `pi-goal` path yields to an active builtin `goal` as well, also one named on the command line
+/// (divergence from senpi).
 pub fn shadow_vendored_builtin_extensions(
     resources: &mut Vec<ResolvedResource>,
     selection: &super::default_extensions::BuiltinExtensionSelection,
@@ -272,10 +280,11 @@ pub fn shadow_vendored_builtin_extensions(
         .filter(|(builtin, _)| selection.is_active(builtin))
         .map(|(_, package)| *package)
         .collect();
-    if shadowed.is_empty() {
-        return;
-    }
+    let goal_active = selection.is_active("goal");
     resources.retain(|resource| {
+        if goal_active && extension_id(&resource.path) == Some(PI_GOAL) {
+            return false;
+        }
         resource.metadata.source == "cli"
             || maho_core::package_identity::find_nearest_package_identity(&resource.path)
                 .is_none_or(|identity| !shadowed.contains(&identity.package_name.as_str()))
@@ -428,7 +437,7 @@ pub async fn resolve_and_discover(
     shadow_vendored_builtin_extensions(&mut paths.extensions, &selection);
     let mut discovery = discover(&paths);
     if !no_extensions {
-        for (native, scope) in configured_native_packages(settings_manager) {
+        for (native, scope) in configured_native_packages(settings_manager, &selection) {
             let path = format!("<user:{}>", native.id);
             if discovery
                 .factories

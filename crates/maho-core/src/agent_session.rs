@@ -7470,7 +7470,7 @@ impl AgentSession {
         }
         if matches!(event, AgentEvent::TurnEnd { .. }) {
             self.state().turn_index += 1;
-            // A notice written at this tool boundary joins the run: its next request is built from the refreshed state (senpi#7964).
+            // A message written at this tool boundary joins the run: its next request is built from the refreshed state (senpi#7964, senpi#9590).
             self.flush_pending_custom_messages();
         }
         if let Some(boundary) = &end_boundary {
@@ -9851,26 +9851,26 @@ impl AgentSession {
         }
     }
 
-    /// senpi `_flushPendingCustomMessages` (senpi#7964): writes the custom messages a run held back; true when a
-    /// notice was among them, so the run's next request is built from the refreshed state.
-    fn flush_pending_custom_messages(&self) -> bool {
+    /// senpi `_flushPendingCustomMessages`: writes the custom messages a run held back. The run's next request must
+    /// then read the history again: a message it leaves out shows up in the middle of a later one and breaks the
+    /// prompt cache (senpi#9590). A message the session file refuses is reported, and the ones held after it are
+    /// still written (senpi#9657).
+    fn flush_pending_custom_messages(&self) {
         let pending = std::mem::take(&mut self.state().pending_custom_messages);
-        let mut wrote_notice = false;
+        if pending.is_empty() {
+            return;
+        }
         for message in pending {
             if crate::external_admission::is_notice_delivery_typed(
                 &message.custom_type,
                 message.details.as_ref(),
             ) {
                 self.write_notice(message);
-                wrote_notice = true;
             } else {
                 self.record_without_turn(message);
             }
         }
-        if wrote_notice {
-            self.boundary_context_changed.store(true, Ordering::SeqCst);
-        }
-        wrote_notice
+        self.boundary_context_changed.store(true, Ordering::SeqCst);
     }
 
     /// senpi `_userInputSources.set`: remembered until the message persists (bounded).

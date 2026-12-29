@@ -1630,6 +1630,11 @@ fn handle_event(
         "messageStop" => {
             let reason = frame.payload.get("stopReason").and_then(Value::as_str);
             output.raw_stop_reason = reason.map(str::to_owned);
+            if let Some(refused) =
+                crate::utils::stop_details::policy_stop_details(output.raw_stop_reason.as_deref())
+            {
+                output.stop_details = Some(refused);
+            }
             let (stop_reason, error_message) = map_stop_reason(reason);
             output.stop_reason = stop_reason;
             if let Some(error_message) = error_message {

@@ -3,7 +3,10 @@ use maho_core::{
     package_manager::{PathMetadata, ResolvedPaths, ResolvedResource},
 };
 
-use super::{UserExtensionErrorKind, discover, split_builtin_specifiers};
+use super::{
+    UserExtensionErrorKind, configured_native_packages, discover,
+    shadow_vendored_builtin_extensions, split_builtin_specifiers,
+};
 
 fn resource(path: &str, enabled: bool) -> ResolvedResource {
     ResolvedResource {
@@ -246,4 +249,41 @@ fn builtin_native_specifier_resolves_to_the_linked_port() {
     assert_eq!(builtins.factories.len(), 1);
     assert_eq!(builtins.factories[0].path, "<builtin:pi-ast-grep>");
     assert!(builtins.errors.is_empty(), "{:?}", builtins.errors);
+}
+
+/// By path or by bare package name, the port loads only while builtin `goal` is disabled.
+#[test]
+fn pi_goal_yields_to_the_active_builtin_goal() {
+    let selection = |disabled: &[&str]| crate::cli::default_extensions::BuiltinExtensionSelection {
+        enabled: None,
+        disabled: disabled.iter().map(|id| (*id).to_owned()).collect(),
+    };
+    let by_path = |disabled: &[&str], source: &str| {
+        let mut goal = resource("/home/user/extensions/pi-goal.ts", true);
+        goal.metadata.source = source.into();
+        let mut paths = ResolvedPaths {
+            extensions: vec![goal],
+            ..Default::default()
+        };
+        shadow_vendored_builtin_extensions(&mut paths.extensions, &selection(disabled));
+        discover(&paths).factories.len()
+    };
+    assert_eq!(by_path(&[], "settings"), 0);
+    assert_eq!(by_path(&[], "cli"), 0);
+    assert_eq!(by_path(&["goal"], "settings"), 1);
+
+    let serde_json::Value::Object(settings) =
+        serde_json::json!({"packages": ["pi-goal", "pi-ast-grep"]})
+    else {
+        unreachable!("an object literal");
+    };
+    let settings = maho_core::settings_manager::SettingsManager::in_memory(settings, false);
+    let by_name = |disabled: &[&str]| -> Vec<&'static str> {
+        configured_native_packages(&settings, &selection(disabled))
+            .into_iter()
+            .map(|(native, _)| native.id)
+            .collect()
+    };
+    assert_eq!(by_name(&[]), ["pi-ast-grep"]);
+    assert_eq!(by_name(&["goal"]), ["pi-goal", "pi-ast-grep"]);
 }
