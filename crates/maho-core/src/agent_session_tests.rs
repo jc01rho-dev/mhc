@@ -16438,7 +16438,11 @@ async fn custom_message_end_persists_custom_entry() {
 async fn a_stop_during_settlement_keeps_a_note_and_drops_a_turn() {
     let session = test_session();
     lock(&session.settled_delivery).begin(session.user_abort_generation.load(Ordering::SeqCst));
-    for (custom_type, trigger_turn) in [("note", false), ("turn", true)] {
+    for (custom_type, trigger_turn, deliver_as) in [
+        ("note", false, None),
+        ("turn", true, None),
+        ("later", true, Some(maho_ext_api::DeliverAs::NextTurn)),
+    ] {
         session
             .send_custom_message(
                 maho_ext_api::CustomMessage {
@@ -16449,7 +16453,7 @@ async fn a_stop_during_settlement_keeps_a_note_and_drops_a_turn() {
                 },
                 maho_ext_api::SendMessageOptions {
                     trigger_turn,
-                    deliver_as: None,
+                    deliver_as,
                 },
             )
             .await
@@ -16469,8 +16473,10 @@ async fn a_stop_during_settlement_keeps_a_note_and_drops_a_turn() {
         .iter()
         .filter_map(|entry| entry["customType"].as_str().map(str::to_owned))
         .collect::<Vec<_>>();
+    let kept_for_later = session.state().pending_next_turn_messages.len();
     session.dispose().await;
     assert_eq!(recorded, ["note"]);
+    assert_eq!(kept_for_later, 1);
 }
 
 /// senpi#9657: no later tool boundary writes a message the run accepted after its last one.
