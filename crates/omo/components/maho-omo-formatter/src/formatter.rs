@@ -582,7 +582,19 @@ pub async fn format_one(
         };
     }
 
-    if fs::write(file_path, &after).await.is_err() {
+    // Publish from a file staged in the same folder so an interrupted write cannot leave the
+    // user's file cut short. `rename` replaces the file on Unix; on Windows it refuses an
+    // existing target, so that case falls back to writing in place.
+    let staged = work_dir.path().join("formatted");
+    if fs::write(&staged, &after).await.is_err() {
+        return FormatResult {
+            status: FormatStatus::Unchanged,
+            added: 0,
+            removed: 0,
+        };
+    }
+    if fs::rename(&staged, file_path).await.is_err() && fs::write(file_path, &after).await.is_err()
+    {
         return FormatResult {
             status: FormatStatus::Unchanged,
             added: 0,
