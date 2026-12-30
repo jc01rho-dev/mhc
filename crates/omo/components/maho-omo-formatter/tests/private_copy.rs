@@ -89,10 +89,11 @@ async fn a_failing_formatter_cannot_undo_an_edit_made_while_it_runs() {
         std::fs::write(&edited, "const a = 2;\n").unwrap();
         std::fs::write(markers.join("release"), "").unwrap();
     };
+    let fmt = formatter();
     let (result, ()) = tokio::join!(
         format_one(
             &file_path,
-            &formatter(),
+            &fmt,
             dir.path(),
             10_000,
             Some(&daemon),
@@ -131,10 +132,11 @@ async fn a_formatter_that_times_out_leaves_the_file_and_no_work_copy() {
         wait_for_started(&markers).await;
         std::fs::write(&edited, "const a = 2;\n").unwrap();
     };
+    let fmt = formatter();
     let (result, ()) = tokio::join!(
         format_one(
             &file_path,
-            &formatter(),
+            &fmt,
             dir.path(),
             800,
             Some(&daemon),
@@ -223,10 +225,11 @@ async fn a_successful_format_does_not_overwrite_an_edit_made_while_it_ran() {
         std::fs::write(&edited, "const a = 2;\n").unwrap();
         std::fs::write(markers.join("release"), "").unwrap();
     };
+    let fmt = formatter();
     let (result, ()) = tokio::join!(
         format_one(
             &file_path,
-            &formatter(),
+            &fmt,
             dir.path(),
             10_000,
             Some(&daemon),
