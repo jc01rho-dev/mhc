@@ -565,9 +565,10 @@ pub async fn format_one(
     // written only while it is still what was handed to the formatter (same size, same
     // modification time, same bytes), so a concurrent edit wins over the format. The staged file
     // takes the original's permissions, and it sits in the same folder so an interrupted write
-    // cannot leave the user's file cut short. On Windows a rename onto an existing file fails,
-    // so that case writes in place instead. An edit landing between the check and the rename
-    // still loses.
+    // cannot leave the user's file cut short. The replacement is a rename of the staged file, so
+    // only the permission bits are carried over: the owner (the same user creates the staged
+    // file), POSIX ACLs, extended attributes and hard links of the old inode are not. An edit
+    // landing between the check and the rename still loses.
     let staged = work_dir.path().join("formatted");
     if fs::write(&staged, &after).await.is_err()
         || fs::set_permissions(&staged, before_stat.permissions())
@@ -610,7 +611,8 @@ pub async fn format_one(
             removed: 0,
         };
     }
-    if fs::rename(&staged, &target).await.is_err() && fs::write(&target, &after).await.is_err() {
+    // A rename that fails leaves the user's file alone: writing it in place could cut it short.
+    if fs::rename(&staged, &target).await.is_err() {
         return FormatResult {
             status: FormatStatus::Unchanged,
             added: 0,
