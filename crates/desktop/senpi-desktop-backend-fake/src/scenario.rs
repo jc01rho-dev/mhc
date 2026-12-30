@@ -1,6 +1,7 @@
 //! The JSON scenario format a fake backend serves.
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -84,6 +85,9 @@ pub struct FakeScenario {
     pub stop_marker: Option<String>,
     /// Windows the next AX actions and pointer clicks open, in order.
     pub opens_on_write: Vec<FakeOpening>,
+    /// A listener of the test that is told, a line each, which calls begin and
+    /// that the backend was released.
+    pub reports_to: Option<SocketAddr>,
 }
 
 impl Default for FakeScenario {
@@ -118,6 +122,7 @@ impl Default for FakeScenario {
             displays_change: None,
             stop_marker: None,
             opens_on_write: Vec::new(),
+            reports_to: None,
         }
     }
 }
@@ -282,6 +287,8 @@ struct RawScenario {
     stop_marker: Option<String>,
     #[serde(default)]
     opens_on_write: Vec<FakeOpening>,
+    #[serde(default)]
+    reports_to: Option<SocketAddr>,
 }
 
 impl TryFrom<RawScenario> for FakeScenario {
@@ -365,6 +372,7 @@ impl TryFrom<RawScenario> for FakeScenario {
             displays_change: raw.displays_change,
             stop_marker: raw.stop_marker,
             opens_on_write: raw.opens_on_write,
+            reports_to: raw.reports_to,
         })
     }
 }

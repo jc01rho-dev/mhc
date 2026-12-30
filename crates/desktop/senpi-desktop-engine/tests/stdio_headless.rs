@@ -10,7 +10,9 @@ mod error_codes;
 #[path = "headless/input_calls.rs"]
 mod input_calls;
 
-use common::scenario::{capture, headless, make_stop_path_live, snapshot_ref, Scenario, CHORD};
+use common::scenario::{
+    capture, headless, make_stop_path_live, snapshot_ref, Reports, Scenario, CHORD,
+};
 use common::{error_code, fake_backend, Engine, TWO_DISPLAYS};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -187,10 +189,19 @@ fn cancel_answers_a_pending_input_cancelled() {
     assert_eq!(error_code(&reply), &json!("Cancelled"));
 }
 
-/// Starts typing a text that takes several seconds, ends the engine with `end`
-/// and returns the last record of the audit file: how the typing ended.
-fn typing_ended_by(end: impl FnOnce(Engine) -> std::process::ExitStatus) -> Value {
-    let scenario = Scenario::two_displays_with(&json!({"delay_ms": {"type_text": 10}}));
+/// Sends the input `method`, ends the engine with `end` once the backend began
+/// the call `began`, and returns the last record of the audit file: how the
+/// input ended. The session must have released its backend by then.
+fn input_ended_by(
+    (method, params): (&str, Value),
+    began: &str,
+    end: impl FnOnce(Engine) -> std::process::ExitStatus,
+) -> Value {
+    let reports = Reports::listen();
+    let scenario = Scenario::two_displays_with(&json!({
+        "delay_ms": {"type_text": 10},
+        "reports_to": reports.address,
+    }));
     let audit = std::env::temp_dir().join(format!(
         "senpi-desktop-engine-audit-{}-{}.jsonl",
         std::process::id(),
@@ -203,27 +214,29 @@ fn typing_ended_by(end: impl FnOnce(Engine) -> std::process::ExitStatus) -> Valu
     );
     engine.invoke("stopPath.start", json!({"chord": CHORD}));
     engine.invoke("stopPath.heartbeat", json!({}));
-    engine.request(
-        10,
-        "typeText",
-        json!({"target": WINDOW, "text": "x".repeat(8_000)}),
-    );
-    // Answered after the request above was read: the typing is under way.
-    engine.invoke("stopPath.status", json!({}));
+    engine.request(10, method, params);
+    reports.wait_for(began);
 
     let status = end(engine);
 
     assert!(status.success(), "{status}");
-    let records = std::fs::read_to_string(&audit).expect("the typing was audited");
+    reports.wait_for("Released");
+    let records = std::fs::read_to_string(&audit).expect("the input was audited");
     std::fs::remove_file(&audit).expect("audit file is removed");
     let last = records.lines().last().expect("one record");
     serde_json::from_str(last).expect("audit records are JSON")
 }
 
+/// A text that takes the fake backend several seconds.
+fn long_text() -> (&'static str, Value) {
+    let text = "x".repeat(8_000);
+    ("typeText", json!({"target": WINDOW, "text": text}))
+}
+
 #[test]
-fn the_end_of_the_input_stops_the_typing() {
+fn the_end_of_the_input_stops_the_typing_and_closes_the_session() {
     // The host is gone, killed or not: nobody could stop this text any more.
-    let audit = typing_ended_by(Engine::finish);
+    let audit = input_ended_by(long_text(), "TypeText", Engine::finish);
 
     assert_eq!(audit["code"], json!("Cancelled"), "{audit}");
 }
@@ -232,45 +245,23 @@ fn the_end_of_the_input_stops_the_typing() {
 #[test]
 fn a_termination_signal_stops_the_typing_and_closes_the_session() {
     for signal in ["HUP", "TERM", "INT"] {
-        let audit = typing_ended_by(|engine| engine.finish_on(signal));
+        let audit = input_ended_by(long_text(), "TypeText", |engine| engine.finish_on(signal));
 
         assert_eq!(audit["code"], json!("Cancelled"), "{signal}: {audit}");
     }
 }
 
-/// A held key request is reported cancelled when the engine is asked to end. (The
-/// session tests check that cancelling a hold releases its keys.)
+/// The session tests check that cancelling a hold releases its keys.
 #[cfg(unix)]
 #[test]
-fn a_termination_signal_cancels_a_held_key() {
-    let scenario = Scenario::two_displays_with(&json!({}));
-    let audit = std::env::temp_dir().join(format!(
-        "senpi-desktop-engine-audit-hold-{}-{}.jsonl",
-        std::process::id(),
-        ulid::Ulid::generate()
-    ));
-    let mut engine = headless(scenario.backend(), &[]);
-    engine.invoke(
-        "session.open",
-        json!({"allowHostRelayOnlyStop": true, "auditPath": audit}),
-    );
-    engine.invoke("stopPath.start", json!({"chord": CHORD}));
-    engine.invoke("stopPath.heartbeat", json!({}));
-    engine.request(
-        10,
-        "holdKeys",
-        json!({"target": WINDOW, "keys": ["shift"], "duration": 100}),
-    );
-    engine.invoke("stopPath.status", json!({}));
+fn a_termination_signal_cancels_a_held_key_and_closes_the_session() {
+    let hold = json!({"target": WINDOW, "keys": ["shift"], "duration": 100});
 
-    let status = engine.finish_on("TERM");
+    let audit = input_ended_by(("holdKeys", hold), "KeyPress", |engine| {
+        engine.finish_on("TERM")
+    });
 
-    assert!(status.success(), "{status}");
-    let records = std::fs::read_to_string(&audit).expect("the hold was audited");
-    std::fs::remove_file(&audit).expect("audit file is removed");
-    let last: Value =
-        serde_json::from_str(records.lines().last().expect("one record")).expect("JSON");
-    assert_eq!(last["code"], json!("Cancelled"), "{last}");
+    assert_eq!(audit["code"], json!("Cancelled"), "{audit}");
 }
 
 #[test]

@@ -6,35 +6,16 @@ use std::io;
 
 use tokio::sync::watch;
 
-/// A second signal while the engine ends is the user's last word: it ends now.
-#[cfg(unix)]
-fn exit_on_second_signal() {
-    use tokio::signal::unix::{signal, SignalKind};
-
-    let (Ok(mut hangup), Ok(mut interrupt), Ok(mut terminate)) = (
-        signal(SignalKind::hangup()),
-        signal(SignalKind::interrupt()),
-        signal(SignalKind::terminate()),
-    ) else {
-        return;
-    };
-    tokio::spawn(async move {
-        let code = tokio::select! {
-            _ = hangup.recv() => 129,
-            _ = interrupt.recv() => 130,
-            _ = terminate.recv() => 143,
-        };
-        std::process::exit(code);
-    });
-}
-
 /// Whether the engine was asked to end, for everything that serves requests.
 #[derive(Clone)]
 pub struct Termination(watch::Receiver<bool>);
 
 impl Termination {
     /// Listens for `SIGHUP`, `SIGINT` and `SIGTERM`. A terminal that closes
-    /// sends the first to the engine as well as to its host.
+    /// sends the first to the engine as well as to its host. This also replaces
+    /// a signal that was inherited as ignored, so `nohup` no longer shields the
+    /// engine from a hangup. The first signal asks for an orderly end; another
+    /// one ends the process at once, in case that end is stuck.
     ///
     /// # Errors
     /// A signal handler could not be installed.
@@ -46,21 +27,22 @@ impl Termination {
         let mut interrupt = signal(SignalKind::interrupt())?;
         let mut terminate = signal(SignalKind::terminate())?;
         let (asked, listener) = watch::channel(false);
-        exit_on_second_signal();
         tokio::spawn(async move {
-            tokio::select! {
-                _ = hangup.recv() => {}
-                _ = interrupt.recv() => {}
-                _ = terminate.recv() => {}
+            loop {
+                let code = tokio::select! {
+                    _ = hangup.recv() => 129,
+                    _ = interrupt.recv() => 130,
+                    _ = terminate.recv() => 143,
+                };
+                if asked.send_replace(true) {
+                    std::process::exit(code);
+                }
             }
-            asked.send_replace(true);
         });
         Ok(Self(listener))
     }
 
-    /// Without such signals the end of the input is what ends the engine. An
-    /// ignored signal is listened for again: `nohup` no longer keeps the
-    /// engine alive against a hangup.
+    /// Without such signals the end of the input is what ends the engine.
     ///
     /// # Errors
     /// None on this platform.
