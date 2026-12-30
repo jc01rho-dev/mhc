@@ -410,7 +410,19 @@ pub async fn format_one(
         };
     };
 
-    let before = match fs::read_to_string(file_path).await {
+    // Resolve the real file before anything is read: the checks and the replacement must name
+    // one file. A link that cannot be resolved is left alone instead of being replaced.
+    let target = match fs::canonicalize(file_path).await {
+        Ok(target) => target,
+        Err(_) => {
+            return FormatResult {
+                status: FormatStatus::Unchanged,
+                added: 0,
+                removed: 0,
+            };
+        }
+    };
+    let before = match fs::read_to_string(&target).await {
         Ok(text) => text,
         Err(_) => {
             return FormatResult {
@@ -420,7 +432,7 @@ pub async fn format_one(
             };
         }
     };
-    let before_stat = match fs::metadata(file_path).await {
+    let before_stat = match fs::metadata(&target).await {
         Ok(stat) => stat,
         Err(_) => {
             return FormatResult {
@@ -435,7 +447,7 @@ pub async fn format_one(
     // failing then never reaches the file the user owns.
     let work_dir = match tempfile::Builder::new()
         .prefix(".omo-formatter-")
-        .tempdir_in(file_path.parent().unwrap_or(cwd))
+        .tempdir_in(target.parent().unwrap_or(cwd))
     {
         Ok(dir) => dir,
         Err(_) => {
@@ -449,7 +461,7 @@ pub async fn format_one(
     let work_path = work_dir
         .path()
         .join(file_path.file_name().unwrap_or_default());
-    if fs::copy(file_path, &work_path).await.is_err() {
+    if fs::copy(&target, &work_path).await.is_err() {
         return FormatResult {
             status: FormatStatus::Unchanged,
             added: 0,
@@ -541,9 +553,34 @@ pub async fn format_one(
         }
     };
 
-    // The user's file is written only while it is still what was handed to the formatter: same
-    // size, same modification time and the same bytes. A concurrent edit wins over the format.
-    let current_stat = match fs::metadata(file_path).await {
+    if after == before {
+        return FormatResult {
+            status: FormatStatus::Unchanged,
+            added: 0,
+            removed: 0,
+        };
+    }
+
+    // Stage first, then check the user's file once more right before the replacement: it is
+    // written only while it is still what was handed to the formatter (same size, same
+    // modification time, same bytes), so a concurrent edit wins over the format. The staged file
+    // takes the original's permissions, and it sits in the same folder so an interrupted write
+    // cannot leave the user's file cut short. On Windows a rename onto an existing file fails,
+    // so that case writes in place instead. An edit landing between the check and the rename
+    // still loses.
+    let staged = work_dir.path().join("formatted");
+    if fs::write(&staged, &after).await.is_err()
+        || fs::set_permissions(&staged, before_stat.permissions())
+            .await
+            .is_err()
+    {
+        return FormatResult {
+            status: FormatStatus::Unchanged,
+            added: 0,
+            removed: 0,
+        };
+    }
+    let current_stat = match fs::metadata(&target).await {
         Ok(stat) => stat,
         Err(_) => {
             return FormatResult {
@@ -553,7 +590,7 @@ pub async fn format_one(
             };
         }
     };
-    let current = match fs::read_to_string(file_path).await {
+    let current = match fs::read_to_string(&target).await {
         Ok(text) => text,
         Err(_) => {
             return FormatResult {
@@ -573,36 +610,6 @@ pub async fn format_one(
             removed: 0,
         };
     }
-
-    if after == before {
-        return FormatResult {
-            status: FormatStatus::Unchanged,
-            added: 0,
-            removed: 0,
-        };
-    }
-
-    // Publish from a file staged in the same folder so an interrupted write cannot leave the
-    // user's file cut short. The staged file takes the original's permissions first, and the
-    // replacement lands on the real file behind a symlink rather than on the link itself: a
-    // rename would otherwise reset the mode to the umask and turn the link into a plain file.
-    // On Windows a rename onto an existing file fails, so that case writes in place instead.
-    // An edit landing between the check above and this replacement still loses.
-    let staged = work_dir.path().join("formatted");
-    if fs::write(&staged, &after).await.is_err()
-        || fs::set_permissions(&staged, before_stat.permissions())
-            .await
-            .is_err()
-    {
-        return FormatResult {
-            status: FormatStatus::Unchanged,
-            added: 0,
-            removed: 0,
-        };
-    }
-    let target = fs::canonicalize(file_path)
-        .await
-        .unwrap_or_else(|_| file_path.to_path_buf());
     if fs::rename(&staged, &target).await.is_err() && fs::write(&target, &after).await.is_err() {
         return FormatResult {
             status: FormatStatus::Unchanged,
