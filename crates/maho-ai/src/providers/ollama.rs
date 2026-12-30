@@ -9,7 +9,7 @@ use crate::models::{
     create_provider,
 };
 use crate::providers::builtin_api_streams;
-use crate::types::{InputModality, Model, ModelCost};
+use crate::types::{InputModality, Model, ModelCost, ModelThinkingLevel};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -105,6 +105,8 @@ fn parse_tags_response(value: &Value) -> Result<Vec<String>, String> {
 struct OllamaShowResponse {
     capabilities: Vec<String>,
     model_info: Map<String, Value>,
+    /// `thinking.values` from /api/show: the reasoning levels Ollama accepts for this model.
+    thinking_values: Vec<Value>,
 }
 
 fn parse_show_response(value: &Value) -> Result<OllamaShowResponse, String> {
@@ -120,6 +122,13 @@ fn parse_show_response(value: &Value) -> Result<OllamaShowResponse, String> {
         model_info: value
             .get("model_info")
             .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default(),
+        thinking_values: value
+            .get("thinking")
+            .and_then(Value::as_object)
+            .and_then(|thinking| thinking.get("values"))
+            .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default(),
     })
@@ -191,7 +200,17 @@ fn to_ollama_model(host: &str, name: &str, show: &OllamaShowResponse) -> Option<
             .iter()
             .any(|capability| capability == "thinking"),
         default_thinking_level: None,
-        thinking_level_map: None,
+        // Ollama advertises `max` per model; tag ids (`name:1214`) miss the exact-id catalog lookup,
+        // so carry the advertised tier explicitly. Other levels stay map-less (unchanged inference).
+        thinking_level_map: show
+            .thinking_values
+            .iter()
+            .any(|level| level.as_str() == Some("max"))
+            .then(|| {
+                [(ModelThinkingLevel::Max, Some("max".to_owned()))]
+                    .into_iter()
+                    .collect()
+            }),
         input: if show
             .capabilities
             .iter()
@@ -413,5 +432,37 @@ mod tests {
             fetch: None,
         }));
         assert!(result.is_err());
+    }
+
+    // senpi#8847: a tagged model whose /api/show thinking values list max offers it.
+    #[test]
+    fn a_model_that_accepts_max_carries_the_max_level() {
+        let show = |values: Value| {
+            parse_show_response(&serde_json::json!({
+                "model_info": {},
+                "capabilities": ["completion", "tools", "thinking"],
+                "thinking": {"values": values, "default": "high"}
+            }))
+            .expect("show response")
+        };
+        let tagged = show(serde_json::json!([false, "low", "high", "max"]));
+        let model = to_ollama_model(
+            "https://ollama.example.test",
+            "deepseek-v4.1-flash:1214",
+            &tagged,
+        )
+        .expect("a model");
+        assert_eq!(
+            model.thinking_level_map,
+            Some(
+                [(ModelThinkingLevel::Max, Some("max".to_owned()))]
+                    .into_iter()
+                    .collect()
+            )
+        );
+        let plain = show(serde_json::json!([false, "low", "high"]));
+        let plain = to_ollama_model("https://ollama.example.test", "plain-thinker", &plain)
+            .expect("a model");
+        assert_eq!(plain.thinking_level_map, None);
     }
 }
