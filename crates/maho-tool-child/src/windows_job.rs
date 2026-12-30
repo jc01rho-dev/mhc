@@ -201,7 +201,8 @@ impl WindowsJob {
         }
         let job = WindowsJob::limited(kernel, handle, limit_information(0))?;
         match job.assign(pid) {
-            Ok(_) => Ok(job),
+            // A process that is confirmed gone has nothing left to hold.
+            Ok(JobAssignment::Assigned | JobAssignment::Exited) => Ok(job),
             Err(error) => {
                 job.close();
                 Err(error)

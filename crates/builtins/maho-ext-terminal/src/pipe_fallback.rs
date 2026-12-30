@@ -85,7 +85,9 @@ impl Drop for ChildJob {
 #[cfg(windows)]
 impl ChildJob {
     fn holding(pid: u32) -> Option<Arc<Self>> {
-        WindowsJob::holding_until_terminated(load_kernel32_job()?, pid)
+        // Always there on Windows: `None` is the answer of the other systems.
+        let kernel = load_kernel32_job()?;
+        WindowsJob::holding_until_terminated(kernel, pid)
             .inspect_err(|error| {
                 maho_ext_api::diagnostic(&format!(
                     "pipe fallback: process {pid} runs without a job object: {error}"
@@ -116,7 +118,7 @@ fn stop_child_tree(tree: &ChildTree, _signal: &str) -> PtyResult<Option<String>>
             Ok(()) => return Ok(None),
             Err(error) => format!("Windows did not end the job of the command: {error}"),
         },
-        None => "Windows refused the command a job object, so a program whose parent has ended is not found"
+        None => "the command runs without a job object, so a program whose parent has ended is not found"
             .to_owned(),
     };
     Ok(Some(match maho_pty::terminate_process_tree(tree.pid) {
@@ -236,8 +238,12 @@ impl PipeFallbackSession {
         };
         #[cfg(windows)]
         if let Err(error) = resume_process(pid) {
-            child.kill()?;
-            child.wait()?;
+            // Closing the job would leave it suspended for good.
+            if let Err(stuck) = stop_child_tree(&tree, "SIGKILL").and_then(|_| Ok(child.kill()?)) {
+                maho_ext_api::diagnostic(&format!(
+                    "pipe fallback: process {pid} could not be started or ended: {stuck}"
+                ));
+            }
             return Err(error.into());
         }
         maho_pty::oom_score::prefer_as_oom_victim(Some(pid));
@@ -491,6 +497,21 @@ mod windows_tests {
     }
 
     #[test]
+    fn a_timeout_ends_what_was_started_in_the_background_of_an_ended_shell() -> PtyResult<()> {
+        let mut options = cmd("cmd /d /c start /b ping -n 120 127.0.0.1");
+        options.timeout = Some(Duration::from_secs(5));
+        let (mut session, _output) = orphaned_ping(&options)?;
+
+        let exit = exit_of(&mut session)?
+            .recv_timeout(LIMIT)
+            .expect("ping outlived the timeout")?;
+
+        assert!(exit.timed_out);
+        assert_eq!(session.programs_may_remain(), None);
+        Ok(())
+    }
+
+    #[test]
     fn a_session_that_is_dropped_leaves_what_its_shell_started() -> PtyResult<()> {
         let (session, output) = orphaned_ping(&cmd("cmd /d /c start /b ping -n 120 127.0.0.1"))?;
         let left = members(&session);
@@ -519,10 +540,7 @@ mod windows_tests {
 
         exit.recv_timeout(LIMIT).expect("the walk ends the tree")?;
         let doubt = session.programs_may_remain().expect("a doubt");
-        assert!(
-            doubt.contains("refused the command a job object"),
-            "{doubt}"
-        );
+        assert!(doubt.contains("without a job object"), "{doubt}");
         Ok(())
     }
 }
