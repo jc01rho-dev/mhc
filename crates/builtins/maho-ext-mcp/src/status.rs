@@ -1,4 +1,8 @@
-use crate::{expose::status::McpServerExposureStatus, service_types::McpServerSnapshot};
+use crate::{
+    connection_types::ServerConnectionState,
+    expose::status::McpServerExposureStatus,
+    service_types::{McpLifecycleState, McpServerSnapshot},
+};
 pub struct McpStatusRow {
     pub exposure: McpServerExposureStatus,
     pub snapshot: McpServerSnapshot,
@@ -21,6 +25,39 @@ where
         }
     }))
     .await
+}
+/// The line that names a server which failed and is not connected, for a run without `/mcp`. The
+/// folder and PATH that a missing command was looked up in are left to `/mcp`.
+pub fn format_unavailable_server(snapshot: &McpServerSnapshot) -> Option<String> {
+    if snapshot.lifecycle_state == McpLifecycleState::Connection(ServerConnectionState::Connected) {
+        return None;
+    }
+    // The name can come from a project's config and the error may quote the server's own output, so
+    // no control character of either is kept.
+    let name = snapshot.name.replace(char::is_control, "");
+    let error = snapshot
+        .last_error
+        .as_ref()?
+        .replace(&snapshot.name, &name)
+        .split(char::is_control)
+        .map(str::trim)
+        .filter(|part| {
+            !part.is_empty() && !part.starts_with("cwd: ") && !part.starts_with("PATH: ")
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    let subject = format!("MCP server {name} ");
+    // The transport and the diagnosis of a failed connect both put this in front.
+    let connect = format!("{subject}failed during connect: ");
+    let error = match error.strip_prefix(&connect) {
+        Some(rest) if rest.starts_with(&connect) => rest,
+        _ => &error,
+    };
+    Some(if error.starts_with(&subject) {
+        error.to_owned()
+    } else {
+        format!("{subject}is not available: {error}")
+    })
 }
 pub fn format_mcp_status(title: &str, rows: &[McpStatusRow]) -> String {
     let mut lines = vec![title.to_owned()];
