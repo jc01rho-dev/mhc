@@ -88,6 +88,127 @@ async fn rejected_command_and_malformed_status_pass_through() {
         ));
     }
 }
+#[tokio::test]
+async fn an_aborted_agent_end_never_continues() -> Result<(), Box<dyn std::error::Error>> {
+    let actions = Arc::new(Actions::default());
+    let runtime = ExtensionRuntime::default();
+    runtime.bind(actions.clone());
+    let mut api = ExtensionApi::new(
+        LoadedExtension::new("loop", "/tmp".into(), SourceInfo::default()),
+        ExtensionSessionProfile::default(),
+        EventBus::default(),
+        runtime,
+    );
+    maho_omo_ulw_loop::index::UlwLoopComponent {
+        evidence_env: None,
+        read_status: Some(Arc::new(|_| {
+            Box::pin(async {
+                maho_omo_ulw_loop::omo_command::CommandResult {
+                    code: 0,
+                    stdout: serde_json::json!({"ok":true,"revision":1,"plan":{"goals":[{"status":"pending"}]}}).to_string(),
+                }
+            })
+        })),
+        logger: None,
+    }
+    .register(&mut api);
+    let mut event = ExtensionEvent::AgentEnd {
+        messages: support::finished_turn(),
+        aborted: Some(true),
+        abort_source: None,
+        will_retry: Some(false),
+    };
+    api.registered.handlers[&EventKind::AgentEnd][0](&mut event, &support::context()).await?;
+    api.registered.handlers[&EventKind::AgentSettled][0](
+        &mut ExtensionEvent::AgentSettled {
+            fallback_exhausted: None,
+        },
+        &support::context(),
+    )
+    .await?;
+    assert_eq!(
+        actions.0.lock().expect("messages").len(),
+        0,
+        "an aborted turn is not continued"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_session_switch_during_a_status_read_discards_the_stale_continuation()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let reads = Arc::new(AtomicUsize::new(0));
+    let actions = Arc::new(Actions::default());
+    let runtime = ExtensionRuntime::default();
+    runtime.bind(actions.clone());
+    let mut api = ExtensionApi::new(
+        LoadedExtension::new("loop", "/tmp".into(), SourceInfo::default()),
+        ExtensionSessionProfile::default(),
+        EventBus::default(),
+        runtime,
+    );
+    let (e, r, n) = (entered.clone(), release.clone(), reads.clone());
+    maho_omo_ulw_loop::index::UlwLoopComponent {
+        evidence_env: None,
+        read_status: Some(Arc::new(move |_| {
+            let (e, r, n) = (e.clone(), r.clone(), n.clone());
+            Box::pin(async move {
+                if n.fetch_add(1, Ordering::SeqCst) == 0 {
+                    e.notify_one();
+                    r.notified().await;
+                }
+                maho_omo_ulw_loop::omo_command::CommandResult {
+                    code: 0,
+                    stdout: serde_json::json!({"ok":true,"revision":1,"plan":{"goals":[{"status":"pending"}]}}).to_string(),
+                }
+            })
+        })),
+        logger: None,
+    }
+    .register(&mut api);
+    let agent_end = api.registered.handlers[&EventKind::AgentEnd][0].clone();
+    let settled = api.registered.handlers[&EventKind::AgentSettled][0].clone();
+    let switch = api.registered.handlers[&EventKind::SessionBeforeSwitch][0].clone();
+    let reading = tokio::spawn(async move {
+        let ctx = support::context();
+        let mut event = ExtensionEvent::AgentEnd {
+            messages: support::finished_turn(),
+            aborted: Some(false),
+            abort_source: None,
+            will_retry: Some(false),
+        };
+        agent_end(&mut event, &ctx).await
+    });
+    entered.notified().await;
+    switch(
+        &mut ExtensionEvent::SessionBeforeSwitch {
+            reason: SessionReason::Resume,
+            target_session_file: None,
+        },
+        &support::context(),
+    )
+    .await?;
+    release.notify_one();
+    reading.await??;
+    settled(
+        &mut ExtensionEvent::AgentSettled {
+            fallback_exhausted: None,
+        },
+        &support::context(),
+    )
+    .await?;
+    assert_eq!(
+        actions.0.lock().expect("messages").len(),
+        0,
+        "a continuation decided before a session switch is discarded"
+    );
+    Ok(())
+}
+
 /// omo#17512: a continuation decided from a status read that started before the user typed
 /// belongs to the previous turn and is discarded.
 #[tokio::test]

@@ -582,6 +582,7 @@ impl Extension for UlwLoopComponent {
         let settled_state = Arc::clone(&state);
         let settled_pending = Arc::clone(&pending_run);
         let settled_runtime = api.runtime.clone();
+        let settled_logger = logger.clone();
 
         let agent_end_completion = Arc::clone(&completion);
         let agent_end_lifecycle = lifecycle.clone();
@@ -612,13 +613,15 @@ impl Extension for UlwLoopComponent {
                     }
                 );
                 *pending_run.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-                // An aborted run ends the turn it belongs to, so no continuation is decided from it.
+                // An aborted run ends the turn it belongs to: the epoch it was started under is
+                // bumped here, so this run reads as stale below and no continuation is decided.
                 let epoch = {
                     let mut guard = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let captured = guard.epoch;
                     if aborted {
-                        guard.epoch = guard.epoch.wrapping_add(1);
+                        guard.epoch = captured.wrapping_add(1);
                     }
-                    guard.epoch
+                    captured
                 };
                 {
                     let guard = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -675,9 +678,11 @@ impl Extension for UlwLoopComponent {
                     != epoch
                 {
                     log_info(
-                        &ctx.logger,
+                        &logger,
                         "omo-senpi ulw-loop continuation skipped",
-                        Some(serde_json::json!({"reason":"stale-epoch"})),
+                        Some(serde_json::json!({
+                            "reason": if aborted { "aborted" } else { "stale-epoch" }
+                        })),
                     );
                     return Ok(EventResult::None);
                 }
@@ -692,6 +697,7 @@ impl Extension for UlwLoopComponent {
                 let state = Arc::clone(&settled_state);
                 let pending_run = Arc::clone(&settled_pending);
                 let runtime = settled_runtime.clone();
+                let logger = ctx.logger.clone().or(settled_logger.clone());
                 Box::pin(async move {
                     let Some(run) = pending_run
                         .lock()
@@ -707,7 +713,7 @@ impl Extension for UlwLoopComponent {
                         != run.epoch
                     {
                         log_info(
-                            &ctx.logger,
+                            &logger,
                             "omo-senpi ulw-loop continuation skipped",
                             Some(serde_json::json!({"reason":"stale-epoch"})),
                         );
@@ -778,6 +784,22 @@ impl Extension for UlwLoopComponent {
 
                     session.consecutive += 1;
                     drop(state);
+
+                    // The decision is made, but an input that arrives before the continuation leaves
+                    // still makes it stale, so the epoch is checked once more right before sending.
+                    if state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .epoch
+                        != run.epoch
+                    {
+                        log_info(
+                            &logger,
+                            "omo-senpi ulw-loop continuation skipped",
+                            Some(serde_json::json!({"reason":"stale-epoch"})),
+                        );
+                        return Ok(EventResult::None);
+                    }
 
                     if let Some(coordinator) = idle_injection::from_slot(&ctx.idle_coordinator) {
                         // A retired coordinator refuses the injection and the caller still owns it:
