@@ -238,7 +238,8 @@ fn a_termination_signal_stops_the_typing_and_closes_the_session() {
     }
 }
 
-/// A held key is released and the hold reported cancelled when the engine is asked to end.
+/// A held key request is reported cancelled when the engine is asked to end. (The
+/// session tests check that cancelling a hold releases its keys.)
 #[cfg(unix)]
 #[test]
 fn a_termination_signal_cancels_a_held_key() {

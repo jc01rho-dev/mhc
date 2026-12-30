@@ -58,8 +58,9 @@ impl Termination {
         Ok(Self(listener))
     }
 
-    /// Without such signals the end of the input is what ends the engine. A
-    /// signal the engine inherited as ignored (`nohup`) is left ignored.
+    /// Without such signals the end of the input is what ends the engine. An
+    /// ignored signal is listened for again: `nohup` no longer keeps the
+    /// engine alive against a hangup.
     ///
     /// # Errors
     /// None on this platform.

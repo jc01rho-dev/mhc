@@ -525,3 +525,41 @@ fn a_termination_signal_ends_the_daemon_under_a_client() {
     assert!(!socket.exists(), "the socket is removed");
     assert!(!dir.token().exists(), "the resume token is removed");
 }
+
+/// A client that sends requests and never reads the replies must not keep the daemon alive.
+#[test]
+fn a_termination_signal_ends_the_daemon_even_if_a_client_stops_reading() {
+    let dir = PrivateDir::new("term-unread");
+    let socket = dir.socket();
+    let child = serve(&socket, 60_000);
+    let mut client = Client::connect(&socket);
+    let opened = client.call(1, "session.open", json!({}));
+    assert!(opened.get("result").is_some(), "{opened}");
+    let stream = client.writer.try_clone().expect("clone");
+    let _flood = std::thread::spawn(move || {
+        let mut stream = stream;
+        let mut line = String::new();
+        for id in 100..10_000 {
+            line.clear();
+            use std::io::Write as _;
+            if std::fmt::Write::write_fmt(
+                &mut line,
+                format_args!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"engine.hello\",\"params\":{{}}}}\n"
+                ),
+            )
+            .is_err()
+                || stream.write_all(line.as_bytes()).is_err()
+            {
+                break;
+            }
+        }
+    });
+    terminate(&child);
+    assert!(
+        exits_within_guard(child).success(),
+        "the daemon ends on TERM"
+    );
+    assert!(!socket.exists(), "the socket is removed");
+    assert!(!dir.token().exists(), "the resume token is removed");
+}
