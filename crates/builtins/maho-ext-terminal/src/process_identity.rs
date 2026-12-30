@@ -7,6 +7,7 @@
 //! an uptime tick. A wall-clock step moves the recorded instant for every process alike, so a cached
 //! value that disagrees with a peer is read again once before the peer is judged stale
 //! (`same_boot_as_own`).
+use maho_support::process_probe::ProcessProbe;
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -224,24 +225,12 @@ pub fn same_boot_as_own_with(other_boot_at_ms: Option<f64>, read: impl Fn(bool) 
     same_boot(read(true), Some(other))
 }
 
-/// `process.uptime()` in ms. Linux derives it from `/proc/self/stat` start ticks (USER_HZ 100,
-/// as `group_ownership::process_start_time_ms` assumes); elsewhere the origin is this module's
-/// first use, the native analogue of a worker isolate's uptime origin.
+/// `process.uptime()` in ms, from the start the system reports for this process. When the system
+/// does not tell, the origin is this module's first use, the native analogue of a worker isolate's
+/// uptime origin.
 fn process_uptime_ms() -> f64 {
-    #[cfg(target_os = "linux")]
-    {
-        let start_ticks = std::fs::read_to_string("/proc/self/stat")
-            .ok()
-            .and_then(|stat| {
-                let (_, fields) = stat.rsplit_once(") ")?;
-                fields.split_whitespace().nth(19)?.parse::<f64>().ok()
-            });
-        let uptime = std::fs::read_to_string("/proc/uptime")
-            .ok()
-            .and_then(|text| text.split_whitespace().next()?.parse::<f64>().ok());
-        if let (Some(ticks), Some(uptime)) = (start_ticks, uptime) {
-            return (uptime - ticks / 100.0).max(0.0) * 1000.0;
-        }
+    if let Some(started) = read_os_started_at_ms(std::process::id()) {
+        return (now_ms() - started).max(0.0);
     }
     static FIRST_USE: OnceLock<std::time::Instant> = OnceLock::new();
     FIRST_USE
@@ -253,11 +242,18 @@ fn process_uptime_ms() -> f64 {
 
 static OWN_START_AT_LOAD: OnceLock<f64> = OnceLock::new();
 
-/// `ownProcessStartedAtMs`: captured once (a monotonic uptime stops during a Linux suspend), and
-/// floored like `ps -o lstart` so it never lands after now.
+/// `ownProcessStartedAtMs`: captured once, and floored like `ps -o lstart` so it never lands after
+/// now. It is the start another process reads for this pid, so the two can be compared. Versions
+/// that did not read it on macOS and Windows recorded a later instant, their first use of this
+/// module.
 pub fn own_process_started_at_ms(now: Option<&dyn Fn() -> f64>) -> f64 {
     match now {
-        None => *OWN_START_AT_LOAD.get_or_init(|| floor_to_second(now_ms() - process_uptime_ms())),
+        None => *OWN_START_AT_LOAD.get_or_init(|| {
+            floor_to_second(
+                read_os_started_at_ms(std::process::id())
+                    .unwrap_or_else(|| now_ms() - process_uptime_ms()),
+            )
+        }),
         Some(now) => floor_to_second(now() - process_uptime_ms()),
     }
 }
@@ -270,28 +266,15 @@ pub fn same_boot(boot_at_ms: f64, other_boot_at_ms: Option<f64>) -> bool {
 }
 
 /// The start instant the OS reports for `pid`, in epoch milliseconds, the frame
-/// `orphan_reaper::confirm_owner` reads its evidence in; `None` where the platform cannot say or
-/// the process is gone. Linux reads `/proc/<pid>/stat`; macOS asks libproc for the process's
-/// `proc_bsdinfo` start through maho-rpc's reader, in process and with no `ps` child per spawn.
-/// The lease reader `manifest_lease::read_process_start_ms` stays Linux-only on purpose: off
-/// Linux its `None` is what `classify_lease` trusts as the holder.
+/// `orphan_reaper::confirm_owner` reads its evidence in; `None` where the system does not say or
+/// the process is gone. Read in process on every system, with no `ps` child per spawn. On macOS
+/// `ps` prints the same instant, floored to the second, as `lstart`, which
+/// `orphan_reaper::parse_darwin_evidence` reads in UTC.
 pub fn read_os_started_at_ms(pid: u32) -> Option<f64> {
-    #[cfg(target_os = "macos")]
-    {
-        darwin_started_at_ms(&maho_rpc::host_reservations::read_process_start_time(pid)?)
+    match maho_support::process_probe::probe(pid) {
+        ProcessProbe::Alive { started_ms, .. } => started_ms.map(|started| started as f64),
+        ProcessProbe::Dead | ProcessProbe::Unknown => None,
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        crate::manifest_lease::read_process_start_ms(f64::from(pid))
-    }
-}
-
-/// libproc's start as maho-rpc's `read_process_start_time` formats it, `<sec>.<usec>`
-/// (`pbi_start_tvsec`, `pbi_start_tvusec`), in epoch milliseconds. `ps` prints the same instant,
-/// floored to the second, as `lstart`, which `orphan_reaper::parse_darwin_evidence` reads in UTC.
-#[cfg(any(target_os = "macos", test))]
-pub(crate) fn darwin_started_at_ms(start: &str) -> Option<f64> {
-    maho_tool_child::group_ownership::process_start_time_ms(start)
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -471,22 +454,15 @@ mod tests {
         assert!(!same_boot(boot, None));
     }
 
+    /// The recorded own start and the start another process reads for this pid are one instant, on
+    /// every system. The tolerance covers Linux, where the boot second moves with the clock.
     #[test]
-    fn reads_a_libproc_start_pair_as_epoch_milliseconds() {
-        // maho-rpc formats `pbi_start_tvsec` and `pbi_start_tvusec` as `<sec>.<usec>`, the
-        // microseconds zero padded to six digits.
-        assert_eq!(
-            darwin_started_at_ms("1700000100.700000"),
-            Some(1_700_000_100_700.0)
-        );
-        assert_eq!(
-            darwin_started_at_ms("1700000100.000250"),
-            Some(1_700_000_100_000.25)
-        );
-        assert_eq!(
-            darwin_started_at_ms("1700000100.000000"),
-            Some(1_700_000_100_000.0)
-        );
-        assert_eq!(darwin_started_at_ms("not a start"), None);
+    fn the_own_start_is_the_one_the_system_reports_for_this_pid() {
+        let reported = read_os_started_at_ms(std::process::id());
+        assert!(reported.is_some());
+        assert!(same_process_start(
+            Some(own_process_started_at_ms(None)),
+            reported
+        ));
     }
 }
