@@ -135,7 +135,12 @@ fn remove_unused_versions(root: &Path, protected: &BTreeSet<String>, warnings: &
 /// Removes `versions/<name>.lock` while `lock`, its exclusive lock, is still held, so no session can
 /// take a lease on the file between the check and the removal. Where removing an open file is not
 /// portable the handle is released first; a version without a directory has no payload to start.
-fn discard_lock(root: &Path, name: &str, lock: fs::File, warnings: &mut Vec<String>) {
+fn discard_lock(
+    root: &Path,
+    name: &str,
+    lock: super::lease::ExclusiveVersion,
+    warnings: &mut Vec<String>,
+) {
     let path = super::lease::version_lock_path(root, name);
     #[cfg(unix)]
     let removed = {
