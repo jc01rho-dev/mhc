@@ -11732,9 +11732,12 @@ impl AgentSession {
                     model.provider, model.provider
                 ));
             }
-            return Err(crate::auth_guidance::format_no_api_key_found_message(
-                &model.provider,
-            ));
+            return Err(self
+                .model_runtime()
+                .stored_key_timeout(&model.provider)
+                .unwrap_or_else(|| {
+                    crate::auth_guidance::format_no_api_key_found_message(&model.provider)
+                }));
         }
         let pre_prompt_overflow =
             if !self.is_compaction_delegated() && self.pending_model_switch().is_none() {
@@ -23177,7 +23180,12 @@ impl AgentSession {
                 Some(provider),
             ));
         }
-        if error == crate::auth_guidance::format_no_api_key_found_message(&provider) {
+        if error == crate::auth_guidance::format_no_api_key_found_message(&provider)
+            || self
+                .model_runtime()
+                .stored_key_timeout(&provider)
+                .is_some_and(|timeout| timeout == error)
+        {
             return Some(ModelNotReadyError::new(
                 error.to_owned(),
                 ModelNotReadyCode::ProviderCredentialsMissing,
