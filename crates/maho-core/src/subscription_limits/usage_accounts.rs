@@ -166,6 +166,7 @@ fn claude_accounts(stored: Option<Credential>, sources: &AccountSources) -> Vec<
             PollAccount {
                 provider: UsageProvider::AnthropicSubscription,
                 account: slot.name.clone(),
+                from_env: slot.is_env,
                 access: Arc::new(move |_signal| {
                     let sources = sources.clone();
                     let slot = slot.clone();
@@ -527,6 +528,7 @@ fn chatgpt_accounts(
             PollAccount {
                 provider: UsageProvider::ChatgptSubscription,
                 account: name,
+                from_env: false,
                 access: Arc::new(move |_signal| {
                     // An expired token is not renewed here; a turn renews it.
                     let usable = expires.is_none_or(|expires| ((now)() as f64) < expires);
@@ -568,6 +570,66 @@ mod tests {
             .collect();
         assert_eq!(names, ["env", "env-2"]);
         assert_eq!(env_slot_token(&*env, "env-2").as_deref(), Some("secret"));
+    }
+
+    /// senpi 8540-env-slot-usage-403.test.ts: `/login` cannot replace a token read from the environment.
+    #[tokio::test]
+    async fn a_refused_env_token_is_not_reported_as_a_stale_login() {
+        use crate::subscription_limits::usage_endpoints::{UsageError, UsageHttpError};
+        use crate::subscription_limits::usage_poller::{
+            ENV_TOKEN_REFUSED, PollReport, UsagePoller, UsagePollerDeps,
+        };
+        for (status, expected) in [
+            (401, ENV_TOKEN_REFUSED),
+            (403, ENV_TOKEN_REFUSED),
+            (429, "rate limited"),
+        ] {
+            let temp = tempfile::tempdir().expect("temp");
+            let sources = AccountSources {
+                store: Arc::new(maho_ai::auth::credential_store::InMemoryCredentialStore::new()),
+                env: Arc::new(|key| {
+                    (key == "CLAUDE_CODE_OAUTH_TOKEN").then(|| "synthetic".to_owned())
+                }),
+                now: Arc::new(|| 1_000),
+                agent_dir: None,
+                read_claude_cli_keychain: None,
+            };
+            let reports: Arc<std::sync::Mutex<Vec<(String, PollReport)>>> = Arc::default();
+            let sink = Arc::clone(&reports);
+            let poller = UsagePoller::new(UsagePollerDeps {
+                report: Arc::new(move |_, account, report| {
+                    sink.lock()
+                        .expect("lock")
+                        .push((account.to_owned(), report));
+                }),
+                cache_path: temp.path().join("subscription-usage.json"),
+                list_accounts: Arc::new(move || {
+                    let sources = sources.clone();
+                    Box::pin(async move { list_poll_accounts(&sources).await })
+                }),
+                fetch: Arc::new(move |_url, _headers| {
+                    Box::pin(async move {
+                        Err(UsageError::Http(UsageHttpError {
+                            status,
+                            retry_after_ms: None,
+                        }))
+                    })
+                }),
+                now: Arc::new(|| 1_000),
+            });
+            let (_stop, signal) = tokio::sync::watch::channel(false);
+            poller.poll_once(signal).await;
+            assert_eq!(
+                *reports.lock().expect("lock"),
+                [(
+                    "env".to_owned(),
+                    PollReport::Error {
+                        error: expected.to_owned(),
+                        reported_at_ms: 1_000,
+                    }
+                )]
+            );
+        }
     }
 
     #[cfg(unix)]
