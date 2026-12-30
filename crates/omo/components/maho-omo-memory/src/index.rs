@@ -4,8 +4,8 @@ use crate::{
     supervisor::MemoryModuleSupervisor,
 };
 use maho_ext_api::{
-    EventKind, EventResult, ExtensionApi, ExtensionContext, ExtensionFailure, ExtensionUi,
-    NotificationType,
+    BusSubscription, EventBus, EventKind, EventResult, ExtensionApi, ExtensionContext,
+    ExtensionFailure, ExtensionUi, NotificationType,
 };
 use std::{
     collections::BTreeMap,
@@ -126,6 +126,59 @@ impl MemoryComponent {
             crate::reflection_fork_guard::register_reflection_fork_guard(api, root);
         }
     }
+    /// The config-reload listener belongs to this host generation, which serves every session bound
+    /// through it: it attaches with the first session and detaches only when no session remains
+    /// (omo#17945).
+    fn attach_reload_listener(
+        self: &Arc<Self>,
+        events: &EventBus,
+        slot: &Mutex<Option<BusSubscription>>,
+    ) {
+        let mut attached = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if attached.is_some() {
+            return;
+        }
+        // A start that failed before its session reached the map leaves nothing to serve.
+        if self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+        {
+            return;
+        }
+        let this = self.clone();
+        *attached = Some(events.on(
+            "config-watch:reloaded",
+            Arc::new(move |payload| {
+                if payload["registrationId"] != "omo" {
+                    return;
+                }
+                let Ok(settings) = this.settings() else {
+                    return;
+                };
+                let enabled = this.enabled(&settings);
+                for state in this
+                    .sessions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .values_mut()
+                {
+                    if state.enabled != enabled && !state.restart_notified {
+                        state.restart_notified = true;
+                        if let Some(ui) = &state.ui {
+                            ui.notify(
+                                "restart required to apply memory config change",
+                                NotificationType::Warning,
+                            );
+                        }
+                    }
+                }
+            }),
+        ));
+    }
     pub fn register(
         self: &Arc<Self>,
         api: &mut ExtensionApi,
@@ -225,35 +278,8 @@ impl MemoryComponent {
         )
         .map_err(|error| format!("memory filesystem policy registration failed: {error}"))?;
         register_static(api);
-        let this = self.clone();
-        let subscription = Arc::new(Mutex::new(Some(api.events.on(
-            "config-watch:reloaded",
-            Arc::new(move |payload| {
-                if payload["registrationId"] != "omo" {
-                    return;
-                }
-                let Ok(settings) = this.settings() else {
-                    return;
-                };
-                let enabled = this.enabled(&settings);
-                for state in this
-                    .sessions
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .values_mut()
-                {
-                    if state.enabled != enabled && !state.restart_notified {
-                        state.restart_notified = true;
-                        if let Some(ui) = &state.ui {
-                            ui.notify(
-                                "restart required to apply memory config change",
-                                NotificationType::Warning,
-                            );
-                        }
-                    }
-                }
-            }),
-        ))));
+        // The listener attaches with the first session that reaches the session map.
+        let subscription: Arc<Mutex<Option<BusSubscription>>> = Arc::new(Mutex::new(None));
         let this = self.clone();
         let sync_runner = self.sync_runner();
         let handle = ExtensionApi::new(
@@ -265,6 +291,8 @@ impl MemoryComponent {
         let clear = hooks.clear_status.clone();
         let bind = hooks.after_bind;
         let warn = hooks.warn;
+        let events = api.events.clone();
+        let start_subscription = subscription.clone();
         api.on(EventKind::SessionStart,Arc::new(move |_,context|{
             clear(context);let result=(||{
                 let settings=this.settings()?;let enabled=this.enabled(&settings);let id=context.session_manager.session_id();let id=if id.is_empty(){"unknown-session"}else{id};
@@ -293,7 +321,12 @@ impl MemoryComponent {
                 let state=sessions.get_mut(id).ok_or("Inserted memory session is missing")?;state.context=Some(bound.clone());this.supervisor.acquire();state.sync_repo=Some(bound.identity_paths.repo.clone());let sync_enabled=settings["sync"]["enabled"]==true;drop(sessions);
                 handle.append_entry(MEMORY_BINDING_CUSTOM_TYPE,Some(value)).map_err(|error|error.to_string())?;
                 Ok::<_,String>(Some((id.to_owned(),bound,sync_enabled)))
-            })();let bind=bind.clone();let warn=warn.clone();let sync_runner=sync_runner.clone();let context=context.clone();Box::pin(async move{
+            })();let bind=bind.clone();let warn=warn.clone();let sync_runner=sync_runner.clone();let context=context.clone();
+            // The session is in the map and its lock is released: only now does the listener attach,
+            // so a shutdown that empties the map cannot run between the attach and the insert.
+            let attach_this=this.clone();let attach_events=events.clone();let attach_slot=start_subscription.clone();
+            Box::pin(async move{
+                attach_this.attach_reload_listener(&attach_events,&attach_slot);
                 if let Some((id,bound,sync_enabled))=result.map_err(ExtensionFailure::new)?{
                     // upstream `void syncRunner.acquire(...)`: detached, bind never waits on the engine.
                     if let Some(runner)=sync_runner{let identity=bound.identity.clone();let paths=bound.identity_paths.clone();tokio::spawn(async move{runner.acquire(&identity,&paths,sync_enabled).await;});}
@@ -364,12 +397,22 @@ impl MemoryComponent {
                     if let Some(run) = finalize {
                         let _ = crate::transient_identity::finalize_identity_run(&run);
                     }
-                    drop(
-                        subscription
+                    // The listener serves every session bound through this host, so it goes
+                    // only when the last one has shut down (omo#17945). The slot is taken first and
+                    // held across the check, so a session that inserts itself and attaches cannot
+                    // be left without a listener.
+                    let mut attached = subscription
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if attached.is_some()
+                        && this
+                            .sessions
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .take(),
-                    );
+                            .is_empty()
+                    {
+                        drop(attached.take());
+                    }
                     result
                         .map(|_| EventResult::None)
                         .map_err(ExtensionFailure::new)
@@ -516,5 +559,109 @@ mod tests {
         );
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(api.registered.handlers.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod reload_listener_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    /// omo#17945: the config-reload listener belongs to the host generation that serves every
+    /// session bound through it, so it detaches only when no session remains and the next session
+    /// gets a listener again.
+    #[test]
+    fn the_reload_listener_serves_every_session_and_reattaches_for_the_next() {
+        let enabled = Arc::new(AtomicBool::new(true));
+        let flag = enabled.clone();
+        let component = MemoryComponent::new(MemoryComponentOptions {
+            env: BTreeMap::new(),
+            cwd: PathBuf::from("/tmp/memory"),
+            now: Arc::new(|| 0.0),
+            disabled: Arc::new(|| false),
+            load_config: Arc::new(move || {
+                Ok(serde_json::json!({"memory": {"enabled": flag.load(Ordering::SeqCst)}}))
+            }),
+            sync_runner: None,
+        });
+        component
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                "session".into(),
+                MemorySessionState {
+                    enabled: true,
+                    context: None,
+                    memory_status_attempted: false,
+                    restart_notified: false,
+                    sync_repo: None,
+                    ui: None,
+                },
+            );
+        let bus = EventBus::default();
+        let slot = Mutex::new(None);
+        component.attach_reload_listener(&bus, &slot);
+        enabled.store(false, Ordering::SeqCst);
+        bus.emit(
+            "config-watch:reloaded",
+            &serde_json::json!({"registrationId": "omo"}),
+        );
+        assert!(
+            component
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)["session"]
+                .restart_notified,
+            "the host generation warns every session it serves"
+        );
+
+        component
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut("session")
+            .expect("session")
+            .restart_notified = false;
+        drop(
+            slot.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take(),
+        );
+        bus.emit(
+            "config-watch:reloaded",
+            &serde_json::json!({"registrationId": "omo"}),
+        );
+        assert!(
+            !component
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)["session"]
+                .restart_notified,
+            "a detached host generation has no listener"
+        );
+
+        let slot = Mutex::new(None);
+        component.attach_reload_listener(&bus, &slot);
+        enabled.store(true, Ordering::SeqCst);
+        component
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut("session")
+            .expect("session")
+            .restart_notified = false;
+        enabled.store(false, Ordering::SeqCst);
+        bus.emit(
+            "config-watch:reloaded",
+            &serde_json::json!({"registrationId": "omo"}),
+        );
+        assert!(
+            component
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)["session"]
+                .restart_notified,
+            "the next session gets a listener again"
+        );
     }
 }

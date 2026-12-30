@@ -5945,6 +5945,16 @@ impl EventBus {
             .map(|(_, path, registration)| (path.clone(), registration.clone()))
             .collect()
     }
+    /// How many handlers a channel has right now.
+    pub fn handler_count(&self, channel: &str) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .handlers
+            .get(channel)
+            .map_or(0, Vec::len)
+    }
+
     pub fn clear(&self) {
         if self
             .registration_stale
