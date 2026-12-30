@@ -49,6 +49,8 @@ pub struct McpClient {
     pub notifications: broadcast::Sender<Value>,
     pub closed: tokio::sync::watch::Sender<bool>,
     pub root_pid: Option<u32>,
+    /// The server as it was at its spawn: a close may wait for it, and then its pid is free, before the reap.
+    pub root_process: Option<maho_support::process_probe::KnownProcess>,
     pub server_capabilities: tokio::sync::RwLock<Value>,
     pub server_info: tokio::sync::RwLock<Value>,
     pub instructions: tokio::sync::RwLock<Option<String>>,
@@ -496,6 +498,24 @@ impl McpClient {
             .spawn()
             .map_err(|e| failure(server, McpErrorKind::Connect, e.to_string(), "create"))?;
         let root_pid = child.id();
+        let root_process = root_pid.and_then(maho_support::process_probe::KnownProcess::find);
+        // A server that already exited has no start time either, and its failure is reported by the connect.
+        if let (Some(pid), None) = (root_pid, &root_process)
+            && maho_support::process_probe::probe(pid)
+                != maho_support::process_probe::ProcessProbe::Dead
+        {
+            let _ = logger
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .log(
+                    "warning",
+                    &format!(
+                        "The start time of process {pid} could not be read, so the processes it starts are not ended with it"
+                    ),
+                    None,
+                    None,
+                );
+        }
         let input = child.stdin.take().ok_or_else(|| {
             failure(
                 server,
@@ -675,6 +695,7 @@ impl McpClient {
                 notifications,
                 closed,
                 root_pid,
+                root_process,
                 server_capabilities: tokio::sync::RwLock::new(Value::Null),
                 server_info: tokio::sync::RwLock::new(Value::Null),
                 instructions: tokio::sync::RwLock::new(None),
@@ -759,6 +780,7 @@ impl McpClient {
             notifications,
             closed,
             root_pid: None,
+            root_process: None,
             server_capabilities: tokio::sync::RwLock::new(Value::Null),
             server_info: tokio::sync::RwLock::new(Value::Null),
             instructions: tokio::sync::RwLock::new(None),

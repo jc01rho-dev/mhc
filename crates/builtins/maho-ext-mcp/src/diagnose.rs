@@ -152,14 +152,17 @@ async fn diagnostic_output(mut child: Child) -> Option<String> {
 /// Kills `child` and its descendants: behind a wrapper such as npx.cmd the server is a grandchild,
 /// out of the reach of `Child::kill` and `kill_on_drop`.
 async fn kill_tree(child: &mut Child) {
-    let Some(root) = child.id() else {
+    let Some(root) = child
+        .id()
+        .and_then(maho_support::process_probe::KnownProcess::find)
+    else {
         return;
     };
     let wait = Duration::from_millis(200);
     // On Unix a killed root counts as alive until it is waited for, so both run together. The bound
     // covers a root the reap refuses to kill.
     let _ = tokio::join!(
-        crate::process_tree::reap_process_tree(root, wait, wait),
+        crate::process_tree::reap_process_tree(&root, wait, wait),
         tokio::time::timeout(Duration::from_secs(1), child.wait()),
     );
 }
