@@ -349,6 +349,7 @@ pub async fn run(
         mut transcript,
     } = mount_screen(
         &session,
+        &mode.extension_ui,
         if fullscreen {
             TuiMode::Fullscreen
         } else {
@@ -796,7 +797,7 @@ pub async fn run(
                     screen.after_terminal_stop(&mut terminal, true);
                     screen.base_mut().reset_for_stop();
                     mouse_enabled = next_mouse_enabled;
-                    let mut mounted = mount_screen(&session, next_mode, mode.active_theme().clone(), screen.base().get_show_hardware_cursor(), &right_click_paste, &document_lines, &dock_lines, &rendered);
+                    let mut mounted = mount_screen(&session, &mode.extension_ui, next_mode, mode.active_theme().clone(), screen.base().get_show_hardware_cursor(), &right_click_paste, &document_lines, &dock_lines, &rendered);
                     mounted.screen.take_program_status_from(&mut screen);
                     (screen, component, transcript) = (mounted.screen, mounted.component, mounted.transcript);
                     fullscreen = next_mode == TuiMode::Fullscreen;
@@ -1054,7 +1055,7 @@ pub async fn run(
         screen.base_mut().finish_stop_output(&mut terminal, true);
         screen.after_terminal_stop(&mut terminal, true);
         screen.base_mut().reset_for_stop();
-        screen = mount_screen(&session, TuiMode::Regular, mode.active_theme().clone(), show_hardware_cursor, &right_click_paste, &document_lines, &dock_lines, &rendered).screen;
+        screen = mount_screen(&session, &mode.extension_ui, TuiMode::Regular, mode.active_theme().clone(), show_hardware_cursor, &right_click_paste, &document_lines, &dock_lines, &rendered).screen;
         screen.base_mut().set_clear_on_shrink(clear_on_shrink);
         fullscreen = false;
         rendered.borrow_mut().0 = mode.render_frame(usize::from(terminal.columns()));
@@ -1287,11 +1288,28 @@ fn fullscreen_scrollbar(
     }
 }
 
+/// Opens a clicked link and says so when that fails, with the address to open by hand.
+fn link_opener<E: std::fmt::Display>(
+    ui: Arc<maho_interactive::interactive_extension_ui::InteractiveExtensionUi>,
+    open: impl Fn(&str) -> Result<(), E> + 'static,
+) -> Rc<dyn Fn(&str)> {
+    Rc::new(move |url| {
+        if let Err(error) = open(url) {
+            maho_ext_api::ExtensionUi::notify(
+                ui.as_ref(),
+                &format!("Could not open the link: {error}. {url}"),
+                maho_ext_api::NotificationType::Warning,
+            );
+        }
+    })
+}
+
 /// senpi `createInteractiveTui` + `mountInteractiveTui` for this entry: build the renderer for
 /// `tui_mode` and mount the line buffers the loop fills each frame.
 #[allow(clippy::too_many_arguments)]
 fn mount_screen(
     session: &maho_core::agent_session::AgentSession,
+    ui: &Arc<maho_interactive::interactive_extension_ui::InteractiveExtensionUi>,
     tui_mode: maho_interactive::tui_renderer::TuiMode,
     theme: maho_interactive::theme::Theme,
     show_hardware_cursor: bool,
@@ -1316,9 +1334,10 @@ fn mount_screen(
     // senpi tui-renderer.ts: fullscreen opens OSC 8 links in the browser, copies selections
     // through the platform clipboard (flashing the real outcome) and honors fullscreenCopyOnSelect.
     if let maho_interactive::tui_renderer::InteractiveTui::Fullscreen(alt) = &mut screen {
-        alt.set_open_url(Some(Rc::new(|url: &str| {
-            crate::utils::open_browser::open_browser(url)
-        })));
+        alt.set_open_url(Some(link_opener(
+            ui.clone(),
+            crate::utils::open_browser::open_browser,
+        )));
         let paste = right_click_paste.clone();
         alt.set_on_right_click_paste(Some(Rc::new(move || paste.set(true))));
         alt.set_copy_selection(Some(Rc::new(|text: String| {
@@ -1682,6 +1701,22 @@ mod tests {
             interrupt.poll_recv(&mut context).is_pending(),
             "the handed-over program's Ctrl+C must not end the session"
         );
+    }
+
+    #[test]
+    fn a_link_that_cannot_be_opened_is_shown_as_a_warning() {
+        use maho_interactive::interactive_extension_ui::{InteractiveExtensionUi, UiRequest};
+        let (ui, mut requests) = InteractiveExtensionUi::channel(maho_ext_api::Theme::default());
+        link_opener(ui.clone(), |_| Ok::<(), String>(()))("https://example.com/a");
+        assert!(requests.try_recv().is_err());
+        link_opener(ui, |_| Err("xdg-open was not found"))("https://example.com/a");
+        let Ok(UiRequest::Notify(text, maho_ext_api::NotificationType::Warning)) =
+            requests.try_recv()
+        else {
+            panic!("a warning");
+        };
+        assert!(text.contains("xdg-open was not found"), "{text}");
+        assert!(text.contains("https://example.com/a"), "{text}");
     }
 
     #[test]

@@ -110,13 +110,10 @@ pub async fn copy_to_clipboard(text: &str) -> Result<(), String> {
     }
     let terminal_viewer = copied && std::io::IsTerminal::is_terminal(&std::io::stdout());
     if (is_remote_session_with(present) || terminal_viewer || !copied)
-        && let Some(sequence) = osc52_sequence(text)
+        && osc52_sequence(text).is_some()
     {
-        use std::io::Write;
-        std::io::stdout()
-            .lock()
-            .write_all(sequence.as_bytes())
-            .map_err(|error| error.to_string())?;
+        // Not to stdout: the render loop writes its frames there, and tmux needs the sequence wrapped.
+        maho_tui::clipboard::write_clipboard_osc52(text, Default::default());
         copied = true;
     }
     if copied {
