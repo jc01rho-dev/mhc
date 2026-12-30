@@ -309,6 +309,14 @@ struct Entry {
     exited_at: Option<f64>,
     detached: SharedDetached,
 }
+impl Entry {
+    /// The command still runs: it is not reported as exited, and the next stop tries again.
+    fn kill_refused(&mut self) {
+        self.stop_requested = false;
+        self.force_killed = false;
+        self.stopping = true;
+    }
+}
 /// A session whose stop could not account for every program its command started (senpi#9454).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProgramsMayRemain {
@@ -831,10 +839,16 @@ impl TerminalManager {
                 Ok(()) => pending.push((id.clone(), entry.runtime.subscribe_exit())),
                 Err(error) => {
                     first_error.get_or_insert(error);
-                    if let Err(error) = entry.runtime.kill() {
-                        first_error.get_or_insert(error);
+                    match entry.runtime.kill() {
+                        Ok(()) => {
+                            entry.force_killed = true;
+                            pending.push((id.clone(), entry.runtime.subscribe_exit()));
+                        }
+                        Err(error) => {
+                            first_error.get_or_insert(error);
+                            entry.kill_refused();
+                        }
                     }
-                    entry.runtime.settle_cancelled();
                 }
             }
         }
@@ -938,7 +952,7 @@ impl TerminalManager {
                 Ok(()) => pending.push((id.clone(), entry.runtime.subscribe_exit())),
                 Err(error) => {
                     first_error.get_or_insert(error);
-                    entry.runtime.settle_cancelled();
+                    entry.kill_refused();
                 }
             }
         }
@@ -1144,6 +1158,24 @@ pub(crate) mod tests {
             assert!(settled.cancelled);
         }
         assert_eq!(manager.lock().unwrap().size(), 0);
+    }
+    #[tokio::test]
+    async fn a_refused_kill_is_reported_again_until_it_works() -> Result<(), ManagerError> {
+        let mut manager = TerminalManager::default();
+        let id = manager.create("read", crate::shared::test_sh_options("read value"))?;
+        manager.get(&id).expect("session").refuse_signals = true;
+        for _ in 0..2 {
+            assert!(manager.stop(&id).is_err());
+            assert!(!manager.get(&id).expect("session").exited()?);
+            assert_eq!(
+                manager.session_state(&id)?,
+                Some((TerminalSessionState::Stopping, None))
+            );
+        }
+        manager.get(&id).expect("session").refuse_signals = false;
+        assert!(manager.stop(&id)?);
+        assert!(manager.get(&id).expect("session").exited()?);
+        Ok(())
     }
     #[tokio::test]
     async fn configured_capacity_and_zero_scrollback_reach_new_sessions() -> Result<(), ManagerError>
