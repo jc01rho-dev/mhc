@@ -16,6 +16,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use crate::host_identity::UNKNOWN_HOST;
 use crate::lock_record::{LockRecord, parse_lock_record};
 
 /// How long an unreadable/partial lock file is left alone before it may be reclaimed.
@@ -36,7 +37,16 @@ pub struct LockContention {
 
 impl std::fmt::Display for LockContention {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "lock is held: {}", self.lock_path.display())
+        write!(f, "lock is held: {}", self.lock_path.display())?;
+        match &self.owner {
+            Some(owner) if owner.hostname == UNKNOWN_HOST => write!(
+                f,
+                " (by pid {} on a machine that did not record its name; if that process no longer \
+                 runs on any machine that uses this folder, delete this file)",
+                owner.pid
+            ),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -97,8 +107,9 @@ pub enum Freshness {
 /// Decide whether `owner` may be reclaimed.
 ///
 /// A lock held on another host is never reclaimed: this process cannot observe that host's process
-/// table, so it cannot prove anything about the owner. A record with no parseable owner falls back to
-/// the file's age.
+/// table, so it cannot prove anything about the owner. That includes an owner whose host is
+/// [`UNKNOWN_HOST`], unless this machine does not know its own name either. A record with no parseable
+/// owner falls back to the file's age.
 pub fn freshness(
     owner: Option<&LockRecord>,
     liveness: Option<&dyn Liveness>,
@@ -692,11 +703,44 @@ mod tests {
         // The liveness probe would say dead, but it must not even be consulted across hosts.
         let error = try_acquire(&path, &record("mine", 7), &Panics, &local(), now()).unwrap_err();
         assert!(matches!(error, AcquireError::Contention(_)));
+        // The advice about the file is only for an owner that recorded no host name.
+        assert!(!error.to_string().contains("pid 42"), "{error}");
         let owner = read_owner(&path)
             .expect("read")
             .expect("present")
             .expect("record");
         assert_eq!(owner.nonce, "theirs");
+    }
+
+    #[test]
+    fn an_owner_without_a_host_name_is_reclaimed_only_where_the_host_has_none_either() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("memory-write.lock");
+        let mut theirs = record("theirs", 42);
+        theirs.hostname = UNKNOWN_HOST.to_owned();
+        publish(&path, &theirs, "theirs").expect("publish");
+
+        // The pid is dead here, but its process may run on the machine that wrote the record.
+        let dead = DeadPids(HashSet::from([42]));
+        let error = try_acquire(&path, &record("mine", 7), &dead, &local(), now()).unwrap_err();
+        let AcquireError::Contention(contention) = &error else {
+            panic!("expected contention, got {error}");
+        };
+        assert_eq!(contention.owner.as_ref(), Some(&theirs));
+        let message = error.to_string();
+        assert!(message.contains(&path.display().to_string()), "{message}");
+        assert!(message.contains("pid 42"), "{message}");
+
+        let nameless = FixedHost(UNKNOWN_HOST);
+        let alive = DeadPids(HashSet::new());
+        let error = try_acquire(&path, &record("mine", 7), &alive, &nameless, now()).unwrap_err();
+        assert!(matches!(error, AcquireError::Contention(_)));
+        try_acquire(&path, &record("mine", 7), &dead, &nameless, now()).expect("acquire");
+        let owner = read_owner(&path)
+            .expect("read")
+            .expect("present")
+            .expect("record");
+        assert_eq!(owner.nonce, "mine");
     }
 
     #[test]
