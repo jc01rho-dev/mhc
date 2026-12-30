@@ -596,6 +596,49 @@ mod stale_handover_request_tests {
     }
 
     #[test]
+    fn a_downgrade_consent_is_set_on_the_handoff_options_and_a_stale_retry() {
+        let agent = std::path::Path::new("/agent");
+        let mut parsed = ensure_parsed("upgrade");
+        parsed.allow_downgrade = true;
+        let stale = stale_handover_request(
+            &parsed,
+            "/s",
+            agent,
+            &outcome(
+                maho_rpc::host_runner::HOST_EXIT_OK,
+                reuse("handover_pending"),
+            ),
+        )
+        .expect("stale request");
+        match stale {
+            HostRequest::Handoff { options, .. } => assert!(options.allow_downgrade),
+            _ => panic!("handoff"),
+        }
+        let mut parsed = parse_host_args(&["handoff".to_owned()]).expect("handoff args");
+        parsed.allow_downgrade = true;
+        parsed.handover = Some(crate::cli::host_handover_args::IdleHandoverTerms {
+            operation_id: "op".into(),
+            if_instance_id: "inst".into(),
+            if_generation: 1,
+            target_runtime_build_id: "sha256:bbb".into(),
+        });
+        match build_host_request(&parsed, "/s", agent).expect("idle request") {
+            HostRequest::Handoff {
+                options, handover, ..
+            } => {
+                assert!(options.allow_downgrade);
+                assert!(handover.is_some());
+            }
+            _ => panic!("handoff"),
+        }
+        parsed.allow_downgrade = false;
+        match build_host_request(&parsed, "/s", agent).expect("idle request") {
+            HostRequest::Handoff { options, .. } => assert!(!options.allow_downgrade),
+            _ => panic!("handoff"),
+        }
+    }
+
+    #[test]
     fn policy_never_suppresses_the_handoff() {
         let request = stale_handover_request(
             &ensure_parsed("never"),
