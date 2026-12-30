@@ -1,3 +1,13 @@
+/// Explains the two texts every denied tool call leaves in the conversation; see
+/// [`crate::tools::TOOL_EXECUTION_DENIED_MESSAGE`]. Sent once per request, not once per call.
+pub fn host_tool_handoff_note() -> String {
+    format!(
+        "Senpi runs your tool calls on the host, outside Claude Code. Each call therefore first gets the placeholder result \"PreToolUse:<tool> hook error: {}\" and the note \"hook stopped continuation: {}\". Both are expected and mean that the call was accepted, not that it failed. Its real result, success or failure, arrives in the next user message, labelled with the tool name and call id.",
+        crate::tools::TOOL_EXECUTION_DENIED_MESSAGE,
+        crate::tools::HOST_TOOL_STOP_REASON,
+    )
+}
+
 pub fn resolve_custom_prompt(prompt: Option<&str>) -> String {
     prompt.unwrap_or_default().into()
 }

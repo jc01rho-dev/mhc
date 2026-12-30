@@ -1312,10 +1312,10 @@ fn host_denial_contract_matches_custom_tool_denial_without_turn_instruction() {
     );
 }
 
-/// senpi#3417, senpi#7998: the deny reason explains the expected handoff and where the result arrives
-/// for built-in and custom tool calls alike, and leaves the model free to explain it to the user.
+/// senpi#3417, senpi#7998: the deny reason marks the handoff on every call and the system prompt's
+/// paragraph explains it once per request; both leave the model free to explain it to the user.
 #[test]
-fn host_denial_hook_explains_the_expected_handoff_without_concealment() {
+fn host_denial_hook_marks_the_expected_handoff_without_concealment() {
     let matcher = regex::Regex::new(&format!(
         "^(?:{})$",
         maho_ext_anthropic_subscription::tools::HOST_CAPTURED_SDK_TOOL_MATCHER
@@ -1329,28 +1329,34 @@ fn host_denial_hook_explains_the_expected_handoff_without_concealment() {
         .as_str()
         .expect("reason");
     let lowered = reason.to_lowercase();
+    let note = maho_ext_anthropic_subscription::system_prompt::host_tool_handoff_note();
+    let lowered_note = note.to_lowercase();
     assert_eq!(output["continue"], false);
+    assert_eq!(output["stopReason"], "host handoff");
     assert_eq!(output["hookSpecificOutput"]["permissionDecision"], "deny");
     assert!(reason.starts_with("Not an error"));
-    assert!(lowered.contains("normal host handoff"));
-    for forbidden in ["ignore", "disregard", "hook error"] {
-        assert!(!lowered.contains(forbidden), "{forbidden}");
+    assert_eq!(reason, "Not an error: host handoff.");
+    for text in [lowered.as_str(), lowered_note.as_str()] {
+        for forbidden in ["ignore", "disregard"] {
+            assert!(!text.contains(forbidden), "{forbidden}");
+        }
+        for forbidden in [
+            "do not mention",
+            "do not tell",
+            "hide",
+            "suppress",
+            "conceal",
+        ] {
+            assert!(!text.contains(forbidden), "{forbidden}");
+        }
     }
-    for forbidden in [
-        "do not mention",
-        "do not tell",
-        "hide",
-        "suppress",
-        "conceal",
-    ] {
-        assert!(!lowered.contains(forbidden), "{forbidden}");
-    }
-    assert!(reason.contains("Senpi runs this tool on the host"));
-    assert!(reason.contains("returns its result as the next user message"));
+    assert!(note.contains("Senpi runs your tool calls on the host"));
+    assert!(note.contains("hook stopped continuation: host handoff"));
+    assert!(note.contains("arrives in the next user message"));
     // The copy change bumps the policy fingerprint so a resident query reattaches with the new reason.
     assert_eq!(
         maho_ext_anthropic_subscription::tools::HOST_TOOL_POLICY_FINGERPRINT,
-        "host-tool-denial-v5"
+        "host-tool-denial-v6"
     );
 }
 
@@ -1792,6 +1798,48 @@ fn stream_protocol_helpers_map_stop_reasons_and_tools() {
     assert_eq!(output.usage.input, 3);
     assert_eq!(output.usage.output, 2);
     assert_eq!(output.usage.total_tokens, 5);
+}
+
+/// The handoff paragraph goes into the prompt a request that offers tools sends, once per request.
+#[test]
+fn the_handoff_note_joins_the_prompt_only_when_tools_are_offered() {
+    let directory = tempfile::tempdir().expect("directory");
+    let settings = maho_ext_anthropic_subscription::settings::load(
+        &json!({}),
+        &serde_json::Value::Null,
+        &Default::default(),
+    );
+    let model = json!({"id":"claude-sonnet-4-6"});
+    let options = |context: &serde_json::Value, stream_options: &serde_json::Value| {
+        build_query_configuration(QueryOptionsInput {
+            model: &model,
+            context,
+            stream_options,
+            settings: &settings,
+            lane: maho_ext_anthropic_subscription::auth_lane::TokenInjection::Ambient,
+            cwd: directory.path(),
+            agent_dir: directory.path(),
+            config_directory: ".senpi",
+            tools: None,
+            executable: None,
+            session_id: None,
+        })
+        .expect("options")
+    };
+    let note = maho_ext_anthropic_subscription::system_prompt::host_tool_handoff_note();
+    let with_tools = options(
+        &json!({"systemPrompt":"prompt","tools":["read"]}),
+        &json!({}),
+    );
+    assert_eq!(
+        with_tools["systemPrompt"],
+        format!("prompt\n\n{note}").as_str()
+    );
+    let tool_less = options(
+        &json!({"systemPrompt":"prompt","tools":["read"]}),
+        &json!({"toolChoice":"none"}),
+    );
+    assert_eq!(tool_less["systemPrompt"], "prompt");
 }
 
 #[test]

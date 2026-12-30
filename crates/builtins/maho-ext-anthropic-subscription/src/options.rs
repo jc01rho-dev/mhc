@@ -81,6 +81,10 @@ pub fn build_query_configuration(input: QueryOptionsInput<'_>) -> anyhow::Result
     crate::session_cwd::require_anthropic_subscription_cwd(Some(input.cwd))?;
     let mode = crate::settings::resolve_prompt_mode(input.settings).mode;
     let prompt = input.context["systemPrompt"].as_str();
+    let tool_less = input.stream_options["toolChoice"] == "none";
+    let empty_tools = input.context["tools"].as_array().is_none_or(Vec::is_empty);
+    let handoff_note =
+        (!tool_less && !empty_tools).then(crate::system_prompt::host_tool_handoff_note);
     let system_prompt = match mode.as_str() {
         "preset-append" => {
             let agent_dir_only = input
@@ -105,6 +109,7 @@ pub fn build_query_configuration(input: QueryOptionsInput<'_>) -> anyhow::Result
                     input.session_id,
                 ),
                 crate::prompt_append::project_rules(prompt).map(str::to_owned),
+                handoff_note.clone(),
             ]
             .into_iter()
             .flatten()
@@ -116,17 +121,28 @@ pub fn build_query_configuration(input: QueryOptionsInput<'_>) -> anyhow::Result
             }
             preset
         }
-        "override" => json!(crate::system_prompt::load_override_prompt(
-            input
-                .settings
-                .values
-                .get("systemPromptFile")
-                .and_then(Value::as_str)
-        )?),
-        _ => json!(crate::system_prompt::resolve_custom_prompt(prompt)),
+        _ => {
+            // Every mode that sends the prompt itself also carries the one paragraph that explains the
+            // host handoff, when the request offers tools at all.
+            let base = if mode == "override" {
+                crate::system_prompt::load_override_prompt(
+                    input
+                        .settings
+                        .values
+                        .get("systemPromptFile")
+                        .and_then(Value::as_str),
+                )?
+            } else {
+                crate::system_prompt::resolve_custom_prompt(prompt)
+            };
+            let text = match handoff_note {
+                Some(note) if base.is_empty() => note,
+                Some(note) => format!("{base}\n\n{note}"),
+                None => base,
+            };
+            json!(text)
+        }
     };
-    let tool_less = input.stream_options["toolChoice"] == "none";
-    let empty_tools = input.context["tools"].as_array().is_none_or(Vec::is_empty);
     // senpi#8850: a session that keeps no transcript leaves no Claude Code session record either.
     let ephemeral = input
         .stream_options

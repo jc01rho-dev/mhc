@@ -7,11 +7,15 @@ use std::collections::BTreeMap;
 pub const BUILTIN_SDK_TOOLS: [&str; 4] = ["Read", "Bash", "Grep", "Glob"];
 pub const CUSTOM_TOOLS_MCP_PREFIX: &str = "mcp__custom-tools__";
 /// Hashed into `toolsetHash`; bumped when the denial copy or hooks change so a resident query reattaches.
-pub const HOST_TOOL_POLICY_FINGERPRINT: &str = "host-tool-denial-v5";
+pub const HOST_TOOL_POLICY_FINGERPRINT: &str = "host-tool-denial-v6";
 /// Claude Code labels every PreToolUse deny "PreToolUse:<Tool> hook error: <reason>", and that label
-/// cannot be changed, so the reason explains the expected handoff and where the result arrives
-/// (senpi#3417, senpi#7998).
-pub const TOOL_EXECUTION_DENIED_MESSAGE: &str = "Not an error. This is a normal host handoff. Senpi runs this tool on the host and returns its result as the next user message.";
+/// cannot be changed, so the reason marks the handoff (senpi#3417, senpi#7998). It stays in the
+/// conversation once per tool call, so it is only a marker: `HOST_TOOL_HANDOFF_NOTE` explains it
+/// once per request.
+pub const TOOL_EXECUTION_DENIED_MESSAGE: &str = "Not an error: host handoff.";
+/// Claude Code adds a second text per denied call, "PreToolUse:<Tool> hook stopped continuation:
+/// <stopReason>". Without a stopReason it repeats the whole deny reason there.
+pub const HOST_TOOL_STOP_REASON: &str = "host handoff";
 pub const HOST_CAPTURED_SDK_TOOL_MATCHER: &str =
     "Bash|Write|Edit|Read|Grep|Glob|mcp__custom-tools__.*";
 /// `HOST_TOOL_DENIAL_HOOKS` as query options: one PreToolUse matcher whose callback answers
@@ -22,7 +26,7 @@ pub fn host_tool_denial_hooks() -> Value {
 }
 /// The output of the `HOST_TOOL_DENIAL_HOOKS` callback.
 pub fn host_tool_denial_hook_output() -> Value {
-    json!({"continue":false,"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":TOOL_EXECUTION_DENIED_MESSAGE}})
+    json!({"continue":false,"stopReason":HOST_TOOL_STOP_REASON,"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":TOOL_EXECUTION_DENIED_MESSAGE}})
 }
 fn builtin(name: &str) -> Option<&'static str> {
     match name {
