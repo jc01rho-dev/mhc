@@ -358,6 +358,7 @@ mod tests {
             launch_profile_id: String::new(),
             readiness_ms: 1,
             launch: None,
+            allow_downgrade: false,
         }
     }
     fn terms() -> IdleHandoverTerms {
