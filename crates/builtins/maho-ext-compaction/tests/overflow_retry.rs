@@ -101,6 +101,22 @@ fn results_from_the_last_user_turn_stay_whole_when_dropping_old_messages_suffice
         messages.last(),
         "a result the input keeps is not cut"
     );
+
+    // The same holds when the input ends on a user message and the one result sits before it.
+    let ending_on_user = [
+        json!({"role":"user","content":"first"}),
+        json!({"role":"assistant","content":[{"type":"text","text":"p".repeat(60_000)}]}),
+        json!({"role":"assistant","content":[{"type":"toolCall","id":"new","name":"bash","arguments":{}}]}),
+        json!({"role":"toolResult","toolCallId":"new","content":[{"type":"text","text":"new ".repeat(1400)}],"isError":false}),
+        json!({"role":"user","content":"continue"}),
+    ];
+    assert!(estimate_total_tokens(&ending_on_user) > target);
+    let shortened =
+        maho_ext_compaction::emergency_prune::shorten_oldest_tool_results(&ending_on_user, target);
+    assert_eq!(
+        shortened[3], ending_on_user[3],
+        "the only result is not cut when an old message covers the excess"
+    );
 }
 
 /// The retry shortens tool results when that reaches half, and drops whole messages when it does

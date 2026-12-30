@@ -105,9 +105,9 @@ fn shortened_tool_result(message: &Value, pass: usize) -> Option<Value> {
     Some(next_message)
 }
 /// Shortens tool results in a summary's input from the oldest on, and only until the whole input
-/// fits `target_tokens` (senpi#9716). Results from the last user turn on are kept whole while
-/// dropping the older messages can cover the excess: `bound_summarization_input` drops those
-/// messages anyway, and a kept result that was cut here would lose its body for nothing.
+/// fits `target_tokens` (senpi#9716). A result is left whole while the messages a whole-message
+/// prune could drop before it cover the excess: `bound_summarization_input` drops those messages
+/// anyway, so a result that survives it would lose its body here for nothing.
 /// Not for live requests: there every new result would move the point up to which they are
 /// shortened, and with it rewrite the cached prompt.
 pub fn shorten_oldest_tool_results(messages: &[Value], target_tokens: u64) -> Vec<Value> {
@@ -122,9 +122,11 @@ pub fn shorten_oldest_tool_results(messages: &[Value], target_tokens: u64) -> Ve
             if total <= target_tokens {
                 return shortened;
             }
-            if index >= boundary
-                && estimate_total_tokens(&shortened[..boundary])
-                    >= total.saturating_sub(target_tokens)
+            // What a whole-message prune could drop of everything standing before this result:
+            // the messages before the last user turn. Leaving the result whole loses nothing when
+            // those messages alone cover the excess, since the prune drops them first anyway.
+            if estimate_total_tokens(&shortened[..index.min(boundary)])
+                >= total.saturating_sub(target_tokens)
             {
                 continue;
             }
