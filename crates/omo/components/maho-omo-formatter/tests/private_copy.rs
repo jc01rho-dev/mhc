@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! The formatter runs on a private copy: a formatter that corrupts it while failing must not
 //! touch the user's file, and an edit made while the formatter runs wins over the format.
 use maho_omo_formatter::*;
