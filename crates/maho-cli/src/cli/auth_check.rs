@@ -141,6 +141,8 @@ pub(crate) fn resolve_provider_for_print(
     Err("Credential printing requires --provider <provider> or --model <model>".to_owned())
 }
 
+/// An `Err` is the refusal of an argument, such as a model that does not resolve (senpi#9736); an auth state that
+/// cannot be read is an `Invalid` result.
 pub async fn check_provider_auth(
     args: &Args,
     runtime: &ModelRuntime,
@@ -185,20 +187,24 @@ pub async fn check_provider_auth(
     }
     match runtime.check_auth(&provider, None).await {
         Ok(Some(auth)) => {
-            if refresh
-                && runtime
-                    .get_auth_unchecked(&provider)
-                    .await
-                    .map_err(|_| "invalid auth state".to_owned())?
-                    .is_none()
-            {
-                return Ok(AuthCheckResult {
-                    status: AuthCheckStatus::NotReady,
-                    provider,
-                    reason: Some(AuthCheckReason::CredentialsNotConfigured),
-                    auth_type: None,
-                    config_reference_reason: None,
-                });
+            if refresh {
+                let refused = match runtime.get_auth_unchecked(&provider).await {
+                    Ok(Some(_)) => None,
+                    Ok(None) => Some((
+                        AuthCheckStatus::NotReady,
+                        AuthCheckReason::CredentialsNotConfigured,
+                    )),
+                    Err(_) => Some((AuthCheckStatus::Invalid, AuthCheckReason::InvalidState)),
+                };
+                if let Some((status, reason)) = refused {
+                    return Ok(AuthCheckResult {
+                        status,
+                        provider,
+                        reason: Some(reason),
+                        auth_type: None,
+                        config_reference_reason: None,
+                    });
+                }
             }
             let auth_type = match auth.auth_type {
                 maho_ai::auth::types::AuthType::ApiKey => "api_key",
@@ -287,13 +293,6 @@ pub async fn provider_credential(
             .as_ref(),
     )
     .map(str::to_owned))
-}
-
-pub fn requested_provider(args: &Args) -> String {
-    args.provider
-        .clone()
-        .or_else(|| args.model.clone())
-        .unwrap_or_default()
 }
 
 #[allow(dead_code)]
@@ -771,16 +770,6 @@ pub(super) mod tests {
             "\"credential_not_available\""
         );
     }
-    #[test]
-    fn requested_provider_prefers_provider() {
-        let args = Args {
-            provider: Some("openai".to_owned()),
-            model: Some("openai/gpt".to_owned()),
-            ..Default::default()
-        };
-        assert_eq!(requested_provider(&args), "openai");
-    }
-
     #[test]
     fn auth_model_only_resolves_unqualified_model() {
         let runtime = ModelRuntime::create_sync(Default::default()).expect("model runtime");

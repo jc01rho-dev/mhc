@@ -27,6 +27,33 @@ fn auth_unknown_option_is_reported_by_actual_cli() {
     );
 }
 
+/// senpi#9736: a mistyped model was answered with `invalid`, without a reason.
+#[test]
+fn an_unresolvable_model_is_reported_as_an_argument_error() {
+    let root = tempfile::tempdir().expect("home");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_mhc"))
+        .env_clear()
+        .env("HOME", root.path())
+        .env("PATH", "/usr/bin:/bin")
+        .args([
+            "auth",
+            "check",
+            "--no-refresh",
+            "--model",
+            "no-such-provider/no-such-model",
+        ])
+        .output()
+        .expect("CLI");
+    let stderr = String::from_utf8(output.stderr).expect("stderr");
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(output.stdout.is_empty());
+    assert!(stderr.contains("Error: "), "{stderr}");
+    assert!(
+        stderr.contains("no-such-provider/no-such-model"),
+        "{stderr}"
+    );
+}
+
 #[test]
 fn credential_commands_parse_and_reject_invalid_arguments() {
     let args = |values: &[&str]| {
