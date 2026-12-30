@@ -1,10 +1,14 @@
 //! Per-test fake-backend scenarios and the host's stop-path activation.
 
+use std::io::{BufRead, BufReader};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::PathBuf;
+use std::sync::mpsc;
+use std::thread;
 
 use serde_json::{json, Value};
 
-use super::{fake_backend, Engine, TWO_DISPLAYS};
+use super::{fake_backend, Engine, HANG_GUARD, TWO_DISPLAYS};
 
 pub const CHORD: &str = "ctrl+alt+shift+escape";
 
@@ -43,6 +47,44 @@ impl Drop for Scenario {
     fn drop(&mut self) {
         // A leftover file in the temp dir is harmless; the next run uses a new name.
         let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// What the fake backends of a scenario's `reports_to` say they are doing.
+pub struct Reports {
+    pub address: SocketAddr,
+    lines: mpsc::Receiver<String>,
+}
+
+impl Reports {
+    pub fn listen() -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a free port");
+        let address = listener.local_addr().expect("the listener has an address");
+        let (sender, lines) = mpsc::channel();
+        // An engine has one backend at a time, so one connection is read to its end
+        // before the next.
+        thread::spawn(move || {
+            for backend in listener.incoming() {
+                let backend = BufReader::new(backend.expect("a backend connects"));
+                for line in backend.lines().map_while(Result::ok) {
+                    if sender.send(line).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        Self { address, lines }
+    }
+
+    /// Skips every report before `report`.
+    pub fn wait_for(&self, report: &str) {
+        loop {
+            match self.lines.recv_timeout(HANG_GUARD) {
+                Ok(line) if line == report => return,
+                Ok(_) => {}
+                Err(error) => panic!("the backend did not report {report}: {error}"),
+            }
+        }
     }
 }
 

@@ -16,13 +16,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::engine::Engine;
+use crate::termination::Termination;
 
 pub use endpoint::{bind, Bound};
 
 /// # Errors
 /// Accepting a client failed.
-pub async fn run_serve(engine: Arc<Engine>, bound: Bound, idle: Duration) -> io::Result<()> {
-    let served = listen(&engine, bound, idle).await;
+pub async fn run_serve(
+    engine: Arc<Engine>,
+    bound: Bound,
+    idle: Duration,
+    termination: Termination,
+) -> io::Result<()> {
+    let served = listen(&engine, bound, idle, termination).await;
     engine.shutdown().await;
     served
 }
@@ -217,13 +223,19 @@ mod endpoint {
 }
 
 #[cfg(unix)]
-async fn listen(engine: &Arc<Engine>, bound: Bound, idle: Duration) -> io::Result<()> {
-    listen_checked(engine, bound, idle, crate::peer::peer_euid, |refusal| {
+async fn listen(
+    engine: &Arc<Engine>,
+    bound: Bound,
+    idle: Duration,
+    termination: Termination,
+) -> io::Result<()> {
+    let on_refused = |refusal: &io::Error| {
         eprintln!(
             "senpi-desktop-engine: audit: closed a --serve client without a reply: {refusal}"
         );
-    })
-    .await
+    };
+    let lookup = crate::peer::peer_euid;
+    listen_checked(engine, bound, idle, termination, lookup, on_refused).await
 }
 
 /// Counts live clients; the accept loop waits for the count to reach zero
@@ -269,6 +281,7 @@ async fn listen_checked(
     engine: &Arc<Engine>,
     mut bound: Bound,
     idle: Duration,
+    mut termination: Termination,
     lookup: impl Fn(std::os::fd::RawFd) -> io::Result<u32>,
     on_refused: impl Fn(&io::Error),
 ) -> io::Result<()> {
@@ -288,14 +301,18 @@ async fn listen_checked(
     let mut tasks = tokio::task::JoinSet::new();
     let served = loop {
         let accepted = if clients.count() == 0 {
-            match tokio::time::timeout(idle, listener.accept()).await {
-                Ok(accepted) => accepted,
-                Err(_) => break Ok(()),
+            tokio::select! {
+                accepted = tokio::time::timeout(idle, listener.accept()) => match accepted {
+                    Ok(accepted) => accepted,
+                    Err(_) => break Ok(()),
+                },
+                () = termination.requested() => break Ok(()),
             }
         } else {
             tokio::select! {
                 accepted = listener.accept() => accepted,
                 () = clients.0 .1.notified() => continue,
+                () = termination.requested() => break Ok(()),
             }
         };
         let stream = match accepted {
@@ -309,9 +326,12 @@ async fn listen_checked(
         }
         let guard = clients.enter();
         let (engine, fanout) = (Arc::clone(engine), fanout.clone());
+        let termination = termination.clone();
         tasks.spawn(async move {
             let (reader, writer) = stream.into_split();
-            if let Err(error) = serve_shared_connection(engine, reader, writer, &fanout).await {
+            let served =
+                serve_shared_connection(engine, reader, writer, &fanout, termination).await;
+            if let Err(error) = served {
                 client_failed(&error);
             }
             drop(guard);
@@ -331,7 +351,12 @@ async fn listen_checked(
 }
 
 #[cfg(windows)]
-async fn listen(engine: &Arc<Engine>, bound: Bound, idle: Duration) -> io::Result<()> {
+async fn listen(
+    engine: &Arc<Engine>,
+    bound: Bound,
+    idle: Duration,
+    termination: Termination,
+) -> io::Result<()> {
     use tokio::net::windows::named_pipe::ServerOptions;
 
     use crate::connection::serve_connection;
@@ -345,7 +370,7 @@ async fn listen(engine: &Arc<Engine>, bound: Bound, idle: Duration) -> io::Resul
         connected?;
         let client = std::mem::replace(&mut server, ServerOptions::new().create(endpoint)?);
         let (reader, writer) = tokio::io::split(client);
-        let serving = serve_connection(Arc::clone(engine), reader, writer);
+        let serving = serve_connection(Arc::clone(engine), reader, writer, termination.clone());
         tokio::pin!(serving);
         // One client at a time until a client SID check exists (#12229 B3): a
         // second client is disconnected unanswered, and the pipe name stays ours.
@@ -367,7 +392,12 @@ async fn listen(engine: &Arc<Engine>, bound: Bound, idle: Duration) -> io::Resul
 }
 
 #[cfg(not(any(unix, windows)))]
-async fn listen(_engine: &Arc<Engine>, bound: Bound, _idle: Duration) -> io::Result<()> {
+async fn listen(
+    _engine: &Arc<Engine>,
+    bound: Bound,
+    _idle: Duration,
+    _termination: Termination,
+) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         format!(

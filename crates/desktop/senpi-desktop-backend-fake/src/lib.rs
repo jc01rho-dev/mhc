@@ -1,7 +1,7 @@
 //! Scripted headless desktop backend for tests: serves displays, windows, and
 //! accessibility trees from a JSON [`FakeScenario`], records every side effect
 //! into a [`RecordingSink`], injects per-method failures and delays, and ships
-//! a [`FakeClock`] for heartbeat tests. Touches no OS API.
+//! a [`FakeClock`] for heartbeat tests. Touches no desktop API.
 
 mod ax_impl;
 mod ax_tree;
@@ -16,6 +16,7 @@ mod holds_impl;
 mod menus_impl;
 mod method;
 mod remote_impl;
+mod reports;
 mod scenario;
 mod scenario_nodes;
 mod scripting;

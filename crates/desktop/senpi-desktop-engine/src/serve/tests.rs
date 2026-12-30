@@ -16,6 +16,7 @@ use super::{bind, listen_checked};
 use crate::config::EngineConfig;
 use crate::engine::Engine;
 use crate::peer::euid;
+use crate::termination::Termination;
 
 const HELLO: &[u8] = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"engine.hello\",\"params\":{}}\n";
 const GUARD: Duration = Duration::from_secs(10);
@@ -79,6 +80,7 @@ async fn refusal_then_service(name: &str, refuse: fn() -> std::io::Result<u32>) 
                 &engine,
                 bound,
                 Duration::from_millis(500),
+                Termination::never(),
                 move |_| {
                     if seen.fetch_add(1, Ordering::SeqCst) == 0 {
                         refuse()
@@ -139,6 +141,7 @@ async fn t25_24_the_exiting_daemon_closes_its_listener_before_removing_the_socke
         &engine,
         bound,
         Duration::from_millis(50),
+        Termination::never(),
         |_| Ok(euid()),
         |_| {},
     )

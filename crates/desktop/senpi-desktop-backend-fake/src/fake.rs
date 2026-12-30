@@ -11,12 +11,13 @@ use std::collections::BTreeMap;
 use crate::ax_tree::AxTree;
 use crate::faults::{Faults, Reply};
 use crate::method::{AxWrite, FakeMethod};
+use crate::reports::Reports;
 use crate::scenario::{DelayMs, FakeMenuNode, FakeScenario, ResizeWindow};
 use crate::sink::{RecordingSink, SinkOp};
 
 /// Scripted headless `Backend` + `AxBackend`: serves a [`FakeScenario`],
 /// records every side effect into a [`RecordingSink`], and fails calls queued
-/// through [`Faults`]. Never touches an OS API.
+/// through [`Faults`]. Never touches a desktop API.
 ///
 /// Delivery model: `foreground` input into a window focuses that window, and
 /// desktop-target or `foreground` pointer input moves the cursor; `background`
@@ -41,6 +42,7 @@ pub struct FakeBackend {
     faults: Faults,
     openings: std::collections::VecDeque<crate::scenario::FakeOpening>,
     pub(crate) scripted: crate::scripting_impl::Scripted,
+    reports: Option<Reports>,
 }
 
 impl FakeBackend {
@@ -101,6 +103,7 @@ impl FakeBackend {
             sink: RecordingSink::default(),
             faults,
             openings: scenario.opens_on_write.into(),
+            reports: scenario.reports_to.map(Reports::connect),
         }
     }
 
@@ -125,8 +128,12 @@ impl FakeBackend {
         self.faults.fail_next(method, code);
     }
 
-    /// Entry of every fallible call: scripted delay, then a queued failure.
+    /// Entry of every fallible call: its report, the scripted delay, then a
+    /// queued failure.
     pub(crate) fn begin(&mut self, method: FakeMethod) -> CoreResult<()> {
+        if let Some(reports) = self.reports.as_mut() {
+            reports.began(method);
+        }
         self.advance_timeline(method);
         self.delay(method);
         self.faults.take(method).map_or(Ok(()), Err)

@@ -156,6 +156,25 @@ fn bounded_keys_release_first_press_when_interrupted_between_presses() {
     }
 }
 
+/// A hold that lasts 100 seconds is cancelled from another thread: every key it pressed is released.
+#[test]
+fn a_cancelled_long_hold_releases_every_key_it_pressed() {
+    let mut harness = harness(&json!({}));
+    let signal = harness.supervisor.hold_signal();
+    harness.worker.hold_signal = Some(signal.clone());
+    let cancel = signal.clone();
+    harness.faults.on_next(FakeMethod::KeyPress, move || {
+        std::thread::spawn(move || cancel.cancel());
+    });
+    let error = harness.process(keys(100.0)).unwrap_err();
+    assert_eq!(error.code, ErrorCode::Cancelled);
+    let transitions = transitions(&harness);
+    let downs = transitions.iter().filter(|(_, down)| *down).count();
+    let ups = transitions.iter().filter(|(_, down)| !*down).count();
+    assert!(downs > 0, "{transitions:?}");
+    assert_eq!(downs, ups, "{transitions:?}");
+}
+
 #[test]
 fn invalid_hold_duration_and_empty_keys_send_no_input() {
     for duration in [f64::NAN, f64::INFINITY, -0.1, 100.1] {

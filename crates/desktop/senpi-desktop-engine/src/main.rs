@@ -24,6 +24,7 @@ mod settle;
 #[cfg(target_os = "macos")]
 mod stop_latch;
 mod stop_path;
+mod termination;
 mod trace;
 #[cfg(target_os = "macos")]
 mod xpc;
@@ -37,6 +38,7 @@ use std::sync::Arc;
 use crate::cli::{Cli, Mode};
 use crate::config::EngineConfig;
 use crate::engine::Engine;
+use crate::termination::Termination;
 
 const USAGE_ERROR: u8 = 2;
 
@@ -127,11 +129,12 @@ fn main() -> ExitCode {
                 .await
                 .map(|()| println!("engine: selftest ok"))
         }),
-        Mode::Stdio => with_engine(|engine| async move {
+        Mode::Stdio => with_engine(|engine, termination| async move {
             let served = connection::serve_connection(
                 Arc::clone(&engine),
                 tokio::io::stdin(),
                 tokio::io::stdout(),
+                termination,
             )
             .await;
             engine.shutdown().await;
@@ -141,16 +144,26 @@ fn main() -> ExitCode {
             endpoint,
             idle,
             daemon,
-        } => with_engine(|engine| async move {
+        } => with_engine(|engine, termination| async move {
             let failed = |error: std::io::Error| format!("--serve {endpoint}: {error}");
             let mut bound = serve::bind(&endpoint).map_err(failed)?;
-            daemon::open_daemon_session(&engine, &daemon).await?;
+            let mut stopping = termination.clone();
+            let opened = tokio::select! {
+                opened = daemon::open_daemon_session(&engine, &daemon) => opened,
+                () = stopping.requested() => {
+                    engine.shutdown().await;
+                    return Ok(());
+                }
+            };
+            opened?;
             bound
                 .write_token(engine.stop_paths().resume_token())
                 .map_err(|error| {
                     format!("--serve {endpoint}: cannot write the resume token: {error}")
                 })?;
-            serve::run_serve(engine, bound, idle).await.map_err(failed)
+            serve::run_serve(engine, bound, idle, termination)
+                .await
+                .map_err(failed)
         }),
     }
 }
@@ -232,7 +245,7 @@ fn print_schema() -> ExitCode {
 
 fn with_engine<F, Fut>(serve: F) -> ExitCode
 where
-    F: FnOnce(Arc<Engine>) -> Fut,
+    F: FnOnce(Arc<Engine>, Termination) -> Fut,
     Fut: std::future::Future<Output = Result<(), String>>,
 {
     let config = match EngineConfig::from_env() {
@@ -243,7 +256,11 @@ where
         }
     };
     match Engine::start(config) {
-        Ok(engine) => block_on(serve(Arc::new(engine))),
+        Ok(engine) => block_on(async move {
+            let termination = Termination::listen()
+                .map_err(|error| format!("cannot listen for signals: {error}"))?;
+            serve(Arc::new(engine), termination).await
+        }),
         Err(error) => fail(&error.to_string()),
     }
 }
