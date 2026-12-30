@@ -1,14 +1,18 @@
-use maho_ai::auth::types::{AuthInteraction, AuthPrompt, AuthPromptKind, AuthPromptOption};
+use maho_ai::auth::types::{
+    AuthEvent, AuthInteraction, AuthPrompt, AuthPromptKind, AuthPromptOption,
+};
 use maho_ai::utils::abort::AbortController;
 use maho_ext_api::*;
 use maho_ext_builtin_loose::oauth_login_interaction::{ExtensionLoginInteraction, LoginCancelled};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 struct DialogUi {
     answer: Option<String>,
     supports_secret: bool,
     recorded_secret: std::sync::Mutex<Vec<bool>>,
     refuse_secret: bool,
+    /// `None` when a test expects no notification.
+    notified: Option<Arc<Mutex<Vec<String>>>>,
 }
 impl ExtensionUi for DialogUi {
     fn supports_secret_input(&self) -> bool {
@@ -70,8 +74,12 @@ impl ExtensionUi for DialogUi {
         self.recorded_secret.lock().expect("lock").push(opts.secret);
         Box::pin(async { self.answer.clone() })
     }
-    fn notify(&self, _: &str, _: NotificationType) {
-        panic!("unexpected notification")
+    fn notify(&self, message: &str, _: NotificationType) {
+        let notified = self.notified.as_ref().expect("no notification");
+        notified
+            .lock()
+            .expect("notifications")
+            .push(message.to_owned());
     }
     fn set_status(&self, _: &str, _: Option<&str>) {
         panic!("unexpected status")
@@ -115,6 +123,7 @@ fn interaction(answer: Option<&str>, provider: Option<&str>) -> ExtensionLoginIn
             supports_secret: false,
             recorded_secret: Default::default(),
             refuse_secret: false,
+            notified: None,
         }),
         ExtensionMode::Rpc,
         "Test".into(),
@@ -171,6 +180,47 @@ async fn aborted_prompt_does_not_abort_login() {
 }
 
 #[test]
+fn a_progress_text_in_the_terminal_keeps_the_link() {
+    for (mode, last) in [
+        (
+            ExtensionMode::Tui,
+            "Open this URL to authorize Test:\nhttps://example.test/a\nWaiting",
+        ),
+        (ExtensionMode::Rpc, "Waiting"),
+    ] {
+        let notified = Arc::new(Mutex::new(Vec::new()));
+        let login = ExtensionLoginInteraction::new(
+            Arc::new(DialogUi {
+                answer: None,
+                supports_secret: false,
+                recorded_secret: Default::default(),
+                refuse_secret: false,
+                notified: Some(notified.clone()),
+            }),
+            mode,
+            "Test".into(),
+            None,
+            Arc::new(|_| {}),
+        );
+        login.notify(AuthEvent::AuthUrl {
+            url: "https://example.test/a".into(),
+            instructions: None,
+        });
+        login.notify(AuthEvent::Progress {
+            message: "Waiting".into(),
+        });
+        assert_eq!(
+            notified
+                .lock()
+                .expect("notifications")
+                .last()
+                .expect("a notification"),
+            last
+        );
+    }
+}
+
+#[test]
 fn reissuing_provider_login_cancels_previous_only() {
     let previous = interaction(Some("code"), Some("oauth-test-reissue"));
     let unrelated = interaction(Some("code"), Some("oauth-test-unrelated"));
@@ -188,6 +238,7 @@ async fn secret_prompt_uses_secret_option_only_when_ui_supports_it() {
             supports_secret: supported,
             recorded_secret: Default::default(),
             refuse_secret: false,
+            notified: None,
         });
         let login = ExtensionLoginInteraction::new(
             ui.clone(),
@@ -218,6 +269,7 @@ async fn secret_prompt_uses_secret_option_only_when_ui_supports_it() {
         supports_secret: true,
         recorded_secret: Default::default(),
         refuse_secret: true,
+        notified: None,
     });
     let login = ExtensionLoginInteraction::new(
         refusing_ui,
