@@ -602,6 +602,7 @@ mod tests {
             session_path: "/session".into(),
             attached: Some(true),
             current: None,
+            strict_transfer: None,
         };
         assert!(process_is_live(own));
         assert_eq!(claim_owner_identity(&owner), ClaimIdentity::Proven);
