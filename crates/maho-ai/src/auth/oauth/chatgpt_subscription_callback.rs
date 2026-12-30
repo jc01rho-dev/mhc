@@ -4,6 +4,7 @@ use super::callback_server::{
     OAUTH_CANCEL_HEADER, OAuthCallbackServer, OAuthCallbackServerOptions,
     start_oauth_callback_server,
 };
+use super::loopback::port_unavailable;
 use crate::utils::abort::AbortSignal;
 use std::sync::Arc;
 
@@ -70,15 +71,16 @@ where
             match start(port).await {
                 Ok(server) => return Ok(Some(server)),
                 Err(error) => {
-                    match error
+                    let Some(error) = error
                         .downcast_ref::<std::io::Error>()
-                        .map(std::io::Error::kind)
-                    {
-                        Some(std::io::ErrorKind::AddrInUse) => {}
-                        // Reserved by the system, as Windows does with whole ranges: nobody listens there who could be
-                        // asked to let go, and it stays reserved.
-                        Some(std::io::ErrorKind::PermissionDenied) => break,
-                        _ => return Ok(None),
+                        .filter(|error| port_unavailable(error))
+                    else {
+                        return Ok(None);
+                    };
+                    if error.kind() != std::io::ErrorKind::AddrInUse {
+                        // Reserved by the system: nobody listens there who could be asked to let go,
+                        // and it stays reserved.
+                        break;
                     }
                     if index == 0 {
                         if attempt == 0 {
