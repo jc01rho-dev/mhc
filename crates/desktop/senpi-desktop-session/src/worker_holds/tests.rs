@@ -156,7 +156,6 @@ fn bounded_keys_release_first_press_when_interrupted_between_presses() {
     }
 }
 
-#[test]
 /// A hold that lasts 100 seconds is cancelled from another thread: every key it pressed is released.
 #[test]
 fn a_cancelled_long_hold_releases_every_key_it_pressed() {
@@ -176,6 +175,7 @@ fn a_cancelled_long_hold_releases_every_key_it_pressed() {
     assert_eq!(downs, ups, "{transitions:?}");
 }
 
+#[test]
 fn invalid_hold_duration_and_empty_keys_send_no_input() {
     for duration in [f64::NAN, f64::INFINITY, -0.1, 100.1] {
         let mut harness = harness(&json!({}));
