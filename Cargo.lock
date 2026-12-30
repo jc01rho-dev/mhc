@@ -5165,6 +5165,7 @@ dependencies = [
  "maho-config",
  "maho-ext-api",
  "maho-lsp",
+ "maho-support",
  "maho-tools",
  "serde_json",
  "tempfile",
