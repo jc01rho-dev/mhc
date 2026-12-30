@@ -289,6 +289,29 @@ pub async fn run_public_proxy(
     Ok(())
 }
 
+/// A live server answers on `socket_path`, so no second one starts there: `evidence` says how that was seen.
+#[cfg(any(unix, windows))]
+pub(crate) fn address_in_use(socket_path: &str, evidence: &str) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::AddrInUse,
+        format!(
+            "{socket_path}: address already in use by a live server ({evidence}). Listen on another address, or end that server first; a shared host ends with `{} host stop --socket \"{socket_path}\"`.",
+            maho_core::config::app_command()
+        ),
+    )
+}
+
+/// A path that holds something other than a socket: no server is there, so none is to be stopped.
+#[cfg(unix)]
+fn not_a_socket(socket_path: &str) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::AddrInUse,
+        format!(
+            "{socket_path}: the entry is not a socket, so it is left alone. Listen on another address, or remove it first."
+        ),
+    )
+}
+
 /// senpi `prepareSocketPath`: makes `socket_path` bindable without ever removing a live listener's entry. A path the
 /// kernel would truncate is refused; a dead socket entry is unlinked only while it is still the entry probed dead.
 #[cfg(unix)]
@@ -335,12 +358,6 @@ pub async fn prepare_socket_path_with(
             .create(parent)?;
     }
     use std::os::unix::fs::FileTypeExt;
-    let in_use = |evidence: &str| {
-        std::io::Error::new(
-            std::io::ErrorKind::AddrInUse,
-            format!("{socket_path}: address already in use by a live server ({evidence})."),
-        )
-    };
     // Held before anything is read, so that every look and the removal mean the one entry. Whether it could be held
     // matters only for a removal.
     let pinned = crate::pinned_entry::PinnedEntry::new(std::path::Path::new(socket_path));
@@ -353,25 +370,29 @@ pub async fn prepare_socket_path_with(
     // a socket bound at its target would be the one removed.
     match kind {
         Ok(entry) if entry.file_type().is_socket() => {}
-        Ok(_) => return Err(in_use("the entry is not a socket")),
+        Ok(_) => return Err(not_a_socket(socket_path)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     }
     let state = listener_state(socket_path).await;
     match state.verdict {
         ListenerVerdict::Gone => return Ok(()),
-        ListenerVerdict::Live => return Err(in_use(&state.evidence)),
+        ListenerVerdict::Live => return Err(address_in_use(socket_path, &state.evidence)),
         ListenerVerdict::Dead => {}
     }
     after_stale_probe().await;
     let Some(pinned) = pinned? else {
         // One bound after the pin was refused was not probed.
-        return Err(in_use("the entry changed after it was probed"));
+        return Err(address_in_use(
+            socket_path,
+            "the entry changed after it was probed",
+        ));
     };
     match pinned.remove()? {
-        crate::pinned_entry::PinnedEntryState::Replaced => {
-            Err(in_use("the entry changed after it was probed"))
-        }
+        crate::pinned_entry::PinnedEntryState::Replaced => Err(address_in_use(
+            socket_path,
+            "the entry changed after it was probed",
+        )),
         _ => Ok(()),
     }
 }
@@ -592,12 +613,18 @@ mod tests {
         let path = dir.path().join("rpc.sock");
         let _listener = tokio::net::UnixListener::bind(&path).expect("bind");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).expect("chmod");
-        let error = prepare(&path).await.expect_err("eacces");
+        let error = prepare(&path).await.expect_err("eacces").to_string();
         assert!(
-            error
-                .to_string()
-                .contains("address already in use by a live server")
+            error.contains("address already in use by a live server"),
+            "{error}"
         );
+        // The refusal names the command that ends a shared host on this path.
+        let stop = format!(
+            "`{} host stop --socket \"{}\"`",
+            maho_core::config::app_command(),
+            path.display()
+        );
+        assert!(error.contains(&stop), "{error}");
         assert!(path.symlink_metadata().is_ok());
     }
 
@@ -606,8 +633,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let path = dir.path().join("rpc.sock");
         std::fs::write(&path, "not a socket").expect("write");
-        let error = prepare(&path).await.expect_err("regular file");
-        assert!(error.to_string().contains("not a socket"));
+        let error = prepare(&path).await.expect_err("regular file").to_string();
+        assert!(error.contains("not a socket"), "{error}");
+        // No server is there, so none is to be stopped.
+        assert!(!error.contains("host stop"), "{error}");
         assert!(path.exists());
     }
 
