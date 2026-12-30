@@ -431,11 +431,14 @@ pub fn halve_summarization_input(
     if crate::overflow_retry::estimate_total_tokens(&shortened) <= half {
         return Some(shortened);
     }
-    let budget = crate::overflow_retry::summarization_history_budget(context_window, prompt_tokens);
     // The whole-message step drops from the oldest and keeps the newest result whole, so it works
     // on the input as it was: handing it the shortened copy would drop a result that would have
     // survived with its body.
-    crate::overflow_retry::shrink_summarization_input_to_target(messages, half.min(budget))
+    crate::overflow_retry::shrink_summarization_input_for_overflow_retry(
+        messages,
+        context_window,
+        prompt_tokens,
+    )
 }
 
 fn same_model(left: &maho_ai::types::Model, right: &maho_ai::types::Model) -> bool {

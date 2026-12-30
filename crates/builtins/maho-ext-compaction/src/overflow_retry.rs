@@ -401,10 +401,6 @@ pub fn shrink_summarization_input_for_overflow_retry(
 ) -> Option<Vec<Value>> {
     let target = (estimate_total_tokens(messages) / 2)
         .min(summarization_history_budget(context_window, prompt_tokens));
-    shrink_summarization_input_to_target(messages, target)
-}
-/// Drops whole messages until the input fits `target`, as a last resort.
-pub fn shrink_summarization_input_to_target(messages: &[Value], target: u64) -> Option<Vec<Value>> {
     if messages.len() <= 1 {
         return truncate_request_to_budget(messages, target);
     }
