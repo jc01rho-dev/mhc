@@ -54,14 +54,17 @@ pub async fn collect_process_tree(root: u32) -> Vec<u32> {
     let mut seen = BTreeSet::new();
     let mut queue = vec![root];
     let mut index = 0;
+    // One deadline for the whole walk: a per-query budget would let a loaded machine stretch the
+    // collection to the process count times the wait.
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(PGREP_TIMEOUT_MS);
     while index < queue.len() {
         let pid = queue[index];
         index += 1;
         if !seen.insert(pid) {
             continue;
         }
-        let output = tokio::time::timeout(
-            Duration::from_millis(PGREP_TIMEOUT_MS),
+        let output = tokio::time::timeout_at(
+            deadline,
             Command::new("pgrep")
                 .args(["-P", &pid.to_string(), "."])
                 .kill_on_drop(true)
