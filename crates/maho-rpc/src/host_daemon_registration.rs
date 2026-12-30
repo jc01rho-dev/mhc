@@ -157,22 +157,32 @@ pub fn write_generation_record(
 > {
     let generation = generation_paths(paths, &registration.instance_id);
     crate::host_daemon_paths::create_generation_directory(&generation)?;
-    // Every write replaces the file by rename, so its own times move with each promotion: the first
-    // write's instant lives in the record and later writes of the same generation carry it forward.
-    let previous = parse_json(read_file_or_undefined(&generation.pid_file)?.as_deref());
+    let writer = HostPidFileWriter {
+        pid: std::process::id(),
+        start_time: read_process_start_time(std::process::id()),
+    };
+    // Every write replaces the file by rename (#3305), so its own times move with each promotion:
+    // the registering process's instant lives in the record, and only that same process carries it
+    // forward. Another process registering the generation starts its own clock (#4071).
+    let current_writer = serde_json::json!({"pid":writer.pid,"startTime":writer.start_time});
+    let previous = parse_json(
+        read_file_or_undefined(&generation.pid_file)
+            .ok()
+            .flatten()
+            .as_deref(),
+    );
     let registered_at = previous
+        .as_ref()
+        .filter(|previous| previous.get("writer") == Some(&current_writer))
         .and_then(|previous| previous.get("registered_at").and_then(Value::as_f64))
+        .filter(|at| *at > 0.0)
         .unwrap_or_else(|| {
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|elapsed| elapsed.as_secs_f64() * 1000.)
                 .unwrap_or_default()
         });
-    let writer = HostPidFileWriter {
-        pid: std::process::id(),
-        start_time: read_process_start_time(std::process::id()),
-    };
-    let mut record = serde_json::json!({"pid":registration.pid,"processStartTime":registration.process_start_time,"instance_id":registration.instance_id,"generation":registration.generation,"launchProfileId":registration.launch_profile_id,"socket":registration.socket,"writer":{"pid":writer.pid,"startTime":writer.start_time}});
+    let mut record = serde_json::json!({"pid":registration.pid,"processStartTime":registration.process_start_time,"instance_id":registration.instance_id,"generation":registration.generation,"launchProfileId":registration.launch_profile_id,"socket":registration.socket,"writer":current_writer});
     if let Some(build) = &registration.build {
         record["engineVersion"] = build.text.clone().into();
         record["engineOrdinal"] = Value::Array(build.ordinal.to_vec());
@@ -350,6 +360,40 @@ mod tests {
         )
         .expect("answer");
         assert_eq!(RegisteredBuild::answered(&unnamed), None);
+    }
+    #[test]
+    fn a_generation_record_keeps_its_registration_instant_for_its_own_process_only() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let paths = crate::host_daemon_paths::create_host_daemon_paths("s", temp.path());
+        crate::host_daemon_paths::create_daemon_directories(&paths).expect("dirs");
+        let registration = HostRegistration {
+            pid: 7,
+            process_start_time: None,
+            socket: "s".into(),
+            instance_id: "g1".into(),
+            generation: 1.0,
+            launch_profile_id: String::new(),
+            build: None,
+        };
+        let (generation, _) = write_generation_record(&paths, &registration).expect("record");
+        let read = || -> Value {
+            serde_json::from_str(&std::fs::read_to_string(&generation.pid_file).expect("read"))
+                .expect("json")
+        };
+        let first = read()["registered_at"].as_f64().expect("instant");
+        assert!(first > 0.0);
+        write_generation_record(&paths, &registration).expect("record");
+        assert_eq!(read()["registered_at"].as_f64(), Some(first));
+        let mut another = read();
+        another["writer"]["startTime"] = serde_json::json!("another-process");
+        std::fs::write(&generation.pid_file, another.to_string()).expect("write");
+        write_generation_record(&paths, &registration).expect("record");
+        assert_ne!(read()["registered_at"].as_f64(), Some(first));
+        let mut zero = read();
+        zero["registered_at"] = serde_json::json!(0);
+        std::fs::write(&generation.pid_file, zero.to_string()).expect("write");
+        write_generation_record(&paths, &registration).expect("record");
+        assert!(read()["registered_at"].as_f64().is_some_and(|at| at > 0.0));
     }
     #[test]
     fn generation_records_and_pointer_release() {
