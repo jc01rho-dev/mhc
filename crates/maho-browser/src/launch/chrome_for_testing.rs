@@ -469,6 +469,7 @@ fn install_managed() -> Result<Option<PathBuf>, String> {
 mod tests {
     use super::*;
     use std::cell::Cell;
+    use std::process::Stdio;
 
     #[test]
     fn platforms_urls_and_cache_paths_follow_puppeteer_browsers() {

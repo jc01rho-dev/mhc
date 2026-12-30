@@ -367,7 +367,7 @@ fn the_launching_call_tells_once_that_root_has_no_sandbox() {
             (false, "https://fake.test/"),
             (false, "https://unreachable.test/"),
         ] {
-            let mut settings = BrowserExtension::from_env(log.with_file_name("computer-use"));
+            let mut settings = BrowserExtension::from_env();
             settings.launch.executable = Some(executable.clone());
             settings.launch.is_root = is_root;
             settings.cdp_url = None;
