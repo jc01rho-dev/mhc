@@ -342,7 +342,7 @@ dest="$install_dir/versions/$new"
 version_lock="$dest.lock"
 exec 8>>"$version_lock"
 # An older mhc may have created it under a umask that keeps other users out; only its owner can change that.
-chmod 644 "$version_lock" 2>/dev/null || :
+[ -L "$version_lock" ] || chmod a+r "$version_lock" 2>/dev/null || :
 if [ ! -e "$dest" ]; then
   mv "$pkg" "$dest" || die "cannot install package into $dest"
 elif same_package "$pkg" "$dest"; then

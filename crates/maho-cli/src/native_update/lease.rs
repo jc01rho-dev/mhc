@@ -30,33 +30,45 @@ pub(super) fn create_version_lock(root: &Path, version: &str) -> io::Result<()> 
 }
 
 fn open_lock(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o644);
-    options.open(path)
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
 }
 
-/// Makes a version's lock file readable by everyone whatever the umask of its creator was, so that sessions
-/// of users who cannot write the install root can share it.
-fn share_with_everyone(path: &Path) -> io::Result<()> {
+/// Lets everyone read the open lock file `file` whatever the umask of its creator was, so that sessions of users
+/// who cannot write the install root can share it. The other permissions stay: a group that shares the install
+/// needs its write access. What a symlink at `path` points to is not ours to open up.
+fn share_with_everyone(file: &File, path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if std::fs::metadata(path)?.permissions().mode() & 0o444 != 0o444 {
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644))?;
+        let mode = file.metadata()?.permissions().mode();
+        if mode & 0o444 != 0o444 && !std::fs::symlink_metadata(path)?.is_symlink() {
+            file.set_permissions(std::fs::Permissions::from_mode(mode | 0o444))?;
         }
     }
     #[cfg(not(unix))]
-    let _ = path;
+    let _ = (file, path);
     Ok(())
+}
+
+/// Whether `error` says that the filesystem has no locks (such as NFS without a lock service).
+fn locks_unavailable(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(nix::errno::Errno::ENOLCK as i32) {
+        return true;
+    }
+    error.kind() == io::ErrorKind::Unsupported
 }
 
 /// Opens a version's lock file for writing. Only its owner may change the mode; for anybody else the lock
 /// works as it is, so that failure does not matter.
 fn open_version_lock(path: &Path) -> io::Result<File> {
     let file = open_lock(path)?;
-    let _ = share_with_everyone(path);
+    let _ = share_with_everyone(&file, path);
     Ok(file)
 }
 
@@ -119,11 +131,7 @@ impl SessionLease {
         };
         match file.try_lock_shared() {
             Ok(()) => Ok(Some(Self { _file: file })),
-            Err(TryLockError::Error(error))
-                if on_folder || error.kind() == io::ErrorKind::Unsupported =>
-            {
-                Ok(None)
-            }
+            Err(TryLockError::Error(error)) if on_folder || locks_unavailable(&error) => Ok(None),
             Err(error) => Err(lock_error(
                 error,
                 "it is being replaced or removed; try again in a moment",
@@ -231,6 +239,38 @@ mod tests {
         Ok(std::fs::metadata(path)?.permissions().mode() & 0o777)
     }
 
+    /// A group that shares the install keeps its write access, a lock file nobody can open stops no update, and
+    /// the target of a symlink stays private.
+    #[cfg(unix)]
+    #[test]
+    fn publishing_only_adds_read_access_to_the_lock_file() -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir()?;
+        std::fs::create_dir(root.path().join("versions"))?;
+        for (version, before, after) in [
+            ("1.0.0", 0o660, 0o664),
+            ("2.0.0", 0o664, 0o664),
+            ("3.0.0", 0o000, 0o000),
+        ] {
+            let lock = version_lock_path(root.path(), version);
+            std::fs::write(&lock, "")?;
+            std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(before))?;
+            if before == 0 && File::open(&lock).is_ok() {
+                // Running as root: the file can be opened, so there is no such lock file.
+                continue;
+            }
+            create_version_lock(root.path(), version)?;
+            assert_eq!(mode(&lock)?, after, "{version}");
+        }
+        let private = root.path().join("private");
+        std::fs::write(&private, "")?;
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o600))?;
+        std::os::unix::fs::symlink(&private, version_lock_path(root.path(), "4.0.0"))?;
+        create_version_lock(root.path(), "4.0.0")?;
+        assert_eq!(mode(&private)?, 0o600);
+        Ok(())
+    }
+
     /// Whoever opens the lock file next, session or updater, repairs the one an older mhc made under umask 077.
     #[cfg(unix)]
     #[test]
@@ -279,14 +319,15 @@ mod tests {
     }
 
     /// A session that cannot write the install root still shares the existing version lock, and that
-    /// lock still blocks cleanup. Without a lock file it starts without a lease.
+    /// lock still blocks cleanup. Without a lock file it holds the version's folder, and without either it starts
+    /// without a lease.
     #[cfg(unix)]
     #[test]
     fn read_only_session_shares_the_existing_version_lock() -> io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir()?;
         let versions = root.path().join("versions");
-        std::fs::create_dir(&versions)?;
+        std::fs::create_dir_all(versions.join("3.0.0"))?;
         drop(SessionLease::acquire(root.path(), "1.0.0")?);
         let lock = version_lock_path(root.path(), "1.0.0");
         std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o444))?;
@@ -294,6 +335,7 @@ mod tests {
         let writable = OpenOptions::new().write(true).open(&lock);
         let session = SessionLease::acquire(root.path(), "1.0.0");
         let missing = SessionLease::acquire(root.path(), "2.0.0");
+        let on_folder = SessionLease::acquire(root.path(), "3.0.0");
         std::fs::set_permissions(&versions, std::fs::Permissions::from_mode(0o755))?;
         std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o644))?;
         if writable.is_ok() {
@@ -303,6 +345,9 @@ mod tests {
         let session = session?;
         assert!(session.is_some());
         assert!(missing?.is_none(), "a missing lock does not stop a session");
+        let on_folder = on_folder?;
+        assert!(on_folder.is_some());
+        assert!(try_exclusive_version(root.path(), "3.0.0")?.is_none());
         assert!(
             try_exclusive_version(root.path(), "1.0.0")?.is_none(),
             "read-only lease defers cleanup"
