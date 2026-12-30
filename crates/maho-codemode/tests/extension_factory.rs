@@ -386,6 +386,7 @@ fn a_missing_bun_is_named_once_and_by_the_cell() {
         ])
         .env(WITHOUT_BUN, root.path())
         .env("PATH", &programs)
+        .env_remove("SENPI_CODEMODE_JS")
         .current_dir(root.path())
         .output()
         .unwrap();
