@@ -278,9 +278,9 @@ impl MemoryComponent {
         )
         .map_err(|error| format!("memory filesystem policy registration failed: {error}"))?;
         register_static(api);
+        // The listener attaches with the first session that reaches the session map.
         let subscription: Arc<Mutex<Option<maho_core::event_bus::EventSubscription>>> =
             Arc::new(Mutex::new(None));
-        self.attach_reload_listener(&api.events, &subscription);
         let this = self.clone();
         let sync_runner = self.sync_runner();
         let handle = ExtensionApi::new(

@@ -97,7 +97,11 @@ async fn a_reload_still_warns_the_session_that_stays_and_serves_the_next_one() {
     );
     let start = api.registered.handlers[&EventKind::SessionStart][0].clone();
     let shutdown = api.registered.handlers[&EventKind::SessionShutdown][0].clone();
-    assert_eq!(api.events.handler_count("config-watch:reloaded"), 1);
+    assert_eq!(
+        api.events.handler_count("config-watch:reloaded"),
+        0,
+        "register alone attaches nothing"
+    );
 
     // Sessions start with memory off, so they only take their place in the session map.
     enabled.store(false, Ordering::SeqCst);
@@ -106,6 +110,11 @@ async fn a_reload_still_warns_the_session_that_stays_and_serves_the_next_one() {
     start(&mut start_event(), &first)
         .await
         .expect("first start");
+    assert_eq!(
+        api.events.handler_count("config-watch:reloaded"),
+        1,
+        "the first session attaches the listener"
+    );
     start(&mut start_event(), &second)
         .await
         .expect("second start");
