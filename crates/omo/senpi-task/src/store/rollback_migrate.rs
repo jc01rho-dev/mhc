@@ -1,3 +1,4 @@
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -72,6 +73,28 @@ pub fn needs_migration(record: &TaskRecord, to: &str) -> bool {
         || unsupported(cost_status(record), R0_COST_STATUSES)
 }
 
+/// What a locked record's socket move must do before the record is written: `None` when it moves
+/// no socket, `Some(from)` naming the socket replaced when it was verified dead, and the socket
+/// itself when it is live or was never verified. `from` is the socket the record holds under the
+/// lock, not the one the plan read.
+fn socket_move(
+    current: &TaskRecord,
+    to: &str,
+    dead_endpoints: &HashSet<String>,
+) -> Result<Option<String>, String> {
+    let Some(host) = current
+        .host_session
+        .as_ref()
+        .filter(|host| host.socket != to)
+    else {
+        return Ok(None);
+    };
+    if !dead_endpoints.contains(&host.socket) {
+        return Err(host.socket.clone());
+    }
+    Ok(Some(host.socket.clone()))
+}
+
 pub fn plan_host_session_socket_migration(
     store_dir: &Path,
     to: &str,
@@ -130,6 +153,9 @@ pub fn plan_host_session_socket_migration(
     })
 }
 
+/// Migrates every record the plan names, one locked record at a time. A refusal partway leaves the
+/// records before it migrated and names the live or unverified endpoint: a later run, once that
+/// endpoint is dead, continues from the records still to migrate.
 pub fn migrate_host_session_sockets(
     store_dir: &Path,
     to: &str,
@@ -161,11 +187,22 @@ pub fn migrate_host_session_sockets(
         if !needs_migration(&record, to) {
             continue;
         }
+        let from = RefCell::new(None::<String>);
+        let refused = RefCell::new(None::<String>);
+        let counted = Cell::new(0usize);
         let next = store.mutate(&record.task_id, |current| {
             let mut next = current.clone();
             if !needs_migration(current, to) {
                 return next;
             }
+            match socket_move(current, to, dead_endpoints) {
+                Ok(socket) => *from.borrow_mut() = socket,
+                Err(socket) => {
+                    *refused.borrow_mut() = Some(socket);
+                    return next;
+                }
+            }
+            counted.set(1);
             if let Some(host) = next.host_session.as_mut() {
                 host.socket = to.into();
             }
@@ -192,15 +229,15 @@ pub fn migrate_host_session_sockets(
             }
             next
         })?;
+        if let Some(socket) = refused.into_inner() {
+            return Err(StoreError::Parse(format!(
+                "rollback migration refused live or unverified endpoint {socket}"
+            )));
+        }
         if next.is_none() {
             continue;
         }
-        if let Some(from) = record
-            .host_session
-            .as_ref()
-            .map(|host| &host.socket)
-            .filter(|from| from.as_str() != to)
-        {
+        if let Some(from) = from.into_inner() {
             store.append_event(
                 &record.task_id,
                 &PersistedTaskEvent {
@@ -209,7 +246,56 @@ pub fn migrate_host_session_sockets(
                 },
             )?;
         }
-        migrated += 1;
+        migrated += counted.get();
     }
     Ok(HostSessionMigrationResult { plan, migrated })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{HostSessionIdentity, TaskRecordInput, create_task_record};
+
+    fn record(socket: Option<&str>) -> TaskRecord {
+        let mut record = create_task_record(
+            TaskRecordInput {
+                parent_session_id: "p".into(),
+                root_session_id: "p".into(),
+                depth: 1,
+                execution_mode: "host-session".into(),
+                model: "test/model".into(),
+                ..Default::default()
+            },
+            Some(0),
+        )
+        .expect("record");
+        record.host_session = socket.map(|socket| HostSessionIdentity {
+            socket: socket.into(),
+            routing_id: "r".into(),
+            session_path: "s".into(),
+            instance_id: "i".into(),
+            daemon_pid: None,
+            effect_seq: None,
+            adopted_entry_id: None,
+        });
+        record
+    }
+
+    #[test]
+    fn a_socket_move_needs_the_verified_dead_socket_the_record_holds_now() {
+        let dead: HashSet<String> = ["planned.sock".to_owned()].into_iter().collect();
+        assert_eq!(socket_move(&record(None), "target.sock", &dead), Ok(None));
+        assert_eq!(
+            socket_move(&record(Some("target.sock")), "target.sock", &dead),
+            Ok(None)
+        );
+        assert_eq!(
+            socket_move(&record(Some("planned.sock")), "target.sock", &dead),
+            Ok(Some("planned.sock".to_owned()))
+        );
+        assert_eq!(
+            socket_move(&record(Some("unknown.sock")), "target.sock", &dead),
+            Err("unknown.sock".to_owned())
+        );
+    }
 }
