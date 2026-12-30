@@ -1,5 +1,6 @@
 use crate::{
     extension_watch_scope::{is_loadable_extension_entry, is_scannable_extension_directory},
+    skill_watch_scope::{is_scannable_skill_directory, is_skill_source},
     watch_engine::{WatchFilter, WatchKind, WatchTarget},
 };
 use serde_json::Value;
@@ -392,6 +393,7 @@ pub fn build_external_watch_targets(
                     kind,
                     allow_list,
                     filter: Some(filter),
+                    directory_filter: None,
                 },
                 rearm_on_creation: None,
             });
@@ -412,30 +414,12 @@ pub fn group_changed_paths(
             let Ok(relative) = path.strip_prefix(&target.path) else {
                 continue;
             };
-            if (target.kind == WatchKind::Dir && relative.components().count() > 1)
-                || target.allow_list.as_ref().is_some_and(|allowed| {
-                    !allowed
-                        .iter()
-                        .any(|allowed| relative == allowed || relative.starts_with(allowed))
-                })
-                || target
-                    .filter
-                    .as_ref()
-                    .is_some_and(|filter| !filter(relative))
-            {
+            if !target.matches_path(relative) {
                 continue;
             }
             matched = true;
-            // Discovery containers only rearm their watches; discovered files carry the change.
-            // An extensions directory may contain only runtime state (e.g. a park's goal/no-session).
-            if rearmed_containers.contains(path)
-                && matches!(
-                    target.id.as_str(),
-                    "builtin-project-presence"
-                        | "builtin-global-extensions"
-                        | "builtin-project-extensions"
-                )
-            {
+            // Rearming a discovery container is not a change to any discovered file.
+            if rearmed_containers.contains(path) && is_discovery_container(&target.id) {
                 continue;
             }
             let group = groups.entry(active.registration_id.clone()).or_default();
@@ -443,7 +427,14 @@ pub fn group_changed_paths(
                 group.push(path.clone());
             }
         }
-        if !matched {
+        let intermediate = rearmed_containers.contains(path)
+            && targets.iter().any(|active| {
+                active
+                    .rearm_on_creation
+                    .as_ref()
+                    .is_some_and(|next| next != path && next.starts_with(path))
+            });
+        if !matched && !intermediate {
             groups
                 .entry("builtin".into())
                 .or_default()
@@ -451,6 +442,17 @@ pub fn group_changed_paths(
         }
     }
     groups
+}
+fn is_discovery_container(id: &str) -> bool {
+    matches!(
+        id,
+        "builtin-project-presence"
+            | "builtin-global-extensions"
+            | "builtin-project-extensions"
+            | "builtin-project-skills"
+    ) || id
+        .strip_prefix("builtin-skill-")
+        .is_some_and(|index| !index.is_empty() && index.bytes().all(|c| c.is_ascii_digit()))
 }
 pub fn validate_builtin_paths(paths: &[PathBuf], agent_dir: &Path, cwd: &Path) -> Vec<String> {
     let mut errors = Vec::new();
@@ -543,12 +545,7 @@ pub fn build_builtin_watch_targets(
         ("extensions", "builtin-global-extensions"),
     ] {
         if settings.watch[resource] {
-            add_directory(
-                &mut targets,
-                id,
-                &agent_dir.join(resource),
-                resource == "extensions",
-            );
+            add_directory(&mut targets, id, &agent_dir.join(resource), resource);
         }
     }
     if settings.watch["skills"] {
@@ -567,7 +564,7 @@ pub fn build_builtin_watch_targets(
                     ));
                 }
             } else {
-                add_directory(&mut targets, &id, &path, false);
+                add_directory(&mut targets, &id, &path, "skills");
             }
         }
     }
@@ -600,7 +597,7 @@ pub fn build_builtin_watch_targets(
                         &mut targets,
                         &format!("builtin-project-{resource}"),
                         &project.join(resource),
-                        resource == "extensions",
+                        resource,
                     );
                 }
             }
@@ -624,27 +621,34 @@ fn active(
             kind,
             allow_list,
             filter,
+            directory_filter: None,
         },
         rearm_on_creation,
     }
 }
-fn add_directory(targets: &mut Vec<ActiveTarget>, id: &str, path: &Path, extensions: bool) {
+fn add_directory(targets: &mut Vec<ActiveTarget>, id: &str, path: &Path, resource: &str) {
     if is_existing_directory(path) {
-        let root = path.to_path_buf();
-        let filter: Option<WatchFilter> = extensions.then(|| {
-            Arc::new(move |relative: &Path| {
-                is_loadable_extension_entry(&root, &relative.to_string_lossy())
-                    || is_scannable_extension_directory(&root, &relative.to_string_lossy())
-            }) as WatchFilter
-        });
-        targets.push(active(
-            id,
-            path,
-            WatchKind::DirRecursive,
-            None,
-            filter,
-            None,
-        ));
+        let mut target = active(id, path, WatchKind::DirRecursive, None, None, None);
+        let bind = |predicate: fn(&Path, &Path) -> bool| -> WatchFilter {
+            let root = path.to_owned();
+            Arc::new(move |relative| predicate(&root, relative))
+        };
+        match resource {
+            "extensions" => {
+                target.target.filter = Some(bind(|root, rel| {
+                    is_loadable_extension_entry(root, &rel.to_string_lossy())
+                }));
+                target.target.directory_filter = Some(bind(|root, rel| {
+                    is_scannable_extension_directory(root, &rel.to_string_lossy())
+                }));
+            }
+            "skills" => {
+                target.target.filter = Some(bind(is_skill_source));
+                target.target.directory_filter = Some(bind(is_scannable_skill_directory));
+            }
+            _ => {}
+        }
+        targets.push(target);
     } else {
         let mut parent = path.parent().unwrap_or(path).to_path_buf();
         while !is_existing_directory(&parent) {

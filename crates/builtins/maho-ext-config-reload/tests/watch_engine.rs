@@ -7,6 +7,7 @@ fn target(path: &std::path::Path) -> WatchTarget {
         path: path.into(),
         allow_list: None,
         filter: None,
+        directory_filter: None,
     }
 }
 #[test]

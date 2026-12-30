@@ -36,6 +36,7 @@ async fn injected_clock_and_event_source_gate_debounce_without_wall_time() {
             path: root.path().into(),
             allow_list: None,
             filter: None,
+            directory_filter: None,
         }],
         Arc::new(|error, _| panic!("{error}")),
         Duration::from_secs(100),
@@ -88,6 +89,7 @@ async fn repeated_close_joins_the_original_pending_disposal() {
             path: root.path().into(),
             allow_list: None,
             filter: None,
+            directory_filter: None,
         }],
         Arc::new(|error, _| panic!("{error}")),
         Duration::ZERO,
@@ -116,6 +118,7 @@ async fn async_native_events_use_signal_without_polling() {
             path: root.path().into(),
             allow_list: None,
             filter: None,
+            directory_filter: None,
         }],
         Arc::new(|error, _| panic!("{error}")),
         Duration::ZERO,
@@ -144,6 +147,7 @@ fn native_events_drive_hash_gated_changes() {
             path: root.path().into(),
             allow_list: None,
             filter: None,
+            directory_filter: None,
         }],
         Arc::new(|error, _| panic!("{error}")),
         Duration::ZERO,
@@ -234,6 +238,7 @@ async fn file_written_before_a_new_directory_watch_is_still_reported() {
         path: root.path().into(),
         allow_list: Some(vec![".omo".into()]),
         filter: None,
+        directory_filter: None,
     };
     let mut engine = NativeWatchEngine::with_source(
         vec![target],
@@ -288,6 +293,7 @@ async fn darwin_engine_polls_named_entries_instead_of_watching_the_directory() {
         path: root.path().into(),
         allow_list: Some(vec![".omo".into()]),
         filter: None,
+        directory_filter: None,
     };
     let mut engine = NativeWatchEngine::with_source(
         vec![target],
@@ -326,6 +332,7 @@ async fn darwin_engine_watches_only_the_discovered_directory_below_a_named_entry
         path: root.path().into(),
         allow_list: Some(vec![".omo".into()]),
         filter: None,
+        directory_filter: None,
     };
     let mut engine = NativeWatchEngine::with_source(
         vec![target],
@@ -354,6 +361,7 @@ async fn darwin_engine_watches_a_whole_directory_any_of_its_targets_needs() {
         path,
         allow_list: allow_list.map(|entry| vec![entry.into()]),
         filter: None,
+        directory_filter: None,
     };
     for created_later in [false, true] {
         let root = tempfile::tempdir().unwrap();
@@ -427,6 +435,7 @@ async fn darwin_engine_polls_the_names_leading_to_targets_below_a_named_director
         path,
         allow_list,
         filter: None,
+        directory_filter: None,
     };
     let (watched, mut watches) = tokio::sync::mpsc::unbounded_channel();
     let source = FsWatchEventSource::with_platform_factory(
@@ -470,4 +479,81 @@ async fn darwin_engine_polls_the_names_leading_to_targets_below_a_named_director
         .unwrap();
     assert_eq!(change.created, [file]);
     engine.close_async().await.unwrap();
+}
+
+#[test]
+fn closed_filters_still_report_a_tracked_directorys_deleted_source() {
+    use maho_ext_config_reload::watch_event_source::{FsWatchEventSource, NativeEventCallback};
+    use std::{
+        collections::BTreeMap,
+        fs,
+        path::{Path, PathBuf},
+        sync::{
+            Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let demo = root.join("demo");
+    let source = demo.join("SKILL.md");
+    fs::create_dir_all(demo.join("logs")).unwrap();
+    fs::write(&source, "skill").unwrap();
+    fs::write(demo.join("logs/run.log"), "ignored").unwrap();
+    let callbacks: Arc<Mutex<BTreeMap<PathBuf, NativeEventCallback>>> = Arc::default();
+    let registered = Arc::clone(&callbacks);
+    let events = FsWatchEventSource::with_factory(Arc::new(move |path, _, listener| {
+        registered
+            .lock()
+            .unwrap()
+            .insert(path.to_path_buf(), listener);
+        Ok(Box::new(()))
+    }));
+    let open = Arc::new(AtomicBool::new(true));
+    let files = Arc::clone(&open);
+    let dirs = Arc::clone(&open);
+    let target = WatchTarget {
+        id: "fixture".into(),
+        kind: WatchKind::DirRecursive,
+        path: root.into(),
+        allow_list: None,
+        filter: Some(Arc::new(move |path| {
+            files.load(Ordering::Relaxed) && path.ends_with("SKILL.md")
+        })),
+        directory_filter: Some(Arc::new(move |path| {
+            dirs.load(Ordering::Relaxed) && path == Path::new("demo")
+        })),
+    };
+    let mut engine = NativeWatchEngine::with_source(
+        vec![target],
+        Arc::new(|error, _| panic!("{error}")),
+        Duration::ZERO,
+        events,
+    )
+    .unwrap();
+    assert_eq!(
+        engine
+            .engine
+            .get_baseline_snapshot()
+            .into_keys()
+            .collect::<Vec<_>>(),
+        std::slice::from_ref(&source)
+    );
+    assert_eq!(
+        engine.engine.watched_directories(),
+        [root.to_owned(), demo.clone()].into()
+    );
+    open.store(false, Ordering::Relaxed);
+    fs::remove_dir_all(&demo).unwrap();
+    {
+        let mut callbacks = callbacks.lock().expect("registered callbacks");
+        let callback = callbacks.get_mut(root).expect("root subscription");
+        callback(Ok(notify::Event::new(notify::EventKind::Any).add_path(demo)));
+    }
+    let change = engine.next_change(Duration::from_secs(5)).unwrap();
+    assert_eq!(change.deleted, [source]);
+    assert_eq!(
+        engine.engine.watched_directories(),
+        [root.to_owned()].into()
+    );
 }
