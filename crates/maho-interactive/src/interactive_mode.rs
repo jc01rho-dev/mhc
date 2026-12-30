@@ -1448,6 +1448,8 @@ pub struct InteractiveMode {
     pending_keybindings_edit: Option<(std::path::PathBuf, String)>,
     /// Test override for the `/keybindings` editor command. Production uses `$VISUAL` / `$EDITOR`.
     keybindings_editor_override: Option<String>,
+    /// Opens the page of a browser login.
+    open_browser: crate::components::login_dialog::OpenBrowser,
     /// Right-click paste text, set when the parked clipboard read settles. `None` until then.
     parked_clipboard_text: Option<Option<String>>,
     /// Tree-copy clipboard work is parked; do not start the next editor submission until it settles.
@@ -3914,6 +3916,9 @@ impl InteractiveMode {
             tips_history_writes: 0,
             pending_keybindings_edit: None,
             keybindings_editor_override: None,
+            open_browser: Rc::new(|url| {
+                maho_core::utils::open_browser::open_browser(url).map_err(|error| error.to_string())
+            }),
             parked_clipboard_text: None,
             clipboard_blocks_submission: false,
             parked_submit_error: None,
@@ -5395,6 +5400,15 @@ impl InteractiveMode {
     }
 
     /// senpi: the `fd` path resolved by `ensureTool("fd")` after the TUI mounts feeds the `@` file search.
+    /// Test seam: browser logins open their page with `open_browser` instead of the machine's browser.
+    #[doc(hidden)]
+    pub fn set_open_browser_for_test(
+        &mut self,
+        open_browser: crate::components::login_dialog::OpenBrowser,
+    ) {
+        self.open_browser = open_browser;
+    }
+
     pub fn set_fd_path(&mut self, fd_path: Option<String>) {
         crate::startup_tools::record_startup_fd_path(fd_path.clone());
         self.fd_path = fd_path;
@@ -12984,6 +12998,7 @@ impl InteractiveMode {
             Some(&provider.name),
             None,
         );
+        dialog.set_open_browser(self.open_browser.clone());
         if provider.id == "amazon-bedrock" && provider.auth_type == AuthSelectorAuthType::ApiKey {
             dialog.show_details(&[
                 self.theme.fg(

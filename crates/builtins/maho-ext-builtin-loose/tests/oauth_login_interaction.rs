@@ -1,4 +1,6 @@
-use maho_ai::auth::types::{AuthInteraction, AuthPrompt, AuthPromptKind, AuthPromptOption};
+use maho_ai::auth::types::{
+    AuthEvent, AuthInteraction, AuthPrompt, AuthPromptKind, AuthPromptOption,
+};
 use maho_ai::utils::abort::AbortController;
 use maho_ext_api::*;
 use maho_ext_builtin_loose::oauth_login_interaction::{ExtensionLoginInteraction, LoginCancelled};
@@ -9,6 +11,7 @@ struct DialogUi {
     supports_secret: bool,
     recorded_secret: std::sync::Mutex<Vec<bool>>,
     refuse_secret: bool,
+    notified: std::sync::Mutex<Vec<String>>,
 }
 impl ExtensionUi for DialogUi {
     fn supports_secret_input(&self) -> bool {
@@ -70,8 +73,8 @@ impl ExtensionUi for DialogUi {
         self.recorded_secret.lock().expect("lock").push(opts.secret);
         Box::pin(async { self.answer.clone() })
     }
-    fn notify(&self, _: &str, _: NotificationType) {
-        panic!("unexpected notification")
+    fn notify(&self, message: &str, _: NotificationType) {
+        self.notified.lock().expect("lock").push(message.to_owned());
     }
     fn set_status(&self, _: &str, _: Option<&str>) {
         panic!("unexpected status")
@@ -115,6 +118,7 @@ fn interaction(answer: Option<&str>, provider: Option<&str>) -> ExtensionLoginIn
             supports_secret: false,
             recorded_secret: Default::default(),
             refuse_secret: false,
+            notified: Default::default(),
         }),
         ExtensionMode::Rpc,
         "Test".into(),
@@ -188,6 +192,7 @@ async fn secret_prompt_uses_secret_option_only_when_ui_supports_it() {
             supports_secret: supported,
             recorded_secret: Default::default(),
             refuse_secret: false,
+            notified: Default::default(),
         });
         let login = ExtensionLoginInteraction::new(
             ui.clone(),
@@ -218,6 +223,7 @@ async fn secret_prompt_uses_secret_option_only_when_ui_supports_it() {
         supports_secret: true,
         recorded_secret: Default::default(),
         refuse_secret: true,
+        notified: Default::default(),
     });
     let login = ExtensionLoginInteraction::new(
         refusing_ui,
@@ -239,5 +245,41 @@ async fn secret_prompt_uses_secret_option_only_when_ui_supports_it() {
     assert!(
         err.to_string()
             .contains("use the TUI or the host's settings route")
+    );
+}
+
+#[test]
+fn a_login_page_that_cannot_open_says_why_below_the_link() {
+    let ui = Arc::new(DialogUi {
+        answer: None,
+        supports_secret: false,
+        recorded_secret: Default::default(),
+        refuse_secret: false,
+        notified: Default::default(),
+    });
+    let opened = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&opened);
+    let login = ExtensionLoginInteraction::new(
+        ui.clone(),
+        ExtensionMode::Tui,
+        "OpenAI".into(),
+        None,
+        Arc::new(move |url| {
+            seen.lock().expect("lock").push(url.to_owned());
+            Err("xdg-open was not found".into())
+        }),
+    );
+    login.notify(AuthEvent::AuthUrl {
+        url: "https://auth.example.com/authorize?code=1".into(),
+        instructions: None,
+    });
+    assert_eq!(
+        *opened.lock().expect("lock"),
+        ["https://auth.example.com/authorize?code=1"]
+    );
+    let notified = ui.notified.lock().expect("lock");
+    assert_eq!(
+        notified[0],
+        "Open this URL to authorize OpenAI:\nhttps://auth.example.com/authorize?code=1\nCould not open the browser: xdg-open was not found. Open the link above yourself."
     );
 }

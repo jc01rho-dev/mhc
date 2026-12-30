@@ -211,7 +211,7 @@ async fn a_successful_add_routes_accounts_changed_through_the_core_registry_and_
                 }))
             })
         }),
-        open_browser: Arc::new(|_| {}),
+        open_browser: Arc::new(|_| Ok(())),
     }
     .register(&mut api);
     let handler = api
@@ -270,7 +270,7 @@ async fn info_after_add(origin: AccountLoginOrigin) -> Vec<String> {
                 }))
             })
         }),
-        open_browser: Arc::new(|_| {}),
+        open_browser: Arc::new(|_| Ok(())),
     }
     .register(&mut api);
     let handler = api

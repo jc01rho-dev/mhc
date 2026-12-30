@@ -14,7 +14,7 @@ pub mod image_resize_core;
 pub mod json;
 pub mod management_http;
 pub mod mime;
-pub mod open_browser;
+pub use maho_core::utils::open_browser;
 pub mod paths;
 pub mod pi_user_agent;
 pub mod shell;
