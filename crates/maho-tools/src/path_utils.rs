@@ -153,14 +153,18 @@ fn windows_file_url_path(decoded: &str, temp_dir: &Path) -> String {
         .is_some_and(|drive| drive.is_ascii_alphabetic())
         && start.next() == Some(':');
     if is_drive {
-        return without_slash.to_owned();
+        return without_slash.replace('/', "\\");
     }
     windows_temp_path(decoded, temp_dir).unwrap_or_else(|| decoded.replace('/', "\\"))
 }
 
-/// `fileURLToPath` for a local file URL: `file:///C:/x`, `file:///tmp/a%20b`, `file://localhost/x`.
+/// `fileURLToPath` for a local file URL on this system: `file:///C:/x`, `file:///tmp/a%20b`, `file://localhost/x`.
 /// A remote host or a malformed escape is not a local path, so the caller keeps the original text.
-fn file_url_to_path(url: &str) -> Option<PathBuf> {
+pub fn file_url_to_path(url: &str) -> Option<PathBuf> {
+    file_url_path_text(url, cfg!(windows), &std::env::temp_dir()).map(PathBuf::from)
+}
+
+fn file_url_path_text(url: &str, windows: bool, temp_dir: &Path) -> Option<String> {
     let rest = url.strip_prefix("file://")?;
     let path = match rest.find('/') {
         Some(0) => rest,
@@ -189,10 +193,10 @@ fn file_url_to_path(url: &str) -> Option<PathBuf> {
     if decoded.contains('\0') {
         return None;
     }
-    Some(if cfg!(windows) {
-        PathBuf::from(windows_file_url_path(&decoded, &std::env::temp_dir()))
+    Some(if windows {
+        windows_file_url_path(&decoded, temp_dir)
     } else {
-        PathBuf::from(decoded.as_ref())
+        decoded.into_owned()
     })
 }
 
@@ -486,8 +490,8 @@ pub(crate) async fn bounded_lookup<T>(
 #[cfg(test)]
 mod tests {
     use super::{
-        file_url_to_path, normalize_windows_shell_path, resolve_read_path_async, resolve_to_cwd,
-        windows_file_url_path,
+        file_url_path_text, file_url_to_path, normalize_windows_shell_path,
+        resolve_read_path_async, resolve_to_cwd, windows_file_url_path,
     };
     use std::path::Path;
 
@@ -570,7 +574,7 @@ mod tests {
             assert_eq!(Path::new(&normalize_windows_shell_path("/tmp", temp)), temp);
             for (decoded, expected) in [
                 ("/tmp/a b", r"C:\Temp\a b"),
-                ("/C:/tmp/x", "C:/tmp/x"),
+                ("/C:/tmp/x", r"C:\tmp\x"),
                 ("/tmpfile", r"\tmpfile"),
             ] {
                 assert_eq!(windows_file_url_path(decoded, temp), expected);
@@ -766,6 +770,25 @@ mod tests {
         assert_eq!(native("/usr/lib"), "/usr/lib");
         assert_eq!(native("//server/share"), "//server/share");
         assert_eq!(native(r"C:\x"), r"C:\x");
+    }
+
+    #[test]
+    fn file_urls_are_decoded_for_the_named_system() {
+        for (url, windows, path) in [
+            ("file:///a%20b", false, Some("/a b")),
+            ("file:///C:/x", false, Some("/C:/x")),
+            ("file:///C:/x", true, Some(r"C:\x")),
+            ("file:///c:/a%20b/%ED%95%9C", true, Some(r"c:\a b\한")),
+            ("file:///srv/x", true, Some(r"\srv\x")),
+            ("file:///C:/%zz", true, None),
+            ("file://remote/C:/x", true, None),
+        ] {
+            assert_eq!(
+                file_url_path_text(url, windows, Path::new(r"C:\Temp")).as_deref(),
+                path,
+                "{url} windows={windows}"
+            );
+        }
     }
 
     #[cfg(not(windows))]
