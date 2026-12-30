@@ -634,7 +634,7 @@ mod unix {
         let work = scratch_dir();
         let package = built(work.path(), "package", probe(NEW_VERSION));
         expect_ok(&run(installer(&fx, &package)).await, "first install");
-        truncate(&installed_file(&fx, NEW_VERSION, "lsp-daemon"));
+        truncate(&installed_file(&fx, NEW_VERSION, &helper_name()));
         let lock = fx.root.join("versions").join(format!("{NEW_VERSION}.lock"));
         let set_mode = |mode| {
             std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(mode))
