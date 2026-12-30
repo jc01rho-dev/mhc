@@ -1,4 +1,5 @@
 pub mod command_monitor_source;
+pub mod conpty_text;
 pub mod durable_command;
 pub mod durable_file;
 pub mod durable_rpc;
