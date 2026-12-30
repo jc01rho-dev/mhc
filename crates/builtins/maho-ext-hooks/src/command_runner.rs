@@ -10,8 +10,10 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 /// How long the pipes may stay silent after the hook ended before a process that still holds them open is no longer
-/// waited for.
-const EXIT_OUTPUT_GRACE: Duration = Duration::from_millis(250);
+/// waited for: this many steps in a row. One long step could pass while the whole runtime stood still, and output
+/// already in the pipe, such as the decision to block, would be lost.
+const EXIT_OUTPUT_QUIET_STEPS: u32 = 5;
+const EXIT_OUTPUT_STEP: Duration = Duration::from_millis(50);
 
 pub struct CommandHookRunOptions<'a> {
     pub cwd: &'a Path,
@@ -245,6 +247,7 @@ async fn run_spawned_hook(
         }
     };
     let readers = [out.abort_handle(), err.abort_handle()];
+    let killed = timed_out || aborted;
     // Without a status the tree cleanup was detached: a descendant still holding an inherited output handle
     // would keep the pipes open, so the result carries what was read so far (upstream #14727).
     if status.is_some() {
@@ -254,10 +257,10 @@ async fn run_spawned_hook(
             },)
         };
         tokio::pin!(rest);
-        let killed = timed_out || aborted;
         let bytes_read = || read_bytes(&stdout_capture) + read_bytes(&stderr_capture);
         // A process the hook left behind can hold the pipes open for as long as it lives.
-        loop {
+        let mut quiet_steps = 0;
+        while quiet_steps < EXIT_OUTPUT_QUIET_STEPS {
             let before = bytes_read();
             tokio::select! {
                 result = &mut rest => {
@@ -265,10 +268,9 @@ async fn run_spawned_hook(
                     break;
                 }
                 // After a kill only a process that left the tree can still write: do not follow it.
-                () = tokio::time::sleep(EXIT_OUTPUT_GRACE) => {
-                    if killed || bytes_read() == before {
-                        break;
-                    }
+                () = tokio::time::sleep(EXIT_OUTPUT_STEP) => {
+                    let quiet = killed || bytes_read() == before;
+                    quiet_steps = if quiet { quiet_steps + 1 } else { 0 };
                 }
                 // The hook ended by itself, so its exit code stands even when the timeout ends this wait.
                 () = &mut timeout, if !killed => break,
@@ -279,8 +281,11 @@ async fn run_spawned_hook(
             }
         }
     }
-    for reader in readers {
-        reader.abort();
+    // After a hook that ended by itself the readers go on: a process it left behind would die writing to a closed pipe.
+    if killed {
+        for reader in readers {
+            reader.abort();
+        }
     }
     let stdout = take_capture(&stdout_capture);
     let stderr = take_capture(&stderr_capture);
@@ -540,14 +545,52 @@ mod tests {
         )
         .await
         .expect("the hook ended long ago")?;
-        let left_behind = result.stdout.trim().parse().expect("the pid was read");
-        nix::sys::signal::kill(
-            nix::unistd::Pid::from_raw(left_behind),
-            nix::sys::signal::Signal::SIGKILL,
-        )
-        .map_err(std::io::Error::other)?;
+        // Still there to be killed.
+        kill_left_behind(&result)?;
         assert_eq!(result.exit_code, Some(3));
         assert!(!result.aborted && !result.timed_out);
+        Ok(())
+    }
+    /// Ends the process whose pid is the first word on the hook's stdout.
+    #[cfg(unix)]
+    fn kill_left_behind(result: &CommandHookRunResult) -> std::io::Result<()> {
+        let pid = result.stdout.split_whitespace().next().expect("a pid");
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(pid.parse().map_err(std::io::Error::other)?),
+            nix::sys::signal::Signal::SIGKILL,
+        )
+        .map_err(std::io::Error::other)
+    }
+    /// The hook's own exit code stands when only a chatty process it left behind meets the timeout.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_timeout_ends_the_wait_for_a_process_that_keeps_writing() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut hook = handler("(while :; do sleep 0.02; echo x; done) & echo $!; exit 3");
+        hook.config.timeout = Some(2.0);
+        let result = tokio::time::timeout(
+            Duration::from_secs(60),
+            run_command_hook(&hook, &json!({"event":"PreToolUse"}), options(dir.path())),
+        )
+        .await
+        .expect("the timeout ends the wait")?;
+        kill_left_behind(&result)?;
+        assert_eq!(result.exit_code, Some(3));
+        assert!(!result.aborted && !result.timed_out);
+        Ok(())
+    }
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn command_windows_runs_in_cmd_with_its_quotes() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut hook = handler("exit 1");
+        hook.config.command_windows = Some(r#"echo "%ComSpec%" & exit 4"#.to_owned());
+        let result =
+            run_command_hook(&hook, &json!({"event":"PreToolUse"}), options(dir.path())).await?;
+        assert_eq!(result.exit_code, Some(4));
+        assert!(result.stdout.starts_with('"'), "{}", result.stdout);
+        assert!(!result.stdout.contains("%ComSpec%"), "{}", result.stdout);
+        assert!(!result.without_bash);
         Ok(())
     }
     const GIT_BASH: &str = r"C:\Program Files\Git\bin\bash.exe";
