@@ -316,7 +316,14 @@ fn credential(auth: &Value, pool: &Value, providers: &[&str], at: u64) -> Option
     // (senpi#4436). An account the engine retired until it signs in again never serves.
     let can_serve = |account: &Value| {
         if account.get("store").and_then(Value::as_str) == Some("claude-cli") {
-            return account.get("signInRequired").is_none();
+            // The engine records a reason string (or true) once it has retired the account until
+            // the user signs in again; no value, false or null means it serves.
+            let retired = match account.get("signInRequired") {
+                Some(Value::String(reason)) => !reason.is_empty(),
+                Some(Value::Bool(retired)) => *retired,
+                _ => false,
+            };
+            return !retired;
         }
         usable(account)
     };
@@ -333,12 +340,10 @@ fn credential(auth: &Value, pool: &Value, providers: &[&str], at: u64) -> Option
                 .get("pinned")
                 .and_then(Value::as_str)
                 .filter(|name| !name.is_empty());
-            let pinned_stored = accounts.iter().find(|account| {
-                account
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .filter(|name| !name.is_empty())
-                    == pinned_name
+            let pinned_stored = pinned_name.and_then(|name| {
+                accounts
+                    .iter()
+                    .find(|account| account.get("name").and_then(Value::as_str) == Some(name))
             });
             // A pin that names no stored account is an env token slot. Name that pin so the record
             // lookup stays on it and then the env record; an empty credential would draw the newest
@@ -346,12 +351,17 @@ fn credential(auth: &Value, pool: &Value, providers: &[&str], at: u64) -> Option
             if let Some(pinned_name) = pinned_name
                 && pinned_stored.is_none()
             {
-                let slot = json!({"name": pinned_name});
-                return Some(Credential {
-                    account: Some(pinned_name.to_owned()),
-                    pinned: None,
-                    state: health(&slot),
-                });
+                // Only an env token this provider really holds keeps the pin: without one there is
+                // nothing to serve, so the next provider gets its chance.
+                if usable(node) {
+                    let slot = json!({"name": pinned_name});
+                    return Some(Credential {
+                        account: Some(pinned_name.to_owned()),
+                        pinned: None,
+                        state: health(&slot),
+                    });
+                }
+                continue;
             }
             let pinned = pinned_stored.or_else(|| accounts.first())?;
             let serving = if health(pinned) == "ok" && can_serve(pinned) {
@@ -481,7 +491,20 @@ mod tests {
         let selected =
             credential(&auth, &pool, &["anthropic-subscription"], 1_000).expect("the env slot");
         assert_eq!(selected.account.as_deref(), Some("env"));
+        assert_eq!(selected.pinned, None);
         assert_eq!(selected.state, "cooldown");
+    }
+    #[test]
+    fn an_env_pin_without_an_env_token_serves_nothing() {
+        let mut auth = cli_auth(
+            "env",
+            vec![cli_account("my", json!({})), cli_account("work", json!({}))],
+        );
+        auth["anthropic-subscription"]["access"] = json!("");
+        assert!(
+            credential(&auth, &Value::Null, &["anthropic-subscription"], 1_000).is_none(),
+            "a pin whose env token is gone is not reported as serving"
+        );
     }
     #[test]
     fn pool_failover_keeps_token_and_label_on_the_same_account() {
