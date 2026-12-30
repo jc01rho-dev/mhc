@@ -125,14 +125,19 @@ pub fn contain_child(
         Err(error) => Err(job_error(error)),
     };
     if let Err(error) = assigned {
-        job.terminate(1);
+        // A refusal changes nothing: closing the job ends its members too.
+        let _ = job.terminate(1);
         job.close();
         return Err(error);
     }
     let (kill_job, close_job, adopt_job) = (job.clone(), job.clone(), job);
     Ok(ChildContainment {
         kind: ChildContainmentKind::Job,
-        kill: Box::new(move || kill_job.terminate(1)),
+        kill: Box::new(move || {
+            if let Err(error) = kill_job.terminate(1) {
+                maho_support::log(&format!("tool child {pid} was not killed: {error}"), None);
+            }
+        }),
         close: Box::new(move || close_job.close()),
         adopt: Some(Box::new(move |pid| adopt_job.assign(pid))),
     })

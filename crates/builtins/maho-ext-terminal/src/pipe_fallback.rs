@@ -1,6 +1,8 @@
 //! Port of senpi `packages/pty/src/pipe-fallback.ts`: a plain child-process pipe backend used
 //! when `SENPI_PTY_FORCE_PIPE` is set (memory reflection/facts children set it).
 use maho_pty::{PtyError, PtyExit, PtyResult, PtySessionOptions};
+#[cfg(windows)]
+use maho_tool_child::windows_job::{WindowsJob, load_kernel32_job, resume_process};
 use std::io::{Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -60,25 +62,73 @@ fn signalled(
     }
 }
 
+/// The child and, on Windows, the job that holds it with everything it starts.
+#[derive(Clone)]
+struct ChildTree {
+    pid: u32,
+    /// `None` when Windows refused it.
+    #[cfg(windows)]
+    job: Option<Arc<ChildJob>>,
+}
+
+/// Closing it ends nothing: what a command started on purpose outlives a normal end.
+#[cfg(windows)]
+struct ChildJob(WindowsJob);
+
+#[cfg(windows)]
+impl Drop for ChildJob {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+#[cfg(windows)]
+impl ChildJob {
+    fn holding(pid: u32) -> Option<Arc<Self>> {
+        WindowsJob::holding_until_terminated(load_kernel32_job()?, pid)
+            .inspect_err(|error| {
+                maho_ext_api::diagnostic(&format!(
+                    "pipe fallback: process {pid} runs without a job object: {error}"
+                ));
+            })
+            .ok()
+            .map(|job| Arc::new(Self(job)))
+    }
+}
+
 /// Ends the child's tree. `Ok(Some(reason))` when programs it started may still be running (senpi#9454).
 #[cfg(unix)]
-fn stop_child_tree(pid: u32, signal: &str) -> PtyResult<Option<String>> {
-    terminate_child_tree(pid, signal).map(|_| None)
+fn stop_child_tree(tree: &ChildTree, signal: &str) -> PtyResult<Option<String>> {
+    terminate_child_tree(tree.pid, signal).map(|_| None)
 }
 
 /// NATIVE-DIVERGENCE(senpi process-tree.ts): upstream looks the tree up through `cscript.exe` or PowerShell and ends it
 /// with `taskkill.exe`, each found by its full path under its own time limit (senpi#9439, senpi#9474). The native
 /// backend's in-process walk needs none of them and names the step that failed. The waiter thread holds the shell's
 /// handle until the session settles, so the pid cannot name another process here.
+///
+/// The job comes first: nothing can leave it, so it also ends what the walk from parent to child cannot find, a program
+/// whose own parent has ended.
 #[cfg(windows)]
-fn stop_child_tree(pid: u32, _signal: &str) -> PtyResult<Option<String>> {
-    Ok(maho_pty::terminate_process_tree(pid))
+fn stop_child_tree(tree: &ChildTree, _signal: &str) -> PtyResult<Option<String>> {
+    let missing = match &tree.job {
+        Some(job) => match job.0.terminate(1) {
+            Ok(()) => return Ok(None),
+            Err(error) => format!("Windows did not end the job of the command: {error}"),
+        },
+        None => "Windows refused the command a job object, so a program whose parent has ended is not found"
+            .to_owned(),
+    };
+    Ok(Some(match maho_pty::terminate_process_tree(tree.pid) {
+        Some(reason) => format!("{missing}; {reason}"),
+        None => missing,
+    }))
 }
 
 /// No signal reaches another process here, so a stop fails the way the upstream `taskkill.exe`
 /// fallback did when it could not be spawned.
 #[cfg(not(any(unix, windows)))]
-fn stop_child_tree(_pid: u32, _signal: &str) -> PtyResult<Option<String>> {
+fn stop_child_tree(_tree: &ChildTree, _signal: &str) -> PtyResult<Option<String>> {
     Err(PtyError::from(std::io::Error::other(
         "process signals are unsupported on this platform",
     )))
@@ -93,9 +143,11 @@ fn note_stop_doubt(slot: &Mutex<Option<String>>, reason: String) {
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const CREATE_SUSPENDED: u32 = 0x0000_0004;
 
 pub struct PipeFallbackSession {
-    pid: u32,
+    tree: ChildTree,
     child: Option<Child>,
     stdin: Mutex<Option<ChildStdin>>,
     readers: Vec<JoinHandle<()>>,
@@ -164,7 +216,8 @@ impl PipeFallbackSession {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            command.creation_flags(CREATE_NO_WINDOW);
+            // Suspended until it is in its job, so nothing it starts is outside.
+            command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
         }
         let mut child = command.spawn().map_err(|error| {
             PtyError::from(std::io::Error::new(
@@ -176,6 +229,17 @@ impl PipeFallbackSession {
             ))
         })?;
         let pid = child.id();
+        let tree = ChildTree {
+            pid,
+            #[cfg(windows)]
+            job: ChildJob::holding(pid),
+        };
+        #[cfg(windows)]
+        if let Err(error) = resume_process(pid) {
+            child.kill()?;
+            child.wait()?;
+            return Err(error.into());
+        }
         maho_pty::oom_score::prefer_as_oom_victim(Some(pid));
         let sink = Arc::new(Mutex::new(on_chunk));
         let mut readers = Vec::new();
@@ -211,6 +275,7 @@ impl PipeFallbackSession {
             let finished = Arc::clone(&finished);
             let timed_out = Arc::clone(&timed_out);
             let stop_doubt = Arc::clone(&stop_doubt);
+            let tree = tree.clone();
             std::thread::spawn(move || {
                 if receiver.recv_timeout(timeout) == Err(RecvTimeoutError::Timeout)
                     && !finished.load(Ordering::SeqCst)
@@ -224,7 +289,7 @@ impl PipeFallbackSession {
                             )
                         })
                         .flatten();
-                    match stop_child_tree(pid, "SIGTERM") {
+                    match stop_child_tree(&tree, "SIGTERM") {
                         Ok(None) => {}
                         Ok(Some(reason)) => note_stop_doubt(&stop_doubt, reason),
                         Err(error) => maho_ext_api::diagnostic(&format!(
@@ -251,7 +316,7 @@ impl PipeFallbackSession {
             sender
         });
         Ok(Self {
-            pid,
+            tree,
             stdin: Mutex::new(child.stdin.take()),
             child: Some(child),
             readers,
@@ -264,7 +329,7 @@ impl PipeFallbackSession {
     }
 
     pub fn pid(&self) -> u32 {
-        self.pid
+        self.tree.pid
     }
     pub fn write(&self, bytes: &[u8]) -> PtyResult<()> {
         if self.finished.load(Ordering::SeqCst) {
@@ -296,7 +361,7 @@ impl PipeFallbackSession {
             return Ok(());
         }
         self.kill_requested.store(true, Ordering::SeqCst);
-        if let Some(reason) = stop_child_tree(self.pid, signal)? {
+        if let Some(reason) = stop_child_tree(&self.tree, signal)? {
             note_stop_doubt(&self.stop_doubt, reason);
         }
         Ok(())
@@ -346,6 +411,119 @@ impl PipeFallbackSession {
                 timed_out,
             })
         }))
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::sync::mpsc::{Receiver, channel};
+    use std::time::Duration;
+
+    const LIMIT: Duration = Duration::from_secs(20);
+
+    fn cmd(command: &str) -> PtySessionOptions {
+        PtySessionOptions::new("cmd.exe")
+            .arg("/d")
+            .arg("/c")
+            .arg(command)
+    }
+
+    /// A session whose shells have all ended while the ping they started prints on. The parent of ping is a second
+    /// shell, so no walk from the first one finds it.
+    fn orphaned_ping(
+        options: &PtySessionOptions,
+    ) -> PtyResult<(PipeFallbackSession, Receiver<Vec<u8>>)> {
+        let (sender, output) = channel();
+        let mut session = PipeFallbackSession::start(options, move |chunk| {
+            let _ = sender.send(chunk.to_vec());
+        })?;
+        session.child.as_mut().expect("the shell").wait()?;
+        Ok((session, output))
+    }
+
+    fn members(session: &PipeFallbackSession) -> Vec<u64> {
+        session.tree.job.as_ref().expect("a job").0.member_pids()
+    }
+
+    /// Settles with the session: ping holds the output until it ends.
+    fn exit_of(session: &mut PipeFallbackSession) -> PtyResult<Receiver<PtyResult<PtyExit>>> {
+        let waiter = session.wait_in_background()?;
+        let (sender, exit) = channel();
+        std::thread::spawn(move || sender.send(waiter.join().expect("waiter")));
+        Ok(exit)
+    }
+
+    /// cmd.exe, and Git Bash, whose runtime lets its programs leave a job that allows it.
+    fn nested_background_pings() -> Vec<PtySessionOptions> {
+        let mut shells = vec![cmd("cmd /d /c start /b ping -n 120 127.0.0.1")];
+        match crate::tools::spawn::command_options(
+            "bash -c 'ping -n 120 127.0.0.1 &'; true",
+            None,
+            &crate::settings::ShellPolicy::default(),
+        ) {
+            Ok(launch) => shells.push(launch.options),
+            Err(error) => eprintln!("skipped for Git Bash: {error}"),
+        }
+        shells
+    }
+
+    #[test]
+    fn a_kill_ends_what_was_started_in_the_background_of_ended_shells() -> PtyResult<()> {
+        for shell in nested_background_pings() {
+            let (mut session, _output) = orphaned_ping(&shell)?;
+            assert!(
+                !members(&session).is_empty(),
+                "ping left the job of {}",
+                shell.command
+            );
+            let exit = exit_of(&mut session)?;
+
+            session.kill("SIGKILL")?;
+
+            let exit = exit
+                .recv_timeout(LIMIT)
+                .unwrap_or_else(|_| panic!("ping outlived the kill of {}", shell.command))?;
+            assert!(exit.cancelled);
+            assert_eq!(session.programs_may_remain(), None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_session_that_is_dropped_leaves_what_its_shell_started() -> PtyResult<()> {
+        let (session, output) = orphaned_ping(&cmd("cmd /d /c start /b ping -n 120 127.0.0.1"))?;
+        let left = members(&session);
+
+        drop(session);
+
+        // More than what was on its way: ping prints once a second.
+        while output.try_recv().is_ok() {}
+        for _ in 0..3 {
+            output.recv_timeout(LIMIT).expect("ping prints on");
+        }
+        for pid in left {
+            maho_pty::terminate_process_tree(u32::try_from(pid).expect("a pid"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_kill_without_a_job_says_that_programs_may_remain() -> PtyResult<()> {
+        let mut session = PipeFallbackSession::start(&cmd("ping -n 120 127.0.0.1"), |_| {})?;
+        session.tree.job = None;
+        assert_eq!(session.programs_may_remain(), None);
+        let exit = exit_of(&mut session)?;
+
+        session.kill("SIGKILL")?;
+
+        exit.recv_timeout(LIMIT).expect("the walk ends the tree")?;
+        let doubt = session.programs_may_remain().expect("a doubt");
+        assert!(
+            doubt.contains("refused the command a job object"),
+            "{doubt}"
+        );
+        Ok(())
     }
 }
 
