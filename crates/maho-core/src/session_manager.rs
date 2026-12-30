@@ -835,17 +835,32 @@ pub fn get_default_session_dir_path(cwd: &str, agent_dir: &str) -> String {
     let options = PathInputOptions::default();
     let resolved_cwd = resolve_path(cwd, cwd, &options);
     let resolved_agent_dir = resolve_path(agent_dir, agent_dir, &options);
-    let safe_path = format!(
-        "--{}--",
-        resolved_cwd
-            .trim_start_matches(['/', '\\'])
-            .replace(['/', '\\', ':'], "-")
-    );
     Path::new(&resolved_agent_dir)
         .join("sessions")
-        .join(safe_path)
+        .join(session_dir_name(&resolved_cwd))
         .to_string_lossy()
         .into_owned()
+}
+
+/// Most file systems take 255 bytes for one name.
+const MAX_SESSION_DIR_NAME_BYTES: usize = 200;
+
+/// senpi's folder name for a cwd. senpi cannot create a name over the file system's limit; mhc shortens
+/// an over-long one and tells such cwds apart by a hash.
+fn session_dir_name(resolved_cwd: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let folded = resolved_cwd
+        .trim_start_matches(['/', '\\'])
+        .replace(['/', '\\', ':'], "-");
+    let name = format!("--{folded}--");
+    if name.len() <= MAX_SESSION_DIR_NAME_BYTES {
+        return name;
+    }
+    let digest = hex::encode(Sha256::digest(resolved_cwd.as_bytes()));
+    let hash = &digest[..16];
+    let room = MAX_SESSION_DIR_NAME_BYTES - "---".len() - hash.len() - "--".len();
+    let prefix = &folded[..folded.floor_char_boundary(room)];
+    format!("--{prefix}-{hash}--")
 }
 
 pub fn get_default_session_dir(cwd: &str) -> String {
