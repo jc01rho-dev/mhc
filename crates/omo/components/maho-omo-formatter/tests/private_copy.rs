@@ -64,7 +64,7 @@ async fn wait_for_started(dir: &Path) {
 #[cfg(unix)]
 fn leftovers(dir: &Path) -> Vec<PathBuf> {
     std::fs::read_dir(dir)
-        .unwrap()
+        .expect("work folder listing")
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|path| {
