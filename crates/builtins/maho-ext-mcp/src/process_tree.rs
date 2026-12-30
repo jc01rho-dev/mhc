@@ -331,9 +331,9 @@ mod tests {
         assert_eq!(parent_pid(b"42 (truncated"), None);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[tokio::test]
-    async fn proc_scan_finds_grandchildren_and_the_reap_ends_them() {
+    async fn the_scan_finds_grandchildren_and_the_reap_ends_them() {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
         let mut root = tokio::process::Command::new("sh")
             .args(["-c", "sh -c 'sleep 1000 & echo $!; wait' & wait"])

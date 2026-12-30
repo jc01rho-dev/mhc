@@ -499,7 +499,11 @@ impl McpClient {
             .map_err(|e| failure(server, McpErrorKind::Connect, e.to_string(), "create"))?;
         let root_pid = child.id();
         let root_process = root_pid.and_then(maho_support::process_probe::KnownProcess::find);
-        if let (Some(pid), None) = (root_pid, &root_process) {
+        // A server that already exited has no start time either, and its failure is reported by the connect.
+        if let (Some(pid), None) = (root_pid, &root_process)
+            && maho_support::process_probe::probe(pid)
+                != maho_support::process_probe::ProcessProbe::Dead
+        {
             let _ = logger
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
