@@ -155,10 +155,16 @@ fn ordered_by_epoch(a: &EngineBuildIdentity, b: &EngineBuildIdentity) -> bool {
         && b.scheme == EngineOrdinalScheme::Epoch
 }
 
-/// Whether two builds name positions in one order: both senpi CalVer (senpi#7040), or a dev build beside any build
-/// when both carry a build epoch (senpi#7428).
+/// Two copies of one build. The ordinal alone does not show it: every unparseable version has the ordinal zero.
+fn same_build(a: &EngineBuildIdentity, b: &EngineBuildIdentity) -> bool {
+    a.text == b.text && a.ordinal == b.ordinal
+}
+
+/// Whether two builds name positions in one order: both senpi CalVer (senpi#7040), a dev build beside any build
+/// when both carry a build epoch (senpi#7428), or two copies of one build, whatever its version says (senpi#7646).
 pub fn comparable_engines(a: &EngineBuildIdentity, b: &EngineBuildIdentity) -> bool {
-    ordered_by_epoch(a, b)
+    same_build(a, b)
+        || ordered_by_epoch(a, b)
         || (a.ordinal[0] >= FIRST_CALVER_YEAR && b.ordinal[0] >= FIRST_CALVER_YEAR)
 }
 
@@ -179,8 +185,8 @@ pub fn engine_identity_of(text: &str, ordinal: [f64; 5]) -> EngineBuildIdentity 
 
 /// Orders two builds: -1 older, 1 newer, 0 equal OR uncomparable. The build epoch breaks a tie ONLY
 /// when BOTH sides carry one, so a build of unknown age can never outrank a known one.
-/// A pair with an omo dev build is ordered by the build epoch alone (senpi#7428). Any other pair with an ordinal outside
-/// senpi CalVer (an omo version, an unparseable version) is uncomparable (senpi#7040).
+/// A pair with an omo dev build is ordered by the build epoch alone (senpi#7428). Any other two different builds with an
+/// ordinal outside senpi CalVer (an omo version, an unparseable version) are uncomparable (senpi#7040).
 pub fn compare_engine_ordinal(a: &EngineBuildIdentity, b: &EngineBuildIdentity) -> i32 {
     if !comparable_engines(a, b) {
         return 0;
@@ -212,8 +218,8 @@ pub fn compare_engine_ordinal(a: &EngineBuildIdentity, b: &EngineBuildIdentity) 
 
 /// Why handing `running` over to `successor` would DOWNGRADE it (senpi#7018), or `None` when it would not:
 /// the successor is strictly older by [`compare_engine_ordinal`]. Equal builds, and builds uncomparable only for a
-/// missing build epoch, are not older. A pair outside senpi CalVer cannot be proven not older, so it is refused
-/// (senpi#7040): the running host keeps its engine, and an explicit downgrade is the only way past it.
+/// missing build epoch, are not older. Two different builds outside senpi CalVer cannot be proven not older, so they
+/// are refused (senpi#7040): the running host keeps its engine, and an explicit downgrade is the only way past it.
 pub fn older_engine_detail(
     successor: &EngineBuildIdentity,
     running: &EngineBuildIdentity,
@@ -330,6 +336,23 @@ mod tests {
             older_engine_detail(&identity("2026.9.16", None, None), &senpi)
                 .as_deref()
                 .is_some_and(|detail| detail.contains("is older than"))
+        );
+    }
+
+    // senpi#7646: two copies of one build are the same engine, whatever its version says.
+    #[test]
+    fn two_copies_of_one_non_calver_build_are_comparable_and_not_older() {
+        let running = engine_identity_of("5.1.78", [5., 1., 78., 0., 0.]);
+        let successor = engine_identity_of("5.1.78", [5., 1., 78., 0., 0.]);
+        assert!(comparable_engines(&successor, &running));
+        assert_eq!(compare_engine_ordinal(&successor, &running), 0);
+        assert!(older_engine_detail(&successor, &running).is_none());
+        let other = engine_identity_of("5.1.79", [5., 1., 79., 0., 0.]);
+        assert!(!comparable_engines(&other, &running));
+        assert!(
+            older_engine_detail(&other, &running)
+                .as_deref()
+                .is_some_and(|detail| detail.contains("cannot be ordered"))
         );
     }
 
