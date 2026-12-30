@@ -93,10 +93,10 @@ fn main() {
     // senpi `stale-extension-containment.ts`: a retired generation's background task that touches
     // its ctx must not surface as a crash report.
     maho_core::stale_extension_containment::install_stale_extension_panic_containment();
-    // Before anything can spawn: no descendant may keep this process's stdio pipes open behind its
+    // Before anything can spawn: no descendant may keep a pipe of this process's caller open behind its
     // back (Windows inherits every inheritable handle; see `private_stdio`). A failure only loses
     // that guarantee, so it is reported and startup continues.
-    if let Err(error) = maho_cli::private_stdio::keep_std_handles_private() {
+    if let Err(error) = maho_cli::private_stdio::keep_inherited_handles_private() {
         use std::io::Write;
         let _ = writeln!(
             std::io::stderr(),
@@ -381,6 +381,16 @@ fn run(mut argv: Vec<String>) -> Result<i32, String> {
     if maho_cli::cli::auth_command::is_auth_command_help(&argv) {
         output(maho_cli::cli::auth_command::auth_command_help())?;
         return Ok(0);
+    }
+    // Before any command writes under it: a plain recursive create would give the agent dir the umask's
+    // group bits, and the RPC host refuses such a dir as its key root (senpi#6560). A dir that cannot be
+    // created only warns, because diagnostics such as help still answer without it. The read-only facts
+    // bootstrap creates nothing.
+    if std::env::var_os("MAHO_FACTS_READ_ONLY_BOOTSTRAP").is_none() {
+        let agent_dir = maho_core::config::get_agent_dir();
+        if let Err(error) = maho_core::config::ensure_agent_dir(&agent_dir) {
+            eprintln!("Warning: could not create agent dir {agent_dir}: {error}");
+        }
     }
     if argv.first().is_some_and(|arg| arg == "import-omo") {
         let home = maho_core::config::home_dir_in(&maho_core::config::current_env())
@@ -771,6 +781,10 @@ fn run(mut argv: Vec<String>) -> Result<i32, String> {
         }
         return Ok(0);
     }
+    if let Some(message) = &parsed.permission_conflict {
+        eprintln!("Error: {message}");
+        return Ok(2);
+    }
     for diagnostic in &parsed.diagnostics {
         eprintln!(
             "{}: {}",
@@ -869,15 +883,6 @@ fn run(mut argv: Vec<String>) -> Result<i32, String> {
         if let Some(flags) = help_fast_path::cached_help_flags(&argv, grok, &cwd, &agent, version) {
             output(&help_text(grok, &extension_flags_text(&flags)))?;
             return Ok(0);
-        }
-        // senpi #6560: 캐시 없는 help는 확장을 로딩하므로, 리소스 로딩이 agent dir 아래에 쓰기 전에
-        // 0700으로 만든다. 만들 수 없으면 경고만 남기고 help는 계속 답한다(진단은 디렉터리 없이도 읽을 수 있다).
-        if let Err(error) = maho_core::config::ensure_agent_dir(&maho_core::config::get_agent_dir())
-        {
-            eprintln!(
-                "Warning: could not create agent dir {}: {error}",
-                maho_core::config::get_agent_dir()
-            );
         }
         // senpi main.ts:1030: migrations run before the help answer that main.ts produces.
         // 마이그레이션은 agent dir를 만들려 하므로 실패해도 help를 막지 않는다(LOW 1).

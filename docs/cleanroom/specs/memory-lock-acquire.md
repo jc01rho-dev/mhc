@@ -43,6 +43,7 @@ and stays in place; the OS lock ends with the process that held it.
 | situation | verdict |
 |-----------|---------|
 | owner record on another host | `Unknown` — this process cannot observe that host's process table |
+| the same, host `unknown` while this host has a name | `Unknown` — the contention message says when to delete the file |
 | owner on this host, liveness probe says alive | `Alive` |
 | owner on this host, liveness probe says dead | `ProvenDead` |
 | parseable owner, no probe available | `Unknown` |

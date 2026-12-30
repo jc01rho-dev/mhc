@@ -1,3 +1,5 @@
+use crate::config::expand;
+use crate::evaluate::evaluate;
 use crate::types::{Action, PermissionPresetName, Rule, Ruleset};
 use std::fmt;
 
@@ -100,6 +102,59 @@ fn parse_permission_entry(entry: &str) -> Result<Rule, DropReason> {
     })
 }
 
+/// The value of `--permission` or `--permission-preset` (`flag`) after it was given again: every
+/// `--permission` counts, in order, as if the rules stood in one value. An error says why the two
+/// values cannot be combined: two modes, or a later rule that would lift an earlier deny altogether.
+pub fn combine_permission_flag(flag: &str, earlier: &str, later: &str) -> Result<String, String> {
+    if flag == maho_ext_api::PERMISSION_PRESET_FLAG {
+        if earlier.trim() == later.trim() {
+            return Ok(later.to_owned());
+        }
+        return Err(format!(
+            "--{flag} names two different modes, \"{earlier}\" and \"{later}\". Keep only one of them."
+        ));
+    }
+    let (earlier, later) = (earlier.trim(), later.trim());
+    if earlier.is_empty() {
+        return Ok(later.to_owned());
+    }
+    if later.is_empty() {
+        return Ok(earlier.to_owned());
+    }
+    let combined = format!("{earlier},{later}");
+    // Only a deny rule can be lost, and reading the home directory costs nothing to skip.
+    let before_raw = parse_permission_flag(earlier);
+    if !before_raw.iter().any(|rule| rule.action == Action::Deny) {
+        return Ok(combined);
+    }
+    let home = maho_core::config::home_dir();
+    let rules = |value: &str| -> Ruleset {
+        parse_permission_flag(value)
+            .into_iter()
+            .map(|rule| Rule {
+                pattern: expand(&rule.pattern, &home),
+                ..rule
+            })
+            .collect()
+    };
+    let (before, after) = (rules(earlier), rules(&combined));
+    for deny in before.iter().filter(|rule| rule.action == Action::Deny) {
+        // A glob pattern need not match itself, so the rule's own text is only one of the inputs tried.
+        let subjects = [deny.pattern.as_str(), "a", "b", "x", "0", "file"];
+        let lifted = subjects.into_iter().any(|subject| {
+            let action = |rules: &[Rule]| evaluate(&deny.permission, subject, &[rules]).action;
+            action(&before) == Action::Deny && action(&after) != Action::Deny
+        });
+        if lifted {
+            return Err(format!(
+                "--{flag} \"{later}\" would lift the rule {}:{}=deny of an earlier --{flag}. Remove one of them, or write both rules in one value, separated by a comma, where the last match wins.",
+                deny.permission, deny.pattern
+            ));
+        }
+    }
+    Ok(combined)
+}
+
 pub fn parse_permission_preset_name(value: &str) -> Option<PermissionPresetName> {
     match value {
         "guarded" => Some(PermissionPresetName::Guarded),
@@ -140,5 +195,36 @@ pub fn report_problems(
         } else {
             log(&line);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn combined_rules_keep_the_deny_and_its_exception() {
+        let combined = combine_permission_flag("permission", "bash=deny", "bash:git *=allow")
+            .expect("combined");
+        assert_eq!(combined, "bash=deny,bash:git *=allow");
+        let rules: Ruleset = parse_permission_flag(&combined);
+        assert_eq!(
+            evaluate("bash", "git status", &[&rules]).action,
+            Action::Allow
+        );
+        assert_eq!(evaluate("bash", "rm -rf /", &[&rules]).action, Action::Deny);
+    }
+
+    #[test]
+    fn a_class_pattern_deny_is_still_checked_for_a_later_lift() {
+        assert!(combine_permission_flag("permission", "bash:[ab]=deny", "*=allow").is_err());
+        assert_eq!(
+            combine_permission_flag("permission", " bash=deny ", " edit=deny ").expect("trimmed"),
+            "bash=deny,edit=deny"
+        );
+        assert_eq!(
+            combine_permission_flag("permission", "bash=deny", "  ").expect("empty later"),
+            "bash=deny"
+        );
     }
 }

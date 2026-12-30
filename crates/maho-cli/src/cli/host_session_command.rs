@@ -461,9 +461,19 @@ fn into_action(
 /// The key root a host session command uses: an explicit root is resolved against the cwd,
 /// as upstream `resolve(keyRoot)`.
 fn host_session_key_root(explicit: Option<&str>, agent_dir: &Path) -> PathBuf {
+    host_session_key_root_in(explicit, &maho_core::config::current_env(), agent_dir)
+}
+
+/// [`host_session_key_root`] with the environment passed in: this product's variable wins, the
+/// earlier names still answer, and none falls back to the agent dir.
+fn host_session_key_root_in(
+    explicit: Option<&str>,
+    env: &std::collections::HashMap<String, String>,
+    agent_dir: &Path,
+) -> PathBuf {
     host_session_key_root_with(
         explicit,
-        std::env::var("SENPI_RPC_KEY_ROOT").ok().as_deref(),
+        maho_core::brand::env_value("RPC_KEY_ROOT", env).as_deref(),
         agent_dir,
     )
 }
@@ -817,6 +827,31 @@ mod tests {
         let resolved = host_session_key_root(parsed.key_root.as_deref(), Path::new("/agent"));
         assert!(resolved.is_absolute());
         assert!(resolved.ends_with("relative-keys"));
+    }
+
+    #[test]
+    fn the_key_root_env_prefers_this_product_then_its_legacy_name() {
+        let agent = Path::new("/agent");
+        let env_of = |entries: &[(&str, &str)]| {
+            entries
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect::<std::collections::HashMap<String, String>>()
+        };
+        let both = env_of(&[
+            ("SENPI_RPC_KEY_ROOT", "/legacy-keys"),
+            ("MAHO_RPC_KEY_ROOT", "/own-keys"),
+        ]);
+        assert_eq!(
+            host_session_key_root_in(None, &both, agent),
+            Path::new("/own-keys")
+        );
+        let legacy = env_of(&[("SENPI_RPC_KEY_ROOT", "/legacy-keys")]);
+        assert_eq!(
+            host_session_key_root_in(None, &legacy, agent),
+            Path::new("/legacy-keys")
+        );
+        assert_eq!(host_session_key_root_in(None, &env_of(&[]), agent), agent);
     }
 
     #[test]

@@ -371,6 +371,15 @@ enum TurnRetryOutcome {
     RetryCancelled,
 }
 
+/// What became of the input still queued behind an answered turn (senpi#9618).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueueBehindAnswer {
+    /// Nothing is queued, or what is queued has to wait.
+    Waits,
+    Ran,
+    Refused,
+}
+
 /// senpi#7985 `StopKeptPersonInput` pending state: the kept input runs once the stopped run ended AND the
 /// caller's Stop work released it.
 pub struct KeptPersonPending {
@@ -1155,6 +1164,9 @@ struct AgentSessionState {
     agent_end_continuation: Option<&'static str>,
     /// senpi `_resumeQueueAfterAbort`: a `keepQueued` abort lets the kept queue start once the run settled.
     resume_queue_after_abort: bool,
+    /// The `assistant_generation` whose failed answer the retry took off the transcript: until a new answer
+    /// arrives the transcript ends on an older one, which queued input must not follow.
+    retired_failure_generation: Option<u64>,
     /// True when the last `AgentEnd` finished with an unretried `StopReason::Error`.
     last_turn_ended_with_error: bool,
     probe_phase: crate::retry_fallback::hint_policy::ProbePhase,
@@ -6490,6 +6502,7 @@ impl AgentSession {
             pending_agent_end: None,
             agent_end_continuation: None,
             resume_queue_after_abort: false,
+            retired_failure_generation: None,
             last_turn_ended_with_error: false,
             probe_phase: crate::retry_fallback::hint_policy::ProbePhase::Idle,
             hint_deadline_ms: None,
@@ -11719,9 +11732,12 @@ impl AgentSession {
                     model.provider, model.provider
                 ));
             }
-            return Err(crate::auth_guidance::format_no_api_key_found_message(
-                &model.provider,
-            ));
+            return Err(self
+                .model_runtime()
+                .stored_key_timeout(&model.provider)
+                .unwrap_or_else(|| {
+                    crate::auth_guidance::format_no_api_key_found_message(&model.provider)
+                }));
         }
         let pre_prompt_overflow =
             if !self.is_compaction_delegated() && self.pending_model_switch().is_none() {
@@ -15498,7 +15514,9 @@ impl AgentSession {
         })?;
         messages.pop();
         self.agent.set_messages(messages);
-        self.state().message_revision += 1;
+        let mut state = self.state();
+        state.message_revision += 1;
+        state.retired_failure_generation = Some(state.assistant_generation);
         Ok(())
     }
 
@@ -16193,7 +16211,51 @@ impl AgentSession {
         }
     }
 
+    /// senpi `queueMayContinue` (senpi#9618): the generation of the answer that queued input may follow now. The
+    /// agent loop reads the queue before its run ends, so input that joins it later (while an automatic
+    /// compaction or the settle boundary works) has no other reader. A stop, a hold and a refused compaction keep
+    /// it waiting. A failed answer and a run its deadline stopped have their own decision below: the first checks
+    /// the usage hold, the second (`current_deadline` is the stop, not the limit) arms a new deadline.
+    fn queue_may_follow_answer(&self, ran_behind: Option<u64>) -> Option<u64> {
+        if self.agent.signal().is_some()
+            || !self.agent.has_queued_messages()
+            || self.current_deadline().is_some()
+            || self.automatic_input_hold_live()
+            || self.requires_human_continuation()
+            || self.is_cut_by_this_host()
+            || self.last_runtime_assistant().is_some_and(|message| {
+                matches!(message.stop_reason, StopReason::Error | StopReason::Aborted)
+            })
+        {
+            return None;
+        }
+        let state = self.state();
+        let answer = state.assistant_generation;
+        // A continuation that brought no new answer must not be tried again behind the same one.
+        (!state.user_aborted
+            && state.required_compaction_admission_error.is_none()
+            && state.retired_failure_generation != Some(answer)
+            && ran_behind != Some(answer))
+        .then_some(answer)
+    }
+
+    async fn run_queue_behind_answer(&self, ran_behind: &mut Option<u64>) -> QueueBehindAnswer {
+        let Some(answer) = self.queue_may_follow_answer(*ran_behind) else {
+            return QueueBehindAnswer::Waits;
+        };
+        *ran_behind = Some(answer);
+        self.flush_model_switch_markers();
+        match heap_future(|| self.agent.continue_with_queued_messages(Default::default())).await {
+            Ok(()) => QueueBehindAnswer::Ran,
+            Err(error) => {
+                self.settle_refused_continuation(error);
+                QueueBehindAnswer::Refused
+            }
+        }
+    }
+
     async fn finish_provider_turn(&self) -> Result<(), String> {
+        let mut ran_behind = None;
         loop {
             let outcome = heap_future(|| self.finish_provider_turn_retrying()).await;
             self.end_unhandled_retry();
@@ -16230,6 +16292,15 @@ impl AgentSession {
                 }
                 continue;
             }
+            // Input that waits continues the run without asking the settle boundary first, as upstream does.
+            if !retry_cancelled {
+                match self.run_queue_behind_answer(&mut ran_behind).await {
+                    QueueBehindAnswer::Waits => {}
+                    QueueBehindAnswer::Ran => continue,
+                    QueueBehindAnswer::Refused => return Ok(()),
+                }
+            }
+            let mut boundary_refused = false;
             if self.agent.signal().is_none() {
                 let outcome = if self.state().user_aborted {
                     "aborted"
@@ -16270,6 +16341,7 @@ impl AgentSession {
                 };
                 if should_continue && not_aborted && !continues {
                     self.report_invalid_boundary_continuation("agent_before_settle");
+                    boundary_refused = true;
                 }
                 if continues {
                     self.flush_model_switch_markers();
@@ -16278,6 +16350,14 @@ impl AgentSession {
                         return Ok(());
                     }
                     continue;
+                }
+            }
+            // What the boundary handlers queued runs next, unless the boundary left no context to continue from.
+            if !boundary_refused && !retry_cancelled {
+                match self.run_queue_behind_answer(&mut ran_behind).await {
+                    QueueBehindAnswer::Waits => {}
+                    QueueBehindAnswer::Ran => continue,
+                    QueueBehindAnswer::Refused => return Ok(()),
                 }
             }
             // senpi `retryExhaustionAllowsQueuedContinuation` (senpi#6868): a terminal provider error ends the agent
@@ -23100,7 +23180,12 @@ impl AgentSession {
                 Some(provider),
             ));
         }
-        if error == crate::auth_guidance::format_no_api_key_found_message(&provider) {
+        if error == crate::auth_guidance::format_no_api_key_found_message(&provider)
+            || self
+                .model_runtime()
+                .stored_key_timeout(&provider)
+                .is_some_and(|timeout| timeout == error)
+        {
             return Some(ModelNotReadyError::new(
                 error.to_owned(),
                 ModelNotReadyCode::ProviderCredentialsMissing,

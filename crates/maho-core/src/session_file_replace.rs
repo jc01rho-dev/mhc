@@ -126,6 +126,16 @@ fn write_durably(
     result
 }
 
+/// How a move renames; a test puts a second file system or a lock here.
+pub(crate) type RenameFn = fn(&Path, &Path) -> std::io::Result<()>;
+
+pub(crate) async fn run_rename(rename: RenameFn, from: &Path, to: &Path) -> std::io::Result<()> {
+    let (from, to) = (from.to_owned(), to.to_owned());
+    tokio::task::spawn_blocking(move || rename(&from, &to))
+        .await
+        .map_err(std::io::Error::other)?
+}
+
 /// Directory fsync is not a supported operation everywhere; the rename itself already happened.
 fn sync_directory(directory: &Path) -> std::io::Result<()> {
     let Ok(handle) = File::open(directory) else {

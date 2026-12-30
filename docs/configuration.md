@@ -214,3 +214,6 @@ one that is set wins. The table uses the canonical spelling shown by `mhc --help
 Credentials for a built-in provider resolve in this order: `--api-key` (runtime override), the
 stored credential in `auth.json` (a value may be a `!command` that prints the key), then the
 provider's environment variable. Custom providers in `models.json` carry their own `apiKey`.
+
+A `!command` may ask for a password on the terminal. It has 30 seconds; one that takes longer is ended
+and not started again until mhc is restarted, and the error names it.

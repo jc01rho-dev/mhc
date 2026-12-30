@@ -23,6 +23,67 @@ pub type BoxedHop = Box<dyn HopStream>;
 /// (senpi#3816 review). A child that accepts the hop and stays silent that long is not a working host.
 pub const INTERNAL_READINESS_PROBE_MS: u64 = 10_000;
 
+const ACCEPT_RETRY_MIN: std::time::Duration = std::time::Duration::from_millis(50);
+const ACCEPT_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(1);
+/// Failures in a row that blame the listener itself, after which it is given up.
+const BROKEN_LISTENER_FAILURES: u32 = 5;
+
+/// What a listener does after a failed accept. A process out of descriptors or a client that gave up costs that one
+/// connection, never the host, so the next try only waits a little longer each time. The wait survives a `select!` that
+/// drops the accept.
+#[derive(Default)]
+pub(crate) struct AcceptRetry {
+    wait: std::time::Duration,
+    until: Option<tokio::time::Instant>,
+    broken: u32,
+}
+
+impl AcceptRetry {
+    /// Settles when the listener may accept again.
+    pub(crate) async fn ready(&self) {
+        if let Some(until) = self.until {
+            tokio::time::sleep_until(until).await;
+        }
+    }
+
+    /// The accepted connection, or `None` after a failure worth another try; an error ends the listener.
+    pub(crate) fn settle<T>(&mut self, accepted: std::io::Result<T>) -> std::io::Result<Option<T>> {
+        let error = match accepted {
+            Ok(connection) => {
+                *self = Self::default();
+                return Ok(Some(connection));
+            }
+            Err(error) => error,
+        };
+        self.broken = if listener_is_broken(&error) {
+            self.broken + 1
+        } else {
+            0
+        };
+        if self.broken >= BROKEN_LISTENER_FAILURES {
+            return Err(error);
+        }
+        crate::host_supervisor_log::write_stderr_line(&format!(
+            "senpi rpc socket listener: accept failed, trying again: {error}"
+        ));
+        self.wait = (self.wait * 2).clamp(ACCEPT_RETRY_MIN, ACCEPT_RETRY_MAX);
+        self.until = Some(tokio::time::Instant::now() + self.wait);
+        Ok(None)
+    }
+}
+
+/// Whether an accept failed because its descriptor or handle is no listener (any more).
+fn listener_is_broken(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    let codes = [libc::EBADF, libc::EINVAL, libc::ENOTSOCK];
+    // ERROR_INVALID_HANDLE
+    #[cfg(not(unix))]
+    let codes = [6];
+    error
+        .raw_os_error()
+        .is_some_and(|code| codes.contains(&code))
+}
+
 #[cfg(unix)]
 #[derive(Clone)]
 pub struct PublicProxyOptions {
@@ -195,6 +256,7 @@ pub async fn run_public_proxy(
         .ok()
         .and_then(|address| address.as_pathname().map(|path| path.display().to_string()))
         .unwrap_or_default();
+    let mut retry = AcceptRetry::default();
     loop {
         if *draining.borrow() {
             break;
@@ -203,11 +265,12 @@ pub async fn run_public_proxy(
             biased;
             changed = draining.changed() => { if changed.is_err() || *draining.borrow() { break; } },
             result = clients.join_next(), if !clients.is_empty() => { let _ = result; },
-            accepted = listener.accept() => {
-                // The listener ends with this loop: a failed accept outside a drain is a listener lost (senpi#7354).
-                let (client, _) = accepted.inspect_err(|error| {
+            accepted = async { retry.ready().await; listener.accept().await } => {
+                // The listener ends with this loop: one given up outside a drain is a listener lost (senpi#7354).
+                let accepted = retry.settle(accepted).inspect_err(|error| {
                     crate::host_listener_log::log_listener_loss(&address, Some(error), *draining.borrow());
                 })?;
+                let Some((client, _)) = accepted else { continue };
                 if *draining.borrow() { break; }
                 clients.spawn(proxy_public_client_with_spare(
                     client,
@@ -226,29 +289,27 @@ pub async fn run_public_proxy(
     Ok(())
 }
 
-/// One entry's identity including its change time: a rebind at the same inode still moves ctime.
-#[cfg(unix)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct EntryStamp {
-    dev: u64,
-    ino: u64,
-    ctime_ns: i128,
-    socket: bool,
+/// A live server answers on `socket_path`, so no second one starts there: `evidence` says how that was seen.
+#[cfg(any(unix, windows))]
+pub(crate) fn address_in_use(socket_path: &str, evidence: &str) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::AddrInUse,
+        format!(
+            "{socket_path}: address already in use by a live server ({evidence}). Listen on another address, or end that server first; a shared host ends with `{} host stop --socket \"{socket_path}\"`.",
+            maho_core::config::app_command()
+        ),
+    )
 }
 
+/// A path that holds something other than a socket: no server is there, so none is to be stopped.
 #[cfg(unix)]
-fn stamp_of(socket_path: &str) -> std::io::Result<Option<EntryStamp>> {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
-    match std::fs::metadata(socket_path) {
-        Ok(entry) => Ok(Some(EntryStamp {
-            dev: entry.dev(),
-            ino: entry.ino(),
-            ctime_ns: i128::from(entry.ctime()) * 1_000_000_000 + i128::from(entry.ctime_nsec()),
-            socket: entry.file_type().is_socket(),
-        })),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
+fn not_a_socket(socket_path: &str) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::AddrInUse,
+        format!(
+            "{socket_path}: the entry is not a socket, so it is left alone. Listen on another address, or remove it first."
+        ),
+    )
 }
 
 /// senpi `prepareSocketPath`: makes `socket_path` bindable without ever removing a live listener's entry. A path the
@@ -296,35 +357,42 @@ pub async fn prepare_socket_path_with(
             .mode(0o700)
             .create(parent)?;
     }
-    let Some(probed) = stamp_of(socket_path)? else {
-        return Ok(());
+    use std::os::unix::fs::FileTypeExt;
+    // Held before anything is read, so that every look and the removal mean the one entry. Whether it could be held
+    // matters only for a removal.
+    let pinned = crate::pinned_entry::PinnedEntry::new(std::path::Path::new(socket_path));
+    let kind = match &pinned {
+        Ok(Some(entry)) => entry.metadata(),
+        Ok(None) => return Ok(()),
+        Err(_) => std::fs::symlink_metadata(socket_path),
     };
-    let in_use = |evidence: &str| {
-        std::io::Error::new(
-            std::io::ErrorKind::AddrInUse,
-            format!("{socket_path}: address already in use by a live server ({evidence})."),
-        )
-    };
-    // Linux refuses a connect to a regular file too; never remove what is not a socket.
-    if !probed.socket {
-        return Err(in_use("the entry is not a socket"));
+    // Linux refuses a connect to a regular file too; never remove what is not a socket. A symlink is not one either:
+    // a socket bound at its target would be the one removed.
+    match kind {
+        Ok(entry) if entry.file_type().is_socket() => {}
+        Ok(_) => return Err(not_a_socket(socket_path)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
     }
     let state = listener_state(socket_path).await;
     match state.verdict {
         ListenerVerdict::Gone => return Ok(()),
-        ListenerVerdict::Live => return Err(in_use(&state.evidence)),
+        ListenerVerdict::Live => return Err(address_in_use(socket_path, &state.evidence)),
         ListenerVerdict::Dead => {}
     }
     after_stale_probe().await;
-    // Something may have replaced the entry since the probe; unlink only the entry probed dead.
-    let Some(current) = stamp_of(socket_path)? else {
-        return Ok(());
+    let Some(pinned) = pinned? else {
+        // One bound after the pin was refused was not probed.
+        return Err(address_in_use(
+            socket_path,
+            "the entry changed after it was probed",
+        ));
     };
-    if (probed.dev, probed.ino, probed.ctime_ns) != (current.dev, current.ino, current.ctime_ns) {
-        return Err(in_use("the entry changed after it was probed"));
-    }
-    match std::fs::remove_file(socket_path) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+    match pinned.remove()? {
+        crate::pinned_entry::PinnedEntryState::Replaced => Err(address_in_use(
+            socket_path,
+            "the entry changed after it was probed",
+        )),
         _ => Ok(()),
     }
 }
@@ -479,6 +547,20 @@ mod tests {
         assert!(gone.exists());
     }
 
+    /// A socket bound at a symlink's target is a live listener; the link is never taken for the entry to clear.
+    #[tokio::test]
+    async fn refuses_a_symlink_so_a_listener_at_its_target_keeps_its_name() {
+        let dir = tempfile::tempdir().expect("dir");
+        let target = dir.path().join("target.sock");
+        let _listener = tokio::net::UnixListener::bind(&target).expect("bind");
+        let path = dir.path().join("rpc.sock");
+        std::os::unix::fs::symlink(&target, &path).expect("symlink");
+        let error = prepare(&path).await.expect_err("symlink");
+        assert!(error.to_string().contains("not a socket"), "{error}");
+        assert!(path.symlink_metadata().is_ok());
+        assert!(tokio::net::UnixStream::connect(&target).await.is_ok());
+    }
+
     #[tokio::test]
     async fn refuses_a_path_a_live_listener_holds_and_keeps_it() {
         let dir = tempfile::tempdir().expect("dir");
@@ -531,12 +613,18 @@ mod tests {
         let path = dir.path().join("rpc.sock");
         let _listener = tokio::net::UnixListener::bind(&path).expect("bind");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).expect("chmod");
-        let error = prepare(&path).await.expect_err("eacces");
+        let error = prepare(&path).await.expect_err("eacces").to_string();
         assert!(
-            error
-                .to_string()
-                .contains("address already in use by a live server")
+            error.contains("address already in use by a live server"),
+            "{error}"
         );
+        // The refusal names the command that ends a shared host on this path.
+        let stop = format!(
+            "`{} host stop --socket \"{}\"`",
+            maho_core::config::app_command(),
+            path.display()
+        );
+        assert!(error.contains(&stop), "{error}");
         assert!(path.symlink_metadata().is_ok());
     }
 
@@ -545,8 +633,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let path = dir.path().join("rpc.sock");
         std::fs::write(&path, "not a socket").expect("write");
-        let error = prepare(&path).await.expect_err("regular file");
-        assert!(error.to_string().contains("not a socket"));
+        let error = prepare(&path).await.expect_err("regular file").to_string();
+        assert!(error.contains("not a socket"), "{error}");
+        // No server is there, so none is to be stopped.
+        assert!(!error.contains("host stop"), "{error}");
         assert!(path.exists());
     }
 
@@ -840,5 +930,59 @@ mod tests {
             }
             proxy.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod accept_retry_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn failure(code: i32) -> std::io::Result<&'static str> {
+        Err(std::io::Error::from_raw_os_error(code))
+    }
+
+    /// EMFILE on every system the listener runs on.
+    const TOO_MANY_OPEN: i32 = 24;
+    #[cfg(unix)]
+    const NOT_A_LISTENER: i32 = libc::EBADF;
+    #[cfg(not(unix))]
+    const NOT_A_LISTENER: i32 = 6;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_accept_waits_longer_each_time_and_a_connection_resets_the_wait() {
+        let mut retry = AcceptRetry::default();
+        let mut waits = Vec::new();
+        for _ in 0..7 {
+            assert_eq!(retry.settle(failure(TOO_MANY_OPEN)).expect("goes on"), None);
+            let start = tokio::time::Instant::now();
+            retry.ready().await;
+            waits.push(start.elapsed());
+        }
+        assert_eq!(
+            waits,
+            [50, 100, 200, 400, 800, 1000, 1000].map(Duration::from_millis)
+        );
+        assert_eq!(
+            retry.settle(Ok("stream")).expect("connection"),
+            Some("stream")
+        );
+        let start = tokio::time::Instant::now();
+        retry.ready().await;
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_listener_that_stays_broken_is_given_up() {
+        let mut retry = AcceptRetry::default();
+        for _ in 0..BROKEN_LISTENER_FAILURES - 1 {
+            assert!(retry.settle(failure(NOT_A_LISTENER)).is_ok());
+        }
+        // Another kind of failure shows the listener itself still works.
+        assert!(retry.settle(failure(TOO_MANY_OPEN)).is_ok());
+        for _ in 0..BROKEN_LISTENER_FAILURES - 1 {
+            assert!(retry.settle(failure(NOT_A_LISTENER)).is_ok());
+        }
+        assert!(retry.settle(failure(NOT_A_LISTENER)).is_err());
     }
 }

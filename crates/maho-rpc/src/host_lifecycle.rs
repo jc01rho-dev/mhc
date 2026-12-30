@@ -777,7 +777,7 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
                     public_secret.as_deref(),
                 )
                 .map_err(std::io::Error::other)?;
-                (win32_pipe::create_first_instance(&address)?, address)
+                (win32_pipe::listen_first(bind_socket, &address)?, address)
             };
             let identity = if launch.bind_socket.is_some() {
                 crate::socket_ownership::stat_socket_identity(std::path::Path::new(&public_socket))?
@@ -1799,10 +1799,41 @@ pub mod win32_pipe {
             .reject_remote_clients(true)
             .create(address)
     }
+    /// Listens on `address`, the pipe of the logical `socket_path`. Windows answers a name that is served already with
+    /// a bare "access denied", so the refusal is put into the words a used socket path gets on Unix.
+    pub(crate) fn listen_first(
+        socket_path: &str,
+        address: &str,
+    ) -> std::io::Result<NamedPipeServer> {
+        create_first_instance(address).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::PermissionDenied {
+                crate::host_lifecycle_proxy::address_in_use(
+                    socket_path,
+                    &format!("its named pipe is served: {error}"),
+                )
+            } else {
+                error
+            }
+        })
+    }
     fn next_instance(address: &str) -> std::io::Result<NamedPipeServer> {
         ServerOptions::new()
             .reject_remote_clients(true)
             .create(address)
+    }
+    /// The next client of the pipe `address`. `listener` keeps an instance whatever fails: without one the name would be
+    /// gone, and a client would take this host for dead. A client whose successor instance could not be created stays
+    /// connected and is answered by the next call.
+    pub(crate) async fn accept_instance(
+        listener: &mut NamedPipeServer,
+        address: &str,
+    ) -> std::io::Result<NamedPipeServer> {
+        if let Err(error) = listener.connect().await {
+            *listener = next_instance(address)?;
+            return Err(error);
+        }
+        let next = next_instance(address)?;
+        Ok(std::mem::replace(listener, next))
     }
     /// Connects to a named pipe, waiting out a busy pipe until `timeout`.
     pub async fn connect(
@@ -1889,6 +1920,7 @@ pub mod win32_pipe {
         public_clients: Arc<crate::host_client_occupancy::PublicClients>,
     ) -> std::io::Result<()> {
         let mut clients = tokio::task::JoinSet::new();
+        let mut retry = crate::host_lifecycle_proxy::AcceptRetry::default();
         loop {
             if *draining.borrow() {
                 break;
@@ -1897,9 +1929,8 @@ pub mod win32_pipe {
                 biased;
                 changed = draining.changed() => { if changed.is_err() || *draining.borrow() { break; } },
                 result = clients.join_next(), if !clients.is_empty() => { let _ = result; },
-                connected = listener.connect() => {
-                    connected?;
-                    let accepted = std::mem::replace(&mut listener, next_instance(&public_address)?);
+                accepted = async { retry.ready().await; accept_instance(&mut listener, &public_address).await } => {
+                    let Some(accepted) = retry.settle(accepted)? else { continue };
                     if *draining.borrow() { break; }
                     clients.spawn(proxy_client(accepted, public_clients.admit(), options.clone()));
                 },
@@ -1920,6 +1951,18 @@ pub mod win32_pipe {
                 Some(&[3; 32]),
             )
             .unwrap_or_default()
+        }
+        #[tokio::test]
+        async fn a_served_pipe_name_is_refused_as_a_used_address() {
+            let address = pipe_address("served");
+            let _listener = create_first_instance(&address).unwrap();
+            let error = listen_first("C:\\maho-test\\served.sock", &address).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+            let error = error.to_string();
+            assert!(
+                error.starts_with("C:\\maho-test\\served.sock: address already in use"),
+                "{error}"
+            );
         }
         #[tokio::test]
         async fn authenticated_pipe_reports_lifecycle_and_refuses_opens_when_stopping() {

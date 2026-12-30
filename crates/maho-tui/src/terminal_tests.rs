@@ -2089,3 +2089,142 @@ fn fd_has_input_reports_readable_bytes_and_peer_hangup() {
     drop(writer);
     assert!(fd_has_input(&reader));
 }
+
+type ConsoleLog = Arc<Mutex<Vec<String>>>;
+
+fn log_console(log: &ConsoleLog, event: &str) {
+    log.lock().expect("console log").push(event.to_string());
+}
+
+fn take_console_log(log: &ConsoleLog) -> Vec<String> {
+    std::mem::take(&mut *log.lock().expect("console log"))
+}
+
+/// A console that logs its output mode, in one order with the screen switches of [`ConsoleIo`].
+struct LoggingConsole(ConsoleLog);
+
+impl crate::native_platform::NativeClipboard for LoggingConsole {
+    fn get_text(&self) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+    fn get_image(&self) -> Result<Option<Vec<u8>>, String> {
+        Ok(None)
+    }
+}
+
+impl NativePlatformHelper for LoggingConsole {
+    fn enable_virtual_terminal_output(&self) -> Option<bool> {
+        log_console(&self.0, "output on");
+        Some(true)
+    }
+    fn restore_console_output(&self) {
+        log_console(&self.0, "output restored");
+    }
+}
+
+struct ConsoleIo(ConsoleLog);
+
+impl TerminalIo for ConsoleIo {
+    fn write(&mut self, data: &str) {
+        if data.contains("\x1b[?1049h") {
+            log_console(&self.0, "screen opened");
+        }
+        if data.contains("\x1b[?1049l") {
+            log_console(&self.0, "screen closed");
+        }
+    }
+    fn is_raw(&self) -> bool {
+        false
+    }
+    fn set_raw_mode(&mut self, _raw: bool) -> Result<(), TerminalError> {
+        Ok(())
+    }
+    fn size(&self) -> Option<(u16, u16)> {
+        Some((80, 24))
+    }
+    fn read_input(&mut self, _timeout_ms: u64) -> Result<Option<Vec<u8>>, TerminalError> {
+        Ok(None)
+    }
+    fn refresh_dimensions(&mut self) {}
+}
+
+fn terminal_on_console(log: &ConsoleLog) -> ProcessTerminal {
+    ProcessTerminal::new(ProcessTerminalOptions {
+        io: Some(Box::new(ConsoleIo(Arc::clone(log)))),
+        clock: Some(Arc::new(ManualClock::default())),
+        native_platform: Some(Arc::new(LoggingConsole(Arc::clone(log)))),
+        ..ProcessTerminalOptions::default()
+    })
+}
+
+fn start(terminal: &mut ProcessTerminal) {
+    terminal.start(Box::new(|_| {}), Box::new(|| {}));
+}
+
+/// Without VT output the console prints `?1049h` and `?1049l` instead of obeying them. The renderer sends them
+/// before `start` and after `stop`, on exit and at every editor or suspend hand-off.
+#[test]
+fn the_console_output_is_on_from_before_the_alternate_screen_opens_until_it_is_closed() {
+    with_env(&[], || {
+        let log = ConsoleLog::default();
+        let mut terminal = terminal_on_console(&log);
+        for _ in 0..2 {
+            terminal.write("\x1b[?1049h\x1b[2J");
+            start(&mut terminal);
+            terminal.stop().expect("stop");
+            terminal.write("\x1b[?1049ldocument");
+            assert_eq!(
+                take_console_log(&log),
+                [
+                    "output on",
+                    "screen opened",
+                    "screen closed",
+                    "output restored"
+                ]
+            );
+        }
+    });
+}
+
+#[test]
+fn a_regular_screen_restores_the_console_output_at_stop() {
+    with_env(&[], || {
+        let log = ConsoleLog::default();
+        let mut terminal = terminal_on_console(&log);
+        start(&mut terminal);
+        terminal.stop().expect("stop");
+        assert_eq!(take_console_log(&log), ["output on", "output restored"]);
+    });
+}
+
+#[test]
+fn a_switch_of_the_running_screen_keeps_the_console_output_on() {
+    with_env(&[], || {
+        let log = ConsoleLog::default();
+        let mut terminal = terminal_on_console(&log);
+        start(&mut terminal);
+        terminal.write("\x1b[?1049h");
+        terminal.write("\x1b[?1049l");
+        assert_eq!(
+            take_console_log(&log),
+            ["output on", "screen opened", "screen closed"]
+        );
+        terminal.stop().expect("stop");
+        assert_eq!(take_console_log(&log), ["output restored"]);
+    });
+}
+
+/// The process ends between `stop` and the renderer's screen switch.
+#[test]
+fn an_exit_after_stop_closes_the_screen_before_the_console_output_is_restored() {
+    with_env(&[], || {
+        let log = ConsoleLog::default();
+        let mut terminal = terminal_on_console(&log);
+        terminal.write("\x1b[?1049h");
+        start(&mut terminal);
+        terminal.stop().expect("stop");
+        assert_eq!(take_console_log(&log), ["output on", "screen opened"]);
+        terminal.restore_on_exit("", "\x1b[?1049l\x1b[?25h");
+        assert_eq!(take_console_log(&log), ["screen closed", "output restored"]);
+    });
+}

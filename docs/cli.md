@@ -70,6 +70,7 @@ decision is saved, `--approve` is passed or `defaultProjectTrust` allows it.
 | Mode | `--print` / `-p` (one shot), `--mode text\|json\|rpc`, `--tui-mode regular\|fullscreen`, `--offline` |
 | Sessions | `--continue` / `-c`, `--resume` / `-r`, `--session <path\|id>`, `--attach <address>` (needs `--session <ref>`), `--session-id <id>`, `--fork <path\|id>`, `--session-dir <dir>`, `--no-session`, `--name` / `-n <name>`, `--export <file> [out.html]` |
 | Tools | `--tools` / `-t <list>` (allowlist), `--exclude-tools` / `-xt <list>`, `--no-tools` / `-nt`, `--no-builtin-tools` / `-nbt` |
+| Permissions | `--permission <rules>` (`tool=action` or `tool:pattern=action`, separated by commas; repeatable, see [Permission flags](#permission-flags)), `--permission-preset <name>` |
 | MCP | `--mcp-config <file>` (MCP servers for this session only, from one JSON file; see [Session MCP servers](#session-mcp-servers)) |
 | Prompt | `--system-prompt <text>`, `--append-system-prompt <text\|file>` (repeatable), `--no-context-files` / `-nc` (skip `AGENTS.md` / `CLAUDE.md`) |
 | Resources | `--extension` / `-e <path>`, `--no-extensions` / `-ne`, `--skill <path>`, `--no-skills` / `-ns`, `--prompt-template <path>`, `--no-prompt-templates` / `-np`, `--theme <path>`, `--use-theme <name>`, `--no-themes` |
@@ -77,6 +78,12 @@ decision is saved, `--approve` is passed or `defaultProjectTrust` allows it.
 | Misc | `--verbose`, `--list-tips`, `--version` / `-v`, `--help` / `-h` |
 
 Extensions can register more flags; they are listed at the end of `mhc --help`.
+
+### Permission flags
+
+Every `--permission` on the command line counts, in order, as if the rules stood in one value; the
+last matching rule wins. A later flag that would lift a deny rule of an earlier one altogether, or two
+different `--permission-preset` modes, is reported and mhc exits with code 2.
 
 ## Session MCP servers
 

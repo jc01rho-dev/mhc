@@ -39,6 +39,9 @@ pub struct ExtensionLoginInteraction {
     provider_label: String,
     controller: Arc<AbortController>,
     open_browser: OpenBrowser,
+    /// The link that was shown last. The terminal UI replaces one status text by the next, so a
+    /// progress text there repeats it.
+    link: Mutex<Option<String>>,
 }
 
 impl ExtensionLoginInteraction {
@@ -77,7 +80,15 @@ impl ExtensionLoginInteraction {
             provider_label,
             controller,
             open_browser,
+            link: Mutex::default(),
         }
+    }
+
+    fn keep_link(&self, text: String) -> String {
+        if self.mode == ExtensionMode::Tui {
+            *self.link.lock().expect("login link lock") = Some(text.clone());
+        }
+        text
     }
 }
 
@@ -201,18 +212,16 @@ impl AuthInteraction for ExtensionLoginInteraction {
                         "Could not open the browser: {reason}. Open the link above yourself."
                     ));
                 }
-                lines.join("\n")
+                self.keep_link(lines.join("\n"))
             }
             AuthEvent::DeviceCode {
                 user_code,
                 verification_uri,
                 ..
-            } => {
-                format!(
-                    "Open this URL to authorize {}:\n{verification_uri}\nEnter code: {user_code}",
-                    self.provider_label
-                )
-            }
+            } => self.keep_link(format!(
+                "Open this URL to authorize {}:\n{verification_uri}\nEnter code: {user_code}",
+                self.provider_label
+            )),
             AuthEvent::Info { message, links } => {
                 let mut lines = vec![message];
                 lines.extend(links.unwrap_or_default().into_iter().map(|link| {
@@ -223,7 +232,12 @@ impl AuthInteraction for ExtensionLoginInteraction {
                 }));
                 lines.join("\n")
             }
-            AuthEvent::Progress { message } => message,
+            AuthEvent::Progress { message } => {
+                match self.link.lock().expect("login link lock").as_ref() {
+                    Some(link) => format!("{link}\n{message}"),
+                    None => message,
+                }
+            }
         };
         self.ui.notify(&message, NotificationType::Info);
     }

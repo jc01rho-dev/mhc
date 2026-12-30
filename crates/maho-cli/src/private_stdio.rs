@@ -1,5 +1,5 @@
-//! Keeps this process's stdin/stdout/stderr out of the processes it spawns unless a spawn asks for
-//! them, on every OS.
+//! Keeps this process's stdin/stdout/stderr, and on Windows every other handle its caller left
+//! inheritable, out of the processes it spawns unless a spawn asks for them, on every OS.
 //!
 //! Unix gets this from `O_CLOEXEC`: a child only receives the descriptors its `Stdio` names. Windows
 //! does not: std's `CreateProcessW` passes `bInheritHandles = TRUE` without a handle list, so a child
@@ -15,9 +15,9 @@
 //! The one OS call this needs lives in `maho_tool_child::std_handles` (a crate whose lint table allows
 //! its Windows FFI); this crate denies unsafe code here and only calls the safe wrapper.
 
-/// Clears the inherit flag on this process's std handles (a no-op off Windows, where `O_CLOEXEC`
-/// already gives this). Every handle is attempted; the first failure is returned.
-pub use maho_tool_child::std_handles::make_std_handles_private as keep_std_handles_private;
+/// Clears the inherit flag on every handle this process holds (a no-op off Windows, where `O_CLOEXEC`
+/// already gives this). Every handle is attempted; the first failure on a std handle is returned.
+pub use maho_tool_child::std_handles::make_inherited_handles_private as keep_inherited_handles_private;
 
 #[cfg(all(test, windows))]
 mod tests {
@@ -58,7 +58,7 @@ mod tests {
         if std::env::var_os(CHILD_ENV).is_some() {
             // Proves the re-executed binary matched this test before anything else can fail.
             report(STARTED_LINE).expect("write the started marker");
-            super::keep_std_handles_private().expect("clear the std handles' inherit flag");
+            super::keep_inherited_handles_private().expect("clear the handles' inherit flag");
             // `ping -n 600` outlives every bound here by minutes and needs no fixture.
             let mut grandchild = std::process::Command::new("ping")
                 .args(["-n", "600", "127.0.0.1"])

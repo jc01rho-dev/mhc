@@ -835,17 +835,32 @@ pub fn get_default_session_dir_path(cwd: &str, agent_dir: &str) -> String {
     let options = PathInputOptions::default();
     let resolved_cwd = resolve_path(cwd, cwd, &options);
     let resolved_agent_dir = resolve_path(agent_dir, agent_dir, &options);
-    let safe_path = format!(
-        "--{}--",
-        resolved_cwd
-            .trim_start_matches(['/', '\\'])
-            .replace(['/', '\\', ':'], "-")
-    );
     Path::new(&resolved_agent_dir)
         .join("sessions")
-        .join(safe_path)
+        .join(session_dir_name(&resolved_cwd))
         .to_string_lossy()
         .into_owned()
+}
+
+/// Most file systems take 255 bytes for one name.
+const MAX_SESSION_DIR_NAME_BYTES: usize = 200;
+
+/// senpi's folder name for a cwd. senpi cannot create a name over the file system's limit; mhc shortens
+/// an over-long one and tells such cwds apart by a hash.
+fn session_dir_name(resolved_cwd: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let folded = resolved_cwd
+        .trim_start_matches(['/', '\\'])
+        .replace(['/', '\\', ':'], "-");
+    let name = format!("--{folded}--");
+    if name.len() <= MAX_SESSION_DIR_NAME_BYTES {
+        return name;
+    }
+    let digest = hex::encode(Sha256::digest(resolved_cwd.as_bytes()));
+    let hash = &digest[..16];
+    let room = MAX_SESSION_DIR_NAME_BYTES - "---".len() - hash.len() - "--".len();
+    let prefix = &folded[..folded.floor_char_boundary(room)];
+    format!("--{prefix}-{hash}--")
 }
 
 pub fn get_default_session_dir(cwd: &str) -> String {
@@ -2483,6 +2498,8 @@ impl SessionManager {
         self.flushed = false;
         self.first_unpersisted_entry = None;
         self.transcript_file.reset();
+        // Eval output is written before the first message, so a discarded session can have some (senpi#3508).
+        crate::session_artifacts::remove_session_artifacts(&session_file);
         true
     }
 
@@ -10777,6 +10794,22 @@ mod discard_header_only_file_tests {
         assert!(manager.discard_header_only_file());
         assert!(!exists(&file));
         assert!(!manager.is_flushed());
+    }
+
+    #[test]
+    fn the_artifacts_go_with_a_discarded_session_and_stay_with_a_kept_one() {
+        for kept in [false, true] {
+            let (_dir, mut manager, file) = started();
+            manager.persist_header_now().expect("header");
+            let artifacts = crate::session_artifacts::session_artifacts_dir(&file);
+            std::fs::create_dir(&artifacts).expect("artifacts");
+            std::fs::write(artifacts.join("eval-1.log"), "kernel output\n").expect("eval log");
+            if kept {
+                converse(&mut manager);
+            }
+            assert_eq!(manager.discard_header_only_file(), !kept);
+            assert_eq!(artifacts.exists(), kept);
+        }
     }
 
     fn converse(manager: &mut SessionManager) {

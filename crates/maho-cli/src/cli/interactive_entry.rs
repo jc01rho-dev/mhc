@@ -830,6 +830,8 @@ pub async fn run(
             screen.base_mut().set_clear_on_shrink(clear_on_shrink);
             let progress = mode.terminal_progress_active();
             if progress != *progress_active { terminal.set_progress(progress); *progress_active = progress; }
+            // senpi rings on ask-user question arrival (`ui.terminal.write("\x07")`).
+            if mode.take_pending_bell() { terminal.write("\x07"); }
             // senpi `applyTerminalTitle`: the TUI writes the title with its next frame, and not at all when the
             // terminal already shows it.
             let title = mode.terminal_window_title();
