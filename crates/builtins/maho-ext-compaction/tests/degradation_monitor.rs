@@ -179,10 +179,6 @@ async fn a_tool_call_part_is_progress_whatever_the_stop_reason() {
     for stop_reason in [Some("toolUse"), Some("stop"), None] {
         let mut s = state();
         s.no_text_counter = 2;
-        let content = [MonitoredMessageContentPart {
-            kind: "toolCall",
-            text: None,
-        }];
         assert_eq!(
             deliver_with(&mut s, stop_reason, None, true, "ok").await,
             (0, vec![])
