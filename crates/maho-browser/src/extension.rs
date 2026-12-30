@@ -101,6 +101,22 @@ pub struct Session {
     browser: Option<Browser>,
     desktop: Option<DesktopDaemon>,
     host: Arc<HostDesktop>,
+    launch_notice: LaunchNotice,
+}
+
+/// What the user has to know about a browser launch, until a call has told it. It does not belong to
+/// the browser, which may be closed before.
+#[derive(Clone, Default)]
+struct LaunchNotice(Arc<Mutex<Option<&'static str>>>);
+
+impl LaunchNotice {
+    fn set(&self, notice: &'static str) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(notice);
+    }
+
+    fn take(&self) -> Option<&'static str> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
 }
 
 impl Session {
@@ -111,6 +127,7 @@ impl Session {
             browser: None,
             desktop: None,
             host: Arc::default(),
+            launch_notice: LaunchNotice::default(),
         }
     }
 
@@ -193,7 +210,11 @@ impl Session {
                         ignore_https_errors: bool_param(params, "ignore_https_errors"),
                         allow_file_access: bool_param(params, "allow_file_access"),
                     };
-                    Browser::launch(&options)?
+                    let browser = Browser::launch(&options)?;
+                    if options.is_root {
+                        self.launch_notice.set(launch::ROOT_NOTICE);
+                    }
+                    browser
                 }
             };
             self.browser = Some(browser);
@@ -979,8 +1000,10 @@ fn computer_schema() -> Value {
 
 type Runner = fn(&mut Session, &Value) -> Result<Output, String>;
 
+/// A launch notice joins the result or the error of the call.
 async fn run_blocking(
     session: Arc<Mutex<Session>>,
+    notice: LaunchNotice,
     params: Value,
     runner: Runner,
 ) -> Result<ToolResult, ToolError> {
@@ -995,7 +1018,15 @@ async fn run_blocking(
             .unwrap_or_else(|error| Err(format!("browser task failed: {error}"))),
         Err(_) => job(),
     };
-    outcome.map_err(ToolError::Message)
+    // Taken only now: a call that was dropped before leaves the notice to the next one.
+    match (outcome, notice.take()) {
+        (Ok(mut result), Some(notice)) => {
+            result.content.push(ToolContent::text(notice));
+            Ok(result)
+        }
+        (Err(message), Some(notice)) => Err(ToolError::Message(format!("{message}\n{notice}"))),
+        (outcome, None) => outcome.map_err(ToolError::Message),
+    }
 }
 
 fn define(
@@ -1007,6 +1038,11 @@ fn define(
     runner: Runner,
 ) -> ToolDefinition {
     let session = Arc::clone(session);
+    let notice = session
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .launch_notice
+        .clone();
     let mut definition = ToolDefinition::new(
         name,
         description,
@@ -1014,7 +1050,7 @@ fn define(
         Arc::new(move |call: ToolCall<'_>| {
             let session = Arc::clone(&session);
             let params = call.params.clone();
-            Box::pin(run_blocking(session, params, runner))
+            Box::pin(run_blocking(session, notice.clone(), params, runner))
         }),
     );
     label.clone_into(&mut definition.label);

@@ -2,7 +2,7 @@
 //! `packages/coding-agent/src/utils/shell.ts`. It lives in maho-tools because the core shell
 //! tools, hooks, terminal tools and the CLI shutdown paths must share one registry.
 
-use maho_agent::shell_lookup::{configured_bash, find_system_unix_bash, find_system_windows_bash};
+use maho_agent::shell_lookup::{configured_bash, find_system_unix_bash};
 use std::{
     collections::BTreeMap,
     path::Path,
@@ -26,7 +26,7 @@ pub struct ShellConfig {
     pub kind: Option<ShellKind>,
 }
 
-pub use maho_agent::shell_lookup::GIT_BASH_PATH_ENV;
+pub use maho_agent::shell_lookup::{GIT_BASH_PATH_ENV, find_system_windows_bash, is_wsl_launcher};
 
 fn is_legacy_wsl_bash_path(path: &str) -> bool {
     let normalized = path.replace('/', "\\").to_lowercase();

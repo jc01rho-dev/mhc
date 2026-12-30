@@ -14,14 +14,13 @@ pub struct Installed {
 }
 
 /// Shared lock on this payload's own `R/versions/<v>.lock`, held for the process lifetime. `None` when
-/// this binary is not part of a versioned install (flat legacy install, dev build). Never refuses
-/// because other sessions or an updater are running.
+/// this binary is not part of a versioned install (flat legacy install, dev build) or no lease can exist
+/// (see [`SessionLease::acquire`]). Never refuses because other sessions or an updater are running.
 pub fn session_lease() -> Result<Option<SessionLease>, String> {
     let executable = std::env::current_exe().map_err(|error| error.to_string())?;
     let executable = std::fs::canonicalize(executable).map_err(|error| error.to_string())?;
     match super::layout::discover(&executable) {
         Ok(layout) => SessionLease::acquire(&layout.root, &layout.version)
-            .map(Some)
             .map_err(|error| format!("cannot lock mhc {}: {error}", layout.version)),
         Err(_) => Ok(None),
     }
@@ -152,6 +151,9 @@ fn place_package(root: &Path, version: &str, candidate: &Path) -> Result<(), Str
     let versions = root.join("versions");
     std::fs::create_dir_all(&versions)
         .map_err(|error| format!("cannot create {}: {error}", versions.display()))?;
+    // Before the package, so that sessions of users who cannot write here can share it from the start.
+    lease::create_version_lock(root, version)
+        .map_err(|error| format!("cannot create the lock of version {version}: {error}"))?;
     let target = versions.join(version);
     if target.exists() {
         manifest::validate(&target)?;

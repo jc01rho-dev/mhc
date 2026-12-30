@@ -37,13 +37,13 @@ impl Keymap {
     /// unshifted match wins over a shifted one.
     ///
     /// # Errors
-    /// `InvalidKey` when no keycode produces the keysym.
+    /// `InvalidKey` when no keycode produces the keysym. `NoSymbol`, the keysym of a character that has none, marks
+    /// an empty column and is never found.
     pub fn lookup(&self, keysym: u32) -> CoreResult<(u8, bool)> {
         for column in 0..2 {
-            if let Some((code, _)) = self
-                .rows()
-                .find(|(_, row)| row.get(column) == Some(&keysym))
-            {
+            if let Some((code, _)) = self.rows().find(|(_, row)| {
+                keysym != Keysym::NoSymbol.raw() && row.get(column) == Some(&keysym)
+            }) {
                 return Ok((code, column == 1));
             }
         }

@@ -34,8 +34,8 @@ pub use misc::{
     merge_unique, merge_unique_ci, set_log_sink, which_safe, which_safe_in,
 };
 pub use paths::{
-    canonicalize_lenient, contains_path, is_markdown_file, is_symlink, is_within,
-    normalize_lexically, resolve_symlink,
+    canonicalize_lenient, contains_path, is_markdown_file, is_symlink, is_within, native_env_path,
+    normalize_lexically, normalize_windows_shell_path, resolve_symlink,
 };
 pub use program::{ProgramSearch, find_program, is_executable_file, spawn_program};
 pub use text::{NotText, decode_text, read_text};
