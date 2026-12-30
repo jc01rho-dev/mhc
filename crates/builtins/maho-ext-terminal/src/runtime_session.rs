@@ -514,7 +514,6 @@ impl TerminalRuntimeSession {
             );
         }
         let chunk_redaction = redaction.clone();
-        let terminal = Arc::clone(&output);
         let on_chunk = move |chunk: &[u8]| {
             if let Ok(mut state) = sink.lock() {
                 ingest_chunk(
