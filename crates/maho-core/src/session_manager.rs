@@ -1439,14 +1439,25 @@ impl SessionManager {
         manager
     }
 
+    /// Retain just the release handles, not a copy of the transcript. An import can fail after it
+    /// has moved the manager into a replacement runtime and must still retire that writer.
+    pub(crate) fn writer_cleanup(&self) -> impl FnOnce() + Send + use<> {
+        let owner = self.writer_owner();
+        let ownership = Arc::clone(&self.ownership);
+        let release_blobs = self.blob_cleanup();
+        move || {
+            crate::session_write_reservation::unregister_session_writer(&owner);
+            ownership
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .hold = None;
+            release_blobs();
+        }
+    }
+
     pub fn dispose(&mut self) {
         self.transcript_file.reset();
-        crate::session_write_reservation::unregister_session_writer(&self.writer_owner());
-        self.ownership
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .hold = None;
-        self.release_blobs_dir_unless_shared();
+        self.writer_cleanup()();
         // Entries stay readable after disposal (callers audit them for late applies); only the
         // derived materialized view is dropped.
         self.invalidate_entries_cache();
@@ -1626,17 +1637,23 @@ impl SessionManager {
     }
 
     fn release_blobs_dir_unless_shared(&self) {
-        let blobs_dir = self.blobs_dir().filter(|_| {
-            !self.session_file.as_ref().is_some_and(|session_file| {
-                crate::session_write_reservation::has_other_live_session_writer(
-                    session_file,
-                    &self.writer_owner(),
-                )
-            })
-        });
-        // A spill still running for this session (the idle release writes blobs outside the
-        // manager lock) finishes first, and none started from an earlier ticket writes afterwards.
-        self.resident_store.release_blobs(blobs_dir.as_deref());
+        self.blob_cleanup()();
+    }
+
+    fn blob_cleanup(&self) -> impl FnOnce() + Send + use<> {
+        let blobs_dir = self.blobs_dir();
+        let file = self.session_file.clone();
+        let owner = self.writer_owner();
+        let store = self.resident_store.clone();
+        move || {
+            let remove = blobs_dir.filter(|_| {
+                !file.as_ref().is_some_and(|path| {
+                    crate::session_write_reservation::has_other_live_session_writer(path, &owner)
+                })
+            });
+            // Wait for spills and invalidate older tickets before removing an unshared directory.
+            store.release_blobs(remove.as_deref());
+        }
     }
 
     pub fn create(

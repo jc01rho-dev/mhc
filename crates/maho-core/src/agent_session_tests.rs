@@ -20019,6 +20019,102 @@ async fn before_switch_handler_can_read_inventory_and_cancel_replacement() {
     assert_eq!(observed.load(Ordering::SeqCst), 1);
 }
 
+// senpi#9725, #9726: a switch this session announced and did not make is closed, and an import it did not take
+// over leaves no copy.
+#[tokio::test]
+async fn a_replacement_the_session_did_not_make_is_closed_and_leaves_no_copy() {
+    let dir = tempfile::tempdir().expect("dir");
+    let sessions = dir.path().join("sessions");
+    let session = test_session();
+    session.with_session_manager_mut(|manager| {
+        *manager = SessionManager::create("/tmp", sessions.to_str(), None);
+    });
+    let source = dir.path().join("export.jsonl");
+    let header = json!({
+        "type": "session", "version": 3, "id": "0199bbbb-0000-7000-8000-00000000abcd",
+        "timestamp": "2026-12-25T00:00:00Z", "cwd": dir.path().join("gone"),
+    });
+    std::fs::write(&source, format!("{header}\n")).expect("fixture");
+    let path = source.to_str().expect("utf8");
+    let veto = Arc::new(AtomicBool::new(true));
+    let closed = Arc::new(Mutex::new(Vec::new()));
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:close-switch>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    let refuse = veto.clone();
+    extension.handlers.insert(
+        maho_ext_api::EventKind::SessionBeforeSwitch,
+        vec![Arc::new(move |_, _| {
+            let cancel = Some(refuse.load(Ordering::SeqCst));
+            Box::pin(async move {
+                Ok(maho_ext_api::EventResult::SessionBefore(
+                    maho_ext_api::SessionBeforeEventResult {
+                        cancel,
+                        ..Default::default()
+                    },
+                ))
+            })
+        })],
+    );
+    let events = closed.clone();
+    extension.handlers.insert(
+        maho_ext_api::EventKind::SessionSwitchFailed,
+        vec![Arc::new(move |event, _| {
+            if let maho_ext_api::ExtensionEvent::SessionSwitchFailed {
+                target_session_file,
+                cancelled,
+                error_message,
+                ..
+            } = event
+            {
+                lock(&events).push((
+                    target_session_file.clone(),
+                    *cancelled,
+                    error_message.clone(),
+                ));
+            }
+            Box::pin(async { Ok(maho_ext_api::EventResult::None) })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let original_id = session.session_id();
+    let copy = sessions.join("export.jsonl");
+
+    assert!(!session.new_session(None).await.expect("veto"));
+    assert!(!session.switch_session(path).await.expect("veto"));
+    assert!(!session.import_from_jsonl(path, None).await.expect("veto"));
+    assert!(!copy.exists());
+    veto.store(false, Ordering::SeqCst);
+    let error = session
+        .import_from_jsonl(path, None)
+        .await
+        .expect_err("missing cwd");
+
+    assert!(!copy.exists());
+    assert!(source.exists());
+    assert_eq!(session.session_id(), original_id);
+    let copy = copy.to_string_lossy().into_owned();
+    assert_eq!(
+        *lock(&closed),
+        [
+            (None, true, None),
+            (Some(path.to_owned()), true, None),
+            (Some(copy.clone()), true, None),
+            (Some(copy), false, Some(error)),
+        ]
+    );
+    session.dispose().await;
+}
+
 #[tokio::test]
 async fn shutdown_handler_can_read_live_extension_inventory_without_reentrant_lock() {
     let session = test_session();

@@ -84,8 +84,9 @@ fn every_event_kind_roundtrips_without_duplicate_names() {
     // senpi-tip packages/coding-agent/src/core/extensions/types.ts includes
     // ui_prompt_start, ui_prompt_end, and input_disposition as well as the wake events,
     // external_message_admitted (senpi#7610), `session_stop` (senpi#7084), provider_login_start
-    // (senpi#4438), and auto_retry_start and auto_retry_end (senpi#8791) as the fifty-seventh.
-    assert_eq!(names.len(), 57);
+    // (senpi#4438), auto_retry_start and auto_retry_end (senpi#8791), and session_switch_failed
+    // (senpi#9725) as the fifty-eighth.
+    assert_eq!(names.len(), 58);
     for kind in EventKind::ALL {
         assert_eq!(EventKind::parse(kind.as_str()), Some(kind));
     }

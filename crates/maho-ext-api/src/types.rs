@@ -915,6 +915,7 @@ pub enum EventKind {
     SessionParked,
     SessionResumed,
     SessionBeforeSwitch,
+    SessionSwitchFailed,
     SessionBeforeFork,
     SessionBeforeReload,
     SessionBeforeCompact,
@@ -968,7 +969,7 @@ pub enum EventKind {
     HeldWakesReleased,
 }
 impl EventKind {
-    pub const ALL: [Self; 57] = [
+    pub const ALL: [Self; 58] = [
         Self::ProjectTrust,
         Self::ResourcesDiscover,
         Self::SessionStart,
@@ -976,6 +977,7 @@ impl EventKind {
         Self::SessionParked,
         Self::SessionResumed,
         Self::SessionBeforeSwitch,
+        Self::SessionSwitchFailed,
         Self::SessionBeforeFork,
         Self::SessionBeforeReload,
         Self::SessionBeforeCompact,
@@ -1036,6 +1038,7 @@ impl EventKind {
             Self::SessionParked => "session_parked",
             Self::SessionResumed => "session_resumed",
             Self::SessionBeforeSwitch => "session_before_switch",
+            Self::SessionSwitchFailed => "session_switch_failed",
             Self::SessionBeforeFork => "session_before_fork",
             Self::SessionBeforeReload => "session_before_reload",
             Self::SessionBeforeCompact => "session_before_compact",
@@ -4149,6 +4152,13 @@ pub enum ExtensionEvent {
         reason: SessionReason,
         target_session_file: Option<String>,
     },
+    /// An announced new/resume switch left the session that received the before event in place.
+    SessionSwitchFailed {
+        reason: SessionReason,
+        target_session_file: Option<String>,
+        cancelled: bool,
+        error_message: Option<String>,
+    },
     SessionBeforeFork {
         entry_id: String,
         position: ForkPosition,
@@ -4372,6 +4382,7 @@ impl ExtensionEvent {
             Self::SessionParked => EventKind::SessionParked,
             Self::SessionResumed => EventKind::SessionResumed,
             Self::SessionBeforeSwitch { .. } => EventKind::SessionBeforeSwitch,
+            Self::SessionSwitchFailed { .. } => EventKind::SessionSwitchFailed,
             Self::SessionBeforeFork { .. } => EventKind::SessionBeforeFork,
             Self::SessionBeforeReload => EventKind::SessionBeforeReload,
             Self::SessionBeforeCompact(_) => EventKind::SessionBeforeCompact,
