@@ -20,6 +20,8 @@ pub type DetachedNotifier =
 pub struct PendingDetachedNotification {
     pub snapshot: SnapshotProvider,
     pub spill_path: Option<PathBuf>,
+    /// Called once the batch carrying this notification was handed to the notifier.
+    pub on_delivered: Option<Box<dyn FnOnce() + Send>>,
 }
 
 #[derive(Default)]
@@ -58,11 +60,15 @@ impl DetachedNotificationQueue {
         self.tasks.push(tokio::spawn(async move {
             let mut sender = sender;
             loop {
-                let pending: Vec<_> = state
+                let mut pending: Vec<_> = state
                     .lock()
                     .expect("notification queue poisoned")
                     .pending
                     .drain(..)
+                    .collect();
+                let mut delivered_callbacks: Vec<Box<dyn FnOnce() + Send>> = pending
+                    .iter_mut()
+                    .filter_map(|item| item.on_delivered.take())
                     .collect();
                 let mut futures: Vec<_> = pending
                     .into_iter()
@@ -98,6 +104,9 @@ impl DetachedNotificationQueue {
                 let result = notifier
                     .as_ref()
                     .map_or(Ok(()), |notify| notify(notifications));
+                for delivered in delivered_callbacks.drain(..) {
+                    delivered();
+                }
                 sender.send_replace(Some(result));
                 let mut queue = state.lock().expect("notification queue poisoned");
                 queue.flush = None;
