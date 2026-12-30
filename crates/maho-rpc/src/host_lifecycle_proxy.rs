@@ -23,6 +23,67 @@ pub type BoxedHop = Box<dyn HopStream>;
 /// (senpi#3816 review). A child that accepts the hop and stays silent that long is not a working host.
 pub const INTERNAL_READINESS_PROBE_MS: u64 = 10_000;
 
+const ACCEPT_RETRY_MIN: std::time::Duration = std::time::Duration::from_millis(50);
+const ACCEPT_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(1);
+/// Failures in a row that blame the listener itself, after which it is given up.
+const BROKEN_LISTENER_FAILURES: u32 = 5;
+
+/// What a listener does after a failed accept. A process out of descriptors or a client that gave up costs that one
+/// connection, never the host, so the next try only waits a little longer each time. The wait survives a `select!` that
+/// drops the accept.
+#[derive(Default)]
+pub(crate) struct AcceptRetry {
+    wait: std::time::Duration,
+    until: Option<tokio::time::Instant>,
+    broken: u32,
+}
+
+impl AcceptRetry {
+    /// Settles when the listener may accept again.
+    pub(crate) async fn ready(&self) {
+        if let Some(until) = self.until {
+            tokio::time::sleep_until(until).await;
+        }
+    }
+
+    /// The accepted connection, or `None` after a failure worth another try; an error ends the listener.
+    pub(crate) fn settle<T>(&mut self, accepted: std::io::Result<T>) -> std::io::Result<Option<T>> {
+        let error = match accepted {
+            Ok(connection) => {
+                *self = Self::default();
+                return Ok(Some(connection));
+            }
+            Err(error) => error,
+        };
+        self.broken = if listener_is_broken(&error) {
+            self.broken + 1
+        } else {
+            0
+        };
+        if self.broken >= BROKEN_LISTENER_FAILURES {
+            return Err(error);
+        }
+        crate::host_supervisor_log::write_stderr_line(&format!(
+            "senpi rpc socket listener: accept failed, trying again: {error}"
+        ));
+        self.wait = (self.wait * 2).clamp(ACCEPT_RETRY_MIN, ACCEPT_RETRY_MAX);
+        self.until = Some(tokio::time::Instant::now() + self.wait);
+        Ok(None)
+    }
+}
+
+/// Whether an accept failed because its descriptor or handle is no listener (any more).
+fn listener_is_broken(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    let codes = [libc::EBADF, libc::EINVAL, libc::ENOTSOCK];
+    // ERROR_INVALID_HANDLE
+    #[cfg(not(unix))]
+    let codes = [6];
+    error
+        .raw_os_error()
+        .is_some_and(|code| codes.contains(&code))
+}
+
 #[cfg(unix)]
 #[derive(Clone)]
 pub struct PublicProxyOptions {
@@ -195,6 +256,7 @@ pub async fn run_public_proxy(
         .ok()
         .and_then(|address| address.as_pathname().map(|path| path.display().to_string()))
         .unwrap_or_default();
+    let mut retry = AcceptRetry::default();
     loop {
         if *draining.borrow() {
             break;
@@ -203,11 +265,12 @@ pub async fn run_public_proxy(
             biased;
             changed = draining.changed() => { if changed.is_err() || *draining.borrow() { break; } },
             result = clients.join_next(), if !clients.is_empty() => { let _ = result; },
-            accepted = listener.accept() => {
-                // The listener ends with this loop: a failed accept outside a drain is a listener lost (senpi#7354).
-                let (client, _) = accepted.inspect_err(|error| {
+            accepted = async { retry.ready().await; listener.accept().await } => {
+                // The listener ends with this loop: one given up outside a drain is a listener lost (senpi#7354).
+                let accepted = retry.settle(accepted).inspect_err(|error| {
                     crate::host_listener_log::log_listener_loss(&address, Some(error), *draining.borrow());
                 })?;
+                let Some((client, _)) = accepted else { continue };
                 if *draining.borrow() { break; }
                 clients.spawn(proxy_public_client_with_spare(
                     client,
@@ -838,5 +901,59 @@ mod tests {
             }
             proxy.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod accept_retry_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn failure(code: i32) -> std::io::Result<&'static str> {
+        Err(std::io::Error::from_raw_os_error(code))
+    }
+
+    /// EMFILE on every system the listener runs on.
+    const TOO_MANY_OPEN: i32 = 24;
+    #[cfg(unix)]
+    const NOT_A_LISTENER: i32 = libc::EBADF;
+    #[cfg(not(unix))]
+    const NOT_A_LISTENER: i32 = 6;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_accept_waits_longer_each_time_and_a_connection_resets_the_wait() {
+        let mut retry = AcceptRetry::default();
+        let mut waits = Vec::new();
+        for _ in 0..7 {
+            assert_eq!(retry.settle(failure(TOO_MANY_OPEN)).expect("goes on"), None);
+            let start = tokio::time::Instant::now();
+            retry.ready().await;
+            waits.push(start.elapsed());
+        }
+        assert_eq!(
+            waits,
+            [50, 100, 200, 400, 800, 1000, 1000].map(Duration::from_millis)
+        );
+        assert_eq!(
+            retry.settle(Ok("stream")).expect("connection"),
+            Some("stream")
+        );
+        let start = tokio::time::Instant::now();
+        retry.ready().await;
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_listener_that_stays_broken_is_given_up() {
+        let mut retry = AcceptRetry::default();
+        for _ in 0..BROKEN_LISTENER_FAILURES - 1 {
+            assert!(retry.settle(failure(NOT_A_LISTENER)).is_ok());
+        }
+        // Another kind of failure shows the listener itself still works.
+        assert!(retry.settle(failure(TOO_MANY_OPEN)).is_ok());
+        for _ in 0..BROKEN_LISTENER_FAILURES - 1 {
+            assert!(retry.settle(failure(NOT_A_LISTENER)).is_ok());
+        }
+        assert!(retry.settle(failure(NOT_A_LISTENER)).is_err());
     }
 }

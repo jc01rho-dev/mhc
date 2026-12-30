@@ -13179,11 +13179,7 @@ impl HostListener {
         Ok(Self { address, server })
     }
     async fn accept(&mut self) -> std::io::Result<HostStream> {
-        self.server.connect().await?;
-        let next = tokio::net::windows::named_pipe::ServerOptions::new()
-            .reject_remote_clients(true)
-            .create(&self.address)?;
-        Ok(std::mem::replace(&mut self.server, next))
+        crate::host_lifecycle::win32_pipe::accept_instance(&mut self.server, &self.address).await
     }
 }
 /// The next connection on the host's own endpoint or on any listener the hop guard re-bound (senpi#7452).
@@ -13653,6 +13649,8 @@ async fn run_socket_host(
     let mut reason_rx = reason_rx;
     let mut shutdown_signal = HostShutdownSignal::new()?;
     let mut signal_code = None;
+    let mut accept_retry = crate::host_lifecycle_proxy::AcceptRetry::default();
+    let mut listener_failure = None;
     let mut drain_rx = drain_rx;
     let mut tick = std::time::Duration::from_millis(250);
     // Self-observation, idle eviction and the child reaper run for the host's life (senpi
@@ -13726,9 +13724,14 @@ async fn run_socket_host(
                 }
             },
             code=shutdown_signal.recv()=>{if let Some(cleanup)=SIGNAL_CLEANUP.get(){cleanup();}signal_code=Some(code);break;},
-            accepted=accept_any(&mut listener, &mut rebound)=>{
-                // The listener ends with this loop: a failed accept is a listener lost outside shutdown (senpi#7354).
-                let socket=accepted.inspect_err(|error|crate::host_listener_log::log_listener_loss(&path,Some(error),false))?;
+            accepted=async{accept_retry.ready().await;accept_any(&mut listener, &mut rebound).await}=>{
+                let socket=match accept_retry.settle(accepted){
+                    Ok(Some(socket))=>socket,
+                    Ok(None)=>continue,
+                    // The listener ends with this loop: one given up is a listener lost outside shutdown (senpi#7354).
+                    // The host still cleans up below: its clients get what is buffered, and its socket entry goes.
+                    Err(error)=>{crate::host_listener_log::log_listener_loss(&path,Some(&error),false);listener_failure=Some(error);break;}
+                };
                 if draining{drop(socket);continue;}
                 // The sealed hop authenticates before the host registers a connection: one that reached the listener
                 // before the drain began still gets the announcement, then a clean close (senpi `deliverLate`).
@@ -13798,7 +13801,7 @@ async fn run_socket_host(
     if let Some(code) = signal_code {
         std::process::exit(code);
     }
-    Ok(())
+    listener_failure.map_or(Ok(()), Err)
 }
 /// senpi `startupRuntimeBuildId`: this process's runtime id over its launch profile, or `None` (logged) when unreadable.
 #[cfg(any(unix, windows))]
