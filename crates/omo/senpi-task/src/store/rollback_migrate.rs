@@ -1,3 +1,4 @@
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -161,11 +162,26 @@ pub fn migrate_host_session_sockets(
         if !needs_migration(&record, to) {
             continue;
         }
+        let from = RefCell::new(None::<String>);
+        let refused = RefCell::new(None::<String>);
+        let counted = Cell::new(0usize);
         let next = store.mutate(&record.task_id, |current| {
             let mut next = current.clone();
             if !needs_migration(current, to) {
                 return next;
             }
+            if let Some(host) = current
+                .host_session
+                .as_ref()
+                .filter(|host| host.socket != to)
+            {
+                if !dead_endpoints.contains(&host.socket) {
+                    *refused.borrow_mut() = Some(host.socket.clone());
+                    return next;
+                }
+                *from.borrow_mut() = Some(host.socket.clone());
+            }
+            counted.set(1);
             if let Some(host) = next.host_session.as_mut() {
                 host.socket = to.into();
             }
@@ -192,15 +208,15 @@ pub fn migrate_host_session_sockets(
             }
             next
         })?;
+        if let Some(socket) = refused.into_inner() {
+            return Err(StoreError::Parse(format!(
+                "rollback migration refused live or unverified endpoint {socket}"
+            )));
+        }
         if next.is_none() {
             continue;
         }
-        if let Some(from) = record
-            .host_session
-            .as_ref()
-            .map(|host| &host.socket)
-            .filter(|from| from.as_str() != to)
-        {
+        if let Some(from) = from.into_inner() {
             store.append_event(
                 &record.task_id,
                 &PersistedTaskEvent {
@@ -209,7 +225,7 @@ pub fn migrate_host_session_sockets(
                 },
             )?;
         }
-        migrated += 1;
+        migrated += counted.get();
     }
     Ok(HostSessionMigrationResult { plan, migrated })
 }
