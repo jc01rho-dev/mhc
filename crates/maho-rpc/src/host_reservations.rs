@@ -606,6 +606,8 @@ mod tests {
         };
         assert!(process_is_live(own));
         assert_eq!(claim_owner_identity(&owner), ClaimIdentity::Proven);
+        // Wait()ed inside exited_child; the value only holds the handle so its pid is not reused.
+        #[allow(clippy::zombie_processes)]
         let child = exited_child();
         assert!(!process_is_live(child.id()));
         assert_eq!(read_process_start_time(child.id()), None);
