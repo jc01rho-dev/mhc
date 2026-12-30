@@ -58,7 +58,7 @@ async fn spawns_zero_interpreter_probe_processes_during_session_start() {
     let calls = Arc::new(AtomicUsize::new(0));
     let mut detector = detector(&calls, &executable, &Arc::new(InterpreterProbeCache::new()));
     let event = serde_json::json!({"sessionId":"l10-start"});
-    let prepared = prepare_runtime(
+    prepare_runtime(
         RuntimePreparationOptions {
             cwd: &cwd,
             home_dir: &home,
@@ -79,7 +79,6 @@ async fn spawns_zero_interpreter_probe_processes_during_session_start() {
     .await
     .expect("prepared runtime");
     assert_eq!(calls.load(Ordering::SeqCst), 0);
-    assert!(prepared.enabled_languages.js);
     assert_eq!(
         detector.peek(EvalLanguage::Js),
         InterpreterDetection::Detected {

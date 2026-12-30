@@ -1,5 +1,23 @@
+use crate::kernels::shared::subprocess_process::ProcessError;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+
+/// The session start warns with this, and a cell that cannot start its kernel answers it.
+pub const BUN_MISSING: &str = "eval needs Bun, but no Bun that starts was found on PATH. Install it from https://bun.sh, then start mhc again from a new terminal.";
+
+/// `error` from starting `bun` with `env` in `cwd`, or [`BUN_MISSING`] when there is none to start.
+pub(crate) fn bun_start_error(
+    error: ProcessError,
+    env: &HashMap<String, String>,
+    cwd: &Path,
+) -> ProcessError {
+    match error {
+        ProcessError::Io(_) if resolve_command_path("bun", env, cwd, cfg!(windows)).is_none() => {
+            ProcessError::Startup(BUN_MISSING.into())
+        }
+        other => other,
+    }
+}
 
 pub fn resolve_command_path(
     command: &str,
