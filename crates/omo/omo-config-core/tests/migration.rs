@@ -255,6 +255,7 @@ fn lock_renew_updates_timestamp_before_release() {
 struct ReleaseContentionFileSystem {
     inner: MemoryMigrationFileSystem,
     release_guard_after_read: bool,
+    block_guard_writes: Cell<bool>,
     guard_write_attempts: Cell<usize>,
 }
 
@@ -263,6 +264,7 @@ impl ReleaseContentionFileSystem {
         Self {
             inner: MemoryMigrationFileSystem::new(),
             release_guard_after_read,
+            block_guard_writes: Cell::new(false),
             guard_write_attempts: Cell::new(0),
         }
     }
@@ -312,7 +314,7 @@ impl OmoConfigWriteFileSystem for ReleaseContentionFileSystem {
         if path.ends_with(".migration.lock.guard") {
             let attempts = self.guard_write_attempts.get() + 1;
             self.guard_write_attempts.set(attempts);
-            if !self.release_guard_after_read || attempts == 1 {
+            if self.block_guard_writes.get() || !self.release_guard_after_read || attempts == 1 {
                 let stale = format!("{}\n", json!({ "leaseExpiresAt": 1_000, "pid": 99 }));
                 let _ = self.inner.write(path, &stale);
                 return Err(FsError::exists(format!("Already exists {path}")));
@@ -365,7 +367,7 @@ fn lock_transient_mutation_guard_contention_retries_and_removes_lock() {
 }
 
 #[test]
-fn lock_persistent_mutation_guard_contention_release_fallback() {
+fn lock_persistent_mutation_guard_contention_leaves_the_lock_untouched() {
     let file_system = ReleaseContentionFileSystem::new(false);
     let fixture = migration_fixture();
     let lock_path = migration_lock_path(&fixture.env);
@@ -381,9 +383,15 @@ fn lock_persistent_mutation_guard_contention_release_fallback() {
     .expect("acquire lock")
     .expect("lock acquired");
 
+    let attempts_before = file_system.guard_write_attempts.get();
+    file_system.block_guard_writes.set(true);
     lock.release().expect("release");
-    assert_eq!(file_system.guard_write_attempts.get(), 6);
-    assert!(!file_system.exists(&lock_path));
+
+    assert_eq!(file_system.guard_write_attempts.get() - attempts_before, 6);
+    assert!(
+        file_system.exists(&lock_path),
+        "without the guard the lock is left to whoever owns it next"
+    );
 }
 
 #[test]
