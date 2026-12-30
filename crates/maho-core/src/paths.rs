@@ -163,10 +163,11 @@ pub fn normalize_path(input: &str, options: &PathInputOptions) -> String {
         }
     }
 
+    // A URL that names no local path is kept as it was written, so an error can name it.
     if normalized.starts_with("file://")
-        && let Some(rest) = normalized.strip_prefix("file://")
+        && let Some(path) = maho_tools::path_utils::file_url_to_path(&normalized)
     {
-        return rest.to_owned();
+        return path.to_string_lossy().into_owned();
     }
 
     normalized
@@ -384,6 +385,24 @@ mod tests {
             normalize_windows_shell_path("/not-a-drive/x"),
             "/not-a-drive/x"
         );
+    }
+
+    #[test]
+    fn file_urls_are_decoded_and_others_are_kept() {
+        let normalize = |url: &str| normalize_path(url, &PathInputOptions::default());
+        let (url, path) = if cfg!(windows) {
+            ("file:///C:/a%20b", r"C:\a b")
+        } else {
+            ("file:///a%20b", "/a b")
+        };
+        assert_eq!(normalize(url), path);
+        assert_eq!(
+            resolve_path(url, "base", &PathInputOptions::default()),
+            path
+        );
+        for kept in ["file:///a%zz", "file:///a%00b", "file://remote/a"] {
+            assert_eq!(normalize(kept), kept);
+        }
     }
 
     #[test]

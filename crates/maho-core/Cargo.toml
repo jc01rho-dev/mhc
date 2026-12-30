@@ -57,7 +57,8 @@ libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
-winsafe = { version = "=0.0.29", default-features = false, features = ["kernel"] }
+# "psapi": process_footprint.rs reads PrivateUsage with GetProcessMemoryInfo.
+winsafe = { version = "=0.0.29", default-features = false, features = ["kernel", "psapi"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }
