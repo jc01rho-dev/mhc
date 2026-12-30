@@ -39,6 +39,8 @@ const FILL_WAIT: Duration = Duration::from_secs(3);
 const SIGNED_OUT_INTERVALS: i64 = 5;
 /// Shown when a login only `/login` can fix is the reason a poll could not ask (usage-accounts.ts).
 pub const SIGN_IN_NEEDED: &str = "auth stale - run /login";
+/// A refused env token: only a different `CLAUDE_CODE_OAUTH_TOKEN` can change the answer, not `/login`.
+pub const ENV_TOKEN_REFUSED: &str = "limits unavailable for this token";
 
 /// Flips to `true` on shutdown.
 pub type AbortSignal = tokio::sync::watch::Receiver<bool>;
@@ -61,6 +63,8 @@ pub type AccessFuture = Pin<Box<dyn Future<Output = AccessResult> + Send>>;
 pub struct PollAccount {
     pub provider: UsageProvider,
     pub account: String,
+    /// The token comes from the process environment, so `/login` cannot replace it (senpi#8540).
+    pub from_env: bool,
     pub access: Arc<dyn Fn(AbortSignal) -> AccessFuture + Send + Sync>,
 }
 
@@ -304,7 +308,7 @@ impl UsagePoller {
                 token_expired_at: None,
             },
             Err(error) => {
-                let failure = describe_failure(&error, interval);
+                let failure = describe_failure(&error, interval, account.from_env);
                 CachedReading {
                     windows: vec![],
                     plan: None,
@@ -346,11 +350,16 @@ pub struct Failure {
 }
 
 /// A 429 with `retry-after: 0` means the window is about to roll, so only a positive header earns a long wait.
-pub fn describe_failure(error: &UsageError, interval: i64) -> Failure {
+pub fn describe_failure(error: &UsageError, interval: i64, from_env: bool) -> Failure {
     match error {
         UsageError::Http(http) => match http.status {
             401 | 403 => Failure {
-                error: SIGN_IN_NEEDED.into(),
+                error: if from_env {
+                    ENV_TOKEN_REFUSED
+                } else {
+                    SIGN_IN_NEEDED
+                }
+                .into(),
                 wait_ms: SIGNED_OUT_INTERVALS * interval,
             },
             429 => Failure {
@@ -510,33 +519,41 @@ mod tests {
     #[test]
     fn failures_are_described_with_their_waits() {
         assert_eq!(
-            describe_failure(&http(401, None), INTERVAL),
+            describe_failure(&http(401, None), INTERVAL, false),
             Failure {
                 error: SIGN_IN_NEEDED.into(),
                 wait_ms: 5000
             }
         );
-        assert_eq!(describe_failure(&http(429, None), INTERVAL).wait_ms, 1000);
         assert_eq!(
-            describe_failure(&http(429, Some(7)), INTERVAL),
+            describe_failure(&http(429, None), INTERVAL, false).wait_ms,
+            1000
+        );
+        assert_eq!(
+            describe_failure(&http(429, Some(7)), INTERVAL, false),
             Failure {
                 error: "rate limited".into(),
                 wait_ms: 7
             }
         );
         assert_eq!(
-            describe_failure(&http(500, None), INTERVAL),
+            describe_failure(&http(500, None), INTERVAL, false),
             Failure {
                 error: "HTTP 500".into(),
                 wait_ms: 2000
             }
         );
         assert_eq!(
-            describe_failure(&UsageError::Other("request timed out".into()), INTERVAL).error,
+            describe_failure(
+                &UsageError::Other("request timed out".into()),
+                INTERVAL,
+                false
+            )
+            .error,
             "timed out"
         );
         assert_eq!(
-            describe_failure(&UsageError::Other("dns".into()), INTERVAL).error,
+            describe_failure(&UsageError::Other("dns".into()), INTERVAL, false).error,
             "unreachable"
         );
     }
@@ -555,6 +572,7 @@ mod tests {
         let account = PollAccount {
             provider: UsageProvider::AnthropicSubscription,
             account: "default".into(),
+            from_env: false,
             access: Arc::new(|_| {
                 Box::pin(async { Some(AccessOutcome::Access("token".to_owned())) })
             }),
@@ -588,6 +606,7 @@ mod tests {
         let account = PollAccount {
             provider: UsageProvider::AnthropicSubscription,
             account: "cli".into(),
+            from_env: false,
             access: Arc::new(|_| Box::pin(async { None })),
         };
         UsagePoller::new(UsagePollerDeps {
@@ -692,6 +711,7 @@ mod tests {
         let account = PollAccount {
             provider: UsageProvider::AnthropicSubscription,
             account: "cli".into(),
+            from_env: false,
             access: Arc::new(move |_| {
                 let gated = Arc::clone(&gated);
                 Box::pin(async move {
@@ -718,6 +738,7 @@ mod tests {
                 let account = PollAccount {
                     provider: UsageProvider::AnthropicSubscription,
                     account: "cli".into(),
+                    from_env: false,
                     access: Arc::clone(&access_clone),
                 };
                 Box::pin(async move { vec![account] })
@@ -775,6 +796,7 @@ mod tests {
                     vec![PollAccount {
                         provider: UsageProvider::AnthropicSubscription,
                         account: "my".into(),
+                        from_env: false,
                         access: Arc::new(move |_| {
                             let state = Arc::clone(&state);
                             Box::pin(async move {
