@@ -583,18 +583,27 @@ pub async fn format_one(
     }
 
     // Publish from a file staged in the same folder so an interrupted write cannot leave the
-    // user's file cut short. `rename` replaces the file on Unix; on Windows it refuses an
-    // existing target, so that case falls back to writing in place.
+    // user's file cut short. The staged file takes the original's permissions first, and the
+    // replacement lands on the real file behind a symlink rather than on the link itself: a
+    // rename would otherwise reset the mode to the umask and turn the link into a plain file.
+    // On Windows a rename onto an existing file fails, so that case writes in place instead.
+    // An edit landing between the check above and this replacement still loses.
     let staged = work_dir.path().join("formatted");
-    if fs::write(&staged, &after).await.is_err() {
+    if fs::write(&staged, &after).await.is_err()
+        || fs::set_permissions(&staged, before_stat.permissions())
+            .await
+            .is_err()
+    {
         return FormatResult {
             status: FormatStatus::Unchanged,
             added: 0,
             removed: 0,
         };
     }
-    if fs::rename(&staged, file_path).await.is_err() && fs::write(file_path, &after).await.is_err()
-    {
+    let target = fs::canonicalize(file_path)
+        .await
+        .unwrap_or_else(|_| file_path.to_path_buf());
+    if fs::rename(&staged, &target).await.is_err() && fs::write(&target, &after).await.is_err() {
         return FormatResult {
             status: FormatStatus::Unchanged,
             added: 0,

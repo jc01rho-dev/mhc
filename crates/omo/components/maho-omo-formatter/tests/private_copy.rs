@@ -121,24 +121,90 @@ async fn a_formatter_that_times_out_leaves_the_file_and_no_work_copy() {
     let dir = tempdir().unwrap();
     let file_path = dir.path().join("source.ts");
     std::fs::write(&file_path, "const a = 1;\n").unwrap();
-    let binary = script(dir.path(), "sleep 10", false);
+    // The gate never releases: the formatter is still waiting when the timeout fires.
+    let binary = script(dir.path(), "exit 0", true);
+    let resolve: ResolveBinaryFn = Box::new(move |_, _| Some(binary.clone()));
+    let daemon = daemon_unavailable();
+    let edited = file_path.clone();
+    let markers = dir.path().to_path_buf();
+    let edit = async move {
+        wait_for_started(&markers).await;
+        std::fs::write(&edited, "const a = 2;\n").unwrap();
+    };
+    let (result, ()) = tokio::join!(
+        format_one(
+            &file_path,
+            &formatter(),
+            dir.path(),
+            800,
+            Some(&daemon),
+            Some(&resolve),
+        ),
+        edit
+    );
+    assert_eq!(result.status, FormatStatus::Unchanged);
+    assert_eq!(
+        std::fs::read_to_string(&file_path).unwrap(),
+        "const a = 2;\n",
+        "the edit made while the formatter hung survives the timeout"
+    );
+    assert!(leftovers(dir.path()).is_empty(), "work copies left behind");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_format_keeps_the_file_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir().unwrap();
+    let file_path = dir.path().join("secret.ts");
+    std::fs::write(&file_path, "const a = 1;\n").unwrap();
+    std::fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let binary = script(dir.path(), "printf 'formatted\\n' > \"$1\"\nexit 0", false);
     let resolve: ResolveBinaryFn = Box::new(move |_, _| Some(binary.clone()));
     let daemon = daemon_unavailable();
     let result = format_one(
         &file_path,
         &formatter(),
         dir.path(),
-        500,
+        10_000,
         Some(&daemon),
         Some(&resolve),
     )
     .await;
-    assert_eq!(result.status, FormatStatus::Unchanged);
-    assert_eq!(
-        std::fs::read_to_string(&file_path).unwrap(),
-        "const a = 1;\n"
+    assert_eq!(result.status, FormatStatus::Formatted);
+    let mode = std::fs::metadata(&file_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "the mode the user set is kept");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_format_follows_a_symlink_and_keeps_the_link() {
+    let dir = tempdir().unwrap();
+    let real = dir.path().join("real.ts");
+    std::fs::write(&real, "const a = 1;\n").unwrap();
+    let link = dir.path().join("link.ts");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let binary = script(dir.path(), "printf 'formatted\\n' > \"$1\"\nexit 0", false);
+    let resolve: ResolveBinaryFn = Box::new(move |_, _| Some(binary.clone()));
+    let daemon = daemon_unavailable();
+    let result = format_one(
+        &link,
+        &formatter(),
+        dir.path(),
+        10_000,
+        Some(&daemon),
+        Some(&resolve),
+    )
+    .await;
+    assert_eq!(result.status, FormatStatus::Formatted);
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "the link stays a link"
     );
-    assert!(leftovers(dir.path()).is_empty(), "work copies left behind");
+    assert_eq!(std::fs::read_to_string(&real).unwrap(), "formatted\n");
 }
 
 #[cfg(unix)]
