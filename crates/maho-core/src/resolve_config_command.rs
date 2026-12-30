@@ -224,6 +224,10 @@ pub async fn run_config_command(
         return None;
     }
     for attempt in 0..COMMAND_EXECUTION_MAX_ATTEMPTS {
+        // A call that ran alongside one which timed out must not start the helper again.
+        if timed_out().contains(&helper) {
+            return None;
+        }
         match execute_command_once(&helper.0, env).await {
             Attempt::Value(value) => return Some(value),
             Attempt::Failed => {}

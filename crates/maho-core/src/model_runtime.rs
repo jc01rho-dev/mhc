@@ -4592,6 +4592,22 @@ mod tests {
             error.message
         );
         assert_eq!(runtime.stored_key_timeout("hangs"), Some(error.message));
+        // A credential with an environment of its own is remembered under that environment, and
+        // the lookup must use the same one.
+        runtime
+            .credentials
+            .set(
+                "hangs",
+                Some(serde_json::json!({"type": "api_key", "key": command, "env": {"ACCOUNT": "one"}})),
+            )
+            .expect("set");
+        let error = runtime.get_auth("hangs").await.expect_err("no key");
+        assert!(
+            error.message.contains("did not finish within 30 s"),
+            "{}",
+            error.message
+        );
+        assert_eq!(runtime.stored_key_timeout("hangs"), Some(error.message));
         let none = crate::auth_guidance::format_no_models_available_message();
         assert!(none.contains("did not finish within 30 s"), "{none}");
     }
