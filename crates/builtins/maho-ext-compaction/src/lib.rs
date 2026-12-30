@@ -165,10 +165,7 @@ impl maho_ext_api::Extension for CompactionExtension {
                                 .collect();
                             degradation_monitor::begin_recovery(
                                 &mut degradation,
-                                &degradation_monitor::MonitoredMessageEvent {
-                                    role: raw["role"].as_str().unwrap_or_default(),
-                                    content: &content,
-                                },
+                                &degradation_monitor::monitored_message_event(&raw, &content),
                             )
                         };
                         // The lock is released before applying: the resulting session_compact handler locks the same mutex.
@@ -183,28 +180,17 @@ impl maho_ext_api::Extension for CompactionExtension {
                             )
                             .await
                             {
-                                Ok(result) => degradation_monitor::RecoveryResult {
-                                    applied: result
-                                        == speculative::SpeculativeCompactionResult::Applied,
-                                    reason: if result
-                                        == speculative::SpeculativeCompactionResult::Failed
-                                    {
-                                        "failed"
-                                    } else {
-                                        "rejected"
-                                    }
-                                    .into(),
-                                },
+                                Ok(result) => degradation_monitor::recovery_result(result),
                                 Err(_) => degradation_monitor::RecoveryResult {
                                     applied: false,
                                     reason: "failed".into(),
                                 },
                             };
-                            if degradation_monitor::should_notify_recovery(&result) {
-                                context.ui.notify(
-                                    degradation_monitor::RECOVERY_NOTIFICATION,
-                                    maho_ext_api::NotificationType::Warning,
-                                );
+                            if let Some(line) = degradation_monitor::recovery_notification(&result)
+                            {
+                                context
+                                    .ui
+                                    .notify(line, maho_ext_api::NotificationType::Warning);
                             }
                         }
                         Ok(maho_ext_api::EventResult::None)
