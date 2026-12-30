@@ -551,12 +551,13 @@ mod tests {
         assert!(!result.aborted && !result.timed_out);
         Ok(())
     }
-    /// Ends the process whose pid is the first word on the hook's stdout.
+    /// Ends the process whose pid is the only number on the hook's stdout.
     #[cfg(unix)]
     fn kill_left_behind(result: &CommandHookRunResult) -> std::io::Result<()> {
-        let pid = result.stdout.split_whitespace().next().expect("a pid");
+        let mut words = result.stdout.split_whitespace();
+        let pid = words.find_map(|word| word.parse().ok()).expect("a pid");
         nix::sys::signal::kill(
-            nix::unistd::Pid::from_raw(pid.parse().map_err(std::io::Error::other)?),
+            nix::unistd::Pid::from_raw(pid),
             nix::sys::signal::Signal::SIGKILL,
         )
         .map_err(std::io::Error::other)
