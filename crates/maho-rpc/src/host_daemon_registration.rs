@@ -157,6 +157,17 @@ pub fn write_generation_record(
 > {
     let generation = generation_paths(paths, &registration.instance_id);
     crate::host_daemon_paths::create_generation_directory(&generation)?;
+    // Every write replaces the file by rename, so its own times move with each promotion: the first
+    // write's instant lives in the record and later writes of the same generation carry it forward.
+    let previous = parse_json(read_file_or_undefined(&generation.pid_file)?.as_deref());
+    let registered_at = previous
+        .and_then(|previous| previous.get("registered_at").and_then(Value::as_f64))
+        .unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_secs_f64() * 1000.)
+                .unwrap_or_default()
+        });
     let writer = HostPidFileWriter {
         pid: std::process::id(),
         start_time: read_process_start_time(std::process::id()),
@@ -166,6 +177,7 @@ pub fn write_generation_record(
         record["engineVersion"] = build.text.clone().into();
         record["engineOrdinal"] = Value::Array(build.ordinal.to_vec());
     }
+    record["registered_at"] = serde_json::json!(registered_at);
     crate::host_daemon_state::write_state_file(&generation.pid_file, &record)?;
     Ok((generation, writer))
 }

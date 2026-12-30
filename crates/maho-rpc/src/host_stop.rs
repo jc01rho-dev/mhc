@@ -293,13 +293,15 @@ fn rechecked_target(
         ) {
             return Ok(Err(None));
         }
-        if host
-            .and_then(|host| host.instance_id.as_deref())
-            .is_some_and(|instance| instance != expected.instance_id)
-        {
-            return Ok(Err(Some(StopHostOutcome::Refuse {
-                reason: "stale_generation",
-            })));
+        if let Some(host) = host {
+            let Some(instance) = host.instance_id.as_deref() else {
+                return Ok(Err(None));
+            };
+            if instance != expected.instance_id {
+                return Ok(Err(Some(StopHostOutcome::Refuse {
+                    reason: "stale_generation",
+                })));
+            }
         }
     }
     Ok(Ok((expected.pid, expected.instance_id.clone())))
