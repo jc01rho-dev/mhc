@@ -6,6 +6,7 @@
 use std::fmt;
 use std::io;
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 /// A program and the arguments that go before the target.
 type Launcher = (&'static str, &'static [&'static str]);
@@ -66,7 +67,7 @@ fn open_with(
 ) -> Result<(), OpenError> {
     let mut failures = Vec::new();
     for (program, leading) in launchers {
-        let mut args = leading.to_vec();
+        let mut args: Vec<&str> = leading.to_vec();
         args.push(target);
         match spawn(program, &args) {
             Ok(()) => return Ok(()),
@@ -75,6 +76,11 @@ fn open_with(
     }
     Err(OpenError(failures))
 }
+
+/// How long a launcher may take to answer before it counts as having opened the page. xdg-open,
+/// open, gio and rundll32 return once the browser was asked, so one that fails to open the page ends
+/// inside it; one still running after this is taken as opened and left to its work.
+const LAUNCHER_ANSWER: Duration = Duration::from_millis(800);
 
 fn spawn_detached(program: &str, args: &[&str]) -> io::Result<()> {
     let mut command = Command::new(program);
@@ -94,6 +100,18 @@ fn spawn_detached(program: &str, args: &[&str]) -> io::Result<()> {
         command.creation_flags(0x00000008 | 0x00000200);
     }
     let mut child = command.spawn()?;
+    let deadline = std::time::Instant::now() + LAUNCHER_ANSWER;
+    loop {
+        match child.try_wait()? {
+            Some(status) if status.success() => return Ok(()),
+            // Started and gave up: the page did not open, so the next launcher may.
+            Some(status) => {
+                return Err(io::Error::other(format!("{program} ended with {status}")));
+            }
+            None if std::time::Instant::now() >= deadline => break,
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
     // Dropping Child does not reap it; a detached waiter must not hold the CLI open.
     std::thread::spawn(move || {
         let _ = child.wait();

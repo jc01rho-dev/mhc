@@ -446,3 +446,40 @@ impl Focusable for LoginDialogComponent {
         self.input.set_focused(value);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::ColorMode;
+    use maho_tui::tui::Component;
+
+    fn dialog(open: OpenBrowser) -> LoginDialogComponent {
+        let theme = Theme::builtin("dark", ColorMode::Truecolor).expect("theme");
+        let mut dialog =
+            LoginDialogComponent::new(&theme, "p", Box::new(|_, _| {}), Some("P"), None);
+        dialog.set_open_browser(open);
+        dialog
+    }
+
+    #[test]
+    fn a_page_that_opens_adds_no_warning() {
+        let mut dialog = dialog(Rc::new(|_| Ok::<(), String>(())));
+        dialog.show_auth("https://example.com/a", None);
+        let screen = dialog.render(120).join("\n");
+        assert!(screen.contains("https://example.com/a"), "{screen}");
+        assert!(!screen.contains("Could not open the browser"), "{screen}");
+    }
+
+    #[test]
+    fn a_page_that_cannot_open_shows_the_reason_under_the_link() {
+        let mut dialog = dialog(Rc::new(|_| Err("xdg-open was not found".into())));
+        dialog.show_auth("https://example.com/a", None);
+        let screen = dialog.render(120).join("\n");
+        assert!(
+            screen.contains(
+                "Could not open the browser: xdg-open was not found. Open the link above yourself."
+            ),
+            "{screen}"
+        );
+    }
+}
