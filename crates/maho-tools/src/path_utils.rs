@@ -490,8 +490,8 @@ pub(crate) async fn bounded_lookup<T>(
 #[cfg(test)]
 mod tests {
     use super::{
-        file_url_to_path, normalize_windows_shell_path, resolve_read_path_async, resolve_to_cwd,
-        windows_file_url_path,
+        file_url_path_text, file_url_to_path, normalize_windows_shell_path,
+        resolve_read_path_async, resolve_to_cwd, windows_file_url_path,
     };
     use std::path::Path;
 
