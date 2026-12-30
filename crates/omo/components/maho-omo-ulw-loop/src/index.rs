@@ -25,6 +25,9 @@ struct SessionState {
 #[derive(Default)]
 struct State {
     sessions: HashMap<String, SessionState>,
+    /// Bumped whenever the run a continuation would answer is no longer the current one: user
+    /// input, an aborted agent_end, a session switch or a shutdown (omo#17512).
+    epoch: u64,
 }
 
 #[derive(Clone, Default)]
@@ -65,6 +68,7 @@ pub type StatusReader = Arc<dyn Fn(std::path::PathBuf) -> StatusFuture + Send + 
 struct PendingRun {
     payload: serde_json::Value,
     status: (String, bool),
+    epoch: u64,
 }
 
 #[derive(Default)]
@@ -463,11 +467,13 @@ impl Extension for UlwLoopComponent {
                     let pending_run = Arc::clone(&shutdown_pending);
                     Box::pin(async move {
                         let session_id = ctx.session_manager.session_id().to_owned();
-                        state
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .sessions
-                            .remove(&session_id);
+                        {
+                            let mut guard = state
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            guard.sessions.remove(&session_id);
+                            guard.epoch = guard.epoch.wrapping_add(1);
+                        }
                         mtime_cache
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -531,9 +537,14 @@ impl Extension for UlwLoopComponent {
                         let warning_logger = ctx.logger.clone().or(logger.clone());
                         log_warn(&warning_logger, &warning, None);
                     }
-                    *state
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = State::default();
+                    {
+                        let mut guard = state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let epoch = guard.epoch.wrapping_add(1);
+                        *guard = State::default();
+                        guard.epoch = epoch;
+                    }
                     mtime_cache
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -571,6 +582,7 @@ impl Extension for UlwLoopComponent {
         let settled_state = Arc::clone(&state);
         let settled_pending = Arc::clone(&pending_run);
         let settled_runtime = api.runtime.clone();
+        let settled_logger = logger.clone();
 
         let agent_end_completion = Arc::clone(&completion);
         let agent_end_lifecycle = lifecycle.clone();
@@ -593,7 +605,24 @@ impl Extension for UlwLoopComponent {
             let mtime_cache = Arc::clone(&agent_end_mtime_cache);
             let runtime = agent_end_runtime.clone();
             Box::pin(async move {
+                let aborted = matches!(
+                    event,
+                    ExtensionEvent::AgentEnd {
+                        aborted: Some(true),
+                        ..
+                    }
+                );
                 *pending_run.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                // An aborted run ends the turn it belongs to: the epoch it was started under is
+                // bumped here, so this run reads as stale below and no continuation is decided.
+                let epoch = {
+                    let mut guard = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let captured = guard.epoch;
+                    if aborted {
+                        guard.epoch = captured.wrapping_add(1);
+                    }
+                    captured
+                };
                 {
                     let guard = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     let session_id = ctx.session_manager.session_id();
@@ -639,7 +668,25 @@ impl Extension for UlwLoopComponent {
                     let tail = messages.iter().rposition(|message| message.role() == "assistant").map_or(&[][..], |index| &messages[index..]);
                     serde_json::json!({"messages":tail,"aborted":aborted,"willRetry":will_retry})
                 } else { serde_json::Value::Null };
-                *pending_run.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(PendingRun { payload, status: (raw, active) });
+                // The status is read without holding the state lock. An input, an abort or a
+                // session switch landing in that window makes this run stale: its continuation is
+                // discarded instead of being injected over the newer turn.
+                if state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .epoch
+                    != epoch
+                {
+                    log_info(
+                        &logger,
+                        "omo-senpi ulw-loop continuation skipped",
+                        Some(serde_json::json!({
+                            "reason": if aborted { "aborted" } else { "stale-epoch" }
+                        })),
+                    );
+                    return Ok(EventResult::None);
+                }
+                *pending_run.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(PendingRun { payload, status: (raw, active), epoch });
                 Ok(EventResult::None)
             })
         }));
@@ -650,6 +697,7 @@ impl Extension for UlwLoopComponent {
                 let state = Arc::clone(&settled_state);
                 let pending_run = Arc::clone(&settled_pending);
                 let runtime = settled_runtime.clone();
+                let logger = ctx.logger.clone().or(settled_logger.clone());
                 Box::pin(async move {
                     let Some(run) = pending_run
                         .lock()
@@ -658,6 +706,19 @@ impl Extension for UlwLoopComponent {
                     else {
                         return Ok(EventResult::None);
                     };
+                    if state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .epoch
+                        != run.epoch
+                    {
+                        log_info(
+                            &logger,
+                            "omo-senpi ulw-loop continuation skipped",
+                            Some(serde_json::json!({"reason":"stale-epoch"})),
+                        );
+                        return Ok(EventResult::None);
+                    }
                     let outcome = read_agent_end_outcome(&run.payload);
                     if outcome.blocked_by.is_some() {
                         log_info(
@@ -674,6 +735,8 @@ impl Extension for UlwLoopComponent {
                         None
                     };
                     let session_id = ctx.session_manager.session_id().to_string();
+                    // Kept outside the guard binding below, which shadows the shared state.
+                    let epoch_state = Arc::clone(&state);
                     let mut state = state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -723,6 +786,22 @@ impl Extension for UlwLoopComponent {
 
                     session.consecutive += 1;
                     drop(state);
+
+                    // The decision is made, but an input that arrives before the continuation leaves
+                    // still makes it stale, so the epoch is checked once more right before sending.
+                    if epoch_state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .epoch
+                        != run.epoch
+                    {
+                        log_info(
+                            &logger,
+                            "omo-senpi ulw-loop continuation skipped",
+                            Some(serde_json::json!({"reason":"stale-epoch"})),
+                        );
+                        return Ok(EventResult::None);
+                    }
 
                     if let Some(coordinator) = idle_injection::from_slot(&ctx.idle_coordinator) {
                         // A retired coordinator refuses the injection and the caller still owns it:
