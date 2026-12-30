@@ -16,6 +16,7 @@
 //! the managed browser over a system Chrome because a daemon launched from the user's
 //! `Google Chrome.app` shares its LaunchServices identity and can swallow link clicks (#8673).
 use super::{EXECUTABLE_ENV, find_system_executable, stealth::is_microsoft_edge_executable};
+use maho_support::{account_home, home_dir_from};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, PoisonError};
@@ -143,8 +144,11 @@ pub fn compute_executable_path(
     installation_dir(cache_dir, platform, build_id).join(relative_executable_path(platform))
 }
 
-/// Where managed browsers are cached.
-pub fn cache_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+/// Where managed browsers are cached; `account` is the home when no variable names one.
+fn cache_dir(
+    env: &dyn Fn(&str) -> Option<String>,
+    account: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
     let set = |key: &str| env(key).filter(|value| !value.trim().is_empty());
     if let Some(dir) = set("MAHO_BROWSER_CACHE") {
         return Some(PathBuf::from(dir));
@@ -152,13 +156,8 @@ pub fn cache_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     if let Some(xdg) = set("XDG_CACHE_HOME") {
         return Some(Path::new(&xdg).join("maho").join("puppeteer"));
     }
-    let home = set("HOME").or_else(|| set("USERPROFILE"))?;
-    Some(
-        Path::new(&home)
-            .join(".cache")
-            .join("maho")
-            .join("puppeteer"),
-    )
+    let home = home_dir_from(|key| set(key).map(Into::into), account)?;
+    Some(home.join(".cache").join("maho").join("puppeteer"))
 }
 
 /// Downloads `url` to the file at the second path.
@@ -389,7 +388,8 @@ fn install_managed() -> Result<Option<PathBuf>, String> {
     let Some(platform) = detect_browser_platform(current_os(), std::env::consts::ARCH) else {
         return Ok(None);
     };
-    let cache = cache_dir(&env).ok_or("cannot determine the browser cache directory")?;
+    let cache =
+        cache_dir(&env, account_home).ok_or("cannot determine the browser cache directory")?;
     let installer = Installer {
         cache_dir: cache,
         platform,
@@ -459,15 +459,26 @@ mod tests {
             "HOME" => Some("/h".to_owned()),
             _ => None,
         };
-        assert_eq!(cache_dir(&env), Some(PathBuf::from("/x/maho/puppeteer")));
+        let account = || Some(PathBuf::from("/a"));
+        assert_eq!(
+            cache_dir(&env, account),
+            Some(PathBuf::from("/x/maho/puppeteer"))
+        );
         let home_only = |key: &str| (key == "HOME").then(|| "/h".to_owned());
         assert_eq!(
-            cache_dir(&home_only),
+            cache_dir(&home_only, account),
             Some(PathBuf::from("/h/.cache/maho/puppeteer"))
         );
         let explicit = |key: &str| (key == "MAHO_BROWSER_CACHE").then(|| "/m".to_owned());
-        assert_eq!(cache_dir(&explicit), Some(PathBuf::from("/m")));
-        assert_eq!(cache_dir(&|_: &str| None), None);
+        assert_eq!(cache_dir(&explicit, account), Some(PathBuf::from("/m")));
+        let blank = |_: &str| Some(" ".to_owned());
+        for env in [&blank as &dyn Fn(&str) -> Option<String>, &|_: &str| None] {
+            assert_eq!(
+                cache_dir(env, account),
+                Some(PathBuf::from("/a/.cache/maho/puppeteer"))
+            );
+            assert_eq!(cache_dir(env, || None), None);
+        }
     }
 
     #[test]
@@ -735,6 +746,6 @@ mod tests {
         let exe = installer
             .install()
             .unwrap_or_else(|error| panic!("{error}"));
-        assert!(super::super::is_executable_file(&exe), "{}", exe.display());
+        assert!(maho_support::is_executable_file(&exe), "{}", exe.display());
     }
 }
