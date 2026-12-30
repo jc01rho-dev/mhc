@@ -184,8 +184,6 @@ mod tests {
             StartComparison::Same
         );
         assert_eq!(probe.start(own), Some(start));
-        // Wait()ed inside exited_child; the value only holds the handle so its pid is not reused.
-        #[allow(clippy::zombie_processes)]
         let child = crate::host_reservations::exited_child();
         assert!(!probe.alive(child.id()));
         assert_eq!(probe.start(child.id()), None);

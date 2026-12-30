@@ -549,7 +549,15 @@ impl Drop for ZombieChild {
 /// A test child that has exited and was waited for. Keep it while its pid is looked up: on Windows its handle keeps
 /// the pid from being reused.
 #[cfg(test)]
-pub(crate) fn exited_child() -> std::process::Child {
+pub(crate) struct ExitedChild(std::process::Child);
+#[cfg(test)]
+impl ExitedChild {
+    pub(crate) fn id(&self) -> u32 {
+        self.0.id()
+    }
+}
+#[cfg(test)]
+pub(crate) fn exited_child() -> ExitedChild {
     // This test program, listing its tests: it ends by itself on every system.
     let mut child = std::process::Command::new(std::env::current_exe().expect("test program"))
         .arg("--list")
@@ -558,7 +566,7 @@ pub(crate) fn exited_child() -> std::process::Child {
         .spawn()
         .expect("spawn exiting test child");
     assert!(child.wait().expect("wait for test child").success());
-    child
+    ExitedChild(child)
 }
 #[cfg(test)]
 mod tests {
@@ -606,8 +614,6 @@ mod tests {
         };
         assert!(process_is_live(own));
         assert_eq!(claim_owner_identity(&owner), ClaimIdentity::Proven);
-        // Wait()ed inside exited_child; the value only holds the handle so its pid is not reused.
-        #[allow(clippy::zombie_processes)]
         let child = exited_child();
         assert!(!process_is_live(child.id()));
         assert_eq!(read_process_start_time(child.id()), None);

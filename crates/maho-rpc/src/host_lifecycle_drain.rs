@@ -464,8 +464,6 @@ mod tests {
             || false,
             || panic!("this process still runs"),
         );
-        // Wait()ed inside exited_child; the value only holds the handle so its pid is not reused.
-        #[allow(clippy::zombie_processes)]
         let child = crate::host_reservations::exited_child();
         let (gone_tx, gone) = tokio::sync::oneshot::channel();
         watch_win32_child_identity(
