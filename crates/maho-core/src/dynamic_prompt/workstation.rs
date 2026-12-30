@@ -1,7 +1,6 @@
 //! Port of senpi `packages/coding-agent/src/core/dynamic-prompt/workstation.ts`.
 
 use maho_ai::utils::pi_user_agent::os_release;
-use std::path::Path;
 use std::sync::LazyLock;
 
 /// `WorkstationFacts`.
