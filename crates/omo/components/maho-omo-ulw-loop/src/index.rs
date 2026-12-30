@@ -735,6 +735,8 @@ impl Extension for UlwLoopComponent {
                         None
                     };
                     let session_id = ctx.session_manager.session_id().to_string();
+                    // Kept outside the guard binding below, which shadows the shared state.
+                    let epoch_state = Arc::clone(&state);
                     let mut state = state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -787,7 +789,7 @@ impl Extension for UlwLoopComponent {
 
                     // The decision is made, but an input that arrives before the continuation leaves
                     // still makes it stale, so the epoch is checked once more right before sending.
-                    if state
+                    if epoch_state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .epoch
