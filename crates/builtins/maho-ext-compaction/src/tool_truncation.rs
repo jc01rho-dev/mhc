@@ -13,6 +13,24 @@ fn marker(text: &str) -> Option<&str> {
     }
     None
 }
+/// The head and tail the marker keeps of an oversized text, or `None` when it is small enough
+/// or already carries a marker.
+pub fn cut_text_to_head_and_tail(text: &str) -> Option<String> {
+    let bytes = text.len();
+    if bytes <= 4096 || marker(text).is_some() {
+        return None;
+    }
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let head = slice_units(&units[..800.min(units.len())]);
+    let tail = slice_units(&units[units.len().saturating_sub(400)..]);
+    Some(format!(
+        "{head}\n<truncated:{bytes} bytes original; middle elided to save context - re-run this tool with a narrower range (read offset/limit or a filtered command) to retrieve the elided content>\n{tail}"
+    ))
+}
+/// The text `marker` leaves behind in a block whose middle was already elided.
+pub fn reduce_marked_text_to_marker_text(text: &str) -> Option<String> {
+    marker(text).map(str::to_owned)
+}
 fn approximate_tokens(text: &str) -> usize {
     text.encode_utf16().count().div_ceil(4)
 }
@@ -35,20 +53,20 @@ fn total_tokens(results: &[ToolResult]) -> usize {
         .sum()
 }
 pub fn truncate_oversized_tool_results(results: &[ToolResult]) -> Vec<ToolResult> {
-    results.iter().map(|result| {
-        let mut next = result.clone();
-        for block in &mut next.content {
-            if let ToolContent::Text {text,..} = block {
-                let bytes = text.len();
-                if bytes <= 4096 || marker(text).is_some() { continue; }
-                let units: Vec<u16> = text.encode_utf16().collect();
-                let head = slice_units(&units[..800.min(units.len())]);
-                let tail = slice_units(&units[units.len().saturating_sub(400)..]);
-                *text = format!("{head}\n<truncated:{bytes} bytes original; middle elided to save context - re-run this tool with a narrower range (read offset/limit or a filtered command) to retrieve the elided content>\n{tail}");
+    results
+        .iter()
+        .map(|result| {
+            let mut next = result.clone();
+            for block in &mut next.content {
+                if let ToolContent::Text { text, .. } = block
+                    && let Some(cut) = cut_text_to_head_and_tail(text)
+                {
+                    *text = cut;
+                }
             }
-        }
-        next
-    }).collect()
+            next
+        })
+        .collect()
 }
 pub fn pre_prune_tool_outputs_to_budget(
     results: &[ToolResult],
@@ -57,20 +75,26 @@ pub fn pre_prune_tool_outputs_to_budget(
     if total_tokens(results) <= target_tokens {
         return results.to_vec();
     }
-    let mut first_pass = truncate_oversized_tool_results(results);
+    let first_pass = truncate_oversized_tool_results(results);
     if total_tokens(&first_pass) <= target_tokens {
         return first_pass;
     }
-    for result in &mut first_pass {
-        for block in &mut result.content {
-            if let ToolContent::Text { text, .. } = block
-                && let Some(mark) = marker(text)
-            {
-                *text = mark.to_owned();
-            }
+    first_pass
+        .iter()
+        .map(reduce_marked_text_to_marker)
+        .collect()
+}
+
+pub fn reduce_marked_text_to_marker(result: &ToolResult) -> ToolResult {
+    let mut next = result.clone();
+    for block in &mut next.content {
+        if let ToolContent::Text { text, .. } = block
+            && let Some(mark) = reduce_marked_text_to_marker_text(text)
+        {
+            *text = mark;
         }
     }
-    first_pass
+    next
 }
 
 #[cfg(test)]

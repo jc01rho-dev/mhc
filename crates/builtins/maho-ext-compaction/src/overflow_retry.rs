@@ -252,7 +252,7 @@ pub fn summarization_history_budget(context_window: u64, prompt_tokens: u64) -> 
 }
 const TRUNCATED_REQUEST_MIN_CHARS: usize = 200;
 
-fn last_user_like_index(messages: &[Value]) -> usize {
+pub fn last_user_like_index(messages: &[Value]) -> usize {
     messages
         .iter()
         .rposition(|message| matches!(role(message), Some("user" | "bashExecution")))

@@ -418,6 +418,29 @@ pub async fn run_extension_compaction_for_context(
     .await
 }
 
+/// For the retry after an overflow: old tool results are shortened first, whole messages go only
+/// when that is not enough. The target is half of the original input, so shortening most of the
+/// way does not make the whole-message step halve it a second time.
+pub fn halve_summarization_input(
+    messages: &[Value],
+    context_window: u64,
+    prompt_tokens: u64,
+) -> Option<Vec<Value>> {
+    let half = crate::overflow_retry::estimate_total_tokens(messages) / 2;
+    let shortened = crate::emergency_prune::shorten_oldest_tool_results(messages, half);
+    if crate::overflow_retry::estimate_total_tokens(&shortened) <= half {
+        return Some(shortened);
+    }
+    // The whole-message step drops from the oldest and keeps the newest result whole, so it works
+    // on the input as it was: handing it the shortened copy would drop a result that would have
+    // survived with its body.
+    crate::overflow_retry::shrink_summarization_input_for_overflow_retry(
+        messages,
+        context_window,
+        prompt_tokens,
+    )
+}
+
 fn same_model(left: &maho_ai::types::Model, right: &maho_ai::types::Model) -> bool {
     left.provider == right.provider
         && left.id == right.id
@@ -492,7 +515,10 @@ async fn run_extension_compaction_with_body(
         .cloned()
         .collect();
     let mut messages = overflow::bound_summarization_input(
-        &crate::emergency_prune::prune_tool_results(&source_messages, snapshot.context_window, 0.6),
+        &crate::emergency_prune::shorten_oldest_tool_results(
+            &source_messages,
+            overflow::summarization_history_budget(snapshot.context_window, prompt_tokens),
+        ),
         snapshot.context_window,
         prompt_tokens,
     );
@@ -592,11 +618,7 @@ async fn run_extension_compaction_with_body(
             let elapsed_ms = started.elapsed().as_secs_f64() * 1000.;
             let retry = overflow::allow_overflow_retry(overflow_attempts, elapsed_ms)
                 .then(|| {
-                    overflow::shrink_summarization_input_for_overflow_retry(
-                        &messages,
-                        snapshot.context_window,
-                        prompt_tokens,
-                    )
+                    halve_summarization_input(&messages, snapshot.context_window, prompt_tokens)
                 })
                 .flatten();
             let Some(retry) = retry else {
