@@ -63,7 +63,7 @@ fn sanitize_header_value(value: &str, fallback: &str) -> String {
 fn agent_dir() -> String {
     let configured = env_value("MAHO_CODING_AGENT_DIR").or_else(|| env_value("CODING_AGENT_DIR"));
     if let Some(configured) = configured {
-        return configured.trim_end_matches('/').to_string();
+        return maho_support::native_env_path(configured.trim_end_matches('/'));
     }
     let home = env_value("HOME").unwrap_or_else(|| ".".to_string());
     format!("{}/.omo/agent", home.trim_end_matches('/'))

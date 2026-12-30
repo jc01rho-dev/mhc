@@ -197,7 +197,7 @@ pub fn resolve_conversation_rotation_persist_path(
     let agent_dir = env
         .get("SENPI_CODING_AGENT_DIR")
         .or_else(|| env.get("CODING_AGENT_DIR"))
-        .cloned()
+        .map(|configured| maho_support::native_env_path(configured))
         .unwrap_or_else(|| {
             let home = env.get("HOME").map(String::as_str).unwrap_or(".");
             format!("{}/.senpi/agent", home.trim_end_matches('/'))
@@ -410,6 +410,23 @@ mod tests {
         assert_eq!(
             resolve_conversation_rotation_persist_path(&env),
             "/tmp/store.json"
+        );
+    }
+
+    #[test]
+    fn a_git_bash_drive_path_is_converted_on_windows_only() {
+        let env = HashMap::from([(
+            "CODING_AGENT_DIR".to_string(),
+            "/c/Users/u/agent".to_string(),
+        )]);
+        let agent_dir = if cfg!(windows) {
+            r"C:\Users\u\agent"
+        } else {
+            "/c/Users/u/agent"
+        };
+        assert_eq!(
+            resolve_conversation_rotation_persist_path(&env),
+            format!("{agent_dir}/cursor-conversation-ids.json")
         );
     }
 

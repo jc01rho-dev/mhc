@@ -83,6 +83,43 @@ pub fn is_markdown_file(name: &str, is_file: bool) -> bool {
     is_file && name.ends_with(".md") && !name.starts_with('.')
 }
 
+/// `normalizeWindowsShellPath`: convert Git Bash/MSYS/Cygwin/WSL drive paths.
+pub fn normalize_windows_shell_path(file_path: &str) -> String {
+    if !file_path.starts_with('/') || file_path.starts_with("//") || file_path.contains('\\') {
+        return file_path.to_owned();
+    }
+    let rest = file_path.strip_prefix('/').unwrap_or(file_path);
+    let rest = rest
+        .strip_prefix("mnt/")
+        .or_else(|| rest.strip_prefix("cygdrive/"))
+        .unwrap_or(rest);
+    let Some(drive) = rest.chars().next().filter(|c| c.is_ascii_alphabetic()) else {
+        return file_path.to_owned();
+    };
+    let suffix = &rest[drive.len_utf8()..];
+    if !suffix.is_empty() && !suffix.starts_with('/') {
+        return file_path.to_owned();
+    }
+    let suffix = suffix
+        .strip_prefix('/')
+        .unwrap_or(suffix)
+        .replace('/', "\\");
+    if suffix.is_empty() {
+        format!("{}:\\", drive.to_ascii_uppercase())
+    } else {
+        format!("{}:\\{}", drive.to_ascii_uppercase(), suffix)
+    }
+}
+
+/// A folder from an environment variable as this system spells it: Git Bash hands `/c/x` to Windows programs.
+pub fn native_env_path(value: &str) -> String {
+    if cfg!(windows) {
+        normalize_windows_shell_path(value)
+    } else {
+        value.to_owned()
+    }
+}
+
 /// The canonical path if resolvable, else the input unchanged.
 pub fn resolve_symlink(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
