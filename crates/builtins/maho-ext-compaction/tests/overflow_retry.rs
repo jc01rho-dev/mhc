@@ -1,4 +1,5 @@
 use maho_ext_compaction::overflow_retry::*;
+use maho_ext_compaction::speculative::halve_summarization_input;
 use serde_json::json;
 #[test]
 fn retry_attempts_and_elapsed_budget_are_bounded() {
@@ -62,6 +63,75 @@ fn the_oldest_tool_results_are_shortened_first_and_none_is_missing() {
         "the oldest is shortened"
     );
     assert_eq!(shortened.len(), messages.len());
+}
+
+/// The second stage replaces what the first stage left with the marker alone.
+#[test]
+fn results_whose_head_and_tail_still_do_not_fit_keep_only_the_marker() {
+    let mut messages = vec![json!({"role":"user","content":"read every part"})];
+    for index in 0..30 {
+        messages.push(json!({"role":"assistant","content":[{"type":"toolCall","id":format!("call-{index}"),"name":"bash","arguments":{}}]}));
+        messages.push(json!({"role":"toolResult","toolCallId":format!("call-{index}"),"content":[{"type":"text","text":format!("<out{index}>{}","word ".repeat(1400))}],"isError":false}));
+    }
+    let shortened =
+        maho_ext_compaction::emergency_prune::shorten_oldest_tool_results(&messages, 50);
+    let text = shortened[2]["content"][0]["text"].as_str().expect("text");
+    assert!(text.starts_with("<truncated:"), "{text:.40}");
+    assert!(!text.contains("word"));
+    assert_eq!(shortened.len(), messages.len());
+}
+
+/// The last user turn is what the input is cut back to, so its results stay whole while dropping
+/// the older messages can cover the excess.
+#[test]
+fn results_from_the_last_user_turn_stay_whole_when_dropping_old_messages_suffices() {
+    let messages = [
+        json!({"role":"user","content":"first"}),
+        json!({"role":"assistant","content":[{"type":"text","text":"p".repeat(60_000)}]}),
+        json!({"role":"user","content":"x".repeat(4000)}),
+        json!({"role":"assistant","content":[{"type":"toolCall","id":"new","name":"bash","arguments":{}}]}),
+        json!({"role":"toolResult","toolCallId":"new","content":[{"type":"text","text":"new ".repeat(1400)}],"isError":false}),
+    ];
+    let target = 12_000;
+    assert!(estimate_total_tokens(&messages) > target);
+    let shortened =
+        maho_ext_compaction::emergency_prune::shorten_oldest_tool_results(&messages, target);
+    assert_eq!(
+        shortened.last(),
+        messages.last(),
+        "a result the input keeps is not cut"
+    );
+}
+
+/// The retry shortens tool results when that reaches half, and drops whole messages when it does
+/// not, without halving the already shortened input again.
+#[test]
+fn retry_shortens_results_before_dropping_messages() {
+    let mut messages = vec![json!({"role":"user","content":"read every part"})];
+    for index in 0..6 {
+        messages.push(json!({"role":"assistant","content":[{"type":"toolCall","id":format!("call-{index}"),"name":"bash","arguments":{}}]}));
+        messages.push(json!({"role":"toolResult","toolCallId":format!("call-{index}"),"content":[{"type":"text","text":format!("<out{index}>{}","word ".repeat(1700))}],"isError":false}));
+    }
+    let half = estimate_total_tokens(&messages) / 2;
+    let shortened = halve_summarization_input(&messages, 200_000, 0).expect("retry input");
+    assert_eq!(shortened.len(), messages.len(), "no message is dropped");
+    let tokens = estimate_total_tokens(&shortened);
+    assert!(tokens <= half, "{tokens} <= {half}");
+    assert!(
+        tokens * 2 > half,
+        "the input is not halved twice: {tokens} of {half}"
+    );
+
+    let text_heavy = vec![
+        json!({"role":"user","content":"x".repeat(400_000)}),
+        json!({"role":"assistant","content":[{"type":"text","text":"y".repeat(40_000)}]}),
+        json!({"role":"assistant","content":[{"type":"text","text":"z".repeat(40_000)}]}),
+    ];
+    let dropped = halve_summarization_input(&text_heavy, 200_000, 0).expect("retry input");
+    assert!(
+        dropped.len() < text_heavy.len(),
+        "whole messages go when shortening cannot help"
+    );
 }
 
 #[test]

@@ -419,8 +419,9 @@ pub async fn run_extension_compaction_for_context(
 }
 
 /// For the retry after an overflow: old tool results are shortened first, whole messages go only
-/// when that is not enough.
-fn halve_summarization_input(
+/// when that is not enough. The target is half of the original input, so shortening most of the
+/// way does not make the whole-message step halve it a second time.
+pub fn halve_summarization_input(
     messages: &[Value],
     context_window: u64,
     prompt_tokens: u64,
@@ -430,11 +431,8 @@ fn halve_summarization_input(
     if overflow::estimate_total_tokens(&shortened) <= half {
         return Some(shortened);
     }
-    overflow::shrink_summarization_input_for_overflow_retry(
-        &shortened,
-        context_window,
-        prompt_tokens,
-    )
+    let budget = overflow::summarization_history_budget(context_window, prompt_tokens);
+    overflow::shrink_summarization_input_to_target(&shortened, half.min(budget))
 }
 
 fn same_model(left: &maho_ai::types::Model, right: &maho_ai::types::Model) -> bool {
