@@ -3808,6 +3808,22 @@ async fn answer_list_numbering_and_unknown_numbers_reject_cleanly() {
     drop(second);
 }
 
+#[tokio::test]
+async fn an_arriving_question_asks_for_the_bell_once() {
+    let (mut mode, _directory) = native_mode();
+    assert!(!mode.take_pending_bell());
+    let (reply, _received) = tokio::sync::oneshot::channel();
+    mode.handle_ui_request(
+        maho_interactive::interactive_extension_ui::UiRequest::Question {
+            request: retained_question("bell", true),
+            options: Default::default(),
+            reply,
+        },
+    );
+    assert!(mode.take_pending_bell());
+    assert!(!mode.take_pending_bell());
+}
+
 fn retained_question(id: &str, wait_for_answer: bool) -> maho_ext_api::QuestionRequest {
     maho_ext_api::QuestionRequest {
         request_id: id.into(),
