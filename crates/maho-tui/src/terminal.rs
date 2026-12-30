@@ -19,7 +19,7 @@ use regex::Regex;
 use crate::keys::set_kitty_protocol_active;
 use crate::mux::is_multiplexer_session_in;
 use crate::native_modifiers::{ModifierKey, is_native_modifier_pressed};
-use crate::native_platform::{get_native_platform_helper, node_platform};
+use crate::native_platform::{NativePlatformHelper, get_native_platform_helper, node_platform};
 use crate::process_env::{self, Env};
 use crate::process_stdio::{self, StreamWrite};
 use crate::stderr_observer::observe_process_stderr_writes;
@@ -919,7 +919,12 @@ pub struct ProcessTerminalOptions {
     pub observe_external_stderr_writes: Option<ObserveExternalStderrWrites>,
     pub io: Option<Box<dyn TerminalIo>>,
     pub clock: Option<Arc<dyn Clock>>,
+    /// Console helper to use instead of the registered one, on any platform.
+    pub native_platform: Option<Arc<dyn NativePlatformHelper>>,
 }
+
+/// What entering and leaving the alternate screen have in common.
+const ALT_SCREEN_SWITCH: &str = "\x1b[?1049";
 
 struct PendingCursorQuery {
     ticket: CursorQueryTicket,
@@ -949,6 +954,12 @@ pub struct ProcessTerminal {
     io: Box<dyn TerminalIo>,
     clock: Arc<dyn Clock>,
     was_raw: Option<bool>,
+    native_platform: Option<Arc<dyn NativePlatformHelper>>,
+    started: bool,
+    /// The renderer's last screen switch was into the alternate screen.
+    alt_screen_open: bool,
+    /// The console output mode and code page are switched, and they are not back yet.
+    console_output_changed: bool,
     paste_active: bool,
     tmux_exec_file: Option<TmuxExecFile>,
     on_external_stdout_write: Option<ExternalStdoutHandler>,
@@ -1040,6 +1051,10 @@ impl ProcessTerminal {
                 .clock
                 .unwrap_or_else(|| Arc::new(SystemClock::default())),
             was_raw: None,
+            native_platform: options.native_platform,
+            started: false,
+            alt_screen_open: false,
+            console_output_changed: false,
             paste_active: false,
             tmux_exec_file: options.tmux_exec_file,
             on_external_stdout_write: options.on_external_stdout_write,
@@ -1455,33 +1470,54 @@ impl ProcessTerminal {
     /// On Windows, ENABLE_VIRTUAL_TERMINAL_INPUT makes the console send VT sequences for
     /// modified keys (e.g. \`\x1b[Z\` for Shift+Tab).
     fn enable_windows_vt_input(&mut self) {
-        if node_platform() != "win32" {
-            return;
-        }
-        if let Some(helper) = get_native_platform_helper() {
+        if let Some(helper) = self.console_helper() {
             let _ = helper.enable_virtual_terminal_input();
         }
     }
 
+    fn console_helper(&self) -> Option<Arc<dyn NativePlatformHelper>> {
+        if self.native_platform.is_some() {
+            return self.native_platform.clone();
+        }
+        if node_platform() != "win32" {
+            return None;
+        }
+        get_native_platform_helper()
+    }
+
     /// A Windows console starts in the OEM code page with VT processing off, so every escape the
     /// renderer writes would be printed literally and non-ASCII text would be mojibake. Enable
-    /// UTF-8 output plus `ENABLE_VIRTUAL_TERMINAL_PROCESSING` before the first write; [`Self::stop`]
-    /// restores the previous state.
+    /// UTF-8 output plus `ENABLE_VIRTUAL_TERMINAL_PROCESSING` before the first write;
+    /// [`Self::restore_windows_console_output`] puts the previous state back.
     fn enable_windows_vt_output(&mut self) {
-        if node_platform() != "win32" {
+        // Already on since the alternate screen was entered: enabling again would save the TUI's own
+        // state as the one to restore.
+        if self.console_output_changed {
             return;
         }
-        if let Some(helper) = get_native_platform_helper() {
+        if let Some(helper) = self.console_helper() {
             let _ = helper.enable_virtual_terminal_output();
+            self.console_output_changed = true;
         }
     }
 
+    /// Waits until the terminal is stopped and the alternate screen is closed. The renderer closes
+    /// that screen after `stop`, and without VT processing the console would print the sequence.
     fn restore_windows_console_output(&mut self) {
-        if node_platform() != "win32" {
+        if self.started || self.alt_screen_open || !self.console_output_changed {
             return;
         }
-        if let Some(helper) = get_native_platform_helper() {
+        self.console_output_changed = false;
+        if let Some(helper) = self.console_helper() {
             helper.restore_console_output();
+        }
+    }
+
+    /// Follows the screen switch in output that has just been written.
+    fn after_screen_switch(&mut self, opened: Option<bool>) {
+        if let Some(opened) = opened {
+            self.alt_screen_open = opened;
+            self.restore_windows_console_output();
         }
     }
 
@@ -1632,6 +1668,12 @@ enum NegotiationRead {
     None,
 }
 
+/// Whether the last screen switch in `data` opens the alternate screen; `None` without a switch.
+fn opens_alt_screen(data: &str) -> Option<bool> {
+    data.rfind(ALT_SCREEN_SWITCH)
+        .map(|at| data[at + ALT_SCREEN_SWITCH.len()..].starts_with('h'))
+}
+
 impl Drop for ProcessTerminal {
     fn drop(&mut self) {
         if let Some(id) = self.stdin_error_subscription.take() {
@@ -1643,6 +1685,7 @@ impl Drop for ProcessTerminal {
 
 impl Terminal for ProcessTerminal {
     fn start(&mut self, on_input: InputHandler, on_resize: ResizeHandler) {
+        self.started = true;
         self.enable_windows_vt_output();
         self.install_external_stdout_guard();
         self.install_external_stderr_observer();
@@ -1714,6 +1757,7 @@ impl Terminal for ProcessTerminal {
             } else {
                 self.io.write(&output);
             }
+            self.after_screen_switch(opens_alt_screen(&output));
         }
         if let Some(was_raw) = self.was_raw
             && self.io.set_raw_mode(was_raw).is_ok()
@@ -1753,6 +1797,7 @@ impl Terminal for ProcessTerminal {
             }
         }
         self.remove_external_stdout_guard();
+        self.started = false;
         self.restore_windows_console_output();
         self.schedule_stdin_error_handler_cleanup();
         Ok(())
@@ -1842,7 +1887,14 @@ impl Terminal for ProcessTerminal {
     }
 
     fn write(&mut self, data: &str) {
+        let screen_switch = opens_alt_screen(data);
+        if screen_switch == Some(true) {
+            // The renderer enters the alternate screen before `start`: the console must already obey
+            // the sequence.
+            self.enable_windows_vt_output();
+        }
         self.raw_write(data);
+        self.after_screen_switch(screen_switch);
         if !self.write_log_path.is_empty()
             && let Ok(mut file) = std::fs::OpenOptions::new()
                 .create(true)
