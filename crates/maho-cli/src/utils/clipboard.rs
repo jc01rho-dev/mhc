@@ -110,13 +110,24 @@ pub async fn copy_to_clipboard(text: &str) -> Result<(), String> {
     }
     let terminal_viewer = copied && std::io::IsTerminal::is_terminal(&std::io::stdout());
     if (is_remote_session_with(present) || terminal_viewer || !copied)
-        && let Some(sequence) = osc52_sequence(text)
+        && osc52_sequence(text).is_some()
     {
-        use std::io::Write;
-        std::io::stdout()
-            .lock()
-            .write_all(sequence.as_bytes())
-            .map_err(|error| error.to_string())?;
+        // Wrapped for tmux and sent to the controlling terminal; stdout only stands in when there is none.
+        let mut written = Ok(());
+        maho_tui::clipboard::write_clipboard_osc52(
+            text,
+            maho_tui::clipboard::ClipboardOsc52Options {
+                write: Some(Box::new(|frame: &str| {
+                    use std::io::Write;
+                    let mut stdout = std::io::stdout().lock();
+                    written = stdout
+                        .write_all(frame.as_bytes())
+                        .and_then(|()| stdout.flush());
+                })),
+                ..Default::default()
+            },
+        );
+        written.map_err(|error| error.to_string())?;
         copied = true;
     }
     if copied {

@@ -341,8 +341,6 @@ pub async fn run(
     let document_lines = Rc::new(RefCell::new(Vec::<String>::new()));
     let dock_lines = Rc::new(RefCell::new(Vec::<String>::new()));
     let rendered = Rc::new(RefCell::new(RenderedMode(RenderedFrame::new(Vec::new()))));
-    // A link clicked in the alternate screen that no launcher could open, shown as a warning next frame.
-    let link_notices = Rc::new(RefCell::new(Vec::<String>::new()));
     // senpi `onRightClickPaste`: the alternate screen flags the press; the loop reads the clipboard.
     let right_click_paste = Rc::new(Cell::new(false));
     let MountedScreen {
@@ -351,6 +349,7 @@ pub async fn run(
         mut transcript,
     } = mount_screen(
         &session,
+        &mode.extension_ui,
         if fullscreen {
             TuiMode::Fullscreen
         } else {
@@ -362,7 +361,6 @@ pub async fn run(
         &document_lines,
         &dock_lines,
         &rendered,
-        &link_notices,
     );
     let mut fullscreen = fullscreen;
     // senpi focuses the editor (`ui.setFocus(this.editor)`); a focused editor emits the cursor
@@ -681,7 +679,6 @@ pub async fn run(
             }
             mode.drain_events();
             while let Ok(request) = widget_requests.try_recv() { mode.handle_ui_request(request); }
-            for notice in link_notices.borrow_mut().drain(..) { mode.show_warning(&notice); }
             // Rebuild the renderer snapshots only when the bound runner or its live tools changed:
             // walking every extension's tools and renderers each frame kept an idle session busy.
             // `None` (no runner yet, or its lock is held this tick) keeps the installed set.
@@ -800,7 +797,7 @@ pub async fn run(
                     screen.after_terminal_stop(&mut terminal, true);
                     screen.base_mut().reset_for_stop();
                     mouse_enabled = next_mouse_enabled;
-                    let mut mounted = mount_screen(&session, next_mode, mode.active_theme().clone(), screen.base().get_show_hardware_cursor(), &right_click_paste, &document_lines, &dock_lines, &rendered, &link_notices);
+                    let mut mounted = mount_screen(&session, &mode.extension_ui, next_mode, mode.active_theme().clone(), screen.base().get_show_hardware_cursor(), &right_click_paste, &document_lines, &dock_lines, &rendered);
                     mounted.screen.take_program_status_from(&mut screen);
                     (screen, component, transcript) = (mounted.screen, mounted.component, mounted.transcript);
                     fullscreen = next_mode == TuiMode::Fullscreen;
@@ -1060,7 +1057,7 @@ pub async fn run(
         screen.base_mut().finish_stop_output(&mut terminal, true);
         screen.after_terminal_stop(&mut terminal, true);
         screen.base_mut().reset_for_stop();
-        screen = mount_screen(&session, TuiMode::Regular, mode.active_theme().clone(), show_hardware_cursor, &right_click_paste, &document_lines, &dock_lines, &rendered, &link_notices).screen;
+        screen = mount_screen(&session, &mode.extension_ui, TuiMode::Regular, mode.active_theme().clone(), show_hardware_cursor, &right_click_paste, &document_lines, &dock_lines, &rendered).screen;
         screen.base_mut().set_clear_on_shrink(clear_on_shrink);
         fullscreen = false;
         rendered.borrow_mut().0 = mode.render_frame(usize::from(terminal.columns()));
@@ -1293,16 +1290,18 @@ fn fullscreen_scrollbar(
     }
 }
 
-/// Opens a clicked link; when nothing can open it, the reason and the link are queued as a warning.
+/// Opens a clicked link and says so when that fails, with the address to open by hand.
 fn link_opener<E: std::fmt::Display>(
-    notices: Rc<RefCell<Vec<String>>>,
+    ui: Arc<maho_interactive::interactive_extension_ui::InteractiveExtensionUi>,
     open: impl Fn(&str) -> Result<(), E> + 'static,
-) -> maho_tui::tui_alt_screen::OpenUrlFn {
+) -> Rc<dyn Fn(&str)> {
     Rc::new(move |url| {
         if let Err(error) = open(url) {
-            notices
-                .borrow_mut()
-                .push(format!("Could not open the link: {error}. {url}"));
+            maho_ext_api::ExtensionUi::notify(
+                ui.as_ref(),
+                &format!("Could not open the link: {error}. {url}"),
+                maho_ext_api::NotificationType::Warning,
+            );
         }
     })
 }
@@ -1312,6 +1311,7 @@ fn link_opener<E: std::fmt::Display>(
 #[allow(clippy::too_many_arguments)]
 fn mount_screen(
     session: &maho_core::agent_session::AgentSession,
+    ui: &Arc<maho_interactive::interactive_extension_ui::InteractiveExtensionUi>,
     tui_mode: maho_interactive::tui_renderer::TuiMode,
     theme: maho_interactive::theme::Theme,
     show_hardware_cursor: bool,
@@ -1319,7 +1319,6 @@ fn mount_screen(
     document_lines: &Rc<RefCell<Vec<String>>>,
     dock_lines: &Rc<RefCell<Vec<String>>>,
     rendered: &Rc<RefCell<RenderedMode>>,
-    link_notices: &Rc<RefCell<Vec<String>>>,
 ) -> MountedScreen {
     use maho_interactive::tui_renderer::{InteractiveTuiOptions, TuiMode, create_interactive_tui};
     let mut screen = create_interactive_tui(
@@ -1338,7 +1337,7 @@ fn mount_screen(
     // through the platform clipboard (flashing the real outcome) and honors fullscreenCopyOnSelect.
     if let maho_interactive::tui_renderer::InteractiveTui::Fullscreen(alt) = &mut screen {
         alt.set_open_url(Some(link_opener(
-            link_notices.clone(),
+            ui.clone(),
             crate::utils::open_browser::open_browser,
         )));
         let paste = right_click_paste.clone();
@@ -1704,6 +1703,22 @@ mod tests {
             interrupt.poll_recv(&mut context).is_pending(),
             "the handed-over program's Ctrl+C must not end the session"
         );
+    }
+
+    #[test]
+    fn a_link_that_cannot_be_opened_is_shown_as_a_warning() {
+        use maho_interactive::interactive_extension_ui::{InteractiveExtensionUi, UiRequest};
+        let (ui, mut requests) = InteractiveExtensionUi::channel(maho_ext_api::Theme::default());
+        link_opener(ui.clone(), |_| Ok::<(), String>(()))("https://example.com/a");
+        assert!(requests.try_recv().is_err());
+        link_opener(ui, |_| Err("xdg-open was not found"))("https://example.com/a");
+        let Ok(UiRequest::Notify(text, maho_ext_api::NotificationType::Warning)) =
+            requests.try_recv()
+        else {
+            panic!("a warning");
+        };
+        assert!(text.contains("xdg-open was not found"), "{text}");
+        assert!(text.contains("https://example.com/a"), "{text}");
     }
 
     #[test]
@@ -2277,21 +2292,6 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(5), parked)
             .await
             .expect("waker notifies parked waiter");
-    }
-
-    #[test]
-    fn a_link_that_cannot_be_opened_is_reported_with_the_reason() {
-        let notices = Rc::new(RefCell::new(Vec::<String>::new()));
-        link_opener(notices.clone(), |_| Ok::<(), String>(()))("https://example.com/a");
-        assert!(
-            notices.borrow().is_empty(),
-            "an opened link reports nothing"
-        );
-        link_opener(notices.clone(), |_| Err("xdg-open was not found"))("https://example.com/a");
-        assert_eq!(
-            *notices.borrow(),
-            ["Could not open the link: xdg-open was not found. https://example.com/a"]
-        );
     }
 
     /// A read that holds only Kitty key releases carries no key content: it must still reach the

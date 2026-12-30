@@ -56,6 +56,20 @@ fn an_unshifted_keysym_wins_and_a_shifted_one_needs_shift() {
 }
 
 #[test]
+fn a_character_without_a_keysym_does_not_match_an_empty_column() {
+    let keymap = keymap();
+
+    assert!(keymap.keysyms.contains(&Keysym::NoSymbol.raw()));
+    for ch in ['\u{fdd0}', '\u{1}', '\0'] {
+        assert_eq!(
+            keymap.strokes(KeyName::Char(ch)).unwrap_err().code,
+            ErrorCode::InvalidKey,
+            "{ch:?}"
+        );
+    }
+}
+
+#[test]
 fn strokes_add_shift_for_shifted_characters_and_carry_modifier_masks() {
     let keymap = keymap();
     let shift = Stroke {
