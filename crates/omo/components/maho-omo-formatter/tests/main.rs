@@ -7,5 +7,7 @@ mod cli_fallback;
 mod formatter;
 #[path = "policy.rs"]
 mod policy;
+#[path = "private_copy.rs"]
+mod private_copy;
 #[path = "semantics_regression.rs"]
 mod semantics_regression;

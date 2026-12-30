@@ -34,6 +34,7 @@ async fn test_daemon_ok_with_missing_or_nonobject_details_returns_unchanged() {
         1_000,
         Some(&daemon_format),
         None,
+        None,
     )
     .await;
 
