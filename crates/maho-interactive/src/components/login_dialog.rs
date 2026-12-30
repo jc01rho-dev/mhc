@@ -10,6 +10,7 @@ use maho_tui::components::input::{Input, InputOptions};
 use maho_tui::components::text::Text;
 use maho_tui::keybindings::get_keybindings;
 use maho_tui::tui::{Component, Focusable};
+use std::rc::Rc;
 use tokio::sync::oneshot;
 
 use super::keybinding_hints::key_hint;
@@ -39,7 +40,8 @@ impl Slot {
 /// senpi's `onComplete(success, message?)`.
 pub type LoginCompleteHandler = Box<dyn FnMut(bool, Option<&str>)>;
 pub type RenderRequest = Box<dyn FnMut()>;
-pub type OpenBrowser = Box<dyn FnMut(&str)>;
+/// senpi `openBrowser`; the error says why nothing opened.
+pub type OpenBrowser = Rc<dyn Fn(&str) -> Result<(), String>>;
 
 pub struct LoginDialogComponent {
     theme: Theme,
@@ -179,8 +181,18 @@ impl LoginDialogComponent {
             )));
         }
 
-        if let Some(open_browser) = &mut self.open_browser {
-            open_browser(url);
+        if let Some(open_browser) = &self.open_browser
+            && let Err(reason) = open_browser(url)
+        {
+            self.content.push(Slot::Blank);
+            self.content.push(Slot::text(Text::with_padding(
+                self.theme.fg(
+                    ThemeColor::Warning,
+                    &format!("Could not open the browser: {reason}. Open the link above yourself."),
+                ),
+                1,
+                0,
+            )));
         }
         self.request_render();
     }
@@ -432,5 +444,42 @@ impl Focusable for LoginDialogComponent {
     fn set_focused(&mut self, value: bool) {
         self.focused = value;
         self.input.set_focused(value);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::ColorMode;
+    use maho_tui::tui::Component;
+
+    fn dialog(open: OpenBrowser) -> LoginDialogComponent {
+        let theme = Theme::builtin("dark", ColorMode::Truecolor).expect("theme");
+        let mut dialog =
+            LoginDialogComponent::new(&theme, "p", Box::new(|_, _| {}), Some("P"), None);
+        dialog.set_open_browser(open);
+        dialog
+    }
+
+    #[test]
+    fn a_page_that_opens_adds_no_warning() {
+        let mut dialog = dialog(Rc::new(|_| Ok::<(), String>(())));
+        dialog.show_auth("https://example.com/a", None);
+        let screen = dialog.render(120).join("\n");
+        assert!(screen.contains("https://example.com/a"), "{screen}");
+        assert!(!screen.contains("Could not open the browser"), "{screen}");
+    }
+
+    #[test]
+    fn a_page_that_cannot_open_shows_the_reason_under_the_link() {
+        let mut dialog = dialog(Rc::new(|_| Err("xdg-open was not found".into())));
+        dialog.show_auth("https://example.com/a", None);
+        let screen = dialog.render(120).join("\n");
+        assert!(
+            screen.contains(
+                "Could not open the browser: xdg-open was not found. Open the link above yourself."
+            ),
+            "{screen}"
+        );
     }
 }

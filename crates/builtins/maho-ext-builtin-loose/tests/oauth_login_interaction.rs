@@ -200,7 +200,7 @@ fn a_progress_text_in_the_terminal_keeps_the_link() {
             mode,
             "Test".into(),
             None,
-            Arc::new(|_| {}),
+            Arc::new(|_| Ok(())),
         );
         login.notify(AuthEvent::AuthUrl {
             url: "https://example.test/a".into(),
@@ -291,5 +291,42 @@ async fn secret_prompt_uses_secret_option_only_when_ui_supports_it() {
     assert!(
         err.to_string()
             .contains("use the TUI or the host's settings route")
+    );
+}
+
+#[test]
+fn a_login_page_that_cannot_open_says_why_below_the_link() {
+    let notified = Arc::new(Mutex::new(Vec::new()));
+    let ui = Arc::new(DialogUi {
+        answer: None,
+        supports_secret: false,
+        recorded_secret: Default::default(),
+        refuse_secret: false,
+        notified: Some(notified.clone()),
+    });
+    let opened = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&opened);
+    let login = ExtensionLoginInteraction::new(
+        ui.clone(),
+        ExtensionMode::Tui,
+        "OpenAI".into(),
+        None,
+        Arc::new(move |url| {
+            seen.lock().expect("lock").push(url.to_owned());
+            Err("xdg-open was not found".into())
+        }),
+    );
+    login.notify(AuthEvent::AuthUrl {
+        url: "https://auth.example.com/authorize?code=1".into(),
+        instructions: None,
+    });
+    assert_eq!(
+        *opened.lock().expect("lock"),
+        ["https://auth.example.com/authorize?code=1"]
+    );
+    let notified = notified.lock().expect("lock");
+    assert_eq!(
+        notified[0],
+        "Open this URL to authorize OpenAI:\nhttps://auth.example.com/authorize?code=1\nCould not open the browser: xdg-open was not found. Open the link above yourself."
     );
 }

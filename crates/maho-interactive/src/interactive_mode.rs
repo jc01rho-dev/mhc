@@ -1448,6 +1448,8 @@ pub struct InteractiveMode {
     pending_keybindings_edit: Option<(std::path::PathBuf, String)>,
     /// Test override for the `/keybindings` editor command. Production uses `$VISUAL` / `$EDITOR`.
     keybindings_editor_override: Option<String>,
+    /// Opens the page of a browser login.
+    open_browser: crate::components::login_dialog::OpenBrowser,
     /// Right-click paste text, set when the parked clipboard read settles. `None` until then.
     parked_clipboard_text: Option<Option<String>>,
     /// Tree-copy clipboard work is parked; do not start the next editor submission until it settles.
@@ -3914,6 +3916,9 @@ impl InteractiveMode {
             tips_history_writes: 0,
             pending_keybindings_edit: None,
             keybindings_editor_override: None,
+            open_browser: Rc::new(|url| {
+                maho_core::utils::open_browser::open_browser(url).map_err(|error| error.to_string())
+            }),
             parked_clipboard_text: None,
             clipboard_blocks_submission: false,
             parked_submit_error: None,
@@ -12984,6 +12989,7 @@ impl InteractiveMode {
             Some(&provider.name),
             None,
         );
+        dialog.set_open_browser(self.open_browser.clone());
         if provider.id == "amazon-bedrock" && provider.auth_type == AuthSelectorAuthType::ApiKey {
             dialog.show_details(&[
                 self.theme.fg(
