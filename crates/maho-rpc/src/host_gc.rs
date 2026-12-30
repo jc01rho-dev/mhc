@@ -504,23 +504,22 @@ async fn socket_silence(socket: &str) -> Option<&'static str> {
         },
     }
 }
-/// The named pipe an endpoint serves, from the secret file beside its socket. `None` when no readable secret names
-/// one: a live host may still serve a pipe whose secret was lost, so such an endpoint proves nothing.
+/// The secret beside an endpoint's socket, which its named pipe is named after. `None` when it cannot be read: a live
+/// host may still serve a pipe whose secret was lost, so such an endpoint proves nothing.
 #[cfg(any(windows, test))]
-fn pipe_address_of(socket: &str) -> Option<String> {
-    use crate::socket_transport::{
-        read_socket_secret, resolve_socket_transport_address, socket_secret_path,
-    };
-    let secret = socket_secret_path(socket)
-        .ok()
-        .and_then(|file| read_socket_secret(Path::new(&file)).ok())?;
-    resolve_socket_transport_address(socket, "win32", Some(&secret)).ok()
+fn pipe_secret_of(socket: &str) -> Option<[u8; crate::socket_transport::SOCKET_SECRET_BYTES]> {
+    let file = crate::socket_transport::socket_secret_path(socket).ok()?;
+    crate::socket_transport::read_socket_secret(Path::new(&file)).ok()
 }
 /// The same evidence from the endpoint's named pipe. A live host may still serve a pipe whose secret file was lost, so
 /// a name that cannot be derived proves nothing (`credential_unavailable`).
 #[cfg(windows)]
 async fn socket_silence(socket: &str) -> Option<&'static str> {
-    let Some(address) = pipe_address_of(socket) else {
+    let address = pipe_secret_of(socket).and_then(|secret| {
+        crate::socket_transport::resolve_socket_transport_address(socket, "win32", Some(&secret))
+            .ok()
+    });
+    let Some(address) = address else {
         return Some(CREDENTIAL_UNAVAILABLE);
     };
     let opened = tokio::net::windows::named_pipe::ClientOptions::new().open(address);
@@ -1015,10 +1014,10 @@ mod credential_tests {
         (socket, paths)
     }
 
-    /// The evidence rule without a pipe to open: an endpoint whose secret names no pipe is unknown, any other is
+    /// The evidence rule without a pipe to open: an endpoint without a readable secret is unknown, any other is
     /// assumed to answer.
     async fn win32_probe(candidate: String) -> Option<&'static str> {
-        pipe_address_of(&candidate)
+        pipe_secret_of(&candidate)
             .is_none()
             .then_some(CREDENTIAL_UNAVAILABLE)
     }
@@ -1053,13 +1052,14 @@ mod credential_tests {
     }
 
     #[tokio::test]
-    async fn a_readable_secret_derives_the_pipe_name() {
+    async fn a_readable_secret_lets_the_pipe_be_asked() {
         let temp = tempfile::tempdir().expect("tempdir");
         let (socket, paths) = dead_endpoint(temp.path());
         let secret = crate::socket_transport::socket_secret_path(&socket).expect("secret path");
-        assert!(pipe_address_of(&socket).is_none());
-        crate::socket_transport::create_socket_secret(Path::new(&secret)).expect("secret");
-        assert!(pipe_address_of(&socket).is_some());
+        assert!(pipe_secret_of(&socket).is_none());
+        let created =
+            crate::socket_transport::create_socket_secret(Path::new(&secret)).expect("secret");
+        assert_eq!(pipe_secret_of(&socket), Some(created));
         let evidence = endpoint_in_use_by(&socket, &paths, win32_probe).await;
         assert_eq!(in_use(evidence), Some("reachable"));
     }
