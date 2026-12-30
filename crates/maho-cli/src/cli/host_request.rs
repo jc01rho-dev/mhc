@@ -295,7 +295,6 @@ pub fn build_host_request(
                     if_instance_id: terms.if_instance_id.clone(),
                     if_generation: terms.if_generation,
                     target_runtime_build_id: terms.target_runtime_build_id.clone(),
-                    allow_downgrade: parsed.allow_downgrade,
                 }
             });
             // mhc has no runtime build id function yet: `None` makes an idle handoff refuse (target_build_mismatch).
@@ -453,10 +452,7 @@ fn stale_handover_request(
         target: host_target(socket, agent_dir),
         options: Box::new(decoding_handoff_options(parsed, socket, agent_dir)),
         env_keys: Vec::new(),
-        handover: Some(maho_rpc::host_handover_request::IdleHandoverTerms {
-            allow_downgrade: parsed.allow_downgrade,
-            ..stale.terms
-        }),
+        handover: Some(stale.terms),
         client_runtime_build_id: stale.client_build,
     })
 }
@@ -525,7 +521,6 @@ fn stale_handover_terms(payload: &serde_json::Value) -> Option<StaleHandover> {
             if_instance_id: instance_id.to_owned(),
             if_generation: generation,
             target_runtime_build_id: client_build.to_owned(),
-            allow_downgrade: false,
         },
         client_build: Some(client_build.to_owned()),
     })
@@ -597,6 +592,49 @@ mod stale_handover_request_tests {
                 );
             }
             _ => panic!("expected a Handoff request"),
+        }
+    }
+
+    #[test]
+    fn a_downgrade_consent_is_set_on_the_handoff_options_and_a_stale_retry() {
+        let agent = std::path::Path::new("/agent");
+        let mut parsed = ensure_parsed("upgrade");
+        parsed.allow_downgrade = true;
+        let stale = stale_handover_request(
+            &parsed,
+            "/s",
+            agent,
+            &outcome(
+                maho_rpc::host_runner::HOST_EXIT_OK,
+                reuse("handover_pending"),
+            ),
+        )
+        .expect("stale request");
+        match stale {
+            HostRequest::Handoff { options, .. } => assert!(options.allow_downgrade),
+            _ => panic!("handoff"),
+        }
+        let mut parsed = parse_host_args(&["handoff".to_owned()]).expect("handoff args");
+        parsed.allow_downgrade = true;
+        parsed.handover = Some(crate::cli::host_handover_args::IdleHandoverTerms {
+            operation_id: "op".into(),
+            if_instance_id: "inst".into(),
+            if_generation: 1,
+            target_runtime_build_id: "sha256:bbb".into(),
+        });
+        match build_host_request(&parsed, "/s", agent).expect("idle request") {
+            HostRequest::Handoff {
+                options, handover, ..
+            } => {
+                assert!(options.allow_downgrade);
+                assert!(handover.is_some());
+            }
+            _ => panic!("handoff"),
+        }
+        parsed.allow_downgrade = false;
+        match build_host_request(&parsed, "/s", agent).expect("idle request") {
+            HostRequest::Handoff { options, .. } => assert!(!options.allow_downgrade),
+            _ => panic!("handoff"),
         }
     }
 
