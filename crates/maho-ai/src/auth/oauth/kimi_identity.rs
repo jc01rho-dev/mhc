@@ -236,6 +236,32 @@ mod tests {
     }
 
     #[test]
+    fn each_agent_folder_keeps_its_own_device_id() {
+        let first = tempfile::tempdir().expect("temp dir");
+        let second = tempfile::tempdir().expect("temp dir");
+        let mut vars: Vec<(&str, Option<&str>)> =
+            VARIABLES.into_iter().map(|name| (name, None)).collect();
+        vars.push(("HOME", None));
+        vars.push(("USERPROFILE", None));
+
+        let send = |folder: &std::path::Path| {
+            let mut layer = vars.clone();
+            layer.push(("MAHO_CODING_AGENT_DIR", folder.to_str()));
+            with_env_overrides(&layer, || header("X-Msh-Device-Id"))
+        };
+        let first_id = send(first.path());
+        let second_id = send(second.path());
+        assert_ne!(first_id, second_id);
+        assert_eq!(send(first.path()), first_id);
+        assert_eq!(send(second.path()), second_id);
+        for (folder, id) in [(first.path(), &first_id), (second.path(), &second_id)] {
+            let stored = std::fs::read_to_string(folder.join(DEVICE_ID_FILENAME))
+                .expect("the id is stored in its own folder");
+            assert_eq!(stored.trim(), id);
+        }
+    }
+
+    #[test]
     fn the_system_version_and_name_are_known() {
         let (version, name) = with_env_overrides(&[("HOSTNAME", None)], || {
             (header("X-Msh-Os-Version"), header("X-Msh-Device-Name"))

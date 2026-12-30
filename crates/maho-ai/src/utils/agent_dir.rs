@@ -47,18 +47,11 @@ fn agent_dir_with_home(
 }
 
 /// The home folder that `lookup` names, else the one of the operating-system account.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn home_dir(lookup: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
     maho_support::home_dir_from(
         |name| lookup(name).map(Into::into),
         maho_support::account_home,
     )
-}
-
-/// A browser has no home folder.
-#[cfg(target_arch = "wasm32")]
-pub(crate) fn home_dir(_lookup: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
-    None
 }
 
 #[cfg(test)]
