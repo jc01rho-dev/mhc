@@ -26,7 +26,8 @@ pub struct MonitoredMessageContentPart<'a> {
 pub struct MonitoredMessageEvent<'a> {
     pub role: &'a str,
     /// The assistant message's stop reason; errors, truncation, cancellation and native tool
-    /// turns have their own recovery owners and must not count as an empty reply.
+    /// turns have their own recovery owners and must not count as an empty reply. A tool call part
+    /// is progress of its own, whatever the stop reason says.
     pub stop_reason: Option<&'a str>,
     pub content: &'a [MonitoredMessageContentPart<'a>],
 }
@@ -80,10 +81,10 @@ pub fn begin_recovery(
     }
     let has_text = event.role != "assistant"
         || event.stop_reason.is_some_and(|reason| reason != "stop")
-        || event
-            .content
-            .iter()
-            .any(|part| part.kind == "text" && part.text.is_some_and(|text| !text.is_empty()));
+        || event.content.iter().any(|part| {
+            part.kind == "toolCall"
+                || (part.kind == "text" && part.text.is_some_and(|text| !text.is_empty()))
+        });
     if has_text {
         state.no_text_counter = 0;
         return false;

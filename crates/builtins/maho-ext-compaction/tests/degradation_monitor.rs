@@ -13,7 +13,7 @@ async fn deliver_with(
     text: Option<&str>,
     applied: bool,
     reason: &str,
-) -> (usize, Vec<&'static str>) {
+) -> (usize, Vec<String>) {
     let calls = Cell::new(0);
     let notices = RefCell::new(Vec::new());
     let content = [MonitoredMessageContentPart {
@@ -36,7 +36,7 @@ async fn deliver_with(
                 }
             }
         },
-        |line| notices.borrow_mut().push(line),
+        |line| notices.borrow_mut().push(line.to_owned()),
     )
     .await;
     (calls.get(), notices.into_inner())
@@ -46,7 +46,7 @@ async fn deliver(
     text: Option<&str>,
     applied: bool,
     reason: &str,
-) -> (usize, Vec<&'static str>) {
+) -> (usize, Vec<String>) {
     deliver_with(state, Some("stop"), text, applied, reason).await
 }
 #[tokio::test]
@@ -84,7 +84,7 @@ async fn recovery_clears_counter_and_notifies() {
     s.no_text_counter = 2;
     assert_eq!(
         deliver(&mut s, None, true, "ok").await,
-        (1, vec![RECOVERY_NOTIFICATION])
+        (1, vec![RECOVERY_NOTIFICATION.to_owned()])
     );
     assert_eq!(s.no_text_counter, 0);
 }
@@ -122,7 +122,7 @@ async fn unavailable_recovery_says_compaction_could_not_run() {
     s.no_text_counter = 2;
     assert_eq!(
         deliver(&mut s, None, false, "unavailable").await,
-        (1, vec![RECOVERY_UNAVAILABLE_NOTIFICATION])
+        (1, vec![RECOVERY_UNAVAILABLE_NOTIFICATION.to_owned()])
     );
     assert_eq!(s.recovery_attempts, 1);
 }
@@ -173,6 +173,36 @@ fn the_message_json_and_the_compaction_result_reach_the_monitor() {
         recovery_notification(&recovery_result(SpeculativeCompactionResult::Failed)),
         None
     );
+}
+#[tokio::test]
+async fn a_tool_call_part_is_progress_whatever_the_stop_reason() {
+    for stop_reason in [Some("toolUse"), Some("stop"), None] {
+        let mut s = state();
+        s.no_text_counter = 2;
+        let content = [MonitoredMessageContentPart {
+            kind: "toolCall",
+            text: None,
+        }];
+        assert_eq!(
+            deliver_with(&mut s, stop_reason, None, true, "ok").await,
+            (0, vec![])
+        );
+        assert_eq!(s.no_text_counter, 0);
+    }
+    let mut s = state();
+    s.no_text_counter = 2;
+    let content = [MonitoredMessageContentPart {
+        kind: "toolCall",
+        text: None,
+    }];
+    assert!(!begin_recovery(
+        &mut s,
+        &MonitoredMessageEvent {
+            role: "assistant",
+            stop_reason: None,
+            content: &content
+        }
+    ));
 }
 #[test]
 fn new_cycle_preserves_session_recovery_ceiling() {
