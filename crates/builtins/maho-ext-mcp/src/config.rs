@@ -1405,7 +1405,8 @@ fn resolved_server(
 }
 // config-extension.ts
 /// Resolve an extension-declared MCP server; a stdio declaration without an explicit `cwd` defaults to the
-/// extension's registration cwd. Extensions are never trusted to declare references.
+/// extension's registration cwd, and a remote one gets none so its identity holds in every folder.
+/// Extensions are never trusted to declare references.
 /// `agent_dir` keys the identity; `None` uses the process agent dir as upstream `hashConfig(config)` does.
 pub fn resolve_extension_mcp_server(
     name: &str,
@@ -1416,13 +1417,19 @@ pub fn resolve_extension_mcp_server(
 ) -> Result<ResolvedMcpServer, McpConfigValidationError> {
     crate::config_references::refuse_mcp_references(name, &raw)
         .map_err(|error| McpConfigValidationError(error.to_string()))?;
-    raw.cwd
-        .get_or_insert_with(|| registration_cwd.to_string_lossy().into_owned());
+    let mut config = normalize_server(raw);
+    // A remote server has no folder: its identity and saved catalog hold in every folder. A stdio
+    // declaration without an explicit `cwd` defaults to the extension's registration cwd.
+    if config.transport != Some(Transport::Http) {
+        config
+            .cwd
+            .get_or_insert_with(|| registration_cwd.to_string_lossy().into_owned());
+    }
     resolved_server(
         name.into(),
         McpServerSource::Extension,
         source_path.into(),
-        normalize_server(raw),
+        config,
         agent_dir,
     )
 }

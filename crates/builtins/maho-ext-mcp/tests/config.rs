@@ -505,6 +505,29 @@ fn extension_server_preserves_exposure_and_defaults_cwd() {
     assert_eq!(config.cwd.as_deref(), Some("/tmp/ext"));
     assert_eq!(config.exposure, Some(Exposure::Direct));
 }
+/// The saved tool catalog is keyed by this hash; a folder in it makes a lazy server connect per folder.
+#[test]
+fn http_extension_server_keeps_one_identity_in_every_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let hash_in = |folder: &str| {
+        let mut result = load(root.path(), true, &BTreeMap::new()).unwrap();
+        let remote = maho_ext_api::RegisteredMcpServerDeclaration {
+            name: "server".into(),
+            config: maho_ext_api::McpServerDeclaration {
+                transport: Some(maho_ext_api::McpTransport::Http),
+                url: Some("https://remote.example/mcp".into()),
+                ..Default::default()
+            },
+            extension_path: "<ext>".into(),
+            registration_cwd: folder.into(),
+        };
+        merge_extension_mcp_servers_in(&mut result, &[remote], Some(&root.path().join("agent")))
+            .unwrap();
+        result.servers["server"].config_hash.clone()
+    };
+    assert_eq!(hash_in("/tmp/a"), hash_in("/tmp/b"));
+}
+
 #[test]
 fn skill_server_starts_with_zero_active_tools() {
     let raw = serde_json::from_value(json!({"command":"node","directTools":true})).unwrap();
