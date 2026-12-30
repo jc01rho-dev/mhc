@@ -100,11 +100,12 @@ pub fn system_candidates(
             }));
         }
         "windows" => {
+            let set = |key: &str| env(key).filter(|value| !value.trim().is_empty());
             let program_files =
-                env("ProgramFiles").unwrap_or_else(|| "C:\\Program Files".to_owned());
+                set("ProgramFiles").unwrap_or_else(|| "C:\\Program Files".to_owned());
             let program_files_x86 =
-                env("ProgramFiles(x86)").unwrap_or_else(|| "C:\\Program Files (x86)".to_owned());
-            let local_app_data = env("LOCALAPPDATA")
+                set("ProgramFiles(x86)").unwrap_or_else(|| "C:\\Program Files (x86)".to_owned());
+            let local_app_data = set("LOCALAPPDATA")
                 .map(PathBuf::from)
                 .or_else(|| home.map(|home| home.join("AppData").join("Local")));
             let program_files = PathBuf::from(program_files);
@@ -274,6 +275,20 @@ mod tests {
                 "{candidates:?}"
             );
         }
+    }
+
+    /// A variable that is set but empty names no folder: no relative candidate may come of it.
+    #[test]
+    fn blank_windows_variables_do_not_name_the_working_folder() {
+        let blank = |_: &str| Some("  ".to_owned());
+        let windows = system_candidates("windows", None, None, &blank);
+        assert!(!windows.is_empty());
+        assert!(
+            windows
+                .iter()
+                .all(|path| path.to_string_lossy().contains(":\\")),
+            "{windows:?}"
+        );
     }
 
     #[test]
