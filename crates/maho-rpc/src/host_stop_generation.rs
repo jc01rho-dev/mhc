@@ -65,6 +65,16 @@ pub fn compare_stop_generation(
         crate::host_stop_start_time::process_start_time_is_unreadable(),
     )
 }
+/// `compare_stop_generation` with the platform's start-time readability given, so a platform's
+/// branch can be exercised by a test on any host.
+pub(crate) fn compare_stop_generation_with(
+    registered: Option<&crate::host_daemon_registration::RegisteredHost>,
+    expected: &HostStopGeneration,
+    start_time_unreadable: bool,
+) -> StopGenerationMatch {
+    compare_with(registered, expected, start_time_unreadable)
+}
+
 fn compare_with(
     registered: Option<&crate::host_daemon_registration::RegisteredHost>,
     expected: &HostStopGeneration,

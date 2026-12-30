@@ -263,9 +263,28 @@ fn rechecked_target(
     expected: &crate::host_stop_generation::HostStopGeneration,
     host: Option<&crate::host_protocol_info::HostProtocolInfo>,
 ) -> std::io::Result<Result<(u32, String), Option<StopHostOutcome>>> {
+    rechecked_target_with(
+        paths,
+        socket,
+        expected,
+        host,
+        crate::host_stop_start_time::process_start_time_is_unreadable(),
+    )
+}
+fn rechecked_target_with(
+    paths: &crate::host_daemon_paths::HostDaemonPaths,
+    socket: &str,
+    expected: &crate::host_stop_generation::HostStopGeneration,
+    host: Option<&crate::host_protocol_info::HostProtocolInfo>,
+    start_time_unreadable: bool,
+) -> std::io::Result<Result<(u32, String), Option<StopHostOutcome>>> {
     use crate::host_stop_generation::StopGenerationMatch;
     let current = crate::host_daemon_registration::read_host_registration(paths)?;
-    let matched = crate::host_stop_generation::compare_stop_generation(current.as_ref(), expected);
+    let matched = crate::host_stop_generation::compare_stop_generation_with(
+        current.as_ref(),
+        expected,
+        start_time_unreadable,
+    );
     if let Some(refusal) = generation_refusal(matched) {
         return Ok(Err(Some(refusal)));
     }
@@ -293,13 +312,15 @@ fn rechecked_target(
         ) {
             return Ok(Err(None));
         }
-        if host
-            .and_then(|host| host.instance_id.as_deref())
-            .is_some_and(|instance| instance != expected.instance_id)
-        {
-            return Ok(Err(Some(StopHostOutcome::Refuse {
-                reason: "stale_generation",
-            })));
+        if let Some(host) = host {
+            let Some(instance) = host.instance_id.as_deref() else {
+                return Ok(Err(None));
+            };
+            if instance != expected.instance_id {
+                return Ok(Err(Some(StopHostOutcome::Refuse {
+                    reason: "stale_generation",
+                })));
+            }
         }
     }
     Ok(Ok((expected.pid, expected.instance_id.clone())))
@@ -639,6 +660,62 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
         assert!(error.to_string().contains("immediate is for a hard stop"));
+    }
+    fn bound_record(
+        socket: &str,
+        temp: &std::path::Path,
+    ) -> crate::host_daemon_paths::HostDaemonPaths {
+        let paths = crate::host_daemon_paths::create_host_daemon_paths(socket, temp);
+        crate::host_daemon_paths::create_daemon_directories(&paths).unwrap();
+        crate::host_daemon_registration::write_host_registration(
+            &paths,
+            &crate::host_daemon_registration::HostRegistration {
+                pid: std::process::id(),
+                process_start_time: None,
+                socket: socket.into(),
+                instance_id: "i".into(),
+                generation: 1.0,
+                launch_profile_id: String::new(),
+                build: None,
+            },
+        )
+        .unwrap();
+        paths
+    }
+    #[test]
+    fn a_bound_stop_holds_when_the_answer_names_no_instance_and_refuses_another() {
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("host.sock");
+        let socket = socket.to_str().unwrap();
+        let paths = bound_record(socket, temp.path());
+        let expected = crate::host_stop_generation::HostStopGeneration {
+            instance_id: "i".into(),
+            generation: 1,
+            pid: std::process::id(),
+            process_start_time: None,
+        };
+        let other = crate::host_protocol_info::parse_host_protocol_info(
+            &serde_json::json!({"protocolVersion":1,"serverVersion":"1","capabilities":[],"instanceId":"other"}),
+        )
+        .unwrap();
+        let silent = crate::host_protocol_info::parse_host_protocol_info(
+            &serde_json::json!({"protocolVersion":1,"serverVersion":"1","capabilities":[]}),
+        )
+        .unwrap();
+        assert_eq!(
+            rechecked_target_with(&paths, socket, &expected, Some(&other), true).unwrap(),
+            Err(Some(StopHostOutcome::Refuse {
+                reason: "stale_generation"
+            }))
+        );
+        assert_eq!(
+            rechecked_target_with(&paths, socket, &expected, Some(&silent), true).unwrap(),
+            Err(None)
+        );
+        assert_eq!(
+            rechecked_target_with(&paths, socket, &expected, None, true).unwrap(),
+            Ok((std::process::id(), "i".to_owned()))
+        );
     }
     #[test]
     fn an_endpoint_nobody_registered_is_stale_for_a_bound_stop() {
