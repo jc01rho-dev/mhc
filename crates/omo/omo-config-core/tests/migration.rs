@@ -37,6 +37,74 @@ fn predicate_distinct_marker_allows_migration() {
 }
 
 #[test]
+fn lock_record_carries_a_nonce_that_renew_keeps() {
+    let file_system = MemoryMigrationFileSystem::new();
+    let fixture = migration_fixture();
+    let path = migration_lock_path(&fixture.env);
+    let now = Cell::new(10i64);
+    let clock = || now.get();
+    let lock = acquire_migration_lock(AcquireMigrationLockInput {
+        clock: &clock,
+        env: &fixture.env,
+        file_system: &file_system,
+        is_alive: &|_| true,
+        lease_duration_ms: Some(5),
+        pid: 100,
+    })
+    .expect("acquire lock")
+    .expect("lock acquired");
+    let acquired = parse_lock_record(&file_system.read(&path).unwrap()).expect("record");
+    let nonce = acquired.nonce.clone().expect("nonce");
+    assert!(!nonce.is_empty());
+
+    now.set(20);
+    lock.renew().expect("renew");
+    let renewed = parse_lock_record(&file_system.read(&path).unwrap()).expect("record");
+    assert_eq!(renewed.nonce.as_deref(), Some(nonce.as_str()));
+}
+
+#[test]
+fn compare_and_swap_file_operations_leave_a_mismatched_file_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let file_system = StdWriteFileSystem;
+    let path = format!("{}/lock", dir.path().to_string_lossy());
+    std::fs::write(&path, "mine").unwrap();
+    assert!(
+        !file_system
+            .remove_if_contents_match(&path, "other")
+            .unwrap()
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine");
+    assert!(file_system.remove_if_contents_match(&path, "mine").unwrap());
+    assert!(!std::path::Path::new(&path).exists());
+
+    std::fs::write(&path, "mine").unwrap();
+    assert!(
+        file_system
+            .replace_if_contents_match(&path, "mine", "next")
+            .unwrap()
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "next");
+    assert!(
+        !file_system
+            .replace_if_contents_match(&path, "stale", "next")
+            .unwrap()
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "next");
+
+    let leftovers: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name != "lock")
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "tombstones left behind: {leftovers:?}"
+    );
+}
+
+#[test]
 fn lock_expired_dead_process_takeover() {
     let file_system = MemoryMigrationFileSystem::new();
     let fixture = migration_fixture();

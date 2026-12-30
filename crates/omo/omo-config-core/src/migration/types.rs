@@ -15,6 +15,10 @@ pub type MigrationEnvironment = OmoConfigEnv;
 
 pub trait MigrationClock {
     fn now(&self) -> i64;
+    /// Waits between attempts; a test clock answers at once instead of sleeping.
+    fn sleep(&self, milliseconds: u64) {
+        std::thread::sleep(std::time::Duration::from_millis(milliseconds));
+    }
 }
 
 impl<F: Fn() -> i64> MigrationClock for F {
@@ -96,6 +100,28 @@ pub trait MigrationFileSystem: OmoConfigWriteFileSystem {
     fn remove_if_contents_match(&self, path: &str, expected: &str) -> Result<bool, FsError>;
 }
 
+/// Moves a file aside and puts it back unless the path was claimed meanwhile, so a lock is
+/// never removed or replaced on the strength of a check that another writer has already passed.
+/// The swap is one rename: a reader sees either the old file or none, never half of one.
+fn take_aside(normalized: &str, tag: &str) -> Result<Option<String>, FsError> {
+    let tombstone = format!("{normalized}.{tag}-{}", uuid::Uuid::new_v4());
+    match std::fs::rename(normalized, &tombstone) {
+        Ok(()) => Ok(Some(tombstone)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(FsError::from_io(error, normalized)),
+    }
+}
+/// Puts the file back when the path is still free; the link fails when someone else created it.
+fn restore_unless_claimed(tombstone: &str, normalized: &str) -> Result<(), FsError> {
+    let linked = match std::fs::hard_link(tombstone, normalized) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(FsError::from_io(error, normalized)),
+    };
+    let _ = std::fs::remove_file(tombstone);
+    linked
+}
+
 impl MigrationFileSystem for StdWriteFileSystem {
     fn replace_if_contents_match(
         &self,
@@ -104,28 +130,51 @@ impl MigrationFileSystem for StdWriteFileSystem {
         content: &str,
     ) -> Result<bool, FsError> {
         let normalized = to_posix_path(path);
-        if !self.exists(&normalized) {
+        let Some(tombstone) = take_aside(&normalized, "replacing")? else {
             return Ok(false);
-        }
-        let current = self.read(&normalized)?;
+        };
+        let current = match std::fs::read_to_string(&tombstone) {
+            Ok(current) => current,
+            Err(error) => {
+                let _ = restore_unless_claimed(&tombstone, &normalized);
+                return Err(FsError::from_io(error, &tombstone));
+            }
+        };
         if current != expected {
+            restore_unless_claimed(&tombstone, &normalized)?;
             return Ok(false);
         }
-        self.write(&normalized, content)?;
-        Ok(true)
+        if let Err(error) = std::fs::write(&tombstone, content) {
+            let _ = restore_unless_claimed(&tombstone, &normalized);
+            return Err(FsError::from_io(error, &tombstone));
+        }
+        let linked = std::fs::hard_link(&tombstone, &normalized);
+        let _ = std::fs::remove_file(&tombstone);
+        match linked {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(error) => Err(FsError::from_io(error, &normalized)),
+        }
     }
 
     fn remove_if_contents_match(&self, path: &str, expected: &str) -> Result<bool, FsError> {
         let normalized = to_posix_path(path);
-        if !self.exists(&normalized) {
+        let Some(tombstone) = take_aside(&normalized, "removing")? else {
             return Ok(false);
+        };
+        let current = match std::fs::read_to_string(&tombstone) {
+            Ok(current) => current,
+            Err(error) => {
+                let _ = restore_unless_claimed(&tombstone, &normalized);
+                return Err(FsError::from_io(error, &tombstone));
+            }
+        };
+        if current == expected {
+            let _ = std::fs::remove_file(&tombstone);
+            return Ok(true);
         }
-        let current = self.read(&normalized)?;
-        if current != expected {
-            return Ok(false);
-        }
-        self.unlink(&normalized)?;
-        Ok(true)
+        restore_unless_claimed(&tombstone, &normalized)?;
+        Ok(false)
     }
 }
 
