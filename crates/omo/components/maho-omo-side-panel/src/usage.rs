@@ -312,6 +312,14 @@ fn credential(auth: &Value, pool: &Value, providers: &[&str], at: u64) -> Option
             .and_then(Value::as_str)
             .is_some_and(|token| token.len() >= MIN_ACCESS_TOKEN_LENGTH)
     };
+    // A stored OAuth token, or a claude CLI account, which keeps its token in the CLI's own store
+    // (senpi#4436). An account the engine retired until it signs in again never serves.
+    let can_serve = |account: &Value| {
+        if account.get("store").and_then(Value::as_str) == Some("claude-cli") {
+            return account.get("signInRequired").is_none();
+        }
+        usable(account)
+    };
     for provider in providers {
         let Some(node) = auth.get(*provider) else {
             continue;
@@ -321,17 +329,38 @@ fn credential(auth: &Value, pool: &Value, providers: &[&str], at: u64) -> Option
             .and_then(Value::as_array)
             .filter(|accounts| !accounts.is_empty())
         {
-            let pinned = accounts
-                .iter()
-                .find(|account| account.get("name") == node.get("pinned"))
-                .or_else(|| accounts.first())?;
-            let serving = if health(pinned) == "ok" && usable(pinned) {
+            let pinned_name = node
+                .get("pinned")
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty());
+            let pinned_stored = accounts.iter().find(|account| {
+                account
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.is_empty())
+                    == pinned_name
+            });
+            // A pin that names no stored account is an env token slot. Name that pin so the record
+            // lookup stays on it and then the env record; an empty credential would draw the newest
+            // record, which can be a stored account the engine is not serving.
+            if let Some(pinned_name) = pinned_name
+                && pinned_stored.is_none()
+            {
+                let slot = json!({"name": pinned_name});
+                return Some(Credential {
+                    account: Some(pinned_name.to_owned()),
+                    pinned: None,
+                    state: health(&slot),
+                });
+            }
+            let pinned = pinned_stored.or_else(|| accounts.first())?;
+            let serving = if health(pinned) == "ok" && can_serve(pinned) {
                 Some(pinned)
             } else {
                 accounts
                     .iter()
-                    .find(|account| health(account) == "ok" && usable(account))
-                    .or_else(|| (health(pinned) == "stale" && usable(pinned)).then_some(pinned))
+                    .find(|account| health(account) == "ok" && can_serve(account))
+                    .or_else(|| (health(pinned) == "stale" && can_serve(pinned)).then_some(pinned))
             };
             if let Some(serving) = serving {
                 let account = serving
@@ -363,6 +392,97 @@ fn credential(auth: &Value, pool: &Value, providers: &[&str], at: u64) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn cli_account(name: &str, extra: Value) -> Value {
+        let mut account = json!({
+            "name": name,
+            "source": "login",
+            "store": "claude-cli",
+            "dirId": format!("{name:0<32}"),
+        });
+        if let (Some(map), Some(extra)) = (account.as_object_mut(), extra.as_object()) {
+            for (key, value) in extra {
+                map.insert(key.clone(), value.clone());
+            }
+        }
+        account
+    }
+    fn cli_auth(pinned: &str, accounts: Vec<Value>) -> Value {
+        json!({"anthropic-subscription": {
+            "type": "oauth",
+            "access": "t".repeat(50),
+            "refresh": "t".repeat(50),
+            "accounts": accounts,
+            "pinned": pinned,
+        }})
+    }
+    #[test]
+    fn a_pinned_claude_cli_account_in_cooldown_fails_over_to_the_healthy_one() {
+        let auth = cli_auth(
+            "work",
+            vec![
+                cli_account("my", json!({})),
+                cli_account("work", json!({"blockedUntil": 61_000})),
+            ],
+        );
+        let selected = credential(&auth, &Value::Null, &["anthropic-subscription"], 1_000)
+            .expect("a healthy account");
+        assert_eq!(selected.account.as_deref(), Some("my"));
+        assert_eq!(selected.pinned.as_deref(), Some("work"));
+        assert_eq!(selected.state, "ok");
+    }
+    #[test]
+    fn a_healthy_pinned_claude_cli_account_is_named() {
+        let auth = cli_auth(
+            "my",
+            vec![cli_account("my", json!({})), cli_account("work", json!({}))],
+        );
+        let selected = credential(&auth, &Value::Null, &["anthropic-subscription"], 1_000)
+            .expect("the pinned account");
+        assert_eq!(selected.account.as_deref(), Some("my"));
+        assert_eq!(selected.pinned, None);
+        assert_eq!(selected.state, "ok");
+    }
+    #[test]
+    fn a_claude_cli_account_that_must_sign_in_again_does_not_serve() {
+        let auth = cli_auth(
+            "old",
+            vec![
+                cli_account("old", json!({"signInRequired": "legacy_sign_in_retired"})),
+                cli_account("my", json!({})),
+            ],
+        );
+        let selected = credential(&auth, &Value::Null, &["anthropic-subscription"], 1_000)
+            .expect("the healthy account");
+        assert_eq!(selected.account.as_deref(), Some("my"));
+        assert_eq!(selected.pinned.as_deref(), Some("old"));
+        assert_eq!(selected.state, "ok");
+    }
+    #[test]
+    fn a_pinned_env_slot_is_named_among_claude_cli_accounts() {
+        let auth = cli_auth(
+            "env",
+            vec![cli_account("my", json!({})), cli_account("work", json!({}))],
+        );
+        let selected = credential(&auth, &Value::Null, &["anthropic-subscription"], 1_000)
+            .expect("the env slot");
+        assert_eq!(selected.account.as_deref(), Some("env"));
+        assert_eq!(selected.pinned, None);
+        assert_eq!(selected.state, "ok");
+    }
+    #[test]
+    fn a_cooled_env_slot_stays_named_and_marked() {
+        let auth = cli_auth(
+            "env",
+            vec![cli_account("my", json!({})), cli_account("work", json!({}))],
+        );
+        let pool = json!({"providers": {"anthropic-subscription": {"lanes": {"stored": {"slots": {
+            "env": {"cooldownUntil": 61_000}
+        }}}}}});
+        let selected =
+            credential(&auth, &pool, &["anthropic-subscription"], 1_000).expect("the env slot");
+        assert_eq!(selected.account.as_deref(), Some("env"));
+        assert_eq!(selected.state, "cooldown");
+    }
     #[test]
     fn pool_failover_keeps_token_and_label_on_the_same_account() {
         let pinned = "p".repeat(50);
