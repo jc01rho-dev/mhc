@@ -4,8 +4,8 @@ use crate::{
     supervisor::MemoryModuleSupervisor,
 };
 use maho_ext_api::{
-    EventKind, EventResult, ExtensionApi, ExtensionContext, ExtensionFailure, ExtensionUi,
-    NotificationType,
+    BusSubscription, EventBus, EventKind, EventResult, ExtensionApi, ExtensionContext,
+    ExtensionFailure, ExtensionUi, NotificationType,
 };
 use std::{
     collections::BTreeMap,
@@ -131,8 +131,8 @@ impl MemoryComponent {
     /// (omo#17945).
     fn attach_reload_listener(
         self: &Arc<Self>,
-        events: &maho_core::event_bus::EventBus,
-        slot: &Mutex<Option<maho_core::event_bus::EventSubscription>>,
+        events: &EventBus,
+        slot: &Mutex<Option<BusSubscription>>,
     ) {
         let mut attached = slot
             .lock()
@@ -279,8 +279,7 @@ impl MemoryComponent {
         .map_err(|error| format!("memory filesystem policy registration failed: {error}"))?;
         register_static(api);
         // The listener attaches with the first session that reaches the session map.
-        let subscription: Arc<Mutex<Option<maho_core::event_bus::EventSubscription>>> =
-            Arc::new(Mutex::new(None));
+        let subscription: Arc<Mutex<Option<BusSubscription>>> = Arc::new(Mutex::new(None));
         let this = self.clone();
         let sync_runner = self.sync_runner();
         let handle = ExtensionApi::new(
@@ -599,7 +598,7 @@ mod reload_listener_tests {
                     ui: None,
                 },
             );
-        let bus = maho_core::event_bus::EventBus::new();
+        let bus = EventBus::default();
         let slot = Mutex::new(None);
         component.attach_reload_listener(&bus, &slot);
         enabled.store(false, Ordering::SeqCst);
