@@ -574,7 +574,7 @@ mod tests {
             assert_eq!(Path::new(&normalize_windows_shell_path("/tmp", temp)), temp);
             for (decoded, expected) in [
                 ("/tmp/a b", r"C:\Temp\a b"),
-                ("/C:/tmp/x", "C:/tmp/x"),
+                ("/C:/tmp/x", r"C:\tmp\x"),
                 ("/tmpfile", r"\tmpfile"),
             ] {
                 assert_eq!(windows_file_url_path(decoded, temp), expected);
