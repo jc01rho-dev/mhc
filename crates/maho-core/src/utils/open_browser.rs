@@ -36,11 +36,7 @@ impl std::error::Error for OpenError {}
 /// Opens `target` with the first launcher of this system that starts, detached from this process.
 pub fn open_browser(target: &str) -> Result<(), OpenError> {
     let os = std::env::consts::OS;
-    let wsl = maho_tui::wsl_session::is_wsl_session(
-        &maho_support::utf8_env(),
-        os,
-        std::path::Path::new("/proc/version"),
-    );
+    let wsl = maho_tui::wsl_session::is_current_wsl_session();
     open_with(target, launchers(os, wsl), spawn_detached)
 }
 
