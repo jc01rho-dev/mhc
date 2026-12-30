@@ -314,7 +314,7 @@ impl OmoConfigWriteFileSystem for ReleaseContentionFileSystem {
         if path.ends_with(".migration.lock.guard") {
             let attempts = self.guard_write_attempts.get() + 1;
             self.guard_write_attempts.set(attempts);
-            if self.block_guard_writes.get() || !self.release_guard_after_read || attempts == 1 {
+            if self.block_guard_writes.get() || (self.release_guard_after_read && attempts == 1) {
                 let stale = format!("{}\n", json!({ "leaseExpiresAt": 1_000, "pid": 99 }));
                 let _ = self.inner.write(path, &stale);
                 return Err(FsError::exists(format!("Already exists {path}")));
