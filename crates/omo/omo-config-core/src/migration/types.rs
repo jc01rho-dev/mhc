@@ -111,15 +111,39 @@ fn take_aside(normalized: &str, tag: &str) -> Result<Option<String>, FsError> {
         Err(error) => Err(FsError::from_io(error, normalized)),
     }
 }
-/// Puts the file back when the path is still free; the link fails when someone else created it.
-fn restore_unless_claimed(tombstone: &str, normalized: &str) -> Result<(), FsError> {
-    let linked = match std::fs::hard_link(tombstone, normalized) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-        Err(error) => Err(FsError::from_io(error, normalized)),
-    };
+/// Creates the path with `content` only when it is free; `create_new` refuses an existing file
+/// the way a hard link does, which keeps this working on filesystems without links.
+fn create_exclusive(path: &str, content: &str) -> Result<bool, FsError> {
+    use std::io::Write;
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(mut file) => {
+            file.write_all(content.as_bytes())
+                .map_err(|error| FsError::from_io(error, path))?;
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(FsError::from_io(error, path)),
+    }
+}
+/// Publishes `content` at `path` unless the path was claimed meanwhile. A link is the direct
+/// way; where the filesystem refuses links, an exclusive create says the same thing.
+fn publish(tombstone: &str, path: &str, content: &str) -> Result<bool, FsError> {
+    match std::fs::hard_link(tombstone, path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(_) => create_exclusive(path, content),
+    }
+}
+/// Puts the file back when the path is still free. The moved-aside file is kept whenever it
+/// could not be put back, so the content is never lost.
+fn restore_unless_claimed(tombstone: &str, normalized: &str, content: &str) -> Result<(), FsError> {
+    publish(tombstone, normalized, content)?;
     let _ = std::fs::remove_file(tombstone);
-    linked
+    Ok(())
 }
 
 impl MigrationFileSystem for StdWriteFileSystem {
@@ -141,20 +165,16 @@ impl MigrationFileSystem for StdWriteFileSystem {
             }
         };
         if current != expected {
-            restore_unless_claimed(&tombstone, &normalized)?;
+            restore_unless_claimed(&tombstone, &normalized, &current)?;
             return Ok(false);
         }
         if let Err(error) = std::fs::write(&tombstone, content) {
-            let _ = restore_unless_claimed(&tombstone, &normalized);
+            let _ = restore_unless_claimed(&tombstone, &normalized, &current);
             return Err(FsError::from_io(error, &tombstone));
         }
-        let linked = std::fs::hard_link(&tombstone, &normalized);
+        let published = publish(&tombstone, &normalized, content)?;
         let _ = std::fs::remove_file(&tombstone);
-        match linked {
-            Ok(()) => Ok(true),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-            Err(error) => Err(FsError::from_io(error, &normalized)),
-        }
+        Ok(published)
     }
 
     fn remove_if_contents_match(&self, path: &str, expected: &str) -> Result<bool, FsError> {
@@ -173,7 +193,7 @@ impl MigrationFileSystem for StdWriteFileSystem {
             let _ = std::fs::remove_file(&tombstone);
             return Ok(true);
         }
-        restore_unless_claimed(&tombstone, &normalized)?;
+        restore_unless_claimed(&tombstone, &normalized, &current)?;
         Ok(false)
     }
 }

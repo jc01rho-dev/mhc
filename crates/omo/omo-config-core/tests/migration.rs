@@ -64,6 +64,41 @@ fn lock_record_carries_a_nonce_that_renew_keeps() {
 }
 
 #[test]
+fn lock_record_nonce_is_validated_but_optional() {
+    assert!(parse_lock_record(r#"{"pid":1,"leaseExpiresAt":5}"#).is_some());
+    assert!(parse_lock_record(r#"{"pid":1,"leaseExpiresAt":5,"nonce":"n"}"#).is_some());
+    assert!(parse_lock_record(r#"{"pid":1,"leaseExpiresAt":5,"nonce":""}"#).is_none());
+    assert!(parse_lock_record(r#"{"pid":1,"leaseExpiresAt":5,"nonce":7}"#).is_none());
+}
+
+#[test]
+fn a_stale_owner_release_leaves_the_new_owners_lock_alone() {
+    let file_system = MemoryMigrationFileSystem::new();
+    let fixture = migration_fixture();
+    let path = migration_lock_path(&fixture.env);
+    let now = Cell::new(10i64);
+    let clock = || now.get();
+    let stale = acquire_migration_lock(AcquireMigrationLockInput {
+        clock: &clock,
+        env: &fixture.env,
+        file_system: &file_system,
+        is_alive: &|_| true,
+        lease_duration_ms: Some(5),
+        pid: 100,
+    })
+    .expect("acquire lock")
+    .expect("lock acquired");
+
+    // Another writer took the lock over after the lease ran out.
+    let newer = lease_content_with_nonce(200, 1000, 5, "newer");
+    now.set(1000);
+    file_system.write(&path, &newer).unwrap();
+    stale.release().expect("release");
+
+    assert_eq!(file_system.read(&path).unwrap(), newer);
+}
+
+#[test]
 fn compare_and_swap_file_operations_leave_a_mismatched_file_alone() {
     let dir = tempfile::tempdir().unwrap();
     let file_system = StdWriteFileSystem;

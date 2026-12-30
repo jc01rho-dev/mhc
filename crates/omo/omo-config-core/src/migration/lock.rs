@@ -79,19 +79,15 @@ impl<'a> MigrationLock<'a> {
             self.is_alive,
         )?;
         let owned = self.owned_content.borrow().clone();
-        match guard_content {
-            Some(guard) => {
-                let _ = self
-                    .file_system
-                    .remove_if_contents_match(&self.path, &owned);
-                release_mutation_guard(&self.env, self.file_system, &guard);
-            }
-            None => {
-                let _ = self
-                    .file_system
-                    .remove_if_contents_match(&self.path, &owned);
-            }
-        }
+        // Without the guard another writer may be replacing the same file; its removal of the
+        // lock is then checked against the content, and leaving it to that writer loses nothing.
+        let Some(guard) = guard_content else {
+            return Ok(());
+        };
+        let _ = self
+            .file_system
+            .remove_if_contents_match(&self.path, &owned);
+        release_mutation_guard(&self.env, self.file_system, &guard);
         Ok(())
     }
 }
