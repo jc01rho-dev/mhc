@@ -10,16 +10,14 @@ fn state() -> DegradationMonitorState {
 async fn deliver_with(
     state: &mut DegradationMonitorState,
     stop_reason: Option<&str>,
+    kind: &str,
     text: Option<&str>,
     applied: bool,
     reason: &str,
 ) -> (usize, Vec<String>) {
     let calls = Cell::new(0);
     let notices = RefCell::new(Vec::new());
-    let content = [MonitoredMessageContentPart {
-        kind: if text.is_some() { "text" } else { "step-start" },
-        text,
-    }];
+    let content = [MonitoredMessageContentPart { kind, text }];
     handle_message_end(
         state,
         MonitoredMessageEvent {
@@ -47,7 +45,15 @@ async fn deliver(
     applied: bool,
     reason: &str,
 ) -> (usize, Vec<String>) {
-    deliver_with(state, Some("stop"), text, applied, reason).await
+    deliver_with(
+        state,
+        Some("stop"),
+        if text.is_some() { "text" } else { "step-start" },
+        text,
+        applied,
+        reason,
+    )
+    .await
 }
 #[tokio::test]
 async fn text_does_not_increment_counter() {
@@ -132,13 +138,18 @@ async fn a_turn_that_stopped_for_a_tool_is_progress() {
     s.no_text_counter = 2;
     for stop_reason in ["toolUse", "error", "aborted", "length"] {
         assert_eq!(
-            deliver_with(&mut s, Some(stop_reason), None, true, "ok").await,
+            deliver_with(&mut s, Some(stop_reason), "step-start", None, true, "ok").await,
             (0, vec![])
         );
         assert_eq!(s.no_text_counter, 0);
         s.no_text_counter = 2;
     }
-    assert_eq!(deliver_with(&mut s, None, None, true, "ok").await.0, 1);
+    assert_eq!(
+        deliver_with(&mut s, None, "step-start", None, true, "ok")
+            .await
+            .0,
+        1
+    );
     let mut s = state();
     s.no_text_counter = 2;
     assert_eq!(deliver(&mut s, None, true, "ok").await.0, 1);
@@ -180,7 +191,7 @@ async fn a_tool_call_part_is_progress_whatever_the_stop_reason() {
         let mut s = state();
         s.no_text_counter = 2;
         assert_eq!(
-            deliver_with(&mut s, stop_reason, None, true, "ok").await,
+            deliver_with(&mut s, stop_reason, "toolCall", None, true, "ok").await,
             (0, vec![])
         );
         assert_eq!(s.no_text_counter, 0);
