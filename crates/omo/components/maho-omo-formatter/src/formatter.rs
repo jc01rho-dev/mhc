@@ -420,10 +420,46 @@ pub async fn format_one(
             };
         }
     };
+    let before_stat = match fs::metadata(file_path).await {
+        Ok(stat) => stat,
+        Err(_) => {
+            return FormatResult {
+                status: FormatStatus::Unchanged,
+                added: 0,
+                removed: 0,
+            };
+        }
+    };
+
+    // Format a private copy beside the file: a formatter that partly corrupts its input before
+    // failing then never reaches the file the user owns.
+    let work_dir = match tempfile::Builder::new()
+        .prefix(".omo-formatter-")
+        .tempdir_in(file_path.parent().unwrap_or(cwd))
+    {
+        Ok(dir) => dir,
+        Err(_) => {
+            return FormatResult {
+                status: FormatStatus::Unchanged,
+                added: 0,
+                removed: 0,
+            };
+        }
+    };
+    let work_path = work_dir
+        .path()
+        .join(file_path.file_name().unwrap_or_default());
+    if fs::copy(file_path, &work_path).await.is_err() {
+        return FormatResult {
+            status: FormatStatus::Unchanged,
+            added: 0,
+            removed: 0,
+        };
+    }
 
     let mut cmd_parts = vec![binary_path];
     cmd_parts.extend(formatter.args.clone());
-    cmd_parts.push(file_path.to_string_lossy().into_owned());
+    cmd_parts.push(work_path.to_string_lossy().into_owned());
 
     #[cfg(windows)]
     let platform = SpawnPlatform::Windows;
@@ -470,7 +506,6 @@ pub async fn format_one(
     match exit_res {
         Ok(Ok(status)) => {
             if !status.success() {
-                let _ = fs::write(file_path, &before).await;
                 return FormatResult {
                     status: FormatStatus::Unchanged,
                     added: 0,
@@ -487,7 +522,6 @@ pub async fn format_one(
         }
         Err(_) => {
             let _ = child.kill().await;
-            let _ = fs::write(file_path, &before).await;
             return FormatResult {
                 status: FormatStatus::Unchanged,
                 added: 0,
@@ -496,7 +530,7 @@ pub async fn format_one(
         }
     }
 
-    let after = match fs::read_to_string(file_path).await {
+    let after = match fs::read_to_string(&work_path).await {
         Ok(text) => text,
         Err(_) => {
             return FormatResult {
@@ -507,7 +541,48 @@ pub async fn format_one(
         }
     };
 
+    // The user's file is written only while it is still what was handed to the formatter: same
+    // size, same modification time and the same bytes. A concurrent edit wins over the format.
+    let current_stat = match fs::metadata(file_path).await {
+        Ok(stat) => stat,
+        Err(_) => {
+            return FormatResult {
+                status: FormatStatus::Unchanged,
+                added: 0,
+                removed: 0,
+            };
+        }
+    };
+    let current = match fs::read_to_string(file_path).await {
+        Ok(text) => text,
+        Err(_) => {
+            return FormatResult {
+                status: FormatStatus::Unchanged,
+                added: 0,
+                removed: 0,
+            };
+        }
+    };
+    if current_stat.len() != before_stat.len()
+        || current_stat.modified().ok() != before_stat.modified().ok()
+        || current != before
+    {
+        return FormatResult {
+            status: FormatStatus::Unchanged,
+            added: 0,
+            removed: 0,
+        };
+    }
+
     if after == before {
+        return FormatResult {
+            status: FormatStatus::Unchanged,
+            added: 0,
+            removed: 0,
+        };
+    }
+
+    if fs::write(file_path, &after).await.is_err() {
         return FormatResult {
             status: FormatStatus::Unchanged,
             added: 0,
