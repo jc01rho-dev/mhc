@@ -185,6 +185,22 @@ struct WorkerConfig {
     check_runtime: bool,
     names: Arc<Mutex<BTreeMap<String, DeviceNameLookup>>>,
     listeners: Arc<Mutex<Vec<SyncChange>>>,
+    /// Why each held repo runs no engine, as last logged: every bind tries an idle repo again,
+    /// and only news is a line.
+    idle_said: Arc<Mutex<HashMap<PathBuf, String>>>,
+}
+
+/// Logs why a held repo runs no engine, once per distinct line until the repo is released, an
+/// engine starts, or the reason changes.
+fn say_idle(cfg: &WorkerConfig, repo: &Path, line: &str, identity: &str) {
+    {
+        let mut said = lock(&cfg.idle_said);
+        if said.get(repo).is_some_and(|last| last == line) {
+            return;
+        }
+        said.insert(repo.to_path_buf(), line.to_owned());
+    }
+    cfg.logger.info(line, identity);
 }
 
 struct Running {
@@ -222,8 +238,12 @@ async fn start_engine(
         }),
         Ok(SyncSessionResolution::SignedOut) => None,
         Ok(SyncSessionResolution::Idle(reason)) => {
-            cfg.logger
-                .info(&format!("sync idle: {reason:?}"), &identity);
+            say_idle(
+                cfg,
+                &paths.repo,
+                &format!("sync idle: {reason:?}"),
+                &identity,
+            );
             return Outcome::Idle;
         }
         Err(error) => {
@@ -241,7 +261,7 @@ async fn start_engine(
             .insert(identity.clone(), lookup);
     }
     let Some(session) = session else {
-        cfg.logger.info(SYNC_IDLE_NO_DEVICE_SESSION, &identity);
+        say_idle(cfg, &paths.repo, SYNC_IDLE_NO_DEVICE_SESSION, &identity);
         return Outcome::Idle;
     };
     if cfg.check_runtime
@@ -305,7 +325,9 @@ async fn start_engine(
             return Outcome::Idle;
         }
         Ok(None) => {
-            cfg.logger.info(
+            say_idle(
+                cfg,
+                &paths.repo,
                 "memory sync idle: another OmO process on this device is syncing this memory",
                 &identity,
             );
@@ -325,6 +347,7 @@ async fn start_engine(
         }));
     }
     device.engine.start();
+    lock(&cfg.idle_said).remove(&paths.repo);
     // The watch callback runs on a notify thread; hand each change to a local task that owns the
     // (non-Send) device handle. Dropping the watcher drops the sender and ends that task.
     let (changes, mut received) = mpsc::unbounded_channel::<()>();
@@ -589,12 +612,28 @@ impl Shared {
                 );
             }
         }
+        let held = {
+            let mut repos = lock(&self.repos);
+            repos.get_mut(&paths.repo).map(|held| {
+                held.users += 1;
+                (held.launch, held.ready.clone())
+            })
+        };
+        if let Some((launch, mut ready)) = held {
+            // Another OmO process may have turned sync back on since this repo went idle, and
+            // nothing told this one: a held repo whose last pass ended idle is started again.
+            let outcome = ready
+                .wait_for(Option::is_some)
+                .await
+                .ok()
+                .and_then(|value| value.clone());
+            if matches!(outcome, Some(Outcome::Idle)) {
+                self.clone().resume(paths, identity, launch).await;
+            }
+            return;
+        }
         let ready = {
             let mut repos = lock(&self.repos);
-            if let Some(held) = repos.get_mut(&paths.repo) {
-                held.users += 1;
-                return;
-            }
             let repo = paths.repo.clone();
             let held = self.clone().launch(Launch {
                 identity,
@@ -606,6 +645,35 @@ impl Shared {
             });
             let ready = held.ready.clone();
             repos.insert(repo, held);
+            ready
+        };
+        ready_outcome(ready).await;
+    }
+
+    /// Starts a held repo again when it runs no engine: turned off, signed out, or synced by another
+    /// OmO process until now. One that still cannot sync stays idle.
+    async fn resume(self: Arc<Self>, paths: MemoryIdentityPaths, identity: String, launch: u64) {
+        let repo = paths.repo.clone();
+        let pending = lock(&self.closing).get(&repo).map(|(_, done)| done.clone());
+        if let Some(mut done) = pending {
+            let _ = tokio::time::timeout(self.close_wait, done.wait_for(|closed| *closed)).await;
+        }
+        let ready = {
+            let mut repos = lock(&self.repos);
+            let users = match repos.get(&repo) {
+                Some(current) if current.launch == launch => current.users,
+                _ => return,
+            };
+            let resumed = self.clone().launch(Launch {
+                identity,
+                paths,
+                users,
+                retry_ms: self.deferred_retry_ms,
+                previous_retry_ms: 0,
+                quiet_ms: 0,
+            });
+            let ready = resumed.ready.clone();
+            repos.insert(repo, resumed);
             ready
         };
         ready_outcome(ready).await;
@@ -623,6 +691,7 @@ impl Shared {
             }
             let ready = held.ready.clone();
             repos.remove(&repo);
+            lock(&self.cfg.idle_said).remove(&repo);
             let (publish, done) = watch::channel(false);
             let id = self.next_close.fetch_add(1, Ordering::Relaxed);
             lock(&self.closing).insert(repo.clone(), (id, done));
@@ -708,6 +777,7 @@ pub fn create_sync_runner(options: SyncRunnerOptions) -> Arc<dyn SyncRunner> {
             check_runtime,
             names: Arc::default(),
             listeners: Arc::default(),
+            idle_said: Arc::default(),
         },
         close_wait: options
             .close_wait
@@ -861,6 +931,7 @@ mod tests {
                 check_runtime: true,
                 names: Arc::default(),
                 listeners: Arc::default(),
+                idle_said: Arc::default(),
             },
             close_wait: options
                 .close_wait
@@ -896,6 +967,92 @@ mod tests {
                 |(level, message, _)| level == "info" && message == SYNC_IDLE_NO_DEVICE_SESSION
             )
         );
+        tokio::time::timeout(BOUND, runner.release(&paths.repo))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_held_repo_that_went_idle_is_started_again_by_the_next_bind() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        let log = Arc::new(Log::default());
+        let calls = Arc::new(AtomicU64::new(0));
+        let seen = calls.clone();
+        let resolve: SyncSessionResolver = Arc::new(move |_| {
+            let signed_out = seen.fetch_add(1, Ordering::SeqCst) == 0;
+            Box::pin(async move {
+                if signed_out {
+                    Ok(crate::device_session::resolver::SyncSessionResolution::SignedOut)
+                } else {
+                    let session = offline_session();
+                    Ok(
+                        crate::device_session::resolver::SyncSessionResolution::Open(
+                            crate::device_session::resolver::ResolvedDeviceSession {
+                                device_name: session.device_name,
+                                session: session.session,
+                                ended: Rc::new(RefCell::new(Vec::new())),
+                            },
+                        ),
+                    )
+                }
+            })
+        });
+        let (runner, _) = runner(&log, Some(resolve), None);
+        tokio::time::timeout(BOUND, runner.acquire("id", &paths, true))
+            .await
+            .unwrap();
+        assert_eq!(runner.status(&paths.repo).await, None);
+        // Still held by its first binder, but idle: the next bind starts the engine again.
+        tokio::time::timeout(BOUND, runner.acquire("id", &paths, true))
+            .await
+            .unwrap();
+        assert!(matches!(
+            tokio::time::timeout(BOUND, runner.status(&paths.repo))
+                .await
+                .unwrap(),
+            Some(SyncRepoStatus::Engine(_))
+        ));
+        tokio::time::timeout(BOUND, runner.release(&paths.repo))
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(BOUND, runner.release(&paths.repo))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_idle_line_is_said_once_while_the_repo_stays_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        let log = Arc::new(Log::default());
+        let (runner, _) = runner(&log, None, None);
+        for _ in 0..3 {
+            tokio::time::timeout(BOUND, runner.acquire("id", &paths, true))
+                .await
+                .unwrap();
+        }
+        let idle = |log: &Arc<Log>| {
+            log.lines()
+                .into_iter()
+                .filter(|(_, message, _)| message == SYNC_IDLE_NO_DEVICE_SESSION)
+                .count()
+        };
+        assert_eq!(idle(&log), 1);
+        for _ in 0..3 {
+            tokio::time::timeout(BOUND, runner.release(&paths.repo))
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        // Once the repo is released the line is news again.
+        tokio::time::timeout(BOUND, runner.acquire("id", &paths, true))
+            .await
+            .unwrap();
+        assert_eq!(idle(&log), 2);
         tokio::time::timeout(BOUND, runner.release(&paths.repo))
             .await
             .unwrap()
