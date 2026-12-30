@@ -920,15 +920,6 @@ impl TerminalRuntimeSession {
         {
             conpty.resize(cols, rows);
         }
-        if session_resize.is_ok()
-            && let Some(conpty) = &mut self
-                .output
-                .lock()
-                .map_err(|_| RuntimeError::Poisoned)?
-                .conpty
-        {
-            conpty.resize(cols, rows);
-        }
         // runtime-session.ts `resizeScreen`: the screen replays its own operation history at the new
         // geometry (pi-pty screen.ts), independent of the log buffer and its read cursor.
         if let Some(screen) = self
