@@ -78,7 +78,7 @@ fn count_linux_descriptors(
 async fn platform_descriptors(pid: u32, names: &HashSet<String>) -> Option<PublicDescriptors> {
     let output = tokio::time::timeout(
         std::time::Duration::from_millis(LSOF_TIMEOUT_MS),
-        tokio::process::Command::new("lsof")
+        tokio::process::Command::new(crate::socket_ownership::lsof_program())
             .args(["-a", "-p", &pid.to_string(), "-U", "-w", "-F", "n"])
             .kill_on_drop(true)
             .output(),
