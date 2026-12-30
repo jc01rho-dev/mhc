@@ -72,9 +72,9 @@ where
     Fut: std::future::Future<Output = Result<Arc<McpClient>, McpError>>,
 {
     // Kill the probed tree outright: a silent child may ignore a graceful stdin close for seconds.
-    if let Some(pid) = client.root_pid {
+    if let Some(root) = &client.root_process {
         crate::process_tree::reap_process_tree(
-            pid,
+            root,
             Duration::from_millis(200),
             Duration::from_millis(200),
         )
@@ -307,9 +307,9 @@ where
                     && probed == (StdioProbeResult::Legacy { silent: true })) =>
         {
             // A silent child may ignore a graceful stdin close for seconds: kill its tree first.
-            if let Some(pid) = client.root_pid {
+            if let Some(root) = &client.root_process {
                 crate::process_tree::reap_process_tree(
-                    pid,
+                    root,
                     Duration::from_millis(200),
                     Duration::from_millis(200),
                 )

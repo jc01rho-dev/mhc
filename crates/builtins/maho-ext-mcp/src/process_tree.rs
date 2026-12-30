@@ -1,3 +1,6 @@
+#[cfg(any(windows, test))]
+use maho_agent::harness::env::windows_process_probe::{ProcessRow, tree_kill_plan};
+use maho_support::process_probe::KnownProcess;
 #[cfg(target_os = "linux")]
 use std::collections::BTreeMap;
 #[cfg(all(unix, not(target_os = "linux")))]
@@ -116,121 +119,205 @@ pub async fn is_process_alive(pid: u32) -> bool {
     }
 }
 
-async fn kill_pids(pids: &[u32], signal: &str) {
-    #[cfg(unix)]
-    {
-        let signal = if signal == "-KILL" {
-            rustix::process::Signal::KILL
-        } else {
-            rustix::process::Signal::TERM
-        };
-        for pid in pids.iter().rev().filter(|pid| **pid > 1).filter_map(|pid| {
-            i32::try_from(*pid)
-                .ok()
-                .and_then(rustix::process::Pid::from_raw)
-        }) {
-            let _ = rustix::process::kill_process(pid, signal);
-        }
-    }
-    #[cfg(windows)]
-    {
-        let _ = signal;
-        for pid in pids.iter().rev().filter(|pid| **pid > 1) {
-            let _ = maho_agent::harness::env::windows_process_probe::terminate_process(*pid);
-        }
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = (pids, signal);
-    }
-}
-
-async fn wait_for_dead(pids: &[u32], timeout: Duration) {
+/// Returns when none of `known` runs any more, at the latest after `timeout`.
+async fn wait_for_dead(known: &[KnownProcess], timeout: Duration) {
     let deadline = tokio::time::Instant::now() + timeout;
-    while tokio::time::Instant::now() < deadline {
-        let mut alive = false;
-        for pid in pids {
-            if is_process_alive(*pid).await {
-                alive = true;
-                break;
-            }
-        }
-        if !alive {
-            return;
-        }
+    while tokio::time::Instant::now() < deadline && known.iter().any(KnownProcess::is_running) {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
 
-pub async fn reap_process_tree(root: u32, term_wait: Duration, kill_wait: Duration) {
-    #[cfg(windows)]
-    {
-        let _ = term_wait;
-        let rows = maho_agent::harness::env::windows_process_probe::process_rows();
-        let plan = maho_agent::harness::env::windows_process_probe::tree_kill_plan(
-            &rows,
-            root,
-            std::process::id(),
-        );
-        // Only the planned pids may be killed. Re-deriving the tree here would bypass the
-        // protected-image and self-ancestor refusals the plan just decided.
-        let pids = plan.kill.clone();
-        if pids.is_empty() {
-            return;
-        }
-        kill_pids(&pids, "").await;
-        wait_for_dead(&pids, kill_wait).await;
-        let mut remaining = Vec::new();
-        for pid in &pids {
-            if is_process_alive(*pid).await {
-                remaining.push(*pid);
-            }
-        }
-        if !remaining.is_empty() {
-            kill_pids(&remaining, "").await;
-            wait_for_dead(&remaining, kill_wait).await;
+/// The processes below `root`, parents first. The listing has bare pids, so each one counts only if
+/// its parent, read after its start time, is a process of the tree that still runs.
+#[cfg(unix)]
+async fn known_below(root: &KnownProcess) -> Vec<KnownProcess> {
+    let mut tree = vec![root.clone()];
+    for pid in collect_process_tree(root.pid).await.into_iter().skip(1) {
+        let Some(process) = KnownProcess::find(pid) else {
+            continue;
+        };
+        let Some(identity) = maho_tools::kernel_process_identity::read_kernel_process_identity(pid)
+        else {
+            continue;
+        };
+        if tree
+            .iter()
+            .any(|parent| parent.pid == identity.ppid && parent.is_running())
+        {
+            tree.push(process);
         }
     }
-    #[cfg(not(windows))]
-    {
-        let mut known = collect_process_tree(root).await;
-        let mut alive = false;
-        for pid in &known {
-            if is_process_alive(*pid).await {
-                alive = true;
-                break;
-            }
+    tree.split_off(1)
+}
+
+/// Signals what still runs of `known`, children first.
+#[cfg(unix)]
+fn signal_known(known: &[KnownProcess], signal: rustix::process::Signal) {
+    for process in known.iter().rev() {
+        let target = i32::try_from(process.pid)
+            .ok()
+            .filter(|pid| *pid > 1)
+            .and_then(rustix::process::Pid::from_raw);
+        if let Some(pid) = target
+            && process.is_running()
+        {
+            // A process that refuses the signal, such as one of another user, does not keep the others.
+            let _ = rustix::process::kill_process(pid, signal);
         }
-        if !alive {
-            return;
-        }
-        kill_pids(&known, "-TERM").await;
-        wait_for_dead(&known, term_wait).await;
-        for pid in collect_process_tree(root).await {
-            if !known.contains(&pid) {
-                known.push(pid);
-            }
-        }
-        let mut alive = false;
-        for pid in &known {
-            if is_process_alive(*pid).await {
-                alive = true;
-                break;
-            }
-        }
-        if !alive {
-            return;
-        }
-        kill_pids(&known, "-KILL").await;
-        wait_for_dead(&known, kill_wait).await;
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+/// Ends `root` and its descendants: with SIGTERM first, and what is left after `term_wait` with
+/// SIGKILL. A process that got one of their pids meanwhile is spared.
+#[cfg(unix)]
+pub async fn reap_process_tree(root: &KnownProcess, term_wait: Duration, kill_wait: Duration) {
+    if !root.is_running() {
+        return;
+    }
+    let mut known = vec![root.clone()];
+    known.extend(known_below(root).await);
+    signal_known(&known, rustix::process::Signal::TERM);
+    wait_for_dead(&known, term_wait).await;
+    for process in known_below(root).await {
+        if !known.contains(&process) {
+            known.push(process);
+        }
+    }
+    signal_known(&known, rustix::process::Signal::KILL);
+    wait_for_dead(&known, kill_wait).await;
+}
+
+/// Ends `root` and its descendants. A process that got one of their pids meanwhile is spared.
+#[cfg(windows)]
+pub async fn reap_process_tree(root: &KnownProcess, _term_wait: Duration, kill_wait: Duration) {
+    let rows = maho_agent::harness::env::windows_process_probe::process_rows();
+    end_planned(&planned(&rows, root, std::process::id()), kill_wait).await;
+}
+
+/// What `tree_kill_plan` lets the reap of `root` end, as the processes that `rows` recorded; nothing
+/// when `rows` has another process at the pid of `root`.
+#[cfg(any(windows, test))]
+fn planned(rows: &[ProcessRow], root: &KnownProcess, self_pid: u32) -> Vec<KnownProcess> {
+    let recorded = |pid: u32| rows.iter().find(|row| row.pid == pid)?.known();
+    if recorded(root.pid).as_ref() != Some(root) {
+        return Vec::new();
+    }
+    // Only the planned processes may be killed. Re-deriving the tree here would bypass the
+    // protected-image and self-ancestor refusals the plan just decided.
+    tree_kill_plan(rows, root.pid, self_pid)
+        .kill
+        .into_iter()
+        .filter_map(recorded)
+        .collect()
+}
+
+#[cfg(windows)]
+async fn end_planned(known: &[KnownProcess], kill_wait: Duration) {
+    for _attempt in 0..2 {
+        for process in known.iter().rev() {
+            // An exited process is skipped, a refusal is tried once more.
+            let _ = maho_agent::harness::env::windows_process_probe::terminate_known(process);
+        }
+        wait_for_dead(known, kill_wait).await;
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
+    const WAIT: Duration = Duration::from_secs(1);
+
+    /// A child that ends by itself, with success, when its input closes.
+    fn waiting_child() -> tokio::process::Child {
+        tokio::process::Command::new(if cfg!(windows) { "sort" } else { "cat" })
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    }
+
+    /// The process that had the pid of `child` before it.
+    fn predecessor(child: &tokio::process::Child) -> KnownProcess {
+        let mut process = KnownProcess::find(child.id().unwrap()).unwrap();
+        process.start.insert(0, '9');
+        process
+    }
+
+    async fn assert_unharmed(mut child: tokio::process::Child) {
+        drop(child.stdin.take());
+        let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(status.success(), "{status}");
+    }
+
+    #[tokio::test]
+    async fn the_reap_spares_a_process_that_reused_the_pid_of_the_root() {
+        let child = waiting_child();
+        reap_process_tree(&predecessor(&child), WAIT, WAIT).await;
+        assert_unharmed(child).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_signal_spares_a_process_that_reused_a_known_pid() {
+        let mut ended = waiting_child();
+        let reused = waiting_child();
+        let known = KnownProcess::find(ended.id().unwrap()).unwrap();
+        signal_known(
+            &[known, predecessor(&reused)],
+            rustix::process::Signal::KILL,
+        );
+        let status = tokio::time::timeout(Duration::from_secs(5), ended.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!status.success(), "{status}");
+        assert_unharmed(reused).await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn the_kill_spares_a_process_that_reused_a_planned_pid() {
+        let mut ended = waiting_child();
+        let reused = waiting_child();
+        let known = KnownProcess::find(ended.id().unwrap()).unwrap();
+        end_planned(&[known, predecessor(&reused)], WAIT).await;
+        let status = tokio::time::timeout(Duration::from_secs(5), ended.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!status.success(), "{status}");
+        assert_unharmed(reused).await;
+    }
+
+    #[test]
+    fn the_plan_keeps_the_start_of_each_process_and_refuses_another_root() {
+        let row = |pid, parent_pid, created_at| ProcessRow {
+            pid,
+            parent_pid,
+            created_at,
+            name: "node.exe".into(),
+        };
+        let known = |pid, start: &str| KnownProcess {
+            pid,
+            start: start.into(),
+        };
+        let rows = [row(8, 4, 1_000), row(12, 8, 2_005), row(16, 12, 3_000)];
+        assert_eq!(
+            planned(&rows, &known(8, "1000"), 99),
+            [known(8, "1000"), known(12, "2000"), known(16, "3000")]
+        );
+        assert!(planned(&rows, &known(8, "990"), 99).is_empty());
+        assert!(planned(&rows, &known(20, "1000"), 99).is_empty());
+        // Nobody can tell a process with an unreadable start from its successor.
+        assert!(planned(&[row(8, 4, 0)], &known(8, "0"), 99).is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn parent_pid_is_read_after_the_last_parenthesis_of_the_name() {
         let fields = "S 41 7 7 0 -1 4194304 1 0 0 0 0 0 0 0 20 0 1 0 12345 0 0";
@@ -244,8 +331,10 @@ mod tests {
         assert_eq!(parent_pid(b"42 (truncated"), None);
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn proc_scan_finds_grandchildren_and_the_reap_ends_them() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
         let mut root = tokio::process::Command::new("sh")
             .args(["-c", "sh -c 'sleep 1000 & echo $!; wait' & wait"])
             .stdout(std::process::Stdio::piped())
@@ -266,8 +355,8 @@ mod tests {
         assert_eq!(tree.first(), Some(&pid));
         assert_eq!(tree.last(), Some(&grandchild));
 
-        let wait = Duration::from_secs(1);
-        let ((), status) = tokio::join!(reap_process_tree(pid, wait, wait), root.wait());
+        let known = KnownProcess::find(pid).unwrap();
+        let ((), status) = tokio::join!(reap_process_tree(&known, WAIT, WAIT), root.wait());
         status.unwrap();
         // The pipe closes only when every process of the tree is gone.
         let mut rest = Vec::new();

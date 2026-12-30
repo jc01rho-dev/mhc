@@ -356,21 +356,21 @@ pub async fn shutdown_mcp_transport(connection: &McpTransportConnection) -> Resu
         task.abort();
     }
     // senpi mcp transport.ts `shutdownMcpTransport`: upstream waits the fixed grace on every shutdown, including
-    // remote (HTTP) transports and ones never connected, which have no process to reap. Without a root pid the port
+    // remote (HTTP) transports and ones never connected, which have no process to reap. Without a root process the port
     // waits only for the close itself, bounded by the same 500 ms (grace plus close wait)
     // (lat-regress/mcp-close-grace).
     if let Some(client) = connection.client.get() {
-        match client.root_pid {
+        match &client.root_process {
             None => {
                 tokio::time::timeout(Duration::from_millis(500), client.close())
                     .await
                     .unwrap_or(Ok(()))?;
             }
-            Some(pid) => {
+            Some(root) => {
                 let cleanup = async {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     crate::process_tree::reap_process_tree(
-                        pid,
+                        root,
                         Duration::from_millis(400),
                         Duration::from_millis(500),
                     )
@@ -456,20 +456,20 @@ mod tests {
         .expect("a sleeping stdio child")
     }
 
-    // A stdio client whose root pid was cleared: shutdown takes the no-process branch, where close()
+    // A stdio client whose root process was cleared: shutdown takes the no-process branch, where close()
     // (still waiting on the child) is capped at the 500 ms grace plus close wait.
     #[tokio::test(start_paused = true)]
-    async fn shutdown_without_a_root_pid_caps_an_unresponsive_close_at_500_ms() {
+    async fn shutdown_without_a_root_process_caps_an_unresponsive_close_at_500_ms() {
         let root = tempfile::tempdir().expect("a temporary directory");
         // The client keeps Weak handles to itself (`this`, the stderr reader), so `Arc::get_mut` never
-        // succeeds; it still has a single strong owner, so take the value out to clear its root pid
+        // succeeds; it still has a single strong owner, so take the value out to clear its root process
         // (close() does not go through `this`).
         let mut client = Arc::into_inner(materialize_client("cap", root.path()).await)
             .expect("the just-materialized client has a single strong owner");
-        let pid = client
-            .root_pid
+        let server = client
+            .root_process
             .take()
-            .expect("a stdio client has a root pid");
+            .expect("a stdio client has a root process");
         let connection = connection_for("cap", root.path());
         assert!(connection.client.set(Arc::new(client)).is_ok());
         let started = tokio::time::Instant::now();
@@ -479,7 +479,7 @@ mod tests {
         assert_eq!(started.elapsed(), Duration::from_millis(500));
         tokio::time::resume();
         crate::process_tree::reap_process_tree(
-            pid,
+            &server,
             Duration::from_millis(100),
             Duration::from_millis(100),
         )
@@ -494,15 +494,18 @@ mod tests {
             .close()
             .await
             .expect("the second close reaps the killed child");
-        assert!(!crate::process_tree::is_process_alive(pid).await);
+        assert!(!server.is_running());
     }
 
     // A stdio client keeps the 100 ms grace before the process tree is reaped.
     #[tokio::test(start_paused = true)]
-    async fn shutdown_with_a_root_pid_keeps_the_100_ms_grace() {
+    async fn shutdown_with_a_root_process_keeps_the_100_ms_grace() {
         let root = tempfile::tempdir().expect("a temporary directory");
         let client = materialize_client("grace", root.path()).await;
-        let pid = client.root_pid.expect("a stdio client has a root pid");
+        let server = client
+            .root_process
+            .clone()
+            .expect("a stdio client has a root process");
         let connection = connection_for("grace", root.path());
         assert!(connection.client.set(client).is_ok());
         let started = tokio::time::Instant::now();
@@ -512,11 +515,11 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_millis(100));
         tokio::time::resume();
         crate::process_tree::reap_process_tree(
-            pid,
+            &server,
             Duration::from_millis(100),
             Duration::from_millis(100),
         )
         .await;
-        assert!(!crate::process_tree::is_process_alive(pid).await);
+        assert!(!server.is_running());
     }
 }
