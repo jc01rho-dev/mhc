@@ -273,7 +273,6 @@ impl TerminalSessionBundle {
             routing.sinks.background_state = Some(state.clone());
             routing.sinks.background_exit = Some(exit.clone());
         }
-        state(&self.background_snapshot());
         let parked = {
             let mut routing = self.routing.lock().expect("terminal routing");
             if routing.torndown {
@@ -281,6 +280,7 @@ impl TerminalSessionBundle {
             }
             std::mem::take(&mut routing.parked_exits)
         };
+        // The notices first, as in `notify_background_exit`: a print run ends once nothing is awaited.
         for id in parked {
             let view = self
                 .manager
@@ -292,6 +292,7 @@ impl TerminalSessionBundle {
                 exit(&id, &view);
             }
         }
+        state(&self.background_snapshot());
     }
     pub fn publish_state(&self, snapshot: &[MonitorSnapshotEntry], transition: bool) {
         let sink = self
@@ -395,11 +396,14 @@ impl TerminalSessionBundle {
             };
             (state, exit)
         };
-        if let Some((state, snapshot)) = state {
-            state(&snapshot);
-        }
         if let Some((exit, view)) = exit {
             exit(id, &view);
+        }
+        // DIVERGENCE(terminal/session-bundle.ts): the state goes out after the notice. A print run ends once nothing
+        // is awaited and the session is idle, so dropping the count first let it exit before the notice had woken
+        // the session.
+        if let Some((state, snapshot)) = state {
+            state(&snapshot);
         }
     }
     pub fn park(&mut self) {
@@ -513,10 +517,51 @@ mod tests {
                     .unwrap();
             }),
         );
-        assert_eq!(receiver.try_recv().unwrap(), "state 0");
         assert_eq!(receiver.try_recv().unwrap(), format!("exit {id} ready"));
+        assert_eq!(receiver.try_recv().unwrap(), "state 0");
         assert!(receiver.try_recv().is_err());
         assert!(bundle.routing.lock().unwrap().parked_exits.is_empty());
+        bundle.teardown().unwrap();
+    }
+    /// A print run ends once nothing is awaited and the session is idle: the notice must have woken the session
+    /// before the exited job leaves the published state.
+    #[test]
+    fn the_exit_notice_is_sent_before_the_background_state_drops_the_job() {
+        let mut bundle = TerminalSessionBundle::new(1);
+        let id = bundle
+            .manager
+            .lock()
+            .unwrap()
+            .create(
+                "ready",
+                crate::shared::test_sh_options("stty -echo; printf 'ready\n'"),
+            )
+            .unwrap();
+        bundle
+            .manager
+            .lock()
+            .unwrap()
+            .get(&id)
+            .unwrap()
+            .wait(std::time::Duration::from_secs(5))
+            .unwrap();
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (state_order, exit_order) = (order.clone(), order.clone());
+        bundle.bind_backgrounds(
+            Arc::new(move |state| {
+                state_order
+                    .lock()
+                    .unwrap()
+                    .push(format!("state:{}", state.len()));
+            }),
+            Arc::new(move |_, _| {
+                exit_order.lock().unwrap().push("notice".to_owned());
+            }),
+        );
+        bundle.notify_background_start(&id, "command", 1.0, false);
+        order.lock().unwrap().clear();
+        bundle.notify_background_exit(&id);
+        assert_eq!(*order.lock().unwrap(), ["notice", "state:0"]);
         bundle.teardown().unwrap();
     }
     /// An exit that arrives in the reload window (successor not yet set) is flushed to the new
