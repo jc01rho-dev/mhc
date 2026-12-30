@@ -16,7 +16,7 @@ fn component(root: &std::path::Path, enabled: Arc<AtomicBool>) -> Arc<MemoryComp
         now: Arc::new(|| 0.0),
         disabled: Arc::new(|| false),
         load_config: Arc::new(move || {
-            Ok(serde_json::json!({"enabled": enabled.load(Ordering::SeqCst)}))
+            Ok(serde_json::json!({"memory": {"enabled": enabled.load(Ordering::SeqCst)}}))
         }),
         sync_runner: None,
     })
@@ -72,6 +72,19 @@ fn clear_notified(memory: &MemoryComponent) {
     }
 }
 
+/// Runs every handler the host would run for this event, in registration order.
+async fn dispatch(api: &ExtensionApi, event: &mut ExtensionEvent, context: &ExtensionContext) {
+    let handlers = api
+        .registered
+        .handlers
+        .get(&event.kind())
+        .cloned()
+        .unwrap_or_default();
+    for handler in handlers {
+        handler(event, context).await.expect("handler");
+    }
+}
+
 fn reload(api: &ExtensionApi) {
     api.events.emit(
         "config-watch:reloaded",
@@ -95,8 +108,6 @@ async fn a_reload_still_warns_the_session_that_stays_and_serves_the_next_one() {
             .register(&mut api, hooks(), |_| {})
             .expect("register memory")
     );
-    let start = api.registered.handlers[&EventKind::SessionStart][0].clone();
-    let shutdown = api.registered.handlers[&EventKind::SessionShutdown][0].clone();
     assert_eq!(
         api.events.handler_count("config-watch:reloaded"),
         0,
@@ -107,26 +118,20 @@ async fn a_reload_still_warns_the_session_that_stays_and_serves_the_next_one() {
     enabled.store(false, Ordering::SeqCst);
     let first = support::context("session-first");
     let second = support::context("session-second");
-    start(&mut start_event(), &first)
-        .await
-        .expect("first start");
+    dispatch(&api, &mut start_event(), &first).await;
     assert_eq!(
         api.events.handler_count("config-watch:reloaded"),
         1,
         "the first session attaches the listener"
     );
-    start(&mut start_event(), &second)
-        .await
-        .expect("second start");
+    dispatch(&api, &mut start_event(), &second).await;
 
     enabled.store(true, Ordering::SeqCst);
     reload(&api);
     assert_eq!(notified(&memory), ["session-first", "session-second"]);
 
     clear_notified(&memory);
-    shutdown(&mut shutdown_event(), &first)
-        .await
-        .expect("first shutdown");
+    dispatch(&api, &mut shutdown_event(), &first).await;
     assert_eq!(
         api.events.handler_count("config-watch:reloaded"),
         1,
@@ -136,9 +141,7 @@ async fn a_reload_still_warns_the_session_that_stays_and_serves_the_next_one() {
     assert_eq!(notified(&memory), ["session-second"]);
 
     clear_notified(&memory);
-    shutdown(&mut shutdown_event(), &second)
-        .await
-        .expect("second shutdown");
+    dispatch(&api, &mut shutdown_event(), &second).await;
     assert_eq!(
         api.events.handler_count("config-watch:reloaded"),
         0,
@@ -147,9 +150,7 @@ async fn a_reload_still_warns_the_session_that_stays_and_serves_the_next_one() {
 
     enabled.store(false, Ordering::SeqCst);
     let third = support::context("session-third");
-    start(&mut start_event(), &third)
-        .await
-        .expect("third start");
+    dispatch(&api, &mut start_event(), &third).await;
     assert_eq!(
         api.events.handler_count("config-watch:reloaded"),
         1,
@@ -158,7 +159,5 @@ async fn a_reload_still_warns_the_session_that_stays_and_serves_the_next_one() {
     enabled.store(true, Ordering::SeqCst);
     reload(&api);
     assert_eq!(notified(&memory), ["session-third"]);
-    shutdown(&mut shutdown_event(), &third)
-        .await
-        .expect("third shutdown");
+    dispatch(&api, &mut shutdown_event(), &third).await;
 }

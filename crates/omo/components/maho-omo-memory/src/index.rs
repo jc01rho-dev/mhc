@@ -579,7 +579,7 @@ mod reload_listener_tests {
             now: Arc::new(|| 0.0),
             disabled: Arc::new(|| false),
             load_config: Arc::new(move || {
-                Ok(serde_json::json!({"enabled": flag.load(Ordering::SeqCst)}))
+                Ok(serde_json::json!({"memory": {"enabled": flag.load(Ordering::SeqCst)}}))
             }),
             sync_runner: None,
         });
