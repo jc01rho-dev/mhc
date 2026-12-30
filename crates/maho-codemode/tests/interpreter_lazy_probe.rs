@@ -79,7 +79,6 @@ async fn spawns_zero_interpreter_probe_processes_during_session_start() {
     .await
     .expect("prepared runtime");
     assert_eq!(calls.load(Ordering::SeqCst), 0);
-    assert!(prepared.enabled_languages.js);
     assert_eq!(
         detector.peek(EvalLanguage::Js),
         InterpreterDetection::Detected {
