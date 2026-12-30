@@ -7,11 +7,15 @@
 //! task owns the output behind a bounded channel. Queued notifications are
 //! written right after each reply (see [`crate::outbox`]); on a `--serve`
 //! daemon they go to every live connection of the shared session.
+//!
+//! The end of the input means that the client is gone, however it ended:
+//! input it asked for stops, while reads are still answered.
 
 use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use parking_lot::Mutex;
 use senpi_desktop_core::error::{DesktopError, ErrorReport};
@@ -25,6 +29,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::engine::{Engine, SessionCall};
 use crate::route::Route;
 use crate::rpc::{failure_line, reply_line, Failure};
+use crate::termination::Termination;
 mod dispatch;
 use dispatch::dispatch;
 
@@ -35,6 +40,10 @@ const OUTBOUND_CAPACITY: usize = 256;
 /// longer one is discarded unread and answered `request_too_large` under the
 /// id read from its bytes as they stream past (see [`IdSniff`]).
 pub(crate) const MAX_REQUEST_BYTES: usize = 1 << 20;
+
+/// How long, beyond the release of held input, an engine that was asked to end
+/// waits for a client to take the last replies.
+const TERMINATION_GRACE: Duration = Duration::from_secs(1);
 
 /// The longest id value an oversized line may carry and still be answered.
 const MAX_ID_BYTES: usize = 1024;
@@ -93,22 +102,40 @@ struct Outbound {
 }
 
 /// Cancel handles of the requests of this connection that await a reply,
-/// each marked whether it holds native input.
+/// each marked whether it sends native input.
 #[derive(Clone, Default)]
 struct InFlight(Arc<Mutex<HashMap<RequestId, InFlightEntry>>>);
 
-/// A request's cancel handle and whether it holds native input.
-type InFlightEntry = (oneshot::Sender<()>, bool);
+/// A request's cancel handle and what it does with native input.
+type InFlightEntry = (oneshot::Sender<()>, Input);
+
+/// What a request does with native input.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Input {
+    None,
+    Sends,
+    Holds,
+}
+
+impl Input {
+    const fn of(method: Method) -> Self {
+        match method {
+            Method::HoldKeys | Method::HoldMouse => Self::Holds,
+            _ if method.reports_action() => Self::Sends,
+            _ => Self::None,
+        }
+    }
+}
 
 impl InFlight {
     /// `None` when `id` is already in flight.
-    fn register(&self, id: &RequestId, holds_input: bool) -> Option<oneshot::Receiver<()>> {
+    fn register(&self, id: &RequestId, input: Input) -> Option<oneshot::Receiver<()>> {
         let mut requests = self.0.lock();
         if requests.contains_key(id) {
             return None;
         }
         let (cancel, cancelled) = oneshot::channel();
-        requests.insert(id.clone(), (cancel, holds_input));
+        requests.insert(id.clone(), (cancel, input));
         Some(cancelled)
     }
 
@@ -127,13 +154,22 @@ impl InFlight {
     /// connection drains or the session closes. Other requests keep running
     /// and are answered as before.
     fn cancel_holds(&self) {
+        self.cancel_where(|input| input == Input::Holds);
+    }
+
+    /// Interrupts every in-flight request that sends or holds input.
+    fn cancel_input(&self) {
+        self.cancel_where(|input| input != Input::None);
+    }
+
+    fn cancel_where(&self, wanted: impl Fn(Input) -> bool) {
         let mut requests = self.0.lock();
-        let holds: Vec<RequestId> = requests
+        let wanted: Vec<RequestId> = requests
             .iter()
-            .filter(|(_, (_, holds_input))| *holds_input)
+            .filter(|(_, (_, input))| wanted(*input))
             .map(|(id, _)| id.clone())
             .collect();
-        for id in holds {
+        for id in wanted {
             if let Some((cancel, _)) = requests.remove(&id) {
                 cancel.send(()).unwrap_or(());
             }
@@ -147,17 +183,23 @@ impl InFlight {
     }
 }
 
-/// Serves requests from `reader` until it ends, then answers every request
-/// still in flight before returning.
+/// Serves requests from `reader` until it ends or the engine is asked to end.
+/// Input still in flight is then cancelled; reads are answered first unless the
+/// engine was asked to end.
 ///
 /// # Errors
 /// Reading the input or writing the output failed.
-pub async fn serve_connection<R, W>(engine: Arc<Engine>, reader: R, writer: W) -> io::Result<()>
+pub async fn serve_connection<R, W>(
+    engine: Arc<Engine>,
+    reader: R,
+    writer: W,
+    termination: Termination,
+) -> io::Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    serve_inner(engine, reader, writer, false, None).await
+    serve_inner(engine, reader, writer, false, None, termination).await
 }
 
 /// A `--serve` client of the daemon's shared session: like
@@ -171,12 +213,13 @@ pub async fn serve_shared_connection<R, W>(
     reader: R,
     writer: W,
     fanout: &Fanout,
+    termination: Termination,
 ) -> io::Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    serve_inner(engine, reader, writer, false, Some(fanout)).await
+    serve_inner(engine, reader, writer, false, Some(fanout), termination).await
 }
 
 #[cfg(any(test, target_os = "macos"))]
@@ -189,7 +232,7 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    serve_inner(engine, reader, writer, true, None).await
+    serve_inner(engine, reader, writer, true, None, Termination::never()).await
 }
 
 async fn serve_inner<R, W>(
@@ -198,6 +241,7 @@ async fn serve_inner<R, W>(
     writer: W,
     disconnect_cancels: bool,
     fanout: Option<&Fanout>,
+    mut termination: Termination,
 ) -> io::Result<()>
 where
     R: AsyncRead + Unpin,
@@ -215,25 +259,41 @@ where
         out.clone(),
         in_flight.clone(),
     ));
-    let read = read_requests(&engine, reader, &out, &queue, &in_flight).await;
+    let read = tokio::select! {
+        read = read_requests(&engine, reader, &out, &queue, &in_flight) => read,
+        () = termination.requested() => Ok(()),
+    };
     // The fanout's copy of this connection's sender would keep its writer open.
     if let Some((id, fanout)) = &out.shared {
         fanout.leave(*id);
     }
     // A session connection's disconnect cancels everything; otherwise only
-    // holds are interrupted so their input is released before draining.
+    // input is interrupted, and what it holds is released before draining.
     if disconnect_cancels {
         in_flight.cancel_all();
     } else {
-        in_flight.cancel_holds();
+        in_flight.cancel_input();
     }
     drop((queue, out));
-    let dispatched = dispatcher.await.map_err(io::Error::other);
-    let written = writer
-        .await
-        .map_err(io::Error::other)
-        .and_then(|written| written);
-    let result = read.and(dispatched).and(written);
+    let drain = async {
+        let dispatched = dispatcher.await.map_err(io::Error::other);
+        let written = writer
+            .await
+            .map_err(io::Error::other)
+            .and_then(|written| written);
+        dispatched.and(written)
+    };
+    tokio::pin!(drain);
+    let drained = tokio::select! {
+        drained = &mut drain => drained,
+        () = termination.requested() => {
+            in_flight.cancel_all();
+            // A client that takes no output must not keep the engine alive.
+            let budget = engine.hold_release_budget() + TERMINATION_GRACE;
+            tokio::time::timeout(budget, &mut drain).await.unwrap_or(Ok(()))
+        }
+    };
+    let result = read.and(drained);
     match result {
         Err(error)
             if disconnect_cancels
@@ -523,8 +583,7 @@ fn handle_line(
             if matches!(&call, SessionCall::Close) {
                 in_flight.cancel_holds();
             }
-            let holds_input = matches!(method, Method::HoldKeys | Method::HoldMouse);
-            let Some(cancel) = in_flight.register(&id, holds_input) else {
+            let Some(cancel) = in_flight.register(&id, Input::of(method)) else {
                 let duplicate =
                     Failure::InvalidRequest("a request with this id is already in flight".into());
                 return Some(failure_line(Some(id), duplicate));

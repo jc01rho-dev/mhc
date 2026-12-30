@@ -168,11 +168,26 @@ impl Engine {
     /// Closes stdin and returns the exit status.
     pub fn finish(mut self) -> ExitStatus {
         drop(self.stdin.take());
+        self.exit_status()
+    }
+
+    /// Sends `signal` with stdin still open and returns the exit status.
+    #[cfg(unix)]
+    pub fn finish_on(self, signal: &str) -> ExitStatus {
+        let sent = Command::new("kill")
+            .args(["-s", signal, &self.child.id().to_string()])
+            .status()
+            .expect("kill runs");
+        assert!(sent.success(), "{signal} is delivered");
+        self.exit_status()
+    }
+
+    fn exit_status(mut self) -> ExitStatus {
         let (sender, exited) = mpsc::channel();
         thread::spawn(move || sender.send(self.child.wait().expect("engine exits")));
         exited
             .recv_timeout(HANG_GUARD)
-            .expect("engine exits at stdin EOF within the hang guard")
+            .expect("engine exits within the hang guard")
     }
 }
 
