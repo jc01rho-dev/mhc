@@ -3581,6 +3581,7 @@ version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
  "maho-ext-api",
+ "maho-support",
  "serde_json",
  "tempfile",
  "tokio",
