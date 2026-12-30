@@ -353,7 +353,7 @@ impl Extension for PermissionSystem {
         api.register_flag(
             "permission",
             FlagType::String { default: None },
-            Some("Set permission rules (format: tool=action or tool:pattern=action)".into()),
+            Some("Set permission rules (format: tool=action or tool:pattern=action; can be used multiple times)".into()),
         );
         api.register_flag("permission-preset",FlagType::String{default:None},Some("Set permission preset (guarded, full-access, workspace, accept-edits, auto, read-only, or ask)".into()));
         // senpi `opener-approvals.ts` / row 267: `open_session.context.approvals="refuse"` declares

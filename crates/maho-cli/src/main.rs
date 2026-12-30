@@ -771,6 +771,10 @@ fn run(mut argv: Vec<String>) -> Result<i32, String> {
         }
         return Ok(0);
     }
+    if let Some(message) = &parsed.permission_conflict {
+        eprintln!("Error: {message}");
+        return Ok(2);
+    }
     for diagnostic in &parsed.diagnostics {
         eprintln!(
             "{}: {}",
