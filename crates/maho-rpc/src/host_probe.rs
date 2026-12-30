@@ -58,12 +58,16 @@ pub fn rpc_key_root_with(
         .or_else(|| default_root.map(ToOwned::to_owned))
         .unwrap_or_else(|| default_key_root(env))
 }
-/// This profile's agent dir, where a host of this profile publishes its key records.
+/// This profile's agent dir, where a host of this profile publishes its key records. The home and
+/// the agent dir both come from `env`, so a caller's environment and the root it gets agree.
 fn default_key_root(env: &HashMap<String, String>) -> std::path::PathBuf {
     let cwd = std::env::current_dir()
         .map_or_else(|_| ".".to_owned(), |cwd| cwd.to_string_lossy().into_owned());
-    let agent_dir =
-        maho_core::config::get_agent_dir_with(&cwd, &maho_core::config::home_dir(), env);
+    let home = maho_core::config::home_dir_in(env)
+        .map_or_else(maho_core::config::home_dir, |home| {
+            home.to_string_lossy().into_owned()
+        });
+    let agent_dir = maho_core::config::get_agent_dir_with(&cwd, &home, env);
     std::path::absolute(&agent_dir).unwrap_or_else(|_| agent_dir.into())
 }
 const PROBE_REQUEST_ID: &str = "ensure-host-probe";
@@ -800,6 +804,29 @@ pub(crate) mod tests {
         assert_eq!(
             rpc_key_root_with(None, &env, None),
             std::path::Path::new(&root)
+        );
+    }
+    /// The agent dir variables of the earlier names still name their own folder, and without any of
+    /// them the key root is the agent dir this product uses.
+    #[test]
+    fn key_root_keeps_the_legacy_agent_dirs_and_the_default_folder() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let own = temp.path().join("own").to_string_lossy().into_owned();
+        for name in ["OMO_CODING_AGENT_DIR", "PI_CODING_AGENT_DIR"] {
+            let env = env_of(&[(name, own.as_str())]);
+            assert_eq!(
+                rpc_key_root_with(None, &env, None),
+                std::path::Path::new(&own),
+                "{name}"
+            );
+        }
+        let home = temp.path().join("home").to_string_lossy().into_owned();
+        let env = env_of(&[("HOME", home.as_str()), ("USERPROFILE", home.as_str())]);
+        assert_eq!(
+            rpc_key_root_with(None, &env, None),
+            std::path::Path::new(&home)
+                .join(maho_core::config::config_dir_name())
+                .join("agent")
         );
     }
     #[tokio::test]
