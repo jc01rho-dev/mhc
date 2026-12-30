@@ -1020,6 +1020,7 @@ async fn session_shutdown_does_not_wait_for_a_background_job_holding_the_service
     }));
     locked.await.unwrap();
     let mut shutdown = ExtensionEvent::SessionShutdown(SessionShutdownEvent {
+        closed: false,
         reason: SessionReason::New,
         target_session_file: None,
         signal: None,
@@ -1150,6 +1151,7 @@ async fn shutdown_cancels_a_session_start_attach_waiting_for_the_service() {
         .await
         .expect("session_start starts the attach");
     let mut shutdown = ExtensionEvent::SessionShutdown(SessionShutdownEvent {
+        closed: false,
         reason: SessionReason::New,
         target_session_file: None,
         signal: None,
@@ -1225,6 +1227,7 @@ async fn a_text_print_run_names_each_server_that_could_not_start() {
             .expect("both servers are named before the run ends");
         }
         let mut shutdown = ExtensionEvent::SessionShutdown(SessionShutdownEvent {
+            closed: false,
             reason: SessionReason::Quit,
             target_session_file: None,
             signal: None,
