@@ -868,6 +868,8 @@ mod tests {
     fn auto_preset_credential_names() {
         for path in [
             "/home/u/.senpi/agent/auth.json",
+            "/home/u/.omo/agent/oauth.json",
+            "/home/u/.omo/agent/oauth.json.migrated.1",
             "/home/u/.claude/.credentials.json",
             "/repo/.envrc",
             "/home/u/.zsh_history",

@@ -85,6 +85,31 @@ fn credential_files_are_detected_even_when_cwd_is_the_agent_dir() {
     let home = Path::new("/home/u");
     assert!(is_credential_path("auth.json", agent, home, agent));
     assert!(is_credential_path("./auth.json.lock", agent, home, agent));
+    let parsers = create_builtin_parser_registry_in(agent, ShellKind::Bash);
+    for name in [
+        "oauth.json",
+        "oauth.json.migrated",
+        "oauth.json.migrated.12",
+    ] {
+        assert!(is_credential_path(name, agent, home, agent), "{name}");
+        let requests = parsers.parse(
+            "bash",
+            &serde_json::json!({ "command": format!("cat {name}") }),
+            (agent, home),
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.permission == "credential_file"),
+            "{name}"
+        );
+    }
+    assert!(!is_credential_path(
+        "oauth.json.migrated.txt",
+        agent,
+        home,
+        agent
+    ));
     assert!(is_credential_path(
         "/home/u/.mhc/agent/auth.json",
         Path::new("/work"),
@@ -345,9 +370,16 @@ fn a_credential_file_is_protected_under_its_other_names() {
     std::fs::write(agent.join("auth.json"), "{}").expect("auth");
     std::fs::write(agent.join("settings.json"), "{}").expect("settings");
     std::fs::hard_link(agent.join("auth.json"), project.join("notes.txt")).expect("hard link");
+    std::fs::write(agent.join("oauth.json.migrated.1"), "{}").expect("archive");
+    std::fs::hard_link(
+        agent.join("oauth.json.migrated.1"),
+        project.join("archive.txt"),
+    )
+    .expect("archive hard link");
     let home = Path::new("/home/u");
     let protected = |path: &str| is_credential_path(path, &project, home, &agent);
     assert!(protected("notes.txt"));
+    assert!(protected("archive.txt"));
     assert!(!protected("../agent/settings.json"));
     // Another case is the same file only where the volume says so.
     assert_eq!(
