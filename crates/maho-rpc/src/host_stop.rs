@@ -667,7 +667,7 @@ mod tests {
     ) -> crate::host_daemon_paths::HostDaemonPaths {
         let paths = crate::host_daemon_paths::create_host_daemon_paths(socket, temp);
         crate::host_daemon_paths::create_daemon_directories(&paths).unwrap();
-        crate::host_daemon_registration::write_generation_record(
+        crate::host_daemon_registration::write_host_registration(
             &paths,
             &crate::host_daemon_registration::HostRegistration {
                 pid: std::process::id(),
