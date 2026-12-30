@@ -165,11 +165,7 @@ impl maho_ext_api::Extension for CompactionExtension {
                                 .collect();
                             degradation_monitor::begin_recovery(
                                 &mut degradation,
-                                &degradation_monitor::MonitoredMessageEvent {
-                                    role: raw["role"].as_str().unwrap_or_default(),
-                                    stop_reason: raw["stopReason"].as_str(),
-                                    content: &content,
-                                },
+                                &degradation_monitor::monitored_message_event(&raw, &content),
                             )
                         };
                         // The lock is released before applying: the resulting session_compact handler locks the same mutex.
@@ -184,20 +180,7 @@ impl maho_ext_api::Extension for CompactionExtension {
                             )
                             .await
                             {
-                                Ok(result) => degradation_monitor::RecoveryResult {
-                                    applied: result
-                                        == speculative::SpeculativeCompactionResult::Applied,
-                                    reason: match result {
-                                        speculative::SpeculativeCompactionResult::Unavailable => {
-                                            "unavailable"
-                                        }
-                                        speculative::SpeculativeCompactionResult::Failed => {
-                                            "failed"
-                                        }
-                                        _ => "rejected",
-                                    }
-                                    .into(),
-                                },
+                                Ok(result) => degradation_monitor::recovery_result(result),
                                 Err(_) => degradation_monitor::RecoveryResult {
                                     applied: false,
                                     reason: "failed".into(),

@@ -1,4 +1,6 @@
 use maho_ext_compaction::degradation_monitor::*;
+use maho_ext_compaction::speculative::SpeculativeCompactionResult;
+use serde_json::json;
 use std::cell::{Cell, RefCell};
 fn state() -> DegradationMonitorState {
     let mut state = create_degradation_monitor_state();
@@ -140,6 +142,37 @@ async fn a_turn_that_stopped_for_a_tool_is_progress() {
     let mut s = state();
     s.no_text_counter = 2;
     assert_eq!(deliver(&mut s, None, true, "ok").await.0, 1);
+}
+#[test]
+fn the_message_json_and_the_compaction_result_reach_the_monitor() {
+    let content = [MonitoredMessageContentPart {
+        kind: "step-start",
+        text: None,
+    }];
+    let tool = json!({"role": "assistant", "stopReason": "toolUse", "content": []});
+    let event = monitored_message_event(&tool, &content);
+    assert_eq!(event.role, "assistant");
+    assert_eq!(event.stop_reason, Some("toolUse"));
+    let plain = json!({"role": "assistant", "content": []});
+    assert_eq!(monitored_message_event(&plain, &content).stop_reason, None);
+    let unavailable = recovery_result(SpeculativeCompactionResult::Unavailable);
+    assert_eq!(unavailable.reason, "unavailable");
+    assert!(!unavailable.applied);
+    assert_eq!(
+        recovery_notification(&unavailable),
+        Some(RECOVERY_UNAVAILABLE_NOTIFICATION)
+    );
+    let applied = recovery_result(SpeculativeCompactionResult::Applied);
+    assert_eq!(applied.reason, "applied");
+    assert_eq!(recovery_notification(&applied), Some(RECOVERY_NOTIFICATION));
+    assert_eq!(
+        recovery_notification(&recovery_result(SpeculativeCompactionResult::Rejected)),
+        None
+    );
+    assert_eq!(
+        recovery_notification(&recovery_result(SpeculativeCompactionResult::Failed)),
+        None
+    );
 }
 #[test]
 fn new_cycle_preserves_session_recovery_ceiling() {

@@ -1,4 +1,8 @@
 use std::future::Future;
+
+use serde_json::Value;
+
+use crate::speculative::SpeculativeCompactionResult;
 pub const POST_COMPACTION_MONITOR_COUNT: u32 = 5;
 pub const POST_COMPACTION_NO_TEXT_THRESHOLD: u64 = 3;
 pub const MAX_RECOVERY_ATTEMPTS: u32 = 3;
@@ -32,6 +36,33 @@ pub struct RecoveryResult {
 }
 pub fn create_degradation_monitor_state() -> DegradationMonitorState {
     DegradationMonitorState::default()
+}
+/// The monitor's view of the extension's message event: the text parts the caller collected,
+/// with the role and stop reason read from the message JSON itself.
+pub fn monitored_message_event<'a>(
+    raw: &'a Value,
+    content: &'a [MonitoredMessageContentPart<'a>],
+) -> MonitoredMessageEvent<'a> {
+    MonitoredMessageEvent {
+        role: raw["role"].as_str().unwrap_or_default(),
+        stop_reason: raw["stopReason"].as_str(),
+        content,
+    }
+}
+/// Why the recovery compaction ended, as [`recovery_notification`] reads it.
+pub fn recovery_result(result: SpeculativeCompactionResult) -> RecoveryResult {
+    RecoveryResult {
+        applied: result == SpeculativeCompactionResult::Applied,
+        reason: match result {
+            SpeculativeCompactionResult::Applied => "applied",
+            SpeculativeCompactionResult::Unavailable => "unavailable",
+            SpeculativeCompactionResult::Failed => "failed",
+            SpeculativeCompactionResult::Rejected | SpeculativeCompactionResult::Stale => {
+                "rejected"
+            }
+        }
+        .into(),
+    }
 }
 pub fn reset_on_session_compact(state: &mut DegradationMonitorState) {
     state.post_compaction_turns_remaining = POST_COMPACTION_MONITOR_COUNT;
