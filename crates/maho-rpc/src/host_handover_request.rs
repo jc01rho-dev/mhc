@@ -34,6 +34,8 @@ pub struct IdleHandoverTerms {
     pub if_instance_id: String,
     pub if_generation: u64,
     pub target_runtime_build_id: String,
+    /// The caller consents to an engine older than the host's (`--allow-downgrade`).
+    pub allow_downgrade: bool,
 }
 
 async fn probe(socket: &str) -> (Option<HostProtocolInfo>, Option<String>) {
@@ -94,6 +96,9 @@ fn begin_handover_command(
     }
     let launch = crate::host_launch::default_host_launch(&[])?;
     let mut command = json!({"type":BEGIN_HANDOVER_COMMAND,"operation_id":terms.operation_id,"if_instance_id":terms.if_instance_id,"if_generation":terms.if_generation,"target_runtime_build_id":terms.target_runtime_build_id,"launch":{"command":launch.command,"args":launch.args},"host_args":options.host_args,"env":env});
+    if terms.allow_downgrade {
+        command["allow_downgrade"] = true.into();
+    }
     // The host refuses a request naming another agent dir than its own (#3560).
     command["agent_dir"] = agent_dir.to_string_lossy().into_owned().into();
     if mcp_presenter_enforcement {
@@ -364,6 +369,7 @@ mod tests {
             if_instance_id: "i".into(),
             if_generation: 1,
             target_runtime_build_id: "new".into(),
+            allow_downgrade: false,
         }
     }
     #[tokio::test]
@@ -424,6 +430,15 @@ mod tests {
         assert_eq!(command["policy"]["coldStart"], "transient");
         assert_eq!(command["agent_dir"], "/agent");
         assert!(command.get("mcp_presenter_enforcement").is_none());
+        assert!(command.get("allow_downgrade").is_none());
+        let consent = IdleHandoverTerms {
+            allow_downgrade: true,
+            ..terms()
+        };
+        let command =
+            begin_handover_command(std::path::Path::new("/agent"), &options, &consent, false)
+                .unwrap();
+        assert_eq!(command["allow_downgrade"], true);
     }
 
     // senpi#7086: a conditional handover naming the generation that already runs the target build, with its install
@@ -458,6 +473,7 @@ mod tests {
             if_instance_id: "host-a".into(),
             if_generation: 0,
             target_runtime_build_id: build.clone(),
+            allow_downgrade: false,
         };
 
         let outcome = idle_handover_outcome(socket, temp.path(), &options(), &terms, Some(&build))
@@ -513,6 +529,7 @@ mod tests {
             if_instance_id: "host-a".into(),
             if_generation: 0,
             target_runtime_build_id: build.clone(),
+            allow_downgrade: false,
         };
 
         let outcome = idle_handover_outcome(&socket, temp.path(), &options(), &terms, Some(&build))

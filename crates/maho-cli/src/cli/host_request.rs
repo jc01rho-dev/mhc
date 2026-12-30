@@ -295,6 +295,7 @@ pub fn build_host_request(
                     if_instance_id: terms.if_instance_id.clone(),
                     if_generation: terms.if_generation,
                     target_runtime_build_id: terms.target_runtime_build_id.clone(),
+                    allow_downgrade: parsed.allow_downgrade,
                 }
             });
             // mhc has no runtime build id function yet: `None` makes an idle handoff refuse (target_build_mismatch).
@@ -452,7 +453,10 @@ fn stale_handover_request(
         target: host_target(socket, agent_dir),
         options: Box::new(decoding_handoff_options(parsed, socket, agent_dir)),
         env_keys: Vec::new(),
-        handover: Some(stale.terms),
+        handover: Some(maho_rpc::host_handover_request::IdleHandoverTerms {
+            allow_downgrade: parsed.allow_downgrade,
+            ..stale.terms
+        }),
         client_runtime_build_id: stale.client_build,
     })
 }
@@ -521,6 +525,7 @@ fn stale_handover_terms(payload: &serde_json::Value) -> Option<StaleHandover> {
             if_instance_id: instance_id.to_owned(),
             if_generation: generation,
             target_runtime_build_id: client_build.to_owned(),
+            allow_downgrade: false,
         },
         client_build: Some(client_build.to_owned()),
     })
