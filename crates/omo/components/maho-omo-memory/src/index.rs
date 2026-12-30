@@ -140,6 +140,15 @@ impl MemoryComponent {
         if attached.is_some() {
             return;
         }
+        // A start that failed before its session reached the map leaves nothing to serve.
+        if self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+        {
+            return;
+        }
         let this = self.clone();
         *attached = Some(events.on(
             "config-watch:reloaded",
