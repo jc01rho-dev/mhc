@@ -55,6 +55,15 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Aborts a task when dropped, so the stdin writer never outlives the run it feeds.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 impl Host {
     pub fn new(search_path: Option<Vec<PathBuf>>, home: Option<PathBuf>) -> Self {
         Self {
@@ -201,9 +210,10 @@ impl Host {
         let mut stdout = tree.child.stdout.take()?;
         // Feeding stdin from its own task keeps a child that answers before it has read all of it
         // from stalling on a full pipe; closing stdin at the end of the task is the end of input.
-        tokio::spawn(async move {
+        // The guard aborts that task when this run ends, times out or is cancelled.
+        let _writer = AbortOnDrop(tokio::spawn(async move {
             let _ = stdin.write_all(&input).await;
-        });
+        }));
         let exchange = async {
             let mut output = Vec::new();
             stdout.read_to_end(&mut output).await.ok()?;
