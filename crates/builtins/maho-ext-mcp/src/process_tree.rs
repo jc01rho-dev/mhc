@@ -9,6 +9,11 @@ use std::time::Duration;
 #[cfg(all(unix, not(target_os = "linux")))]
 use tokio::process::Command;
 
+/// An unanswered `pgrep` reads as "no children" and orphans them, so it gets time to start on a
+/// loaded machine.
+#[cfg(all(unix, not(target_os = "linux")))]
+const PGREP_TIMEOUT_MS: u64 = 5_000;
+
 /// `root` and its descendants, parents first, from one scan of `/proc`; minimal images have no `pgrep`.
 #[cfg(target_os = "linux")]
 pub async fn collect_process_tree(root: u32) -> Vec<u32> {
@@ -56,7 +61,7 @@ pub async fn collect_process_tree(root: u32) -> Vec<u32> {
             continue;
         }
         let output = tokio::time::timeout(
-            Duration::from_secs(1),
+            Duration::from_millis(PGREP_TIMEOUT_MS),
             Command::new("pgrep")
                 .args(["-P", &pid.to_string(), "."])
                 .kill_on_drop(true)
