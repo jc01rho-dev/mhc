@@ -32,10 +32,13 @@ pub fn format_unavailable_server(snapshot: &McpServerSnapshot) -> Option<String>
     if snapshot.lifecycle_state == McpLifecycleState::Connection(ServerConnectionState::Connected) {
         return None;
     }
-    // The error may quote the server's own output, so no control character is kept.
+    // The name can come from a project's config and the error may quote the server's own output, so
+    // no control character of either is kept.
+    let name = snapshot.name.replace(char::is_control, "");
     let error = snapshot
         .last_error
         .as_ref()?
+        .replace(&snapshot.name, &name)
         .split(char::is_control)
         .map(str::trim)
         .filter(|part| {
@@ -43,18 +46,15 @@ pub fn format_unavailable_server(snapshot: &McpServerSnapshot) -> Option<String>
         })
         .collect::<Vec<_>>()
         .join("; ");
-    // The error may quote the server's own output, so no control character is kept.
-    let name: String = snapshot
-        .name
-        .chars()
-        .filter(|character| !character.is_control())
-        .collect();
-    if error.is_empty() {
-        return None;
-    }
     let subject = format!("MCP server {name} ");
+    // The transport and the diagnosis of a failed connect both put this in front.
+    let connect = format!("{subject}failed during connect: ");
+    let error = match error.strip_prefix(&connect) {
+        Some(rest) if rest.starts_with(&connect) => rest,
+        _ => &error,
+    };
     Some(if error.starts_with(&subject) {
-        error
+        error.to_owned()
     } else {
         format!("{subject}is not available: {error}")
     })
