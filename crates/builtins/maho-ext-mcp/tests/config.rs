@@ -528,11 +528,11 @@ fn http_extension_server_keeps_one_identity_in_every_folder() {
     assert_eq!(hash_in("/tmp/a"), hash_in("/tmp/b"));
 }
 
-/// A url alone names the same remote server as an explicit `http` transport, and keeps no folder.
-#[test]
-fn a_remote_server_declared_only_by_url_has_no_folder() {
-    let root = tempfile::tempdir().unwrap();
-    let declaration = |transport| maho_ext_api::RegisteredMcpServerDeclaration {
+/// A declared extension server with the given transport and `url`, registered in `/tmp/ext`.
+fn remote_declaration(
+    transport: Option<maho_ext_api::McpTransport>,
+) -> maho_ext_api::RegisteredMcpServerDeclaration {
+    maho_ext_api::RegisteredMcpServerDeclaration {
         name: "server".into(),
         config: maho_ext_api::McpServerDeclaration {
             transport,
@@ -541,11 +541,17 @@ fn a_remote_server_declared_only_by_url_has_no_folder() {
         },
         extension_path: "<ext>".into(),
         registration_cwd: "/tmp/ext".into(),
-    };
+    }
+}
+
+/// A url alone names the same remote server as an explicit `http` transport, and keeps no folder.
+#[test]
+fn a_remote_server_declared_only_by_url_has_no_folder() {
+    let root = tempfile::tempdir().unwrap();
     let mut result = load(root.path(), true, &BTreeMap::new()).unwrap();
     merge_extension_mcp_servers_in(
         &mut result,
-        &[declaration(None)],
+        &[remote_declaration(None)],
         Some(&root.path().join("agent")),
     )
     .unwrap();
@@ -554,7 +560,7 @@ fn a_remote_server_declared_only_by_url_has_no_folder() {
     let mut explicit = load(root.path(), true, &BTreeMap::new()).unwrap();
     merge_extension_mcp_servers_in(
         &mut explicit,
-        &[declaration(Some(maho_ext_api::McpTransport::Http))],
+        &[remote_declaration(Some(maho_ext_api::McpTransport::Http))],
         Some(&root.path().join("agent")),
     )
     .unwrap();
@@ -565,13 +571,17 @@ fn a_remote_server_declared_only_by_url_has_no_folder() {
 #[test]
 fn a_stdio_extension_server_defaults_its_folder_to_the_registration_folder() {
     let root = tempfile::tempdir().unwrap();
+    let local = maho_ext_api::RegisteredMcpServerDeclaration {
+        config: maho_ext_api::McpServerDeclaration {
+            transport: None,
+            command: Some("node".into()),
+            ..Default::default()
+        },
+        ..remote_declaration(None)
+    };
     let mut result = load(root.path(), true, &BTreeMap::new()).unwrap();
-    merge_extension_mcp_servers_in(
-        &mut result,
-        &[declaration("server")],
-        Some(&root.path().join("agent")),
-    )
-    .unwrap();
+    merge_extension_mcp_servers_in(&mut result, &[local], Some(&root.path().join("agent")))
+        .unwrap();
     assert_eq!(
         result.servers["server"]
             .config
