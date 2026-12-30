@@ -5,5 +5,7 @@
 mod composition_adapter;
 #[path = "native_memory.rs"]
 mod native_memory;
+#[path = "reload_listener.rs"]
+mod reload_listener;
 #[path = "supervisor_memory_contract.rs"]
 mod supervisor_memory_contract;

@@ -86,6 +86,15 @@ impl EventBus {
         }
     }
 
+    /// How many handlers a channel has right now.
+    pub fn handler_count(&self, channel: &str) -> usize {
+        self.handlers
+            .lock()
+            .expect("event bus lock")
+            .get(channel)
+            .map_or(0, Vec::len)
+    }
+
     pub fn clear(&self) {
         self.handlers.lock().expect("event bus lock").clear();
     }

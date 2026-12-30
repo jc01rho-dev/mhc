@@ -286,7 +286,6 @@ impl MemoryComponent {
         let events = api.events.clone();
         let start_subscription = subscription.clone();
         api.on(EventKind::SessionStart,Arc::new(move |_,context|{
-            this.attach_reload_listener(&events,&start_subscription);
             clear(context);let result=(||{
                 let settings=this.settings()?;let enabled=this.enabled(&settings);let id=context.session_manager.session_id();let id=if id.is_empty(){"unknown-session"}else{id};
                 let mut sessions=this.sessions.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -314,7 +313,12 @@ impl MemoryComponent {
                 let state=sessions.get_mut(id).ok_or("Inserted memory session is missing")?;state.context=Some(bound.clone());this.supervisor.acquire();state.sync_repo=Some(bound.identity_paths.repo.clone());let sync_enabled=settings["sync"]["enabled"]==true;drop(sessions);
                 handle.append_entry(MEMORY_BINDING_CUSTOM_TYPE,Some(value)).map_err(|error|error.to_string())?;
                 Ok::<_,String>(Some((id.to_owned(),bound,sync_enabled)))
-            })();let bind=bind.clone();let warn=warn.clone();let sync_runner=sync_runner.clone();let context=context.clone();Box::pin(async move{
+            })();let bind=bind.clone();let warn=warn.clone();let sync_runner=sync_runner.clone();let context=context.clone();
+            // The session is in the map and its lock is released: only now does the listener attach,
+            // so a shutdown that empties the map cannot run between the attach and the insert.
+            let attach_this=this.clone();let attach_events=events.clone();let attach_slot=start_subscription.clone();
+            Box::pin(async move{
+                attach_this.attach_reload_listener(&attach_events,&attach_slot);
                 if let Some((id,bound,sync_enabled))=result.map_err(ExtensionFailure::new)?{
                     // upstream `void syncRunner.acquire(...)`: detached, bind never waits on the engine.
                     if let Some(runner)=sync_runner{let identity=bound.identity.clone();let paths=bound.identity_paths.clone();tokio::spawn(async move{runner.acquire(&identity,&paths,sync_enabled).await;});}
@@ -386,19 +390,20 @@ impl MemoryComponent {
                         let _ = crate::transient_identity::finalize_identity_run(&run);
                     }
                     // The listener serves every session bound through this host, so it goes
-                    // only when the last one has shut down (omo#17945).
-                    if this
-                        .sessions
+                    // only when the last one has shut down (omo#17945). The slot is taken first and
+                    // held across the check, so a session that inserts itself and attaches cannot
+                    // be left without a listener.
+                    let mut attached = subscription
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .is_empty()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if attached.is_some()
+                        && this
+                            .sessions
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .is_empty()
                     {
-                        drop(
-                            subscription
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .take(),
-                        );
+                        drop(attached.take());
                     }
                     result
                         .map(|_| EventResult::None)
