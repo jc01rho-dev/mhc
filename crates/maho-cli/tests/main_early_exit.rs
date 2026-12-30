@@ -62,6 +62,39 @@ fn list_tips_answers_with_json_and_exits_zero() {
     assert!(tips.is_array(), "{stdout}");
 }
 
+/// senpi#6560: the RPC host refuses a key root that group or others can write, so the first command on a fresh home
+/// must not leave the agent dir with the umask's group bits.
+#[cfg(unix)]
+#[test]
+fn the_first_command_creates_the_agent_dir_owner_only_whatever_the_umask() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("isolated CLI directory");
+    let state = dir.path().join("state");
+    let agent = state.join("agent");
+    let output = std::process::Command::new("sh")
+        .args(["-c", "umask 0002 && exec \"$0\" --list-tips"])
+        .arg(env!("CARGO_BIN_EXE_mhc"))
+        .current_dir(dir.path())
+        .env("HOME", dir.path())
+        .env(maho_core::config::env_agent_dir_var(), &agent)
+        .env_remove("__PI_INTERNAL_SPAWN")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run real CLI");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for created in [&state, &agent] {
+        let mode = std::fs::metadata(created)
+            .expect("created directory")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700, "{}", created.display());
+    }
+}
+
 #[test]
 fn root_help_exits_zero_without_starting_a_session() {
     let output = run(&["--help"]);

@@ -91,7 +91,8 @@ impl SetupHost for CliSetupHost {
     }
 
     fn store_key(&mut self, provider: &str, key: &str) -> Result<(), String> {
-        std::fs::create_dir_all(&self.agent_dir).map_err(|error| error.to_string())?;
+        maho_core::config::ensure_agent_dir(&self.agent_dir.to_string_lossy())
+            .map_err(|error| error.to_string())?;
         let auth = self.agent_dir.join("auth.json");
         maho_core::auth_storage::AuthStorage::create(&auth.to_string_lossy()).set(
             provider,
