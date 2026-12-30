@@ -160,7 +160,7 @@ impl MigrationFileSystem for StdWriteFileSystem {
         let current = match std::fs::read_to_string(&tombstone) {
             Ok(current) => current,
             Err(error) => {
-                let _ = restore_unless_claimed(&tombstone, &normalized);
+                // The moved-aside file stays where it is: its content could not be read back.
                 return Err(FsError::from_io(error, &tombstone));
             }
         };
@@ -185,7 +185,7 @@ impl MigrationFileSystem for StdWriteFileSystem {
         let current = match std::fs::read_to_string(&tombstone) {
             Ok(current) => current,
             Err(error) => {
-                let _ = restore_unless_claimed(&tombstone, &normalized);
+                // The moved-aside file stays where it is: its content could not be read back.
                 return Err(FsError::from_io(error, &tombstone));
             }
         };
@@ -463,4 +463,34 @@ pub struct RunMigrationsOptions<'a> {
 
 pub fn default_migration_env() -> MigrationEnvironment {
     process_env()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_claim_between_take_aside_and_restore_wins_and_keeps_the_other_file() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = format!("{}/lock", dir.path().to_string_lossy());
+        std::fs::write(&path, "old").expect("write");
+        let tombstone = take_aside(&path, "removing")
+            .expect("take aside")
+            .expect("moved aside");
+        assert!(!std::path::Path::new(&path).exists());
+
+        // Another writer claims the path while the file sits aside.
+        std::fs::write(&path, "new").expect("claim");
+        restore_unless_claimed(&tombstone, &path, "old").expect("restore");
+
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            "new",
+            "the file that claimed the path is left alone"
+        );
+        assert!(
+            !std::path::Path::new(&tombstone).exists(),
+            "the moved-aside file is gone once it could not be put back"
+        );
+    }
 }
