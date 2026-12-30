@@ -1410,7 +1410,7 @@ fn resolved_server(
 /// `agent_dir` keys the identity; `None` uses the process agent dir as upstream `hashConfig(config)` does.
 pub fn resolve_extension_mcp_server(
     name: &str,
-    mut raw: ServerConfigWire,
+    raw: ServerConfigWire,
     source_path: &Path,
     registration_cwd: &Path,
     agent_dir: Option<&Path>,
