@@ -6,6 +6,8 @@ pub const RECOVERY_INSTRUCTIONS: &str =
     "RECOVERY: prior compaction caused degraded responses; rebuild context";
 pub const RECOVERY_NOTIFICATION: &str =
     "Detected repeated no-text assistant responses; retried compaction recovery.";
+/// Said when the recovery compaction could not run at all, instead of the retry line.
+pub const RECOVERY_UNAVAILABLE_NOTIFICATION: &str = "Compaction unavailable after three empty replies. Check the tool results before trying /compact or switching models.";
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct DegradationMonitorState {
     pub post_compaction_turns_remaining: u32,
@@ -19,6 +21,9 @@ pub struct MonitoredMessageContentPart<'a> {
 }
 pub struct MonitoredMessageEvent<'a> {
     pub role: &'a str,
+    /// The assistant message's stop reason; errors, truncation, cancellation and native tool
+    /// turns have their own recovery owners and must not count as an empty reply.
+    pub stop_reason: Option<&'a str>,
     pub content: &'a [MonitoredMessageContentPart<'a>],
 }
 pub struct RecoveryResult {
@@ -43,6 +48,7 @@ pub fn begin_recovery(
         return false;
     }
     let has_text = event.role != "assistant"
+        || event.stop_reason.is_some_and(|reason| reason != "stop")
         || event
             .content
             .iter()
@@ -63,8 +69,16 @@ pub fn begin_recovery(
     state.no_text_counter = 0;
     true
 }
-pub fn should_notify_recovery(result: &RecoveryResult) -> bool {
-    result.applied || result.reason != "failed"
+/// What the recovery attempt is worth saying: the retry line when it applied, the unavailable
+/// line when compaction could not run at all, and nothing for a failure that already said its own.
+pub fn recovery_notification(result: &RecoveryResult) -> Option<&'static str> {
+    if result.applied {
+        Some(RECOVERY_NOTIFICATION)
+    } else if result.reason == "unavailable" {
+        Some(RECOVERY_UNAVAILABLE_NOTIFICATION)
+    } else {
+        None
+    }
 }
 pub async fn handle_message_end<F, Fut, N>(
     state: &mut DegradationMonitorState,
@@ -80,8 +94,8 @@ pub async fn handle_message_end<F, Fut, N>(
         return;
     }
     let result = apply_compaction(RECOVERY_INSTRUCTIONS).await;
-    if should_notify_recovery(&result) {
-        notify(RECOVERY_NOTIFICATION);
+    if let Some(line) = recovery_notification(&result) {
+        notify(line);
     }
 }
 pub fn handle_turn_end(state: &mut DegradationMonitorState) {

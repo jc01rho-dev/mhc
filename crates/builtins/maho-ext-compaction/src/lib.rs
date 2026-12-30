@@ -167,6 +167,7 @@ impl maho_ext_api::Extension for CompactionExtension {
                                 &mut degradation,
                                 &degradation_monitor::MonitoredMessageEvent {
                                     role: raw["role"].as_str().unwrap_or_default(),
+                                    stop_reason: raw["stopReason"].as_str(),
                                     content: &content,
                                 },
                             )
@@ -186,12 +187,14 @@ impl maho_ext_api::Extension for CompactionExtension {
                                 Ok(result) => degradation_monitor::RecoveryResult {
                                     applied: result
                                         == speculative::SpeculativeCompactionResult::Applied,
-                                    reason: if result
-                                        == speculative::SpeculativeCompactionResult::Failed
-                                    {
-                                        "failed"
-                                    } else {
-                                        "rejected"
+                                    reason: match result {
+                                        speculative::SpeculativeCompactionResult::Unavailable => {
+                                            "unavailable"
+                                        }
+                                        speculative::SpeculativeCompactionResult::Failed => {
+                                            "failed"
+                                        }
+                                        _ => "rejected",
                                     }
                                     .into(),
                                 },
@@ -200,11 +203,11 @@ impl maho_ext_api::Extension for CompactionExtension {
                                     reason: "failed".into(),
                                 },
                             };
-                            if degradation_monitor::should_notify_recovery(&result) {
-                                context.ui.notify(
-                                    degradation_monitor::RECOVERY_NOTIFICATION,
-                                    maho_ext_api::NotificationType::Warning,
-                                );
+                            if let Some(line) = degradation_monitor::recovery_notification(&result)
+                            {
+                                context
+                                    .ui
+                                    .notify(line, maho_ext_api::NotificationType::Warning);
                             }
                         }
                         Ok(maho_ext_api::EventResult::None)

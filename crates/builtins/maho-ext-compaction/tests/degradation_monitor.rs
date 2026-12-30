@@ -1,18 +1,19 @@
 use maho_ext_compaction::degradation_monitor::*;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 fn state() -> DegradationMonitorState {
     let mut state = create_degradation_monitor_state();
     reset_on_session_compact(&mut state);
     state
 }
-async fn deliver(
+async fn deliver_with(
     state: &mut DegradationMonitorState,
+    stop_reason: Option<&str>,
     text: Option<&str>,
     applied: bool,
     reason: &str,
-) -> (usize, usize) {
+) -> (usize, Vec<&'static str>) {
     let calls = Cell::new(0);
-    let notices = Cell::new(0);
+    let notices = RefCell::new(Vec::new());
     let content = [MonitoredMessageContentPart {
         kind: if text.is_some() { "text" } else { "step-start" },
         text,
@@ -21,6 +22,7 @@ async fn deliver(
         state,
         MonitoredMessageEvent {
             role: "assistant",
+            stop_reason,
             content: &content,
         },
         |_| {
@@ -32,21 +34,32 @@ async fn deliver(
                 }
             }
         },
-        |_| notices.set(notices.get() + 1),
+        |line| notices.borrow_mut().push(line),
     )
     .await;
-    (calls.get(), notices.get())
+    (calls.get(), notices.into_inner())
+}
+async fn deliver(
+    state: &mut DegradationMonitorState,
+    text: Option<&str>,
+    applied: bool,
+    reason: &str,
+) -> (usize, Vec<&'static str>) {
+    deliver_with(state, Some("stop"), text, applied, reason).await
 }
 #[tokio::test]
 async fn text_does_not_increment_counter() {
     let mut s = state();
-    assert_eq!(deliver(&mut s, Some("answer"), true, "ok").await, (0, 0));
+    assert_eq!(
+        deliver(&mut s, Some("answer"), true, "ok").await,
+        (0, vec![])
+    );
     assert_eq!(s.no_text_counter, 0);
 }
 #[tokio::test]
 async fn first_no_text_message_counts_once() {
     let mut s = state();
-    assert_eq!(deliver(&mut s, None, true, "ok").await, (0, 0));
+    assert_eq!(deliver(&mut s, None, true, "ok").await, (0, vec![]));
     assert_eq!(s.no_text_counter, 1);
 }
 #[tokio::test]
@@ -67,7 +80,10 @@ async fn text_resets_consecutive_counter() {
 async fn recovery_clears_counter_and_notifies() {
     let mut s = state();
     s.no_text_counter = 2;
-    assert_eq!(deliver(&mut s, None, true, "ok").await, (1, 1));
+    assert_eq!(
+        deliver(&mut s, None, true, "ok").await,
+        (1, vec![RECOVERY_NOTIFICATION])
+    );
     assert_eq!(s.no_text_counter, 0);
 }
 #[tokio::test]
@@ -76,27 +92,54 @@ async fn recovery_never_recurses_within_cycle() {
     s.no_text_counter = 2;
     s.recovery_attempts = 1;
     s.recovery_triggered_this_cycle = true;
-    assert_eq!(deliver(&mut s, None, true, "ok").await, (0, 0));
+    assert_eq!(deliver(&mut s, None, true, "ok").await, (0, vec![]));
     assert_eq!(s.recovery_attempts, 1);
 }
 #[tokio::test]
 async fn outside_monitor_window_does_not_track() {
     let mut s = state();
     s.post_compaction_turns_remaining = 0;
-    assert_eq!(deliver(&mut s, None, true, "ok").await, (0, 0));
+    assert_eq!(deliver(&mut s, None, true, "ok").await, (0, vec![]));
     assert_eq!(s.no_text_counter, 0);
 }
 #[tokio::test]
 async fn failed_recovery_does_not_duplicate_error_notice() {
     let mut s = state();
     s.no_text_counter = 2;
-    assert_eq!(deliver(&mut s, None, false, "failed").await, (1, 0));
+    assert_eq!(deliver(&mut s, None, false, "failed").await, (1, vec![]));
 }
 #[tokio::test]
-async fn rejected_recovery_still_notifies() {
+async fn rejected_recovery_stays_quiet() {
     let mut s = state();
     s.no_text_counter = 2;
-    assert_eq!(deliver(&mut s, None, false, "rejected").await, (1, 1));
+    assert_eq!(deliver(&mut s, None, false, "rejected").await, (1, vec![]));
+}
+#[tokio::test]
+async fn unavailable_recovery_says_compaction_could_not_run() {
+    let mut s = state();
+    s.no_text_counter = 2;
+    assert_eq!(
+        deliver(&mut s, None, false, "unavailable").await,
+        (1, vec![RECOVERY_UNAVAILABLE_NOTIFICATION])
+    );
+    assert_eq!(s.recovery_attempts, 1);
+}
+#[tokio::test]
+async fn a_turn_that_stopped_for_a_tool_is_progress() {
+    let mut s = state();
+    s.no_text_counter = 2;
+    for stop_reason in ["toolUse", "error", "aborted", "length"] {
+        assert_eq!(
+            deliver_with(&mut s, Some(stop_reason), None, true, "ok").await,
+            (0, vec![])
+        );
+        assert_eq!(s.no_text_counter, 0);
+        s.no_text_counter = 2;
+    }
+    assert_eq!(deliver_with(&mut s, None, None, true, "ok").await.0, 1);
+    let mut s = state();
+    s.no_text_counter = 2;
+    assert_eq!(deliver(&mut s, None, true, "ok").await.0, 1);
 }
 #[test]
 fn new_cycle_preserves_session_recovery_ceiling() {
@@ -129,6 +172,7 @@ fn begin_recovery_decides_without_running_the_compaction() {
         &mut s,
         &MonitoredMessageEvent {
             role: "assistant",
+            stop_reason: Some("stop"),
             content: &content
         }
     ));
@@ -138,6 +182,7 @@ fn begin_recovery_decides_without_running_the_compaction() {
         &mut s,
         &MonitoredMessageEvent {
             role: "assistant",
+            stop_reason: Some("stop"),
             content: &content
         }
     ));
