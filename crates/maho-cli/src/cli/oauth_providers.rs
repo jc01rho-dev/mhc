@@ -55,7 +55,7 @@ pub fn resolve_claude_executable(
     override_path: Option<&std::path::Path>,
 ) -> std::io::Result<maho_ext_anthropic_subscription::executable::ExecutableResolution> {
     let (platform, arch) = node_target(std::env::consts::OS, std::env::consts::ARCH);
-    let path = std::env::var("PATH").ok();
+    let path = std::env::var_os("PATH").map(|path| path.to_string_lossy().into_owned());
     maho_ext_anthropic_subscription::executable::describe(
         maho_ext_anthropic_subscription::executable::ResolveInput {
             platform,

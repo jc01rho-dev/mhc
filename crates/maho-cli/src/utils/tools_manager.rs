@@ -158,7 +158,7 @@ pub fn get_tool_path(tool: Tool) -> Option<String> {
     get_tool_path_in(
         tool,
         Path::new(&crate::config::get_bin_dir()),
-        &maho_support::utf8_env().into_iter().collect(),
+        &maho_support::env_vars().collect(),
         platform,
     )
 }
