@@ -61,16 +61,23 @@ pub fn pre_prune_tool_outputs_to_budget(
     if total_tokens(&first_pass) <= target_tokens {
         return first_pass;
     }
-    for result in &mut first_pass {
-        for block in &mut result.content {
-            if let ToolContent::Text { text, .. } = block
-                && let Some(mark) = marker(text)
-            {
-                *text = mark.to_owned();
-            }
+    first_pass
+        .iter()
+        .map(reduce_marked_text_to_marker)
+        .collect()
+}
+
+/// The text `marker` leaves behind in a block whose middle was already elided.
+pub fn reduce_marked_text_to_marker(result: &ToolResult) -> ToolResult {
+    let mut next = result.clone();
+    for block in &mut next.content {
+        if let ToolContent::Text { text, .. } = block
+            && let Some(mark) = marker(text)
+        {
+            *text = mark.to_owned();
         }
     }
-    first_pass
+    next
 }
 
 #[cfg(test)]

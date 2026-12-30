@@ -36,6 +36,34 @@ fn oversized_input_is_presized() {
     assert!(estimate_total_tokens(&bounded) <= 4700);
     assert!(bounded.len() < messages.len());
 }
+/// senpi#9716: results that are too large together are shortened from the oldest, the newest
+/// stays whole, and none is missing.
+#[test]
+fn the_oldest_tool_results_are_shortened_first_and_none_is_missing() {
+    let steps = ["a", "b", "c", "d", "e"];
+    let mut messages = vec![json!({"role":"user","content":"read every part"})];
+    for (index, step) in steps.iter().enumerate() {
+        messages.push(json!({"role":"assistant","content":[{"type":"toolCall","id":step,"name":"bash","arguments":{}}],"timestamp": index * 2 + 1}));
+        messages.push(json!({"role":"toolResult","toolCallId":step,"content":[{"type":"text","text":format!("<{step}>{}", format!("{step}-word ").repeat(1700))}],"isError":false}));
+    }
+    let target = summarization_history_budget(20_000, 0);
+    let shortened =
+        maho_ext_compaction::emergency_prune::shorten_oldest_tool_results(&messages, target);
+    let text = serde_json::to_string(&shortened).expect("json");
+    for step in steps {
+        assert!(text.contains(&format!("<{step}>")), "{step} is missing");
+    }
+    assert!(
+        text.contains(&format!("<e>{}", "e-word ".repeat(1700))),
+        "the newest stays whole"
+    );
+    assert!(
+        !text.contains(&"a-word ".repeat(1500)),
+        "the oldest is shortened"
+    );
+    assert_eq!(shortened.len(), messages.len());
+}
+
 #[test]
 fn retry_shrinks_geometrically() {
     let messages: Vec<_> = (0..40)
