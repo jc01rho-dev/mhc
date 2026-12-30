@@ -290,7 +290,15 @@ where
             in_flight.cancel_all();
             // A client that takes no output must not keep the engine alive.
             let budget = engine.hold_release_budget() + TERMINATION_GRACE;
-            tokio::time::timeout(budget, &mut drain).await.unwrap_or(Ok(()))
+            match tokio::time::timeout(budget, &mut drain).await {
+                Ok(drained) => drained,
+                Err(_) => {
+                    eprintln!(
+                        "senpi-desktop-engine: ending without the last replies and notifications"
+                    );
+                    Ok(())
+                }
+            }
         }
     };
     let result = read.and(drained);

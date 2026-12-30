@@ -34,6 +34,9 @@ pub enum SessionCall {
     Op(Op),
 }
 
+/// Beyond the session's own close budget, how long an exiting engine waits for it.
+const CLOSE_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
 pub struct Engine {
     session: Session,
     stop_paths: Arc<StopPaths>,
@@ -239,8 +242,13 @@ impl Engine {
 
     /// Closes the session at the end of the engine's life.
     pub async fn shutdown(&self) {
-        if let Err(error) = self.session.close().wait().await {
-            eprintln!("senpi-desktop-engine: closing the desktop session failed: {error}");
+        let closing = self.session.close().wait();
+        match tokio::time::timeout(CLOSE_SHUTDOWN_GRACE, closing).await {
+            Ok(Err(error)) => {
+                eprintln!("senpi-desktop-engine: closing the desktop session failed: {error}");
+            }
+            Ok(Ok(_)) => {}
+            Err(_) => eprintln!("senpi-desktop-engine: closing the desktop session timed out"),
         }
     }
 }

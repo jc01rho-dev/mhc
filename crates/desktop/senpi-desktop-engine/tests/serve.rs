@@ -477,3 +477,51 @@ fn t25_24_an_exiting_daemon_removes_only_the_socket_and_token_it_created() {
         "successor"
     );
 }
+
+#[cfg(unix)]
+fn terminate(child: &Child) {
+    let sent = Command::new("kill")
+        .args(["-s", "TERM", &child.id().to_string()])
+        .status()
+        .expect("kill runs");
+    assert!(sent.success(), "TERM is delivered");
+}
+
+/// A termination signal ends the daemon and removes what it created.
+#[test]
+fn a_termination_signal_ends_the_daemon_and_removes_its_files() {
+    let dir = PrivateDir::new("term");
+    let socket = dir.socket();
+    let child = serve(&socket, 60_000);
+    assert!(socket.exists() && dir.token().exists());
+    terminate(&child);
+    assert!(
+        exits_within_guard(child).success(),
+        "the daemon ends on TERM"
+    );
+    assert!(!socket.exists(), "the socket is removed");
+    assert!(!dir.token().exists(), "the resume token is removed");
+}
+
+/// A client in the middle of a long hold sees the daemon end and its connection close.
+#[test]
+fn a_termination_signal_ends_the_daemon_under_a_client() {
+    let dir = PrivateDir::new("term-client");
+    let socket = dir.socket();
+    let child = serve(&socket, 60_000);
+    let mut client = Client::connect(&socket);
+    let opened = client.call(1, "session.open", json!({}));
+    assert!(opened.get("result").is_some(), "{opened}");
+    client.send(
+        2,
+        "holdKeys",
+        json!({"target":"101","keys":["shift"],"duration":100}),
+    );
+    terminate(&child);
+    assert!(
+        exits_within_guard(child).success(),
+        "the daemon ends on TERM"
+    );
+    assert!(!socket.exists(), "the socket is removed");
+    assert!(!dir.token().exists(), "the resume token is removed");
+}

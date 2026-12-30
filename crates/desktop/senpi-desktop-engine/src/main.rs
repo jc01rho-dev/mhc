@@ -147,7 +147,15 @@ fn main() -> ExitCode {
         } => with_engine(|engine, termination| async move {
             let failed = |error: std::io::Error| format!("--serve {endpoint}: {error}");
             let mut bound = serve::bind(&endpoint).map_err(failed)?;
-            daemon::open_daemon_session(&engine, &daemon).await?;
+            let mut stopping = termination.clone();
+            let opened = tokio::select! {
+                opened = daemon::open_daemon_session(&engine, &daemon) => opened,
+                () = stopping.requested() => {
+                    engine.shutdown().await;
+                    return Ok(());
+                }
+            };
+            opened?;
             bound
                 .write_token(engine.stop_paths().resume_token())
                 .map_err(|error| {

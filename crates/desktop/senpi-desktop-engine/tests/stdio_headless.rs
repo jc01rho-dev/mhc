@@ -238,6 +238,40 @@ fn a_termination_signal_stops_the_typing_and_closes_the_session() {
     }
 }
 
+/// A held key is released and the hold reported cancelled when the engine is asked to end.
+#[cfg(unix)]
+#[test]
+fn a_termination_signal_cancels_a_held_key() {
+    let scenario = Scenario::two_displays_with(&json!({}));
+    let audit = std::env::temp_dir().join(format!(
+        "senpi-desktop-engine-audit-hold-{}-{}.jsonl",
+        std::process::id(),
+        ulid::Ulid::generate()
+    ));
+    let mut engine = headless(scenario.backend(), &[]);
+    engine.invoke(
+        "session.open",
+        json!({"allowHostRelayOnlyStop": true, "auditPath": audit}),
+    );
+    engine.invoke("stopPath.start", json!({"chord": CHORD}));
+    engine.invoke("stopPath.heartbeat", json!({}));
+    engine.request(
+        10,
+        "holdKeys",
+        json!({"target": WINDOW, "keys": ["shift"], "duration": 100}),
+    );
+    engine.invoke("stopPath.status", json!({}));
+
+    let status = engine.finish_on("TERM");
+
+    assert!(status.success(), "{status}");
+    let records = std::fs::read_to_string(&audit).expect("the hold was audited");
+    std::fs::remove_file(&audit).expect("audit file is removed");
+    let last: Value =
+        serde_json::from_str(records.lines().last().expect("one record")).expect("JSON");
+    assert_eq!(last["code"], json!("Cancelled"), "{last}");
+}
+
 #[test]
 fn one_mutating_call_emits_an_audit_carrying_every_audit_field() {
     // Given
