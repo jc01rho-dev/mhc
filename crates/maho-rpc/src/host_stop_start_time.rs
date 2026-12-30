@@ -5,7 +5,8 @@ pub use maho_tool_child::group_ownership::process_start_time_ms;
 
 /// Whether a registration without a start time is expected on this platform. On Windows earlier versions read it
 /// through a PowerShell query that could fail while a host started, and recorded `processStartTime: null`; a
-/// generation-bound stop cannot compare start times with such a record.
+/// generation-bound stop cannot compare start times with such a record. New records read the start in process and
+/// always carry one.
 pub fn process_start_time_is_unreadable() -> bool {
     cfg!(windows)
 }

@@ -292,8 +292,13 @@ pub async fn gc_endpoint(
     // A removal deletes the directory holding the lock file; a release failure matters only when the endpoint stays.
     let released = lock.release();
     #[cfg(windows)]
-    if matches!(judged, Ok(Judged::Removed { .. })) && !remove_released_directory(&paths)? {
-        return Ok(Judged::Kept("locked"));
+    if matches!(judged, Ok(Judged::Removed { .. })) {
+        if let Err(error) = &released {
+            return Err(std::io::Error::other(error.to_string()));
+        }
+        if !remove_released_directory(&paths)? {
+            return Ok(Judged::Kept("locked"));
+        }
     }
     match (&judged, released) {
         (Ok(Judged::Removed { .. }), _) => judged,
@@ -474,8 +479,9 @@ pub fn socket_siblings(socket: &str) -> Vec<String> {
         })
         .collect()
 }
-/// How the socket proved silent, or why it counts as in use: only a refused connect to a real socket entry and an
-/// absent entry prove nobody listens; a connect that succeeds, times out or fails any other way is an answer.
+/// Whether the socket proved silent: `Some` names the reason it counts as silent or unknown (an absent entry, a
+/// refused socket, an unreadable secret), `None` means it answered. Only a refused connect to a real socket entry and
+/// an absent entry prove nobody listens; a connect that succeeds, times out or fails any other way is an answer.
 #[cfg(unix)]
 async fn socket_silence(socket: &str) -> Option<&'static str> {
     use std::os::unix::fs::FileTypeExt;
@@ -559,14 +565,16 @@ fn remove_if_present(file: &Path) -> std::io::Result<()> {
     }
 }
 /// Windows does not delete the lock file while this run holds it open, so the lock file and the directory go after the
-/// release ([`remove_released_directory`]). The state goes first: until the secret and the record naming the socket are
-/// gone, a removal that failed part-way is finished by a later run. The secret goes under the lock, because an ensure
-/// that takes the endpoint next reuses the one it finds.
+/// release ([`remove_released_directory`]). The state goes first, and the record naming the socket before its secret:
+/// without the record gc never reads this directory as an endpoint, while a record left behind without its secret
+/// would be kept as `credential_unavailable` for good. The secret goes under the lock, because an ensure that takes
+/// the endpoint next reuses the one it finds.
 #[cfg(windows)]
 fn clear_endpoint_directory(socket: &str, dir: &Path) -> std::io::Result<()> {
     let paths = crate::host_daemon_paths::host_daemon_directory_paths(dir);
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
+    // Listed first: deleting while enumerating can skip entries on Windows.
+    let entries: Vec<_> = std::fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
+    for entry in entries {
         let path = entry.path();
         if path == paths.lock_file || path == paths.endpoint_file {
             continue;
@@ -577,10 +585,10 @@ fn clear_endpoint_directory(socket: &str, dir: &Path) -> std::io::Result<()> {
             std::fs::remove_file(path)?;
         }
     }
+    remove_if_present(&paths.endpoint_file)?;
     let secret =
         crate::socket_transport::socket_secret_path(socket).map_err(std::io::Error::other)?;
-    remove_if_present(Path::new(&secret))?;
-    remove_if_present(&paths.endpoint_file)
+    remove_if_present(Path::new(&secret))
 }
 /// Removes the lock file and the directory [`clear_endpoint_directory`] emptied. `false` when another process took the
 /// endpoint since the release: it has the lock file open, or already wrote its own state. Nothing of it is removed.
