@@ -126,6 +126,29 @@ fn write_durably(
     result
 }
 
+/// [`rename_over`] for async callers: the same retry of a rename that a transient lock on Windows refused.
+pub(crate) async fn rename_over_async(from: &Path, to: &Path) -> std::io::Result<()> {
+    let attempts = if cfg!(windows) { 5 } else { 1 };
+    let mut attempt = 0;
+    loop {
+        match tokio::fs::rename(from, to).await {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                attempt += 1;
+                let retryable = cfg!(windows)
+                    && matches!(
+                        error.kind(),
+                        ErrorKind::PermissionDenied | ErrorKind::WouldBlock
+                    );
+                if !retryable || attempt >= attempts {
+                    return Err(error);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10 * attempt)).await;
+            }
+        }
+    }
+}
+
 /// Directory fsync is not a supported operation everywhere; the rename itself already happened.
 fn sync_directory(directory: &Path) -> std::io::Result<()> {
     let Ok(handle) = File::open(directory) else {
