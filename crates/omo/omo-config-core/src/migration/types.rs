@@ -15,6 +15,10 @@ pub type MigrationEnvironment = OmoConfigEnv;
 
 pub trait MigrationClock {
     fn now(&self) -> i64;
+    /// Waits between attempts; a test clock answers at once instead of sleeping.
+    fn sleep(&self, milliseconds: u64) {
+        std::thread::sleep(std::time::Duration::from_millis(milliseconds));
+    }
 }
 
 impl<F: Fn() -> i64> MigrationClock for F {
@@ -96,6 +100,52 @@ pub trait MigrationFileSystem: OmoConfigWriteFileSystem {
     fn remove_if_contents_match(&self, path: &str, expected: &str) -> Result<bool, FsError>;
 }
 
+/// Moves a file aside and puts it back unless the path was claimed meanwhile, so a lock is
+/// never removed or replaced on the strength of a check that another writer has already passed.
+/// The swap is one rename: a reader sees either the old file or none, never half of one.
+fn take_aside(normalized: &str, tag: &str) -> Result<Option<String>, FsError> {
+    let tombstone = format!("{normalized}.{tag}-{}", uuid::Uuid::new_v4());
+    match std::fs::rename(normalized, &tombstone) {
+        Ok(()) => Ok(Some(tombstone)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(FsError::from_io(error, normalized)),
+    }
+}
+/// Creates the path with `content` only when it is free; `create_new` refuses an existing file
+/// the way a hard link does, which keeps this working on filesystems without links.
+fn create_exclusive(path: &str, content: &str) -> Result<bool, FsError> {
+    use std::io::Write;
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(mut file) => {
+            file.write_all(content.as_bytes())
+                .map_err(|error| FsError::from_io(error, path))?;
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(FsError::from_io(error, path)),
+    }
+}
+/// Publishes `content` at `path` unless the path was claimed meanwhile. A link is the direct
+/// way; where the filesystem refuses links, an exclusive create says the same thing.
+fn publish(tombstone: &str, path: &str, content: &str) -> Result<bool, FsError> {
+    match std::fs::hard_link(tombstone, path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(_) => create_exclusive(path, content),
+    }
+}
+/// Puts the file back when the path is still free. The moved-aside file is kept whenever it
+/// could not be put back, so the content is never lost.
+fn restore_unless_claimed(tombstone: &str, normalized: &str, content: &str) -> Result<(), FsError> {
+    publish(tombstone, normalized, content)?;
+    let _ = std::fs::remove_file(tombstone);
+    Ok(())
+}
+
 impl MigrationFileSystem for StdWriteFileSystem {
     fn replace_if_contents_match(
         &self,
@@ -104,28 +154,47 @@ impl MigrationFileSystem for StdWriteFileSystem {
         content: &str,
     ) -> Result<bool, FsError> {
         let normalized = to_posix_path(path);
-        if !self.exists(&normalized) {
+        let Some(tombstone) = take_aside(&normalized, "replacing")? else {
             return Ok(false);
-        }
-        let current = self.read(&normalized)?;
+        };
+        let current = match std::fs::read_to_string(&tombstone) {
+            Ok(current) => current,
+            Err(error) => {
+                // The moved-aside file stays where it is: its content could not be read back.
+                return Err(FsError::from_io(error, &tombstone));
+            }
+        };
         if current != expected {
+            restore_unless_claimed(&tombstone, &normalized, &current)?;
             return Ok(false);
         }
-        self.write(&normalized, content)?;
-        Ok(true)
+        if let Err(error) = std::fs::write(&tombstone, content) {
+            let _ = restore_unless_claimed(&tombstone, &normalized, &current);
+            return Err(FsError::from_io(error, &tombstone));
+        }
+        let published = publish(&tombstone, &normalized, content)?;
+        let _ = std::fs::remove_file(&tombstone);
+        Ok(published)
     }
 
     fn remove_if_contents_match(&self, path: &str, expected: &str) -> Result<bool, FsError> {
         let normalized = to_posix_path(path);
-        if !self.exists(&normalized) {
+        let Some(tombstone) = take_aside(&normalized, "removing")? else {
             return Ok(false);
+        };
+        let current = match std::fs::read_to_string(&tombstone) {
+            Ok(current) => current,
+            Err(error) => {
+                // The moved-aside file stays where it is: its content could not be read back.
+                return Err(FsError::from_io(error, &tombstone));
+            }
+        };
+        if current == expected {
+            let _ = std::fs::remove_file(&tombstone);
+            return Ok(true);
         }
-        let current = self.read(&normalized)?;
-        if current != expected {
-            return Ok(false);
-        }
-        self.unlink(&normalized)?;
-        Ok(true)
+        restore_unless_claimed(&tombstone, &normalized, &current)?;
+        Ok(false)
     }
 }
 
@@ -394,4 +463,34 @@ pub struct RunMigrationsOptions<'a> {
 
 pub fn default_migration_env() -> MigrationEnvironment {
     process_env()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_claim_between_take_aside_and_restore_wins_and_keeps_the_other_file() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = format!("{}/lock", dir.path().to_string_lossy());
+        std::fs::write(&path, "old").expect("write");
+        let tombstone = take_aside(&path, "removing")
+            .expect("take aside")
+            .expect("moved aside");
+        assert!(!std::path::Path::new(&path).exists());
+
+        // Another writer claims the path while the file sits aside.
+        std::fs::write(&path, "new").expect("claim");
+        restore_unless_claimed(&tombstone, &path, "old").expect("restore");
+
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            "new",
+            "the file that claimed the path is left alone"
+        );
+        assert!(
+            !std::path::Path::new(&tombstone).exists(),
+            "the moved-aside file is gone once it could not be put back"
+        );
+    }
 }

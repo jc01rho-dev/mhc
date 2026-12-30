@@ -37,6 +37,109 @@ fn predicate_distinct_marker_allows_migration() {
 }
 
 #[test]
+fn lock_record_carries_a_nonce_that_renew_keeps() {
+    let file_system = MemoryMigrationFileSystem::new();
+    let fixture = migration_fixture();
+    let path = migration_lock_path(&fixture.env);
+    let now = Cell::new(10i64);
+    let clock = || now.get();
+    let lock = acquire_migration_lock(AcquireMigrationLockInput {
+        clock: &clock,
+        env: &fixture.env,
+        file_system: &file_system,
+        is_alive: &|_| true,
+        lease_duration_ms: Some(5),
+        pid: 100,
+    })
+    .expect("acquire lock")
+    .expect("lock acquired");
+    let acquired = parse_lock_record(&file_system.read(&path).unwrap()).expect("record");
+    let nonce = acquired.nonce.clone().expect("nonce");
+    assert!(!nonce.is_empty());
+
+    now.set(20);
+    lock.renew().expect("renew");
+    let renewed = parse_lock_record(&file_system.read(&path).unwrap()).expect("record");
+    assert_eq!(renewed.nonce.as_deref(), Some(nonce.as_str()));
+}
+
+#[test]
+fn lock_record_nonce_is_validated_but_optional() {
+    assert!(parse_lock_record(r#"{"pid":1,"leaseExpiresAt":5}"#).is_some());
+    assert!(parse_lock_record(r#"{"pid":1,"leaseExpiresAt":5,"nonce":"n"}"#).is_some());
+    assert!(parse_lock_record(r#"{"pid":1,"leaseExpiresAt":5,"nonce":""}"#).is_none());
+    assert!(parse_lock_record(r#"{"pid":1,"leaseExpiresAt":5,"nonce":7}"#).is_none());
+}
+
+#[test]
+fn a_stale_owner_release_leaves_the_new_owners_lock_alone() {
+    let file_system = MemoryMigrationFileSystem::new();
+    let fixture = migration_fixture();
+    let path = migration_lock_path(&fixture.env);
+    let now = Cell::new(10i64);
+    let clock = || now.get();
+    let stale = acquire_migration_lock(AcquireMigrationLockInput {
+        clock: &clock,
+        env: &fixture.env,
+        file_system: &file_system,
+        is_alive: &|_| true,
+        lease_duration_ms: Some(5),
+        pid: 100,
+    })
+    .expect("acquire lock")
+    .expect("lock acquired");
+
+    // Another writer took the lock over after the lease ran out.
+    let newer = lease_content_with_nonce(200, 1000, 5, "newer");
+    now.set(1000);
+    file_system.write(&path, &newer).unwrap();
+    stale.release().expect("release");
+
+    assert_eq!(file_system.read(&path).unwrap(), newer);
+}
+
+#[test]
+fn compare_and_swap_file_operations_leave_a_mismatched_file_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let file_system = StdWriteFileSystem;
+    let path = format!("{}/lock", dir.path().to_string_lossy());
+    std::fs::write(&path, "mine").unwrap();
+    assert!(
+        !file_system
+            .remove_if_contents_match(&path, "other")
+            .unwrap()
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine");
+    assert!(file_system.remove_if_contents_match(&path, "mine").unwrap());
+    assert!(!std::path::Path::new(&path).exists());
+
+    std::fs::write(&path, "mine").unwrap();
+    assert!(
+        file_system
+            .replace_if_contents_match(&path, "mine", "next")
+            .unwrap()
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "next");
+    assert!(
+        !file_system
+            .replace_if_contents_match(&path, "stale", "next")
+            .unwrap()
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "next");
+
+    let leftovers: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name != "lock")
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "tombstones left behind: {leftovers:?}"
+    );
+}
+
+#[test]
 fn lock_expired_dead_process_takeover() {
     let file_system = MemoryMigrationFileSystem::new();
     let fixture = migration_fixture();
@@ -152,6 +255,7 @@ fn lock_renew_updates_timestamp_before_release() {
 struct ReleaseContentionFileSystem {
     inner: MemoryMigrationFileSystem,
     release_guard_after_read: bool,
+    block_guard_writes: Cell<bool>,
     guard_write_attempts: Cell<usize>,
 }
 
@@ -160,6 +264,7 @@ impl ReleaseContentionFileSystem {
         Self {
             inner: MemoryMigrationFileSystem::new(),
             release_guard_after_read,
+            block_guard_writes: Cell::new(false),
             guard_write_attempts: Cell::new(0),
         }
     }
@@ -209,7 +314,7 @@ impl OmoConfigWriteFileSystem for ReleaseContentionFileSystem {
         if path.ends_with(".migration.lock.guard") {
             let attempts = self.guard_write_attempts.get() + 1;
             self.guard_write_attempts.set(attempts);
-            if !self.release_guard_after_read || attempts == 1 {
+            if self.block_guard_writes.get() || (self.release_guard_after_read && attempts == 1) {
                 let stale = format!("{}\n", json!({ "leaseExpiresAt": 1_000, "pid": 99 }));
                 let _ = self.inner.write(path, &stale);
                 return Err(FsError::exists(format!("Already exists {path}")));
@@ -262,7 +367,7 @@ fn lock_transient_mutation_guard_contention_retries_and_removes_lock() {
 }
 
 #[test]
-fn lock_persistent_mutation_guard_contention_release_fallback() {
+fn lock_persistent_mutation_guard_contention_leaves_the_lock_untouched() {
     let file_system = ReleaseContentionFileSystem::new(false);
     let fixture = migration_fixture();
     let lock_path = migration_lock_path(&fixture.env);
@@ -278,9 +383,15 @@ fn lock_persistent_mutation_guard_contention_release_fallback() {
     .expect("acquire lock")
     .expect("lock acquired");
 
+    let attempts_before = file_system.guard_write_attempts.get();
+    file_system.block_guard_writes.set(true);
     lock.release().expect("release");
-    assert_eq!(file_system.guard_write_attempts.get(), 6);
-    assert!(!file_system.exists(&lock_path));
+
+    assert_eq!(file_system.guard_write_attempts.get() - attempts_before, 6);
+    assert!(
+        file_system.exists(&lock_path),
+        "without the guard the lock is left to whoever owns it next"
+    );
 }
 
 #[test]
