@@ -193,11 +193,13 @@ struct WorkerConfig {
 /// Logs why a held repo runs no engine, once per distinct line until the repo is released, an
 /// engine starts, or the reason changes.
 fn say_idle(cfg: &WorkerConfig, repo: &Path, line: &str, identity: &str) {
-    let mut said = lock(&cfg.idle_said);
-    if said.get(repo).is_some_and(|last| last == line) {
-        return;
+    {
+        let mut said = lock(&cfg.idle_said);
+        if said.get(repo).is_some_and(|last| last == line) {
+            return;
+        }
+        said.insert(repo.to_path_buf(), line.to_owned());
     }
-    said.insert(repo.to_path_buf(), line.to_owned());
     cfg.logger.info(line, identity);
 }
 
