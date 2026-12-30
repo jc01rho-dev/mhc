@@ -362,6 +362,7 @@ pub async fn run(
         &document_lines,
         &dock_lines,
         &rendered,
+        &link_notices,
     );
     let mut fullscreen = fullscreen;
     // senpi focuses the editor (`ui.setFocus(this.editor)`); a focused editor emits the cursor
