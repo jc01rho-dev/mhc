@@ -1492,8 +1492,11 @@ pub fn path_to_file_url(path: &str) -> String {
 /// a network share. The verbatim prefixes `\\?\` and `\\?\UNC\` have no URL form.
 fn windows_url_path(path: &str) -> String {
     let path = path.replace('\\', "/");
-    if let Some(share) = path.strip_prefix("//?/UNC/") {
-        return share.to_owned();
+    if path
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("//?/UNC/"))
+    {
+        return path[8..].to_owned();
     }
     let path = path.strip_prefix("//?/").unwrap_or(&path);
     if let Some(share) = path.strip_prefix("//") {
