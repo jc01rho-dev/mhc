@@ -28,7 +28,8 @@ returns on Linux, read without unsafe. The fallback order below it is unchanged.
 
 A record from `unknown` can come from any machine that did not tell its name. Its pid means nothing here, so
 it counts as this host only when this host is `unknown` too. Elsewhere the lock is kept, and the contention
-message says when to delete the file.
+message says when to delete the file. Two machines that are both `unknown` cannot be told apart, so a store they
+share can lose a live lock to the other one.
 
 ## Process start tokens
 

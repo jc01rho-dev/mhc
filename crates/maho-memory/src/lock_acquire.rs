@@ -703,6 +703,8 @@ mod tests {
         // The liveness probe would say dead, but it must not even be consulted across hosts.
         let error = try_acquire(&path, &record("mine", 7), &Panics, &local(), now()).unwrap_err();
         assert!(matches!(error, AcquireError::Contention(_)));
+        // The advice about the file is only for an owner that recorded no host name.
+        assert!(!error.to_string().contains("pid 42"), "{error}");
         let owner = read_owner(&path)
             .expect("read")
             .expect("present")
