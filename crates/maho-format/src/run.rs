@@ -104,8 +104,13 @@ impl Host {
         project_trusted: bool,
         search: &ProgramSearch<'_>,
     ) -> Option<PathBuf> {
-        // `./` makes the shared lookup check one directory instead of `PATH`.
-        let local_name = format!("./{program}");
+        // `./` makes the shared lookup check one directory instead of `PATH`. A name that already
+        // carries a path keeps it: joining an absolute path replaces the base.
+        let local_name = if program.contains(['/', '\\']) {
+            program.to_owned()
+        } else {
+            format!("./{program}")
+        };
         let find_in = |directory: &Path| {
             let search = ProgramSearch {
                 env: search.env,
@@ -128,6 +133,16 @@ impl Host {
                 Some(paths) => paths.iter().find_map(|directory| find_in(directory)),
                 None => find_program(program, search),
             })
+    }
+
+    /// `program` in the process `PATH` entries alone, never a project-local tool directory.
+    pub fn resolve_on_process_path(program: &str) -> Option<PathBuf> {
+        let search = ProgramSearch {
+            env: &|name| std::env::var_os(name),
+            cwd: Path::new(""),
+            windows: cfg!(windows),
+        };
+        find_program(program, &search)
     }
 
     /// Runs `program args` in `cwd` with all stdio discarded; killed after `timeout`, together with

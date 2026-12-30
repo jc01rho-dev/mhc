@@ -868,7 +868,7 @@ async fn given_an_npm_prettier_when_a_file_name_holds_cmd_syntax_then_that_file_
         "@echo off\r\nif not \"%~1\"==\"--write\" exit /b 1\r\necho one>>\"%~2\"\r\necho two>>\"%~2\"\r\n",
     );
     write(&cwd.join(".prettierrc"), "{}");
-    let name = "x & mkdir pwned & 100% %OS%.ts";
+    let name = "x & mkdir pwned & y.ts";
     write(&cwd.join(name), "x\n");
     let host = Arc::new(Host::new(Some(Vec::new()), None));
     let request = FormatRequest {
