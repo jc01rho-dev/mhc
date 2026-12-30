@@ -143,9 +143,10 @@ pub fn register_mcp_lifecycle_with_tool_search(
     // a superseded or shut-down generation stops before it takes the service, so an attach already
     // inside `attach_session_with_options` finishes and `dispose()` cleans up behind it.
     let session_tasks: Arc<std::sync::Mutex<SessionTasks>> = Arc::default();
-    // Servers already named on stderr in a text print run, so a later report does not repeat them.
-    let reported_servers: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>> =
-        Arc::default();
+    // Servers already named on stderr in the current text print session, so a later report does not
+    // repeat them. Replaced at every SessionStart: a long-lived registration serves many sessions.
+    type ReportedServers = Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>;
+    let reported_session: Arc<std::sync::Mutex<Option<ReportedServers>>> = Arc::default();
     let start_tasks = session_tasks.clone();
     let shutdown_tasks = session_tasks.clone();
     let start = service.clone();
@@ -245,7 +246,7 @@ pub fn register_mcp_lifecycle_with_tool_search(
     );
     let start_latest = latest_attach.clone();
     let start_runtime = api.runtime.clone();
-    let start_reported = reported_servers.clone();
+    let start_reported = reported_session.clone();
     api.on(
         EventKind::SessionStart,
         Arc::new(move |event, ctx| {
@@ -281,7 +282,11 @@ pub fn register_mcp_lifecycle_with_tool_search(
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(attach_rx);
             let print_text = ctx.mode == maho_ext_api::ExtensionMode::Print;
-            let task_reported = start_reported.clone();
+            let session_reported: ReportedServers = Arc::default();
+            *start_reported
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(session_reported.clone());
             let task_ctx = ctx.clone();
             let task_tasks = tasks.clone();
             tokio::spawn(async move {
@@ -409,7 +414,7 @@ pub fn register_mcp_lifecycle_with_tool_search(
                     // the bound runner bus once the deferred startup connect settles (pinned
                     // `onWireStatusChanged`); later changes publish via the reconnect/command paths.
                     let publish_service = service_handle.clone();
-                    let reported = task_reported.clone();
+                    let reported = session_reported.clone();
                     let publisher = tokio::spawn(async move {
                         // PERF-DIVERGENCE(senpi mcp index.ts): upstream awaits attach settle without any lock; this port wrapped the wait in the service Mutex guard, blocking other lockers up to 5s. Now the guard is dropped before awaiting. Output is identical.
                         let (deferred, deferred_reg) = {
@@ -473,7 +478,7 @@ pub fn register_mcp_lifecycle_with_tool_search(
         }),
     );
     let shutdown = service.clone();
-    let shutdown_reported = reported_servers;
+    let shutdown_reported = reported_session;
     // A finished session's reveal state goes with it (upstream's `WeakMap<object, state>` entry dies with the
     // session object); otherwise a long-lived runtime keeps every session's skills, and a reused id would
     // inherit a loaded mark whose tools this session's registration hid again.
@@ -507,12 +512,15 @@ pub fn register_mcp_lifecycle_with_tool_search(
             background_cancel.cancel_all();
             let service = shutdown.clone();
             let print_text = ctx.mode == maho_ext_api::ExtensionMode::Print;
-            let reported = shutdown_reported.clone();
+            let reported = shutdown_reported
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
             shutdown_reveal.forget_scope(ctx.session_manager.session_id());
             Box::pin(async move {
                 let mut service = service.lock().await;
-                if print_text {
-                    report_unavailable_servers(&service, &reported).await;
+                if print_text && let Some(reported) = &reported {
+                    report_unavailable_servers(&service, reported).await;
                 }
                 service
                     .dispose()
