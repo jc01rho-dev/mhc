@@ -99,6 +99,7 @@ async fn a_failing_formatter_cannot_undo_an_edit_made_while_it_runs() {
             10_000,
             Some(&daemon),
             Some(&resolve),
+            None,
         ),
         edit
     );
@@ -139,9 +140,10 @@ async fn a_formatter_that_times_out_leaves_the_file_and_no_work_copy() {
             &file_path,
             &fmt,
             dir.path(),
-            800,
+            2_000,
             Some(&daemon),
             Some(&resolve),
+            None,
         ),
         edit
     );
@@ -172,6 +174,7 @@ async fn a_format_keeps_the_file_mode() {
         10_000,
         Some(&daemon),
         Some(&resolve),
+        None,
     )
     .await;
     assert_eq!(result.status, FormatStatus::Formatted);
@@ -197,6 +200,7 @@ async fn a_format_follows_a_symlink_and_keeps_the_link() {
         10_000,
         Some(&daemon),
         Some(&resolve),
+        None,
     )
     .await;
     assert_eq!(result.status, FormatStatus::Formatted);
@@ -235,6 +239,7 @@ async fn a_successful_format_does_not_overwrite_an_edit_made_while_it_ran() {
             10_000,
             Some(&daemon),
             Some(&resolve),
+            None,
         ),
         edit
     );
@@ -261,9 +266,45 @@ async fn a_successful_format_writes_the_formatted_copy_back() {
         10_000,
         Some(&daemon),
         Some(&resolve),
+        None,
     )
     .await;
     assert_eq!(result.status, FormatStatus::Formatted);
     assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "formatted\n");
     assert!(leftovers(dir.path()).is_empty(), "work copies left behind");
+}
+
+#[tokio::test]
+async fn an_unresolvable_file_is_reported_rather_than_silently_skipped() {
+    let dir = tempdir().unwrap();
+    let missing = dir.path().join("missing.ts");
+    let warnings = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let sink = warnings.clone();
+    let logger = move |message: &str| {
+        sink.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(message.to_owned());
+    };
+    let daemon = daemon_unavailable();
+    let resolve: ResolveBinaryFn = Box::new(|_, _| Some("/bin/sh".to_string()));
+    let result = format_one(
+        &missing,
+        &formatter(),
+        dir.path(),
+        1_000,
+        Some(&daemon),
+        Some(&resolve),
+        Some(&logger),
+    )
+    .await;
+    assert_eq!(result.status, FormatStatus::Unchanged);
+    assert!(
+        warnings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|message| message.contains("cannot be resolved")),
+        "the reason is reported: {:?}",
+        warnings.lock().unwrap()
+    );
 }

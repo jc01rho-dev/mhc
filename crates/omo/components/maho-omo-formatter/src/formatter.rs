@@ -338,6 +338,7 @@ pub async fn format_one(
     timeout_ms: u64,
     daemon_format: Option<&DaemonFormatFn>,
     resolve_binary: Option<&ResolveBinaryFn>,
+    logger: Option<&dyn FormatterLogger>,
 ) -> FormatResult {
     // 1. Try daemon formatting if provided or default packaged daemon call
     let daemon_outcome = if let Some(df) = daemon_format {
@@ -414,7 +415,12 @@ pub async fn format_one(
     // one file. A link that cannot be resolved is left alone instead of being replaced.
     let target = match fs::canonicalize(file_path).await {
         Ok(target) => target,
-        Err(_) => {
+        Err(error) => {
+            if let Some(logger) = logger {
+                logger.warn(&format!(
+                    "omo-formatter: {file_path:?} cannot be resolved: {error}"
+                ));
+            }
             return FormatResult {
                 status: FormatStatus::Unchanged,
                 added: 0,
@@ -424,7 +430,12 @@ pub async fn format_one(
     };
     let before = match fs::read_to_string(&target).await {
         Ok(text) => text,
-        Err(_) => {
+        Err(error) => {
+            if let Some(logger) = logger {
+                logger.warn(&format!(
+                    "omo-formatter: {target:?} cannot be read: {error}"
+                ));
+            }
             return FormatResult {
                 status: FormatStatus::Unchanged,
                 added: 0,
@@ -434,7 +445,12 @@ pub async fn format_one(
     };
     let before_stat = match fs::metadata(&target).await {
         Ok(stat) => stat,
-        Err(_) => {
+        Err(error) => {
+            if let Some(logger) = logger {
+                logger.warn(&format!(
+                    "omo-formatter: {target:?} metadata cannot be read: {error}"
+                ));
+            }
             return FormatResult {
                 status: FormatStatus::Unchanged,
                 added: 0,
@@ -450,7 +466,12 @@ pub async fn format_one(
         .tempdir_in(target.parent().unwrap_or(cwd))
     {
         Ok(dir) => dir,
-        Err(_) => {
+        Err(error) => {
+            if let Some(logger) = logger {
+                logger.warn(&format!(
+                    "omo-formatter: no work folder beside {target:?}: {error}"
+                ));
+            }
             return FormatResult {
                 status: FormatStatus::Unchanged,
                 added: 0,
@@ -461,7 +482,12 @@ pub async fn format_one(
     let work_path = work_dir
         .path()
         .join(file_path.file_name().unwrap_or_default());
-    if fs::copy(&target, &work_path).await.is_err() {
+    if let Err(error) = fs::copy(&target, &work_path).await {
+        if let Some(logger) = logger {
+            logger.warn(&format!(
+                "omo-formatter: {target:?} cannot be copied for formatting: {error}"
+            ));
+        }
         return FormatResult {
             status: FormatStatus::Unchanged,
             added: 0,
@@ -518,6 +544,11 @@ pub async fn format_one(
     match exit_res {
         Ok(Ok(status)) => {
             if !status.success() {
+                if let Some(logger) = logger {
+                    logger.warn(&format!(
+                        "omo-formatter: the formatter failed on {work_path:?} ({status})"
+                    ));
+                }
                 return FormatResult {
                     status: FormatStatus::Unchanged,
                     added: 0,
@@ -534,6 +565,11 @@ pub async fn format_one(
         }
         Err(_) => {
             let _ = child.kill().await;
+            if let Some(logger) = logger {
+                logger.warn(&format!(
+                    "omo-formatter: the formatter timed out after {timeout_ms} ms on {work_path:?}"
+                ));
+            }
             return FormatResult {
                 status: FormatStatus::Unchanged,
                 added: 0,
@@ -544,7 +580,12 @@ pub async fn format_one(
 
     let after = match fs::read_to_string(&work_path).await {
         Ok(text) => text,
-        Err(_) => {
+        Err(error) => {
+            if let Some(logger) = logger {
+                logger.warn(&format!(
+                    "omo-formatter: the formatted copy {work_path:?} cannot be read: {error}"
+                ));
+            }
             return FormatResult {
                 status: FormatStatus::Unchanged,
                 added: 0,
@@ -570,11 +611,24 @@ pub async fn format_one(
     // file), POSIX ACLs, extended attributes and hard links of the old inode are not. An edit
     // landing between the check and the rename still loses.
     let staged = work_dir.path().join("formatted");
-    if fs::write(&staged, &after).await.is_err()
-        || fs::set_permissions(&staged, before_stat.permissions())
-            .await
-            .is_err()
-    {
+    if let Err(error) = fs::write(&staged, &after).await {
+        if let Some(logger) = logger {
+            logger.warn(&format!(
+                "omo-formatter: {staged:?} cannot be staged: {error}"
+            ));
+        }
+        return FormatResult {
+            status: FormatStatus::Unchanged,
+            added: 0,
+            removed: 0,
+        };
+    }
+    if let Err(error) = fs::set_permissions(&staged, before_stat.permissions()).await {
+        if let Some(logger) = logger {
+            logger.warn(&format!(
+                "omo-formatter: {staged:?} cannot take the original's permissions: {error}"
+            ));
+        }
         return FormatResult {
             status: FormatStatus::Unchanged,
             added: 0,
@@ -583,7 +637,12 @@ pub async fn format_one(
     }
     let current_stat = match fs::metadata(&target).await {
         Ok(stat) => stat,
-        Err(_) => {
+        Err(error) => {
+            if let Some(logger) = logger {
+                logger.warn(&format!(
+                    "omo-formatter: {target:?} metadata cannot be re-read: {error}"
+                ));
+            }
             return FormatResult {
                 status: FormatStatus::Unchanged,
                 added: 0,
@@ -593,7 +652,12 @@ pub async fn format_one(
     };
     let current = match fs::read_to_string(&target).await {
         Ok(text) => text,
-        Err(_) => {
+        Err(error) => {
+            if let Some(logger) = logger {
+                logger.warn(&format!(
+                    "omo-formatter: {target:?} cannot be re-read before replacing it: {error}"
+                ));
+            }
             return FormatResult {
                 status: FormatStatus::Unchanged,
                 added: 0,
@@ -612,7 +676,12 @@ pub async fn format_one(
         };
     }
     // A rename that fails leaves the user's file alone: writing it in place could cut it short.
-    if fs::rename(&staged, &target).await.is_err() {
+    if let Err(error) = fs::rename(&staged, &target).await {
+        if let Some(logger) = logger {
+            logger.warn(&format!(
+                "omo-formatter: {target:?} cannot be replaced: {error}"
+            ));
+        }
         return FormatResult {
             status: FormatStatus::Unchanged,
             added: 0,
@@ -755,6 +824,7 @@ impl FormatterStep {
             let cwd_clone = cwd.to_path_buf();
             let daemon_format_clone = self.daemon_format.clone();
             let resolve_binary_clone = self.resolve_binary.clone();
+            let logger_clone = self.logger.clone();
 
             let result = run_single_flight(&fp_str, || async move {
                 format_one(
@@ -764,6 +834,7 @@ impl FormatterStep {
                     timeout_ms,
                     daemon_format_clone.as_deref(),
                     resolve_binary_clone.as_deref(),
+                    logger_clone.as_deref(),
                 )
                 .await
             })
