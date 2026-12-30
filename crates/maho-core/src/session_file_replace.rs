@@ -126,27 +126,19 @@ fn write_durably(
     result
 }
 
-/// [`rename_over`] for async callers: the same retry of a rename that a transient lock on Windows refused.
+/// [`rename_over`] for async callers: its retries block, so it runs off the async threads.
 pub(crate) async fn rename_over_async(from: &Path, to: &Path) -> std::io::Result<()> {
-    let attempts = if cfg!(windows) { 5 } else { 1 };
-    let mut attempt = 0;
-    loop {
-        match tokio::fs::rename(from, to).await {
-            Ok(()) => return Ok(()),
-            Err(error) => {
-                attempt += 1;
-                let retryable = cfg!(windows)
-                    && matches!(
-                        error.kind(),
-                        ErrorKind::PermissionDenied | ErrorKind::WouldBlock
-                    );
-                if !retryable || attempt >= attempts {
-                    return Err(error);
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10 * attempt)).await;
-            }
-        }
-    }
+    run_rename(rename_over, from, to).await
+}
+
+/// How a move renames; a test puts a second file system or a lock here.
+pub(crate) type RenameFn = fn(&Path, &Path) -> std::io::Result<()>;
+
+pub(crate) async fn run_rename(rename: RenameFn, from: &Path, to: &Path) -> std::io::Result<()> {
+    let (from, to) = (from.to_owned(), to.to_owned());
+    tokio::task::spawn_blocking(move || rename(&from, &to))
+        .await
+        .map_err(std::io::Error::other)?
 }
 
 /// Directory fsync is not a supported operation everywhere; the rename itself already happened.
