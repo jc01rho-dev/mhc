@@ -58,7 +58,8 @@ mod win32 {
     use windows_sys::Win32::System::Console::{GetConsoleMode, GetStdHandle, STD_HANDLE};
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
 
-    /// Handle values are multiples of four and are given out from the bottom, so at startup all are far below this.
+    /// Handle values are multiples of four and are given out from the bottom. An inherited handle keeps the value it had
+    /// in the caller, so only one from a caller that had 65,536 handles open can lie beyond this and be missed.
     const LAST_HANDLE: usize = 0x4_0000;
 
     /// Best effort: Windows has no documented list of a process's handles, so every value is asked until all open
@@ -128,8 +129,28 @@ mod tests {
         flags & HANDLE_FLAG_INHERIT != 0
     }
 
+    /// Runs in a process of its own: the call changes every handle of the process, those of other tests included.
     #[test]
     fn a_handle_the_caller_left_inheritable_becomes_private_and_a_pipe_is_no_console() {
+        const CHILD: &str = "MAHO_STD_HANDLES_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+                .args([
+                    "--exact",
+                    "std_handles::tests::a_handle_the_caller_left_inheritable_becomes_private_and_a_pipe_is_no_console",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .expect("run the test again");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         let (reader, _writer) = std::io::pipe().expect("pipe");
         let handle = reader.as_raw_handle();
         // SAFETY: `handle` stays open for as long as `reader` lives.
