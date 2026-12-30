@@ -198,6 +198,7 @@ pub mod served_credentials;
 pub mod session_activity;
 pub mod session_affinity_key;
 pub mod session_archived;
+pub mod session_artifacts;
 pub mod session_control_actions;
 pub mod session_cwd;
 pub mod session_discovery;

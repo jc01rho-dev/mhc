@@ -20,6 +20,7 @@ pub fn resolve_session_artifacts_dir(
     session_file: Option<&Path>,
 ) -> Result<SessionArtifactsDir, std::io::Error> {
     let dir = match session_file {
+        // The naming rule of `maho_core::session_artifacts`, which this crate cannot depend on: keep them equal.
         Some(path) => {
             let path = path.to_string_lossy();
             PathBuf::from(format!(

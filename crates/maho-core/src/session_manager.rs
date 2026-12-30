@@ -2483,6 +2483,8 @@ impl SessionManager {
         self.flushed = false;
         self.first_unpersisted_entry = None;
         self.transcript_file.reset();
+        // Eval output is written before the first message, so a discarded session can have some (senpi#3508).
+        crate::session_artifacts::remove_session_artifacts(&session_file);
         true
     }
 
@@ -10777,6 +10779,22 @@ mod discard_header_only_file_tests {
         assert!(manager.discard_header_only_file());
         assert!(!exists(&file));
         assert!(!manager.is_flushed());
+    }
+
+    #[test]
+    fn the_artifacts_go_with_a_discarded_session_and_stay_with_a_kept_one() {
+        for kept in [false, true] {
+            let (_dir, mut manager, file) = started();
+            manager.persist_header_now().expect("header");
+            let artifacts = crate::session_artifacts::session_artifacts_dir(&file);
+            std::fs::create_dir(&artifacts).expect("artifacts");
+            std::fs::write(artifacts.join("eval-1.log"), "kernel output\n").expect("eval log");
+            if kept {
+                converse(&mut manager);
+            }
+            assert_eq!(manager.discard_header_only_file(), !kept);
+            assert_eq!(artifacts.exists(), kept);
+        }
     }
 
     fn converse(manager: &mut SessionManager) {
