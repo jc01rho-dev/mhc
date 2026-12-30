@@ -93,10 +93,10 @@ fn main() {
     // senpi `stale-extension-containment.ts`: a retired generation's background task that touches
     // its ctx must not surface as a crash report.
     maho_core::stale_extension_containment::install_stale_extension_panic_containment();
-    // Before anything can spawn: no descendant may keep this process's stdio pipes open behind its
+    // Before anything can spawn: no descendant may keep a pipe of this process's caller open behind its
     // back (Windows inherits every inheritable handle; see `private_stdio`). A failure only loses
     // that guarantee, so it is reported and startup continues.
-    if let Err(error) = maho_cli::private_stdio::keep_std_handles_private() {
+    if let Err(error) = maho_cli::private_stdio::keep_inherited_handles_private() {
         use std::io::Write;
         let _ = writeln!(
             std::io::stderr(),
