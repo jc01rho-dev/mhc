@@ -1,4 +1,5 @@
-pub fn open_browser(target: &str) {
+/// Starts the system's opener for `target`; fails when there is none to start.
+pub fn open_browser(target: &str) -> std::io::Result<()> {
     use std::process::{Command, Stdio};
     let mut command = if cfg!(target_os = "macos") {
         Command::new("open")
@@ -24,10 +25,10 @@ pub fn open_browser(target: &str) {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x00000008 | 0x00000200);
     }
-    if let Ok(mut child) = command.spawn() {
-        // Dropping Child does not reap it; a detached waiter must not hold the CLI open.
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
-    }
+    let mut child = command.spawn()?;
+    // Dropping Child does not reap it; a detached waiter must not hold the CLI open.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
