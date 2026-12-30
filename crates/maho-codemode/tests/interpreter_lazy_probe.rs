@@ -58,7 +58,7 @@ async fn spawns_zero_interpreter_probe_processes_during_session_start() {
     let calls = Arc::new(AtomicUsize::new(0));
     let mut detector = detector(&calls, &executable, &Arc::new(InterpreterProbeCache::new()));
     let event = serde_json::json!({"sessionId":"l10-start"});
-    let prepared = prepare_runtime(
+    prepare_runtime(
         RuntimePreparationOptions {
             cwd: &cwd,
             home_dir: &home,
