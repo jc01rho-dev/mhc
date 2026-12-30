@@ -328,7 +328,7 @@ pub async fn create_agent_session(
         credential_proxy_settings.as_ref(),
     )
     .await;
-    let mut manager = options
+    let manager = options
         .session_manager
         .take()
         .unwrap_or_else(|| SessionManager::create(&cwd, None, None));
@@ -631,24 +631,18 @@ pub async fn create_agent_session(
         .collect();
     let runtime_for_stream = runtime.clone();
     let runtime_for_auth = runtime.clone();
-    if context.messages.is_empty()
-        && let Some(model) = &model
-    {
-        manager.append_model_change(&model.provider, &model.id, None, None);
-    }
-    if context.messages.is_empty() || !has_thinking_entry {
-        manager.append_thinking_level_change_with_context(
-            thinking_level.as_str(),
-            thinking_selection.as_ref().map(|selection| {
-                serde_json::to_value(selection).expect("thinking selection serializes")
-            }),
-            Some(thinking_level_source),
-            model.as_ref(),
-        );
-    }
+    // senpi#3839: the startup selection is written only once admission accepts it, so a refused start leaves no
+    // model change or thinking level in the session log. The values are kept until then.
+    let startup_session = context.messages.is_empty();
+    let startup_model = model.clone();
+    let startup_thinking = (
+        thinking_level,
+        thinking_selection.as_ref().map(|selection| {
+            serde_json::to_value(selection).expect("thinking selection serializes")
+        }),
+    );
     // PERF-DIVERGENCE(senpi sdk.ts): the resume admission used to rebuild the context to estimate it; it gets
-    // this sum instead. On a resumed session the only write since `current_context` is the
-    // thinking_level_change above, which adds no context message.
+    // this sum instead. The startup thinking entry adds no context message.
     let resumed_tokens = (!context.messages.is_empty()).then(|| {
         context
             .messages
@@ -845,6 +839,19 @@ pub async fn create_agent_session(
         session.dispose().await;
         return Err(error);
     }
+    session.with_session_manager_mut(|manager| {
+        if startup_session && let Some(model) = &startup_model {
+            manager.append_model_change(&model.provider, &model.id, None, None);
+        }
+        if startup_session || !has_thinking_entry {
+            manager.append_thinking_level_change_with_context(
+                startup_thinking.0.as_str(),
+                startup_thinking.1.clone(),
+                Some(thinking_level_source),
+                startup_model.as_ref(),
+            );
+        }
+    });
     if options.loaded_extensions.is_some() || !options.extension_factories.is_empty() {
         let mut construction = PendingSessionConstruction {
             session: Some(session.clone()),
@@ -1333,6 +1340,87 @@ mod tests {
             result.expect("bounded SDK startup admission").is_err(),
             "SDK construction must reject an unusable fresh model before any prompt"
         );
+    }
+
+    // senpi#3839: a startup admission refusal must leave no model change or thinking level in the session log.
+    #[tokio::test]
+    async fn sdk_startup_refusal_writes_no_model_or_thinking_entry() {
+        let dir = tempfile::tempdir().expect("directory");
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let sessions = dir.path().join("sessions");
+        let mut manager = SessionManager::create(&cwd, Some(&sessions.to_string_lossy()), None);
+        manager.persist_header_now().expect("header");
+        let file = manager.session_file().expect("session file").to_owned();
+        let mut model = test_model();
+        model.context_window = 1;
+        model.max_tokens = 1;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            create_agent_session(CreateAgentSessionOptions {
+                cwd: Some(cwd.clone()),
+                agent_dir: Some(dir.path().join("agent").to_string_lossy().into_owned()),
+                model: Some(model),
+                session_manager: Some(manager),
+                tools: Some(Vec::new()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        if let Ok(Ok(created)) = &result {
+            created.session.dispose().await;
+        }
+        let error = result
+            .expect("bounded startup admission")
+            .err()
+            .expect("the startup admission refuses the model");
+        assert!(
+            error.contains("cannot start") && error.contains("context window"),
+            "{error}"
+        );
+        let entries = crate::session_manager::load_entries_from_file(&file);
+        let written: Vec<_> = entries
+            .iter()
+            .filter_map(|entry| entry["type"].as_str())
+            .filter(|kind| *kind == "model_change" || *kind == "thinking_level_change")
+            .collect();
+        assert!(written.is_empty(), "{written:?}");
+    }
+
+    // senpi#3839: an admitted start writes the model change and the initial thinking level, as before.
+    #[tokio::test]
+    async fn sdk_admitted_start_records_the_model_and_thinking_level() {
+        let dir = tempfile::tempdir().expect("directory");
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let sessions = dir.path().join("sessions");
+        let mut manager = SessionManager::create(&cwd, Some(&sessions.to_string_lossy()), None);
+        manager.persist_header_now().expect("header");
+        let file = manager.session_file().expect("session file").to_owned();
+        let created = create_agent_session(CreateAgentSessionOptions {
+            cwd: Some(cwd.clone()),
+            agent_dir: Some(dir.path().join("agent").to_string_lossy().into_owned()),
+            model: Some(test_model()),
+            thinking_level: Some(ThinkingLevel::Low),
+            session_manager: Some(manager),
+            tools: Some(Vec::new()),
+            ..Default::default()
+        })
+        .await
+        .expect("admitted start");
+        created.session.dispose().await;
+        let entries = crate::session_manager::load_entries_from_file(&file);
+        let kinds: Vec<_> = entries
+            .iter()
+            .filter_map(|entry| entry["type"].as_str())
+            .filter(|kind| *kind == "model_change" || *kind == "thinking_level_change")
+            .collect();
+        assert_eq!(kinds, ["model_change", "thinking_level_change"]);
+        let thinking = entries
+            .iter()
+            .find(|entry| entry["type"] == "thinking_level_change")
+            .expect("thinking entry");
+        assert_eq!(thinking["thinkingLevel"], "low");
+        assert_eq!(thinking["provider"], "faux");
+        assert_eq!(thinking["modelId"], "faux-1");
     }
 
     #[tokio::test]
