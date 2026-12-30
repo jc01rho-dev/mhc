@@ -278,7 +278,7 @@ async fn a_successful_format_writes_the_formatted_copy_back() {
 async fn an_unresolvable_file_is_reported_rather_than_silently_skipped() {
     let dir = tempdir().unwrap();
     let missing = dir.path().join("missing.ts");
-    let warnings = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let warnings = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let sink = warnings.clone();
     let logger = move |message: &str| {
         sink.lock()
