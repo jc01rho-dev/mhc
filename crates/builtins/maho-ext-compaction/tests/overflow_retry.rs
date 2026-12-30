@@ -148,6 +148,25 @@ fn retry_shortens_results_before_dropping_messages() {
         dropped.len() < text_heavy.len(),
         "whole messages go when shortening cannot help"
     );
+
+    // A lone result after one user message: the text alone is over half, so shortening cannot
+    // reach the target, and the retry drops whole messages from the original input instead.
+    let one_result = [
+        json!({"role":"user","content":"first"}),
+        json!({"role":"assistant","content":[{"type":"text","text":"p".repeat(60_000)}]}),
+        json!({"role":"assistant","content":[{"type":"toolCall","id":"new","name":"bash","arguments":{}}]}),
+        json!({"role":"toolResult","toolCallId":"new","content":[{"type":"text","text":"new ".repeat(1400)}],"isError":false}),
+    ];
+    let retried = halve_summarization_input(&one_result, 200_000, 0).expect("retry input");
+    assert!(retried.len() < one_result.len());
+    for message in &retried {
+        if message["role"] == "toolResult" {
+            assert!(
+                one_result.contains(message),
+                "a result that survives the retry keeps its body"
+            );
+        }
+    }
 }
 
 #[test]

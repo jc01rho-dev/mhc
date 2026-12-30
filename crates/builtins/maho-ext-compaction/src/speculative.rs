@@ -432,7 +432,10 @@ pub fn halve_summarization_input(
         return Some(shortened);
     }
     let budget = overflow::summarization_history_budget(context_window, prompt_tokens);
-    overflow::shrink_summarization_input_to_target(&shortened, half.min(budget))
+    // The whole-message step drops from the oldest and keeps the newest result whole, so it works
+    // on the input as it was: handing it the shortened copy would drop a result that would have
+    // survived with its body.
+    overflow::shrink_summarization_input_to_target(messages, half.min(budget))
 }
 
 fn same_model(left: &maho_ai::types::Model, right: &maho_ai::types::Model) -> bool {
