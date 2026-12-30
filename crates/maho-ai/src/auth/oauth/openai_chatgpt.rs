@@ -1,6 +1,7 @@
 //! Port of senpi packages/ai/src/auth/oauth/openai-chatgpt.ts.
 
 use super::authorization_error::OAuthAuthorizationError;
+use super::loopback::port_unavailable;
 use super::oauth_page::{oauth_error_html, oauth_success_html};
 use super::openai_id_token::{DISCOVERY_URL, OpenAIIdTokenVerifier, https_endpoint};
 use super::pkce::generate_pkce;
@@ -196,9 +197,7 @@ async fn start_callback_server(
     known_client: Option<KnownClient>,
 ) -> anyhow::Result<CallbackServer> {
     let listener = match TcpListener::bind((host, port)).await {
-        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
-            TcpListener::bind((host, 0)).await?
-        }
+        Err(error) if port_unavailable(&error) => TcpListener::bind((host, 0)).await?,
         result => result?,
     };
     let port = listener.local_addr()?.port();
@@ -1169,6 +1168,16 @@ mod tests {
         };
         tokio::time::timeout(std::time::Duration::from_secs(5), exercise).await??;
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_port_that_cannot_be_had_is_replaced_by_a_free_one() {
+        let held = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let port = held.local_addr().expect("address").port();
+        let server = start_callback_server("expected".into(), "127.0.0.1", port, None)
+            .await
+            .expect("another port");
+        assert_ne!(server.port, port);
     }
 
     #[test]

@@ -3482,6 +3482,7 @@ dependencies = [
  "fancy-regex",
  "flate2",
  "futures",
+ "gethostname",
  "h2",
  "hex",
  "http",
