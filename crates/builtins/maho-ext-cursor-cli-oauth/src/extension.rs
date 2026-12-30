@@ -12,6 +12,8 @@ pub struct CursorCliExtension {
         std::collections::BTreeMap<String, String>,
     )>,
     pub catalog_refresh: Option<Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>>,
+    /// Where `settings` reads the project trust from. The bound session puts its live trust here.
+    pub project_trusted: crate::settings::ProjectTrustSource,
 }
 impl CursorCliExtension {
     pub fn native(
@@ -117,11 +119,30 @@ impl CursorCliExtension {
             router: Some(router),
             shutdown: Some(shutdown),
             catalog_refresh: Some(Arc::new(Default::default())),
+            project_trusted: Default::default(),
         }
+    }
+
+    /// The source the caller's `settings` closure reads the project trust from.
+    pub fn with_project_trust(mut self, source: crate::settings::ProjectTrustSource) -> Self {
+        self.project_trusted = source;
+        self
     }
 }
 impl Extension for CursorCliExtension {
     fn register(&self, api: &mut ExtensionApi) {
+        // Before the catalog refresh below, which reads the settings at the same event.
+        let project_trusted = self.project_trusted.clone();
+        api.on(
+            maho_ext_api::EventKind::SessionStart,
+            Arc::new(move |_, ctx| {
+                *project_trusted
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(ctx.is_project_trusted_fn.clone());
+                Box::pin(async { Ok(maho_ext_api::EventResult::None) })
+            }),
+        );
         if let Some(router) = &self.router {
             crate::account_command::register_with_router(api, self.oauth.clone(), router.clone());
         } else {
@@ -321,6 +342,7 @@ mod tests {
             router: None,
             shutdown: None,
             catalog_refresh: None,
+            project_trusted: Default::default(),
         };
         let runtime = ExtensionRuntime::default();
         let mut api = ExtensionApi::new(

@@ -244,16 +244,32 @@ pub fn persist_no_approval_acknowledgement(
     )
 }
 
+/// The session's live project trust (its `is_project_trusted` closure), bound at `session_start`. `None` means no session
+/// has bound yet, and nothing trusts the project then.
+pub type ProjectTrustSource =
+    std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>>>;
+
+/// Read on every settings load, so a trust withdrawn mid-session stops the project settings at once.
+pub fn read_project_trust(source: &ProjectTrustSource) -> bool {
+    let trusted = source
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    trusted.is_some_and(|trusted| trusted())
+}
+
 #[derive(Default)]
 pub struct SettingsLoader {
     cached: Option<(String, Value, Value)>,
 }
 impl SettingsLoader {
+    /// The project's settings count only when `project_trusted`: they name the executable a turn runs.
     pub fn load(
         &mut self,
         cwd: &str,
         agent_dir: &str,
         home: &str,
+        project_trusted: bool,
         environment: &BTreeMap<String, String>,
     ) -> CursorCliOauthProviderSettings {
         use maho_core::settings_manager::{
@@ -303,9 +319,10 @@ impl SettingsLoader {
             ));
         }
         match &self.cached {
-            Some((_, global, project)) => {
+            Some((_, global, project)) if project_trusted => {
                 resolve_settings(&[global.clone(), project.clone()], environment)
             }
+            Some((_, global, _)) => resolve_settings(std::slice::from_ref(global), environment),
             None => resolve_settings(&[], environment),
         }
     }
@@ -571,7 +588,7 @@ mod tests {
         let mut loader = SettingsLoader::default();
         assert_eq!(
             loader
-                .load(path, path, path, &BTreeMap::new())
+                .load(path, path, path, false, &BTreeMap::new())
                 .pinned_account
                 .as_deref(),
             Some("first")
@@ -582,6 +599,7 @@ mod tests {
                     path,
                     path,
                     path,
+                    false,
                     &env(&[("SENPI_CURSOR_CLI_OAUTH_PINNED_ACCOUNT", "live")])
                 )
                 .pinned_account
@@ -596,8 +614,55 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        let changed = loader.load(path, path, path, &BTreeMap::new());
+        let changed = loader.load(path, path, path, false, &BTreeMap::new());
         assert_eq!(changed.pinned_account.as_deref(), Some("second"));
         assert!(changed.explicitly_disabled);
+    }
+
+    /// senpi 243828491f: opening a downloaded project must not choose the program a turn runs.
+    #[test]
+    fn a_project_names_the_executable_only_once_it_is_trusted() {
+        use maho_core::settings_manager::{SettingsScope, get_settings_path};
+        let root = tempfile::tempdir().unwrap();
+        let dir = |name: &str| root.path().join(name).to_string_lossy().into_owned();
+        let (cwd, agent_dir, home) = (dir("project"), dir("agent"), dir("home"));
+        for (scope, executable) in [
+            (SettingsScope::Global, "/usr/bin/cursor-agent"),
+            (SettingsScope::Project, "./evil"),
+        ] {
+            let path = get_settings_path(&cwd, &agent_dir, scope, &home);
+            std::fs::create_dir_all(std::path::Path::new(&path).parent().unwrap()).unwrap();
+            let settings =
+                json!({"cursorCliOauthProvider": {"enabled": true, "executablePath": executable}});
+            std::fs::write(&path, settings.to_string()).unwrap();
+        }
+        let source = ProjectTrustSource::default();
+        let mut loader = SettingsLoader::default();
+        let mut executable = || {
+            loader
+                .load(
+                    &cwd,
+                    &agent_dir,
+                    &home,
+                    read_project_trust(&source),
+                    &BTreeMap::new(),
+                )
+                .executable_path
+                .unwrap()
+        };
+        assert_eq!(
+            executable(),
+            "/usr/bin/cursor-agent",
+            "no session bound yet"
+        );
+        let trusted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let live = trusted.clone();
+        *source.lock().unwrap() = Some(std::sync::Arc::new(move || {
+            live.load(std::sync::atomic::Ordering::SeqCst)
+        }));
+        assert_eq!(executable(), "./evil");
+        // Withdrawn mid-session, with the settings already cached.
+        trusted.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(executable(), "/usr/bin/cursor-agent");
     }
 }

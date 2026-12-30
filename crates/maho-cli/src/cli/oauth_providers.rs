@@ -160,7 +160,9 @@ pub fn cursor_cli_extension(assembly: CursorAssembly) -> Box<dyn Extension> {
         store,
         storage,
     } = assembly;
+    let project_trusted = maho_ext_cursor_cli_oauth::settings::ProjectTrustSource::default();
     let settings = {
+        let project_trusted = Arc::clone(&project_trusted);
         let loader = Arc::new(Mutex::new(
             maho_ext_cursor_cli_oauth::settings::SettingsLoader::default(),
         ));
@@ -173,6 +175,7 @@ pub fn cursor_cli_extension(assembly: CursorAssembly) -> Box<dyn Extension> {
                 &cwd_text,
                 &agent_dir_text,
                 &home_text,
+                maho_ext_cursor_cli_oauth::settings::read_project_trust(&project_trusted),
                 &environment,
             )
         })
@@ -210,7 +213,8 @@ pub fn cursor_cli_extension(assembly: CursorAssembly) -> Box<dyn Extension> {
             cwd,
             agent_dir,
             environment,
-        ),
+        )
+        .with_project_trust(project_trusted),
     )
 }
 

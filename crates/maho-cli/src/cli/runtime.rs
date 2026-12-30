@@ -299,7 +299,12 @@ pub async fn run(mut parsed: Args, resume_token: Option<String>) -> Result<(), S
         &cwd_text,
         &agent_dir,
         &maho_core::config::home_dir(),
-        true,
+        // A project not trusted yet must not choose where its sessions are written.
+        maho_core::project_trust::startup_project_trusted(
+            parsed.project_trust_override,
+            &cwd_text,
+            &maho_core::trust_manager::ProjectTrustStore::new(&agent_dir),
+        ),
     );
     indicator.during_surface_write(|| report_startup_settings_diagnostics(&startup_settings));
     // senpi main.ts:1320-1331: the experimental first-time setup (theme choice and analytics

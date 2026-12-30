@@ -138,6 +138,16 @@ fn report_unreadable_trust_store(
     }
 }
 
+/// The trust known before any prompt, for the settings read at startup: the launch flag, else the saved decision for
+/// `cwd`. A folder never decided, or a store that cannot be read, gives the global settings only.
+pub fn startup_project_trusted(
+    trust_override: Option<bool>,
+    cwd: &str,
+    trust_store: &ProjectTrustStore,
+) -> bool {
+    trust_override.unwrap_or_else(|| matches!(trust_store.get(cwd), Ok(Some(true))))
+}
+
 pub async fn resolve_project_trusted(options: ResolveProjectTrustedOptions<'_>) -> bool {
     if let Some(trust_override) = options.trust_override {
         return trust_override;
@@ -216,6 +226,23 @@ pub async fn resolve_project_trusted(options: ResolveProjectTrustedOptions<'_>) 
 mod tests {
     use super::*;
     use crate::trust_manager::ProjectTrustStore;
+
+    #[test]
+    fn startup_trusts_a_project_only_by_the_launch_flag_or_a_saved_yes() {
+        let agent = tempfile::tempdir().expect("agent dir");
+        let project = tempfile::tempdir().expect("project");
+        let cwd = project.path().to_string_lossy();
+        let store = ProjectTrustStore::new(&agent.path().to_string_lossy());
+        assert!(!startup_project_trusted(None, &cwd, &store));
+        assert!(startup_project_trusted(Some(true), &cwd, &store));
+        store.set(&cwd, Some(true)).expect("saved yes");
+        assert!(startup_project_trusted(None, &cwd, &store));
+        assert!(!startup_project_trusted(Some(false), &cwd, &store));
+        store.set(&cwd, Some(false)).expect("saved no");
+        assert!(!startup_project_trusted(None, &cwd, &store));
+        std::fs::write(store.trust_path(), "{").expect("damaged store");
+        assert!(!startup_project_trusted(None, &cwd, &store));
+    }
 
     struct NoUi;
 
