@@ -711,7 +711,6 @@ fn ask_user_notification_input_typed(
 mod tests {
     #[tokio::test]
     async fn a_hook_that_found_no_bash_is_reported_once_per_session() -> std::io::Result<()> {
-        use super::*;
         let mut summaries = Vec::new();
         for (command, without_bash) in [("exit 0", true), ("exit 1", false)] {
             let handler = crate::schema::parse_hook_config(
