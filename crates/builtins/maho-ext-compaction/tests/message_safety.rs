@@ -100,24 +100,43 @@ fn adjacent_assistants_merge_content() {
     };
     assert_eq!(assistant.content.len(), 2);
 }
+// senpi#9716: nothing is dropped for the turn order; a short user turn goes in front instead.
 #[test]
-fn prefix_before_first_user_is_dropped() {
+fn a_history_that_starts_with_an_assistant_gets_a_leading_user_turn() {
     let output = normalize_summarization_turn_order(&[
         assistant("a", "toolUse", false),
         user(),
         assistant("b", "toolUse", false),
     ]);
+    assert_eq!(output.len(), 4);
+    let Message::User(leading) = &output[0] else {
+        panic!("user")
+    };
+    assert_eq!(
+        leading.content,
+        maho_ai::types::UserContent::Text("[Earlier messages are not included here.]".into())
+    );
     assert_eq!(output[0].role(), "user");
+    let Message::Assistant(first) = &output[1] else {
+        panic!("assistant")
+    };
+    assert_eq!(first.content.len(), 1, "the tool call stays");
 }
 #[test]
-fn only_trailing_user_preserves_history() {
+fn a_history_with_only_a_trailing_user_keeps_the_assistant_behind_a_leading_user_turn() {
     let input = [assistant("a", "toolUse", false), user()];
-    assert_eq!(normalize_summarization_turn_order(&input), input);
+    let output = normalize_summarization_turn_order(&input);
+    assert_eq!(output.len(), 3);
+    assert_eq!(output[0].role(), "user");
+    assert_eq!(output[2], input[1]);
 }
 #[test]
-fn no_user_preserves_history() {
+fn a_history_with_no_user_keeps_its_result_behind_a_leading_user_turn() {
     let input = [result("orphan")];
-    assert_eq!(normalize_summarization_turn_order(&input), input);
+    let output = normalize_summarization_turn_order(&input);
+    assert_eq!(output.len(), 2);
+    assert_eq!(output[0].role(), "user");
+    assert_eq!(output[1], input[0]);
 }
 #[test]
 fn failed_assistants_are_not_merged() {
