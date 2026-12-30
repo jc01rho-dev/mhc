@@ -5399,15 +5399,6 @@ impl InteractiveMode {
         }
     }
 
-    /// Test seam: browser logins open their page with `open_browser` instead of the machine's browser.
-    #[doc(hidden)]
-    pub fn set_open_browser_for_test(
-        &mut self,
-        open_browser: crate::components::login_dialog::OpenBrowser,
-    ) {
-        self.open_browser = open_browser;
-    }
-
     /// senpi: the `fd` path resolved by `ensureTool("fd")` after the TUI mounts feeds the `@` file search.
     pub fn set_fd_path(&mut self, fd_path: Option<String>) {
         crate::startup_tools::record_startup_fd_path(fd_path.clone());
