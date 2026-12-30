@@ -631,6 +631,7 @@ impl Shared {
             return;
         }
         let ready = {
+            let mut repos = lock(&self.repos);
             let repo = paths.repo.clone();
             let held = self.clone().launch(Launch {
                 identity,
