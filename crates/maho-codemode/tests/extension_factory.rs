@@ -379,7 +379,11 @@ fn a_missing_bun_is_named_once_and_by_the_cell() {
     let programs = root.path().join("no-programs");
     std::fs::create_dir(&programs).unwrap();
     let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "without_bun_probe", "--nocapture"])
+        .args([
+            "--exact",
+            "extension_factory::without_bun_probe",
+            "--nocapture",
+        ])
         .env(WITHOUT_BUN, root.path())
         .env("PATH", &programs)
         .current_dir(root.path())
