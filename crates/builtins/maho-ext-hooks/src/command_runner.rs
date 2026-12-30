@@ -9,6 +9,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
+/// How long the pipes may stay silent after the hook ended before a process that still holds them open is no longer
+/// waited for.
+const EXIT_OUTPUT_GRACE: Duration = Duration::from_millis(250);
+
 pub struct CommandHookRunOptions<'a> {
     pub cwd: &'a Path,
     pub env_passthrough: &'a [String],
@@ -28,6 +32,8 @@ pub struct CommandHookRunResult {
     pub duration_ms: f64,
     pub output_safety: HookOutputSafetyMetadata,
     pub timeout_seconds: f64,
+    /// A plain `command` ran in cmd.exe because this Windows machine has no usable bash.
+    pub without_bash: bool,
 }
 
 pub async fn run_command_hook(
@@ -69,16 +75,8 @@ pub async fn run_command_hook(
         options.source_env.unwrap_or(&inherited),
         options.env_passthrough,
     );
-    let mut process = if cfg!(windows) {
-        let shell = maho_tools::shell::get_shell_config(None).map_err(std::io::Error::other)?;
-        let mut process = tokio::process::Command::new(shell.shell);
-        process.args(shell.args).arg(command);
-        process
-    } else {
-        let mut process = tokio::process::Command::new("/bin/sh");
-        process.args(["-c", command]);
-        process
-    };
+    let (mut process, without_bash) =
+        shell_process(command, handler.config.command_windows.is_some());
     process
         .current_dir(options.cwd)
         .env_clear()
@@ -104,7 +102,63 @@ pub async fn run_command_hook(
     if let Some(pid) = tracked_pid {
         maho_tools::shell::untrack_detached_child_pid(pid);
     }
-    result
+    result.map(|result| CommandHookRunResult {
+        without_bash,
+        ..result
+    })
+}
+
+/// The process for a hook command, and whether it is a plain `command` that found no usable bash.
+///
+/// DIVERGENCE(hooks/command-runner.ts): upstream runs every command in cmd.exe on Windows. Here only
+/// `commandWindows` does; a plain `command` is POSIX text for most hooks, so it runs in bash when
+/// there is one and in cmd.exe otherwise.
+#[cfg(windows)]
+fn shell_process(command: &str, is_windows_command: bool) -> (tokio::process::Command, bool) {
+    use maho_tools::shell::{find_system_windows_bash, get_shell_config};
+    if !is_windows_command
+        && let Some(bash) = bash_for_hook(get_shell_config(None), || {
+            find_system_windows_bash().found.map(|(bash, _)| bash)
+        })
+    {
+        let mut process = tokio::process::Command::new(bash.shell);
+        process.args(bash.args).arg(command);
+        return (process, false);
+    }
+    let cmd = std::env::var_os("ComSpec").unwrap_or_else(|| "cmd.exe".into());
+    let mut process = tokio::process::Command::new(cmd);
+    // cmd.exe does not understand the `\"` escaping of `arg`, so the text is passed as written.
+    process.raw_arg(format!("/d /s /c \"{command}\""));
+    (process, !is_windows_command)
+}
+
+#[cfg(not(windows))]
+fn shell_process(command: &str, _is_windows_command: bool) -> (tokio::process::Command, bool) {
+    let mut process = tokio::process::Command::new("/bin/sh");
+    process.args(["-c", command]);
+    (process, false)
+}
+
+/// The bash a plain `command` runs in on Windows: the default shell, else an installed Git Bash.
+///
+/// The default shell can be one the user configured, so it can be missing, WSL or no POSIX shell. WSL
+/// bash is never used: it takes its script from standard input, where a hook gets its JSON, so the
+/// command would not run and a blocking hook would pass.
+#[cfg(any(windows, test))]
+fn bash_for_hook(
+    default_shell: Result<maho_tools::shell::ShellConfig, String>,
+    installed_bash: impl FnOnce() -> Option<String>,
+) -> Option<maho_tools::shell::ShellConfig> {
+    use maho_tools::shell::{ShellConfig, ShellKind, is_wsl_launcher, shell_config_for_path};
+    let is_usable = |config: &ShellConfig| {
+        matches!(config.kind, Some(ShellKind::Bash | ShellKind::Sh))
+            && !is_wsl_launcher(&config.shell)
+    };
+    default_shell.ok().filter(is_usable).or_else(|| {
+        installed_bash()
+            .map(|path| shell_config_for_path(&path))
+            .filter(is_usable)
+    })
 }
 
 async fn run_spawned_hook(
@@ -166,7 +220,7 @@ async fn run_spawned_hook(
         }
     };
     tokio::pin!(cancel);
-    let (status, timed_out, aborted) = loop {
+    let (status, timed_out, mut aborted) = loop {
         tokio::select! {
             result=&mut write,if !written=>{written=true;if let Err(error)=result&&error.kind()!=std::io::ErrorKind::BrokenPipe {kill_child_tree(&mut child,pid).await?;child.wait().await?;return Err(error);}}
             status=child.wait()=>break (Some(status?),false,false),
@@ -190,14 +244,43 @@ async fn run_spawned_hook(
             }
         }
     };
+    let readers = [out.abort_handle(), err.abort_handle()];
+    // Without a status the tree cleanup was detached: a descendant still holding an inherited output handle
+    // would keep the pipes open, so the result carries what was read so far (upstream #14727).
     if status.is_some() {
-        out.await.map_err(std::io::Error::other)??;
-        err.await.map_err(std::io::Error::other)??;
-    } else {
-        // The tree cleanup was detached: a descendant still holding an inherited output handle
-        // would keep the pipes open, so the result carries what was read so far (upstream #14727).
-        out.abort();
-        err.abort();
+        let rest = async {
+            tokio::try_join!(async { out.await.map_err(std::io::Error::other)? }, async {
+                err.await.map_err(std::io::Error::other)?
+            },)
+        };
+        tokio::pin!(rest);
+        let killed = timed_out || aborted;
+        let bytes_read = || read_bytes(&stdout_capture) + read_bytes(&stderr_capture);
+        // A process the hook left behind can hold the pipes open for as long as it lives.
+        loop {
+            let before = bytes_read();
+            tokio::select! {
+                result = &mut rest => {
+                    result?;
+                    break;
+                }
+                // After a kill only a process that left the tree can still write: do not follow it.
+                () = tokio::time::sleep(EXIT_OUTPUT_GRACE) => {
+                    if killed || bytes_read() == before {
+                        break;
+                    }
+                }
+                // The hook ended by itself, so its exit code stands even when the timeout ends this wait.
+                () = &mut timeout, if !killed => break,
+                () = &mut cancel, if !killed => {
+                    aborted = true;
+                    break;
+                }
+            }
+        }
+    }
+    for reader in readers {
+        reader.abort();
     }
     let stdout = take_capture(&stdout_capture);
     let stderr = take_capture(&stderr_capture);
@@ -313,6 +396,12 @@ type SharedCapture = Arc<Mutex<Captured>>;
 fn take_capture(captured: &SharedCapture) -> Captured {
     std::mem::take(&mut *captured.lock().unwrap_or_else(PoisonError::into_inner))
 }
+fn read_bytes(captured: &SharedCapture) -> usize {
+    captured
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .total_bytes
+}
 async fn capture_stream(
     mut stream: impl AsyncRead + Unpin,
     limit: usize,
@@ -382,6 +471,7 @@ fn build_result(
             stderr: stderr.safety,
         },
         timeout_seconds,
+        without_bash: false,
     })
 }
 
@@ -434,6 +524,72 @@ mod tests {
         assert_eq!(result.exit_code, Some(7));
         assert!(!result.aborted && !result.timed_out);
         Ok(())
+    }
+    /// A process the hook left behind holds the pipes for longer than the test may take.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_process_left_behind_does_not_hold_the_result_back() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let result = tokio::time::timeout(
+            Duration::from_secs(60),
+            run_command_hook(
+                &handler("sleep 300 & echo $!; exit 3"),
+                &json!({"event":"PreToolUse"}),
+                options(dir.path()),
+            ),
+        )
+        .await
+        .expect("the hook ended long ago")?;
+        let left_behind = result.stdout.trim().parse().expect("the pid was read");
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(left_behind),
+            nix::sys::signal::Signal::SIGKILL,
+        )
+        .map_err(std::io::Error::other)?;
+        assert_eq!(result.exit_code, Some(3));
+        assert!(!result.aborted && !result.timed_out);
+        Ok(())
+    }
+    const GIT_BASH: &str = r"C:\Program Files\Git\bin\bash.exe";
+    /// Default shells a hook must not run in, and the error for a configured shell that is missing.
+    fn unusable_default_shells() -> Vec<Result<maho_tools::shell::ShellConfig, String>> {
+        let mut shells: Vec<_> = [
+            r"C:\Windows\System32\bash.exe",
+            r"C:\Windows\Sysnative\bash.exe",
+            r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\bash.exe",
+            r"C:\Windows\System32\cmd.exe",
+        ]
+        .map(|path| Ok(maho_tools::shell::shell_config_for_path(path)))
+        .into();
+        shells.push(Err("the configured shell is missing".to_owned()));
+        shells
+    }
+    #[test]
+    fn hooks_use_installed_git_bash_when_the_configured_shell_is_unusable() {
+        for shell in unusable_default_shells() {
+            let label = format!("{shell:?}");
+            let bash = bash_for_hook(shell, || Some(GIT_BASH.to_owned())).expect("Git Bash");
+            assert_eq!(bash.shell, GIT_BASH, "{label}");
+            assert_eq!(bash.args, ["-c"], "{label}");
+        }
+    }
+    #[test]
+    fn hooks_never_run_in_wsl_bash() {
+        for shell in unusable_default_shells() {
+            let label = format!("{shell:?}");
+            assert_eq!(bash_for_hook(shell, || None), None, "{label}");
+        }
+        let wsl = r"C:\Windows\System32\bash.exe";
+        assert_eq!(
+            bash_for_hook(Err("none".to_owned()), || Some(wsl.to_owned())),
+            None
+        );
+    }
+    #[test]
+    fn hooks_use_a_usable_default_shell_without_another_lookup() {
+        let msys = maho_tools::shell::shell_config_for_path(r"D:\msys64\usr\bin\bash.exe");
+        let chosen = bash_for_hook(Ok(msys.clone()), || panic!("looked for another bash"));
+        assert_eq!(chosen, Some(msys));
     }
     #[tokio::test]
     async fn invalid_timeout_prevents_spawn() {
