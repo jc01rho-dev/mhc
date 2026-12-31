@@ -161,6 +161,17 @@ pub struct TransformMessagesOptions {
 
 pub type NormalizeToolCallId<'a> = &'a dyn Fn(&str, &Model, &AssistantMessage) -> String;
 
+/// Whether a tool call's Chat Completions Google signature may be replayed to the target model.
+/// `preserve_provider_state` is `preserve_thinking || has_tool_calls`, so a tool-call block always
+/// preserves provider state; the parameter keeps the replay boundary explicit (senpi#7893).
+fn replays_google_tool_signature(
+    is_same_model: bool,
+    preserve_provider_state: bool,
+    target_api: &str,
+) -> bool {
+    is_same_model && preserve_provider_state && target_api == "openai-completions"
+}
+
 pub fn transform_messages(
     messages: &[Message],
     model: &Model,
@@ -287,12 +298,13 @@ pub fn transform_messages_with_sources(
                             {
                                 normalized_tool_call.thought_signature = None;
                             }
-                            if (!is_same_model
-                                || !preserve_provider_state
-                                || model.api != "openai-completions")
-                                && tool_call
-                                    .open_ai_completions_google_thought_signature
-                                    .is_some()
+                            if !replays_google_tool_signature(
+                                is_same_model,
+                                preserve_provider_state,
+                                &model.api,
+                            ) && tool_call
+                                .open_ai_completions_google_thought_signature
+                                .is_some()
                             {
                                 normalized_tool_call.open_ai_completions_google_thought_signature =
                                     None;
@@ -1046,6 +1058,60 @@ mod tests {
         };
         assert_eq!(replayed.open_ai_completions_google_thought_signature, None);
         assert_eq!(replayed.thought_signature.as_deref(), Some("legacy"));
+
+        // A tool-call block always preserves provider state (preserve_provider_state =
+        // preserve_thinking || has_tool_calls), so preserve_thinking=false still replays; the
+        // preserve_provider_state=false boundary is covered by the predicate test below.
+        let preserved_without_thinking = transform_messages(
+            &[tool_call_assistant(
+                "openai-completions",
+                "openrouter",
+                "gemini-via-proxy",
+                &call,
+            )],
+            &model,
+            None,
+            &TransformMessagesOptions {
+                preserve_thinking: Some(false),
+                ..TransformMessagesOptions::default()
+            },
+        );
+        let Message::Assistant(assistant) = &preserved_without_thinking[0] else {
+            panic!("assistant")
+        };
+        let ContentBlock::ToolCall(replayed) = &assistant.content[0] else {
+            panic!("tool call")
+        };
+        assert_eq!(
+            replayed
+                .open_ai_completions_google_thought_signature
+                .as_deref(),
+            Some("Z29vZ2xl")
+        );
+    }
+
+    #[test]
+    fn google_tool_signature_replay_requires_same_model_preserved_state_and_openai_completions() {
+        assert!(replays_google_tool_signature(
+            true,
+            true,
+            "openai-completions"
+        ));
+        assert!(!replays_google_tool_signature(
+            true,
+            false,
+            "openai-completions"
+        ));
+        assert!(!replays_google_tool_signature(
+            false,
+            true,
+            "openai-completions"
+        ));
+        assert!(!replays_google_tool_signature(
+            true,
+            true,
+            "anthropic-messages"
+        ));
     }
 
     fn describing_conversation() -> Vec<Message> {

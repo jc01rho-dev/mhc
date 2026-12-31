@@ -437,6 +437,7 @@ impl StreamMessageProjection {
             error_message,
             thought_signature: None,
             namespace: None,
+            open_ai_completions_google_thought_signature: None,
         };
         self.message.content[content_index] = ContentBlock::ToolCall(final_tool_call.clone());
         self.partial_tool_calls.remove(&content_index);
