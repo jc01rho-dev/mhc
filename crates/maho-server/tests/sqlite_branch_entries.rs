@@ -292,6 +292,7 @@ fn multi_branch_compaction_and_fork_ordering_parity() {
         kind: EntryKind::Compaction {
             summary: format!("summary-{id}"),
             retained_tail: Vec::new(),
+            first_user_message: None,
             tokens_before: 100,
             details: None,
             usage: None,
@@ -303,7 +304,7 @@ fn multi_branch_compaction_and_fork_ordering_parity() {
     // Segment 1 (branch "root"): root(1) -> n2(2) -> c1(3) -> n4(4) -> n5(5)
     // Segment 2 (branch "f6", base="root" @3): f6(6, parent=n4) -> c2(7) -> f8(8) -> f9(9)
     // Segment 3 (branch "g10", base="f6" @7): g10(10, parent=f8) -> g11(11)
-    let all = vec![
+    let all = [
         custom("root", None, 1, "a"),
         custom("n2", Some("root"), 2, "b"),
         compaction("c1", "n2", 3),

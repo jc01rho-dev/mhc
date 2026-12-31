@@ -231,7 +231,6 @@ pub(super) fn search_reader(
         budget,
         overflow: false,
     };
-    let content = options.mode() == GrepMode::Content;
     let mut reader = NulTracking {
         inner: reader,
         nul: false,
