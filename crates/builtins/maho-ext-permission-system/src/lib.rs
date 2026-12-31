@@ -281,7 +281,7 @@ async fn authorize_tool_call(
                 // Another call's "Deny" or "Allow always" answered this one while it waited for its turn.
                 // A state that is gone (retired or never attached) is not a settled request: prompt
                 // as before; the pending request's own outcome still decides the call.
-                let still_pending = lock_state(state).as_ref().map_or(true, |policy| {
+                let still_pending = lock_state(state).as_ref().is_none_or(|policy| {
                     policy
                         .service
                         .list()
