@@ -3,7 +3,7 @@ use html5ever::tokenizer::{
     states::RawKind,
 };
 use html5ever::{QualName, ns};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use url::Url;
 struct InertParser {
     document: dom_query::Document,
@@ -452,28 +452,30 @@ pub const MAX_PAGE_DEPTH: usize = 512;
 
 /// Counts open elements the way the inert parser stacks them, without building a document.
 struct DepthSink {
-    stack: Vec<String>,
-    too_deep: bool,
+    stack: RefCell<Vec<String>>,
+    too_deep: Cell<bool>,
 }
 impl TokenSink for DepthSink {
     type Handle = ();
-    fn process_token(&mut self, token: Token, _line: u64) -> TokenSinkResult<()> {
+    fn process_token(&self, token: Token, _line: u64) -> TokenSinkResult<()> {
         let Token::TagToken(tag) = token else {
             return TokenSinkResult::Continue;
         };
         let name = tag.name.as_ref();
+        let mut stack = self.stack.borrow_mut();
         if tag.kind == TagKind::StartTag {
-            while self
-                .stack
+            while stack
                 .last()
                 .is_some_and(|current| implies_close(name, current))
             {
-                self.stack.pop();
+                stack.pop();
             }
             if !is_void(name) {
-                self.stack.push(name.to_owned());
-                self.too_deep |= self.stack.len() > MAX_PAGE_DEPTH;
+                stack.push(name.to_owned());
+                self.too_deep
+                    .set(self.too_deep.get() || stack.len() > MAX_PAGE_DEPTH);
             }
+            drop(stack);
             return match name {
                 "script" | "style" | "xmp" | "textarea" => {
                     TokenSinkResult::RawData(RawKind::Rawtext)
@@ -482,8 +484,8 @@ impl TokenSink for DepthSink {
                 _ => TokenSinkResult::Continue,
             };
         }
-        if let Some(index) = self.stack.iter().rposition(|open| open.as_str() == name) {
-            self.stack.truncate(index);
+        if let Some(index) = stack.iter().rposition(|open| open.as_str() == name) {
+            stack.truncate(index);
         }
         TokenSinkResult::Continue
     }
@@ -494,15 +496,15 @@ pub fn check_page_depth(html: &str) -> Result<(), String> {
     let input = BufferQueue::default();
     let tokenizer = Tokenizer::new(
         DepthSink {
-            stack: Vec::new(),
-            too_deep: false,
+            stack: RefCell::new(Vec::new()),
+            too_deep: Cell::new(false),
         },
         TokenizerOpts::default(),
     );
     input.push_back(html.into());
     let _ = tokenizer.feed(&input);
     tokenizer.end();
-    if tokenizer.sink.too_deep {
+    if tokenizer.sink.too_deep.get() {
         return Err(format!(
             "Page is nested deeper than {MAX_PAGE_DEPTH} levels"
         ));
