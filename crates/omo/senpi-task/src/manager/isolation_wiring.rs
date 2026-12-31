@@ -93,6 +93,8 @@ pub struct IsolationWiring {
     bindings: Mutex<HashMap<String, Binding>>,
     /// Tasks whose completed child is applying its isolated merge to the parent checkout.
     applying: Mutex<HashMap<String, ApplyClaim>>,
+    /// Tasks whose isolated child's changes are being captured and merged right now.
+    settling: Mutex<std::collections::HashSet<String>>,
     /// Per-task gates serialize an apply decision with that task's cancellation.
     merge_cancel_gates: Mutex<HashMap<String, Weak<Mutex<()>>>>,
 }
@@ -106,6 +108,7 @@ pub fn create_isolation_wiring(ports: IsolationWiringPorts) -> IsolationWiring {
         settings: ports.settings,
         bindings: Mutex::new(HashMap::new()),
         applying: Mutex::new(HashMap::new()),
+        settling: Mutex::new(std::collections::HashSet::new()),
         merge_cancel_gates: Mutex::new(HashMap::new()),
     }
 }
@@ -232,16 +235,19 @@ impl IsolationWiring {
                 );
             true
         };
-        let result = settle_isolation(&SettleIsolationInput {
-            runtime,
-            state_dir: self.store.state_dir(),
-            task_id,
-            isolation: &spec,
-            claim_apply: merge.then_some(&claim_apply as &dyn Fn() -> bool),
-            reason,
-            baseline: binding.as_ref().map(|binding| &binding.baseline),
-            handle: binding.as_ref().map(|binding| &binding.handle),
-        });
+        let result = {
+            let _settling = SettlingGuard::enter(self, task_id);
+            settle_isolation(&SettleIsolationInput {
+                runtime,
+                state_dir: self.store.state_dir(),
+                task_id,
+                isolation: &spec,
+                claim_apply: merge.then_some(&claim_apply as &dyn Fn() -> bool),
+                reason,
+                baseline: binding.as_ref().map(|binding| &binding.baseline),
+                handle: binding.as_ref().map(|binding| &binding.handle),
+            })
+        };
         if let Err(error) = self
             .store
             .mutate(task_id, |fresh| match fresh.isolation.as_ref() {
@@ -286,6 +292,14 @@ impl IsolationWiring {
             .is_some_and(|claim| claim.run_start_epoch == record.run_start_epoch)
     }
 
+    /// Whether an isolated child's changes are being captured and merged right now (TS `settling`).
+    pub fn settling(&self, task_id: &str) -> bool {
+        self.settling
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(task_id)
+    }
+
     /// The merge/terminal path finished (or failed); a later cancellation walks the ordinary path.
     pub fn release_apply(&self, task_id: &str) {
         self.applying
@@ -309,6 +323,36 @@ impl IsolationWiring {
     /// The state dir the manager wires the artifacts through.
     pub fn state_dir(&self) -> PathBuf {
         self.store.state_dir().to_path_buf()
+    }
+}
+
+/// Marks a task as settling for the duration of its isolation merge (TS `settling.add` / `finally settling.delete`).
+struct SettlingGuard<'a> {
+    wiring: &'a IsolationWiring,
+    task_id: String,
+}
+
+impl<'a> SettlingGuard<'a> {
+    fn enter(wiring: &'a IsolationWiring, task_id: &str) -> Self {
+        wiring
+            .settling
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(task_id.to_string());
+        Self {
+            wiring,
+            task_id: task_id.to_string(),
+        }
+    }
+}
+
+impl Drop for SettlingGuard<'_> {
+    fn drop(&mut self) {
+        self.wiring
+            .settling
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.task_id);
     }
 }
 

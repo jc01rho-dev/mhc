@@ -298,6 +298,8 @@ struct Inner {
     config: crate::manager::types::ManagerConfig,
     /// `task.parent_model_fallback`; `false` is the designated-chain-only policy (omo #12010).
     parent_model_fallback: bool,
+    /// Pause before the one same-rung retry after a proxy's empty-pool answer; `None` keeps the 2 s default.
+    same_rung_retry_delay_ms: Option<u64>,
     cwd: String,
     now: Clock,
     destruction: Arc<dyn DestructionPort>,
@@ -534,7 +536,7 @@ fn refuse_self_resumed_turn(inner: &Inner, task_id: &str, reason: &str, disposit
         );
     }
     utils::logger::log(
-        "senpi-task refused a run a settled DAG child started on its own",
+        "senpi-task refused a run a settled child started on its own",
         Some(&json!({ "taskId": task_id, "reason": reason, "disposition": disposition })),
     );
 }
@@ -686,6 +688,7 @@ impl TaskManager {
                 concurrency: Mutex::new(TaskConcurrency::new(options.config.concurrency.clone())),
                 config: options.config,
                 parent_model_fallback: options.parent_model_fallback,
+                same_rung_retry_delay_ms: options.same_rung_retry_delay_ms,
                 now,
                 destruction,
                 admit: options.admit,
@@ -3624,6 +3627,7 @@ fn steering_port(
     let revive = this.clone();
     let stop_requested = this.clone();
     let stop_settled = this.clone();
+    let settling = this.clone();
     let stats = this;
     SteeringPort {
         admit_revival: Some(Arc::new(move |record| match revival.upgrade() {
@@ -3631,6 +3635,11 @@ fn steering_port(
             None => Ok(RevivalAdmission::Admitted(None)),
         })),
         send_while_run_held: None,
+        is_settling_isolation: Some(Arc::new(move |task_id| {
+            settling
+                .upgrade()
+                .is_some_and(|inner| inner.isolation.settling(task_id))
+        })),
         store,
         live_handle: Arc::new(move |task_id| live.upgrade()?.live_handle(task_id)),
         dequeue_pending: Arc::new(move |task_id| {
@@ -5502,6 +5511,16 @@ impl Inner {
                     }
                 }
             }
+            // Its checkout is closed: what this run writes would be lost under a record that says it was applied (#17825).
+            if !retire
+                && record
+                    .isolation
+                    .as_ref()
+                    .is_some_and(|isolation| isolation.merge_result.is_some())
+            {
+                refuse_self_resumed_turn(&inner, &resumed_id, "isolated_not_revivable", "retire");
+                return;
+            }
             record.notification.run_epoch += 1;
             record.run_start_epoch = record.notification.run_epoch;
             record.status = TaskStatus::Running;
@@ -5745,6 +5764,18 @@ impl Inner {
         else {
             return false;
         };
+        // The one same-rung retry after a proxy's empty credential pool waits for the pool to refill.
+        let failed_rung = record.resolved_model.as_ref();
+        if failed_rung.is_some_and(|failed| {
+            failed.provider == next_model.provider && failed.model_id == next_model.model_id
+        }) {
+            let delay_ms = self
+                .same_rung_retry_delay_ms
+                .unwrap_or(crate::manager::credential_failure::SAME_RUNG_RETRY_DELAY_MS);
+            if delay_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+        }
         if let Err(error) = self
             .destruction
             .destroy_resident_task(&input.task_id, DestroyCause::FallbackHandoff)

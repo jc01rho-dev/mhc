@@ -986,3 +986,78 @@ fn accepted_stop_and_immediate_exact_resume_ignore_the_old_abort() {
     assert_eq!(completed.status, TaskStatus::Completed);
     assert_eq!(completed.final_response.as_deref(), Some("new turn"));
 }
+
+// --- an ended isolated child starts no run by itself (omo #17825) ---------------------------------
+
+fn applied_isolation_record() -> crate::state::IsolationRecord {
+    crate::state::IsolationRecord {
+        spec: crate::state::TaskIsolationSpec {
+            backend: isolation_core::BackendKind::Rcopy,
+            fell_back: None,
+            merged_dir: "/tmp/clone".to_string(),
+            base_dir: "/tmp/base".to_string(),
+            mode: crate::state::IsolationMergeMode::Patch,
+            apply: true,
+        },
+        merge_result: Some(crate::state::IsolationMergeResult {
+            kind: crate::state::IsolationMergeKind::Applied,
+            changes_applied: true,
+            duration_ms: Some(1),
+            patch_path: None,
+            error: None,
+            reason: None,
+            summary_path: None,
+            files_changed: None,
+            nested_patch_paths: None,
+            branch_name: None,
+            partial: None,
+            conflict: None,
+            manual_command: None,
+            retained_dir: None,
+        }),
+    }
+}
+
+#[test]
+fn given_an_ended_isolated_task_when_its_child_starts_a_run_by_itself_then_the_run_is_refused_and_the_task_stays_as_it_ended()
+ {
+    let harness = default_manager();
+    let task = started(harness.manager.start(&base_spec()));
+    let handle = harness.in_process.wait_handle(&task.task_id);
+    wait_until("subscribed", || handle.subscribe_count() > 0);
+    handle.complete("done");
+    let ended = wait_terminal(&harness.manager, &task.task_id);
+    assert_eq!(ended.status, TaskStatus::Completed);
+    harness
+        .store
+        .mutate(&task.task_id, |fresh: &crate::state::TaskRecord| {
+            crate::state::TaskRecord {
+                isolation: Some(applied_isolation_record()),
+                ..fresh.clone()
+            }
+        })
+        .expect("isolation");
+
+    handle.publish_self_resumed();
+
+    let log_path = harness
+        .store
+        .state_dir()
+        .join("logs")
+        .join(format!("{}.jsonl", task.task_id));
+    wait_until("refusal event", || {
+        std::fs::read_to_string(&log_path).is_ok_and(|log| log.contains("task_self_resume_refused"))
+    });
+    let event_log = std::fs::read_to_string(&log_path).expect("event log");
+    assert!(
+        event_log.contains(r#""reason":"isolated_not_revivable""#),
+        "{event_log}"
+    );
+    let after = harness
+        .store
+        .load(&task.task_id)
+        .expect("load")
+        .expect("record");
+    assert_eq!(after.status, ended.status);
+    assert_eq!(after.notification.run_epoch, ended.notification.run_epoch);
+}

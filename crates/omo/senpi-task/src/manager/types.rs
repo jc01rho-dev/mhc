@@ -456,6 +456,9 @@ pub struct TaskManagerOptions {
     /// omo.json `task.parent_model_fallback` (fork policy gate for omo #12010/#12761): `true` keeps
     /// the parent-model rung; `false` holds a child to its designated chain only.
     pub parent_model_fallback: bool,
+    /// Pause before the one same-rung retry after a proxy's "unknown provider for model" (empty
+    /// credential pool); default 2 s.
+    pub same_rung_retry_delay_ms: Option<u64>,
     pub cloud_runner: Option<Arc<dyn ManagedRunner>>,
     pub cloud_available: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     pub cloud_offload: CloudOffloadConfig,
@@ -498,6 +501,7 @@ impl TaskManagerOptions {
             isolation: None,
             isolation_settings: IsolationSettings::default(),
             parent_model_fallback: true,
+            same_rung_retry_delay_ms: None,
             cloud_runner: None,
             cloud_available: None,
             cloud_offload: CloudOffloadConfig::default(),

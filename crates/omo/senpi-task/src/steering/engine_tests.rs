@@ -278,6 +278,7 @@ fn port_for(
     SteeringPort {
         admit_revival: None,
         send_while_run_held: None,
+        is_settling_isolation: None,
         store: store.clone(),
         live_handle: Arc::new(move |task_id| lock(&live).get(task_id).cloned()),
         dequeue_pending: Arc::new(move |task_id| {
@@ -2356,4 +2357,157 @@ fn given_a_destruction_port_without_fencing_when_recovery_detach_runs_then_nothi
 
     assert!(lock(&destruction.calls).is_empty());
     assert!(handle.order().is_empty());
+}
+
+// --- an isolated task takes no message once it ends (omo #17825) ---------------------------------
+
+fn isolated_spec() -> crate::state::TaskIsolationSpec {
+    crate::state::TaskIsolationSpec {
+        backend: isolation_core::BackendKind::Rcopy,
+        fell_back: None,
+        merged_dir: "/tmp/clone".to_string(),
+        base_dir: "/tmp/base".to_string(),
+        mode: crate::state::IsolationMergeMode::Patch,
+        apply: true,
+    }
+}
+
+fn applied_merge_result() -> crate::state::IsolationMergeResult {
+    crate::state::IsolationMergeResult {
+        kind: crate::state::IsolationMergeKind::Applied,
+        changes_applied: true,
+        duration_ms: Some(1),
+        patch_path: None,
+        error: None,
+        reason: None,
+        summary_path: None,
+        files_changed: None,
+        nested_patch_paths: None,
+        branch_name: None,
+        partial: None,
+        conflict: None,
+        manual_command: None,
+        retained_dir: None,
+    }
+}
+
+fn mark_isolated(
+    h: &Harness,
+    task_id: &str,
+    merge_result: Option<crate::state::IsolationMergeResult>,
+) {
+    h.store
+        .mutate(task_id, |fresh| TaskRecord {
+            isolation: Some(crate::state::IsolationRecord {
+                spec: isolated_spec(),
+                merge_result,
+            }),
+            ..fresh.clone()
+        })
+        .expect("isolation record");
+}
+
+fn engine_with_settling(h: &Harness, settling: bool) -> SteeringEngine {
+    let mut port = port_for(
+        &h.store,
+        &h.live,
+        Arc::clone(&h.destruction),
+        &h.revive_calls,
+        &h.dequeue_calls,
+        false,
+    );
+    port.is_settling_isolation = Some(Arc::new(move |_| settling));
+    SteeringEngine::new(port)
+}
+
+#[test]
+fn given_an_ended_isolated_task_when_it_gets_another_message_then_the_send_is_refused_and_says_what_to_do()
+ {
+    let h = harness();
+    let record = h.seed_record();
+    h.to_completed(&record);
+    mark_isolated(&h, &record.task_id, Some(applied_merge_result()));
+    let before = h.load(&record.task_id);
+
+    let outcome = h
+        .engine
+        .send_to_task(&SendInput::new(&record.task_id, "one more file"))
+        .expect("send");
+
+    match outcome {
+        SendOutcome::NotContinuable { reason, .. } => {
+            assert!(reason.starts_with("isolated_not_revivable: "), "{reason}");
+            assert!(reason.contains("new task"), "{reason}");
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert_eq!(h.load(&record.task_id), before);
+}
+
+#[test]
+fn given_an_isolated_task_whose_changes_are_being_captured_when_it_gets_a_message_then_the_send_is_refused()
+ {
+    let h = harness();
+    let record = h.seed_record();
+    h.to_running(&record);
+    mark_isolated(&h, &record.task_id, None);
+    let engine = engine_with_settling(&h, true);
+
+    let outcome = engine
+        .send_to_task(&steer_input(&record.task_id, "one more file"))
+        .expect("send");
+
+    match outcome {
+        SendOutcome::NotContinuable { reason, .. } => {
+            assert!(reason.starts_with("isolated_not_revivable: "), "{reason}");
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn given_an_isolated_task_that_still_works_when_it_gets_a_message_then_the_child_receives_it() {
+    let h = harness();
+    let record = h.seed_record();
+    h.to_running(&record);
+    mark_isolated(&h, &record.task_id, None);
+    let fake = FakeHandle::new(&record.task_id, Flavor::InProcess);
+    h.set_live(&record.task_id, fake.clone());
+
+    let outcome = h
+        .engine
+        .send_to_task(&steer_input(&record.task_id, "one more file"))
+        .expect("send");
+
+    assert!(
+        matches!(outcome, SendOutcome::Steered { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(fake.steers(), vec!["one more file"]);
+}
+
+#[test]
+fn given_a_paused_isolated_task_when_it_gets_a_message_then_its_checkout_is_not_called_closed() {
+    let h = harness();
+    let record = h.seed_record();
+    h.to_running(&record);
+    h.transition(
+        &record.task_id,
+        TaskTransition::Pause {
+            timestamp: now_iso(),
+        },
+    );
+    mark_isolated(&h, &record.task_id, None);
+
+    let outcome = h
+        .engine
+        .send_to_task(&SendInput::new(&record.task_id, "one more file"))
+        .expect("send");
+
+    match outcome {
+        SendOutcome::NotContinuable { reason, .. } => {
+            assert!(!reason.starts_with("isolated_not_revivable: "), "{reason}");
+        }
+        other => panic!("expected not_continuable, got {other:?}"),
+    }
 }

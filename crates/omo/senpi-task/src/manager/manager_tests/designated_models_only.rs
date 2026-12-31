@@ -33,7 +33,10 @@ fn designated_harness(fallbacks: Vec<ResolvedModelRecord>, runner: &Arc<FakeRunn
     make_manager(HarnessOptions {
         planner: Some(planner),
         in_process: Some(Arc::clone(runner)),
-        customize: Some(Box::new(|options| options.parent_model_fallback = false)),
+        customize: Some(Box::new(|options| {
+            options.parent_model_fallback = false;
+            options.same_rung_retry_delay_ms = Some(0);
+        })),
         ..HarnessOptions::default()
     })
 }
@@ -224,7 +227,7 @@ fn given_a_designated_model_is_missing_when_it_fails_then_the_same_provider_sibl
     let first = launched(&runner, &task_id, 1);
     first.fail(
         RunnerFailureKind::ChildTurnFailed,
-        "unknown provider for model vendor-a/primary-model",
+        "The model `vendor-a/primary-model` does not exist",
     );
     let second = launched(&runner, &task_id, 2);
 
@@ -236,6 +239,65 @@ fn given_a_designated_model_is_missing_when_it_fails_then_the_same_provider_sibl
     assert_eq!(
         models_run(&runner),
         vec!["vendor-a/primary-model", "vendor-a/secondary-model"]
+    );
+}
+
+#[test]
+fn given_a_proxy_empty_pool_when_the_first_rung_answers_unknown_provider_then_the_same_rung_is_retried_once_and_completes_there()
+ {
+    let runner = FakeRunner::new();
+    let harness = designated_harness(
+        vec![category_record("vendor-b", "secondary-model")],
+        &runner,
+    );
+    let task_id = start_with_parent(&harness);
+    let first = launched(&runner, &task_id, 1);
+    first.fail(
+        RunnerFailureKind::ChildTurnFailed,
+        r#"400 {"error":{"message":"unknown provider for model vendor-a/primary-model","type":"invalid_request_error"}}"#,
+    );
+    let retry = launched(&runner, &task_id, 2);
+    retry.complete("done on the retry");
+
+    let terminal = wait_terminal(&harness.manager, &task_id);
+    assert_eq!(terminal.status, TaskStatus::Completed);
+    assert_eq!(
+        models_run(&runner),
+        vec!["vendor-a/primary-model", "vendor-a/primary-model"]
+    );
+}
+
+#[test]
+fn given_a_proxy_pool_that_stays_empty_when_the_first_rung_answers_unknown_provider_twice_then_it_is_retried_once_and_the_chain_moves_on()
+ {
+    let runner = FakeRunner::new();
+    let harness = designated_harness(
+        vec![category_record("vendor-b", "secondary-model")],
+        &runner,
+    );
+    let task_id = start_with_parent(&harness);
+    let first = launched(&runner, &task_id, 1);
+    first.fail(
+        RunnerFailureKind::ChildTurnFailed,
+        "unknown provider for model vendor-a/primary-model",
+    );
+    let retry = launched(&runner, &task_id, 2);
+    retry.fail(
+        RunnerFailureKind::ChildTurnFailed,
+        "unknown provider for model vendor-a/primary-model",
+    );
+    let second = launched(&runner, &task_id, 3);
+    second.complete("done on the second model");
+
+    let terminal = wait_terminal(&harness.manager, &task_id);
+    assert_eq!(terminal.status, TaskStatus::Completed);
+    assert_eq!(
+        models_run(&runner),
+        vec![
+            "vendor-a/primary-model",
+            "vendor-a/primary-model",
+            "vendor-b/secondary-model"
+        ]
     );
 }
 

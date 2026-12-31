@@ -72,6 +72,8 @@ pub struct SteeringPort {
     pub store: TaskRecordStore,
     pub live_handle: Arc<LiveHandleFn>,
     pub send_while_run_held: Option<Arc<HeldSendFn>>,
+    /// True while an isolated child's changes are captured and merged: the task still counts as running then.
+    pub is_settling_isolation: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
     /// Removes a queued (never-launched) child from the concurrency queue.
     pub dequeue_pending: Arc<dyn Fn(&str) -> bool + Send + Sync>,
     /// Re-acquires a residency slot for a revived terminal child.

@@ -84,6 +84,20 @@ pub fn resolved_reasoning_fields(model: &ResolvedModelRecord) -> (Option<String>
     (reasoning.clone(), reasoning)
 }
 
+/// `next` at its own level, else at the one of `current`: a hop keeps the level, whether the engine or omo makes it.
+pub fn inherit_reasoning(
+    next: &ResolvedModelRecord,
+    current: Option<&ResolvedModelRecord>,
+) -> ResolvedModelRecord {
+    let level = current.and_then(read_resolved_reasoning);
+    if level.is_none() || read_resolved_reasoning(next).is_some() {
+        return next.clone();
+    }
+    let mut inherited = next.clone();
+    inherited.reasoning = level.map(str::to_string);
+    inherited
+}
+
 fn transition_status(transition: &TaskTransition, current: TaskStatus) -> TaskStatus {
     match transition {
         TaskTransition::Pause { .. } => TaskStatus::Paused,
