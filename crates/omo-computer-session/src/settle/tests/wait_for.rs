@@ -413,10 +413,12 @@ fn a_wait_never_moves_to_a_lookalike() {
             WaitOutcome::Matched,
         ),
         (
-            "an unidentified lookalike",
+            // No object, native id or label difference: the evidence tuple re-identifies it as
+            // the same element, so a gone wait keeps waiting instead of calling it gone.
+            "an element re-identified by evidence is the element",
             window(vec![button("Delete", None, None)]),
             window(vec![button("Delete", None, None)]),
-            WaitOutcome::Matched,
+            WaitOutcome::Timeout,
         ),
         (
             "the same native object with a new label",
