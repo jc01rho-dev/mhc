@@ -47,6 +47,9 @@ struct SessionPolicy {
     initial_approved: usize,
     /// The session's working directory: walked entries are also judged relative to it (senpi#7687).
     cwd: std::path::PathBuf,
+    /// The session this policy belongs to: a reload of the same session carries its answers, another
+    /// session's policy does not (senpi#8870).
+    session_id: String,
     /// Why the permission setup failed, if it did (senpi#2617, #2624, #6556): a settings file that does not
     /// load refuses every tool call until it does, deny rules included never silently dropped.
     setup_failure: Option<String>,
@@ -100,6 +103,7 @@ fn record_setup_failure(
         preset_bound: false,
         initial_approved: 0,
         cwd: ctx.cwd.clone(),
+        session_id: ctx.session_manager.session_id().to_owned(),
         setup_failure: Some(failure.clone()),
     });
     // senpi registers the preset reader before loading, so a failed load reports no preset instead of an
@@ -474,8 +478,7 @@ impl Extension for PermissionSystem {
                 if let Some(previous)=previous_preset{previous();}
                 // The store's version from before `approved` is read, so a rule removed while the session
                 // starts is seen on the first decision (senpi#8870).
-                let loaded_at=storage::approved_file_version(&ctx.agent_dir,&ctx.cwd);
-                let approved=storage::load_approved(&ctx.agent_dir,&ctx.cwd);
+                let (loaded_at,approved)=storage::load_approved_at(&ctx.agent_dir,&ctx.cwd);
                 let initial_approved=approved.len();let actions=runtime.session_actions()?;let active=actions.get_active_tools()?;
                 let disabled=config::disabled(&active,&rules);actions.set_active_tools(active.into_iter().filter(|name|!disabled.contains(name)).collect())?;
                 // The terminal tools take `shellPath` from a project only when it is trusted.
@@ -494,21 +497,25 @@ impl Extension for PermissionSystem {
                 .with_store_paths_loaded_at(&ctx.agent_dir, &ctx.cwd, loaded_at);
                 service.set_refuse_approvals(opener_refuses_approvals);
                 // The answers the service before this one still holds, those the store does not, carry
-                // over a reload (senpi#8870).
+                // over a reload of the same session; the read and the replacement share one critical
+                // section so no answer answered in between is lost (senpi#8870).
                 {
-                    let guard = lock_state(&state);
-                    if let Some(previous) = guard.as_ref() {
+                    let mut guard = lock_state(&state);
+                    if let Some(previous) = guard.as_ref()
+                        && previous.session_id.as_str() == ctx.session_manager.session_id()
+                    {
                         service.carry_answers(&previous.service);
                     }
+                    *guard = Some(SessionPolicy {
+                        service,
+                        registry,
+                        preset_bound,
+                        initial_approved,
+                        cwd: ctx.cwd.clone(),
+                        session_id: ctx.session_manager.session_id().to_owned(),
+                        setup_failure: None,
+                    });
                 }
-                *lock_state(&state) = Some(SessionPolicy {
-                    service,
-                    registry,
-                    preset_bound,
-                    initial_approved,
-                    cwd: ctx.cwd.clone(),
-                    setup_failure: None,
-                });
                 let previous=retirement.lock().expect("dispatch retirement lock").replace(dispatch::register_dispatch_authorizer(&ctx.session_manager,authorizer));
                 if let Some(previous)=previous{previous.retire();}
                 if let Some(notice)=&resolved.notice{ctx.ui.notify(notice,maho_ext_api::NotificationType::Warning);}
@@ -897,6 +904,7 @@ mod tests {
             preset_bound: false,
             initial_approved: 0,
             cwd: project_dir.to_path_buf(),
+            session_id: "sess-267".into(),
             setup_failure: None,
         };
         Arc::new(Mutex::new(Some(policy)))
@@ -1002,18 +1010,24 @@ mod tests {
         let kept_event = event("echo kept", "call-2");
         let stopped = async {
             tokio::select! {
-                _ = authorize_tool_call(&state, &counter, &stopped_event, &ctx, false) => {}
+                biased;
                 _ = stop_rx => {}
+                _ = authorize_tool_call(&state, &counter, &stopped_event, &ctx, false) => {}
             }
             let _ = stopped_tx.send(());
         };
         let kept = authorize_tool_call(&state, &counter, &kept_event, &ctx, false);
         let driver = async {
             let mut kept_answer = None;
+            // Keep the stopped call's answer sender alive: dropping it would dismiss that prompt
+            // before the stop reaches the call.
+            let mut stopped_answer = None;
             for _ in 0..2 {
                 let (title, answer) = asked.recv().await.expect("prompt");
                 if title.contains("echo kept") {
                     kept_answer = Some(answer);
+                } else {
+                    stopped_answer = Some(answer);
                 }
             }
             stop_tx.send(()).expect("stop the first call");
@@ -1022,6 +1036,7 @@ mod tests {
                 .expect("the kept call asked")
                 .send(Some("Allow once".into()))
                 .expect("answer");
+            drop(stopped_answer);
         };
         let ((), kept_result, ()) = tokio::join!(stopped, kept, driver);
         assert!(

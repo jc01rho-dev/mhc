@@ -164,8 +164,7 @@ async fn a_rule_removed_while_the_session_starts_asks_again() {
         &[rule("bash", "git *", Action::Allow)],
     )
     .unwrap();
-    let loaded_at = approved_file_version(agent.path(), project.path());
-    let approved = load_approved(agent.path(), project.path());
+    let (loaded_at, approved) = load_approved_at(agent.path(), project.path());
     fs::write(approved_store_path(agent.path(), project.path()), "").unwrap();
     let service = PermissionService::new(
         vec![rule("bash", "*", Action::Ask)],
@@ -237,6 +236,50 @@ async fn a_session_answer_carries_over_a_reload() {
     )
     .unwrap();
     assert_eq!(decide("git push"), Action::Allow);
+}
+
+/// senpi#8870: a carried answer belongs to the store it was answered for.
+#[tokio::test]
+async fn a_carried_answer_does_not_cross_projects() {
+    let (agent, project) = fixture();
+    let (other_agent, other_project) = fixture();
+    let mut previous = PermissionService::new(
+        vec![rule("bash", "*", Action::Ask)],
+        vec![],
+        PermissionEventEmitter::default(),
+    )
+    .with_store_paths(agent.path(), project.path());
+    let request = Request::new(
+        "local-answer".into(),
+        "session".into(),
+        "bash".into(),
+        vec!["git push".into()],
+        vec!["git push".into()],
+        Default::default(),
+    );
+    let asked = previous.ask(request);
+    previous.reply(ReplyInput {
+        refusal: None,
+        request_id: "local-answer".into(),
+        reply: Reply::Always,
+        message: None,
+        always: None,
+    });
+    asked.await.expect("answered");
+    let mut reloaded = PermissionService::new(
+        vec![rule("bash", "*", Action::Ask)],
+        vec![],
+        PermissionEventEmitter::default(),
+    )
+    .with_store_paths(other_agent.path(), other_project.path());
+    reloaded.carry_answers(&previous);
+    assert!(reloaded.get_approved().is_empty());
+    assert_eq!(
+        reloaded
+            .decide("bash", "git push", &DecisionOptions::default())
+            .action,
+        Action::Ask
+    );
 }
 
 #[cfg(unix)]

@@ -884,17 +884,24 @@ impl PermissionService {
     pub fn get_approved(&self) -> Ruleset {
         self.approved.borrow().clone()
     }
-    /// Takes over the answers the service before this one still holds; a re-read of the store
-    /// leaves them alone (senpi#8870).
+    /// Takes over the answers the service before this one still holds for the same store; a
+    /// re-read of the store leaves them alone and a rule the store already holds is not copied
+    /// twice (senpi#8870).
     pub fn carry_answers(&mut self, previous: &PermissionService) {
+        if previous.agent_dir != self.agent_dir || previous.project_dir != self.project_dir {
+            return;
+        }
         let current = previous.approved.borrow();
         let local = current
             .get(previous.persisted_approved_count.get()..)
             .unwrap_or_default()
             .to_vec();
         drop(current);
-        if !local.is_empty() {
-            self.approved.borrow_mut().extend(local);
+        let mut own = self.approved.borrow_mut();
+        for rule in local {
+            if !own.contains(&rule) {
+                own.push(rule);
+            }
         }
     }
 }

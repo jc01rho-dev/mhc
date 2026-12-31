@@ -181,6 +181,13 @@ pub fn load_approved(agent_dir: &Path, project_dir: &Path) -> Ruleset {
     read_stored(&store, true)
 }
 
+/// Reads the project's store with the version it had before the read, so a rule removed while a
+/// session starts is seen on the first decision (senpi#8870).
+pub fn load_approved_at(agent_dir: &Path, project_dir: &Path) -> (Option<String>, Ruleset) {
+    let version = approved_file_version(agent_dir, project_dir);
+    (version, load_approved(agent_dir, project_dir))
+}
+
 /// An exclusive advisory lock over one store, so concurrent mhc processes append whole records
 /// instead of interleaving partial lines. The lock lives beside the store (`<store>.lock`) because
 /// the store itself is replaced atomically on compaction.
