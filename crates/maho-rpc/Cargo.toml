@@ -16,6 +16,8 @@ maho-tools = { path = "../maho-tools" }
 maho-machine-ops = { path = "../maho-machine-ops" }
 maho-ai = { path = "../maho-ai" }
 maho-ext-api = { path = "../maho-ext-api" }
+# The permission system owns a project's remembered "Always allow" store (senpi#8870).
+maho-ext-permission-system = { path = "../builtins/maho-ext-permission-system" }
 maho-tool-child = { path = "../maho-tool-child" }
 maho-tui = { path = "../maho-tui" }
 maho-socket-secret = { path = "../maho-socket-secret" }

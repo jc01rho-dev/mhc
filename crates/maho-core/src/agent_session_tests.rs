@@ -4541,6 +4541,62 @@ async fn a_refused_command_is_rejected_instead_of_queued_while_streaming() {
     assert_eq!(native_queued_texts(&session), ["/agreement"]);
 }
 
+/// senpi#9594: `expandPromptTemplates: false` queues a registered command as text instead of refusing it.
+#[tokio::test]
+async fn steer_as_text_queues_a_registered_command_without_refusing_it() {
+    let session = test_session();
+    let factory = maho_ext_host::loader::NativeAsyncExtensionFactory {
+        path: "steer-as-text".into(),
+        source_info: empty_source_info(),
+        factory: Arc::new(move |api| {
+            api.register_command(
+                "note",
+                Some("record a note".into()),
+                None,
+                Arc::new(|_, _| Box::pin(async { Ok(()) })),
+            );
+            Box::pin(async { Ok(()) })
+        }),
+    };
+    let runner = ExtensionRunner::from_async_factories(
+        vec![factory],
+        test_extension_context(&session),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    session.set_extension_runner(runner).await;
+
+    let refused = session
+        .follow_up(
+            "/note hi",
+            None,
+            QueuedInputOptions {
+                from_prompt: true,
+                submitted_text: Some("/note hi".to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("a registered command cannot be queued by default");
+    assert!(refused.contains("cannot be queued"));
+
+    session
+        .follow_up(
+            "/note hi",
+            None,
+            QueuedInputOptions {
+                from_prompt: true,
+                submitted_text: Some("/note hi".to_owned()),
+                expand_prompt_templates: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("expandPromptTemplates: false queues the message as text");
+    assert_eq!(native_queued_texts(&session), ["/note hi"]);
+}
+
 /// A direct `steer()`/`follow_up()` caller sends text rather than a prompt the session may refuse.
 #[tokio::test]
 async fn a_direct_steer_caller_is_never_refused() {

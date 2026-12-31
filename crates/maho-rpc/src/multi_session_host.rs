@@ -1688,6 +1688,7 @@ impl HostCore {
             MEDIA_PLACEHOLDERS_CAPABILITY,
             ACCOUNT_RESET_CAPABILITY,
             crate::rpc_types::STEER_WHEN_IDLE_CAPABILITY,
+            crate::rpc_types::STEER_AS_TEXT_CAPABILITY,
             crate::rpc_types::QUEUED_MESSAGE_REVISION_CAPABILITY,
             crate::rpc_types::USER_ACTIVITY_CAPABILITY,
             crate::rpc_types::SESSION_MODEL_SCOPE_CAPABILITY,
@@ -1716,6 +1717,7 @@ impl HostCore {
             crate::host_capabilities::UNLOAD_SESSION_DRY_RUN_CAPABILITY,
             crate::host_capabilities::CLIENT_IDENTITY_CAPABILITY,
             crate::host_capabilities::FIND_SESSION_CAPABILITY,
+            crate::host_capabilities::REMEMBERED_PERMISSIONS_CAPABILITY,
             crate::host_capabilities::OPEN_SESSION_FORK_CAPABILITY,
             DETACH_CONNECTION_CAPABILITY,
             MEMORY_WRITE_DENY_CAPABILITY,
@@ -3135,6 +3137,20 @@ impl HostCore {
             self.respond_record(connection, "", answer);
             return Ok(());
         }
+        // senpi `remembered-permissions.ts` (senpi#8870): a project's remembered "Always allow" rules, listed or
+        // forgotten without an open session. Like `find_session` it is a session-less host command outside
+        // `RpcCommand`.
+        if matches!(
+            value["type"].as_str(),
+            Some("list_remembered_permissions" | "remove_remembered_permission")
+        ) {
+            let answer = crate::remembered_permissions::answer_remembered_permissions(
+                Some(self.options.agent_dir.as_path()),
+                &value,
+            );
+            self.respond_record(connection, "", answer);
+            return Ok(());
+        }
         if let Some(error) = crate::rpc_input_validation::rpc_command_shape_error(&value) {
             self.error(
                 connection,
@@ -3592,11 +3608,13 @@ impl HostCore {
                     maho_core::subscription_limits::limit_store::subscription_limits().snapshot(),
                 )
                 .unwrap_or_else(|_| serde_json::json!([]));
+                let readings =
+                    maho_core::subscription_limits::usage_poller::subscription_usage_readings();
                 self.success(
                     connection,
                     command.id.clone(),
                     "get_subscription_limits",
-                    Some(serde_json::json!({ "accounts": accounts })),
+                    Some(serde_json::json!({ "accounts": accounts, "readings": readings })),
                     None,
                 );
             }

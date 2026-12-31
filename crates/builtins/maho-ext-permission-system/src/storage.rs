@@ -5,6 +5,7 @@ use std::{
     fs,
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 const USER_ANSWER_SOURCE: &str = "user-answer";
@@ -302,4 +303,222 @@ pub fn compact_approved(agent_dir: &Path, project_dir: &Path) -> io::Result<()> 
     }
     let _lock = StoreLock::acquire(&path)?;
     rewrite_unique(agent_dir, project_dir, &path)
+}
+
+/// A project's remembered "Always allow" rule (senpi `RememberedPermission`, senpi#8870).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RememberedPermission {
+    pub permission: String,
+    pub pattern: String,
+}
+
+/// Which remembered rules to remove (senpi `removeRememberedPermissions`'s `remove` argument).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RememberedPermissionRemoval {
+    All,
+    One(RememberedPermission),
+}
+
+/// The project's remembered "Always" rules, each once, in store order. Unlike `load_approved`, which drops what it
+/// cannot read because fewer rules only means more questions, this returns an error: a person must not be shown
+/// "none" for a store that could not be read (senpi#8870).
+pub fn list_remembered_permissions(
+    agent_dir: &Path,
+    project_dir: &Path,
+) -> io::Result<Vec<RememberedPermission>> {
+    let store = approved_store_path(agent_dir, project_dir);
+    match fs::symlink_metadata(&store) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "The remembered permissions file is a link; it is not read or changed.",
+                ));
+            }
+            if !metadata.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "The remembered permissions path is not a file.",
+                ));
+            }
+            // Readability is checked like `fs.accessSync(storePath, R_OK)`.
+            fs::File::open(&store)?;
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let mut unique = Vec::new();
+    let mut seen = HashSet::new();
+    for rule in load_approved(agent_dir, project_dir) {
+        if seen.insert((rule.permission.clone(), rule.pattern.clone())) {
+            unique.push(RememberedPermission {
+                permission: rule.permission,
+                pattern: rule.pattern,
+            });
+        }
+    }
+    Ok(unique)
+}
+
+/// Removes one remembered rule, or all, and returns how many there were. Every open session of the project re-reads
+/// the store on its next decision, so the removed rule asks again there too.
+pub fn remove_remembered_permissions(
+    agent_dir: &Path,
+    project_dir: &Path,
+    remove: &RememberedPermissionRemoval,
+) -> io::Result<usize> {
+    let rules = list_remembered_permissions(agent_dir, project_dir)?;
+    let kept: Vec<&RememberedPermission> = match remove {
+        RememberedPermissionRemoval::All => Vec::new(),
+        RememberedPermissionRemoval::One(one) => rules
+            .iter()
+            .filter(|rule| rule.permission != one.permission || rule.pattern != one.pattern)
+            .collect(),
+    };
+    if kept.len() == rules.len() {
+        return Ok(0);
+    }
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let store = approved_store_path(agent_dir, project_dir);
+    let temp = format!(
+        "{}.{}.{}.tmp",
+        store.display(),
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let write_result = (|| -> io::Result<()> {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp)?;
+        for rule in &kept {
+            let stored = StoredRule {
+                permission: rule.permission.clone(),
+                pattern: rule.pattern.clone(),
+                action: Action::Allow,
+                source: Some(USER_ANSWER_SOURCE.to_owned()),
+            };
+            serde_json::to_writer(&mut file, &stored)?;
+            file.write_all(b"\n")?;
+        }
+        file.sync_all()?;
+        fs::rename(&temp, &store)
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    write_result?;
+    Ok(rules.len() - kept.len())
+}
+
+#[cfg(test)]
+mod remembered_permission_tests {
+    use super::*;
+
+    fn rule(permission: &str, pattern: &str) -> Rule {
+        Rule {
+            preset: false,
+            narrow_only: false,
+            permission: permission.to_owned(),
+            pattern: pattern.to_owned(),
+            action: Action::Allow,
+        }
+    }
+
+    #[test]
+    fn remembered_permissions_list_each_rule_once_and_remove_one_or_all() {
+        let agent = tempfile::tempdir().expect("agent dir");
+        let project = tempfile::tempdir().expect("project dir");
+        append_approved(agent.path(), project.path(), &[rule("bash", "git *")])
+            .expect("append first");
+        append_approved(
+            agent.path(),
+            project.path(),
+            &[rule("bash", "git *"), rule("bash", "ls *")],
+        )
+        .expect("append second");
+
+        let listed = list_remembered_permissions(agent.path(), project.path()).expect("list");
+        assert_eq!(
+            listed,
+            vec![
+                RememberedPermission {
+                    permission: "bash".into(),
+                    pattern: "git *".into(),
+                },
+                RememberedPermission {
+                    permission: "bash".into(),
+                    pattern: "ls *".into(),
+                },
+            ]
+        );
+
+        let missing = remove_remembered_permissions(
+            agent.path(),
+            project.path(),
+            &RememberedPermissionRemoval::One(RememberedPermission {
+                permission: "bash".into(),
+                pattern: "rm *".into(),
+            }),
+        )
+        .expect("remove absent");
+        assert_eq!(missing, 0);
+        assert_eq!(
+            list_remembered_permissions(agent.path(), project.path())
+                .expect("still two")
+                .len(),
+            2
+        );
+
+        let removed = remove_remembered_permissions(
+            agent.path(),
+            project.path(),
+            &RememberedPermissionRemoval::One(RememberedPermission {
+                permission: "bash".into(),
+                pattern: "git *".into(),
+            }),
+        )
+        .expect("remove one");
+        assert_eq!(removed, 1);
+        assert_eq!(
+            list_remembered_permissions(agent.path(), project.path()).expect("one left"),
+            vec![RememberedPermission {
+                permission: "bash".into(),
+                pattern: "ls *".into(),
+            }]
+        );
+
+        let all = remove_remembered_permissions(
+            agent.path(),
+            project.path(),
+            &RememberedPermissionRemoval::All,
+        )
+        .expect("remove all");
+        assert_eq!(all, 1);
+        assert!(
+            list_remembered_permissions(agent.path(), project.path())
+                .expect("empty")
+                .is_empty()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_remembered_permissions_store_is_refused() {
+        use std::os::unix::fs::symlink;
+        let agent = tempfile::tempdir().expect("agent dir");
+        let project = tempfile::tempdir().expect("project dir");
+        let store = approved_store_path(agent.path(), project.path());
+        fs::create_dir_all(store.parent().expect("store parent")).expect("store dir");
+        let target = project.path().join("elsewhere.jsonl");
+        fs::write(&target, b"").expect("target");
+        symlink(&target, &store).expect("symlink");
+        let error = list_remembered_permissions(agent.path(), project.path())
+            .expect_err("a link is refused");
+        assert!(error.to_string().contains("is a link"));
+    }
 }

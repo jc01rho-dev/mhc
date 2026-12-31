@@ -868,7 +868,7 @@ pub(crate) fn session_quiescence_value(
 }
 /// The classic `get_protocol_info` capabilities that precede the tool-runtime and negotiated ones (senpi
 /// connection-handler.ts), `entries_tail` last.
-const CLASSIC_CAPABILITIES: [&str; 25] = [
+const CLASSIC_CAPABILITIES: [&str; 26] = [
     "multi_session",
     crate::custom_capability::SNAPSHOT_CURSOR_CAPABILITY,
     crate::custom_capability::UI_ANSWER_LEDGER_CAPABILITY,
@@ -878,6 +878,7 @@ const CLASSIC_CAPABILITIES: [&str; 25] = [
     crate::client_admission_record::DURABLE_CLIENT_MESSAGE_ID_CAPABILITY,
     crate::effect_record::EFFECT_LEDGER_CAPABILITY,
     crate::rpc_types::STEER_WHEN_IDLE_CAPABILITY,
+    crate::rpc_types::STEER_AS_TEXT_CAPABILITY,
     "continue_from_leaf",
     crate::custom_capability::ABORT_KEEP_QUEUED_CAPABILITY,
     "eval_cells",
@@ -1527,12 +1528,23 @@ async fn run_queued_client_input(
     signal: maho_ai::utils::abort::AbortSignal,
     ticket: Option<std::sync::Arc<crate::prompt_preflights::PreflightTicket>>,
 ) -> Option<RpcResponse> {
-    let (kind, message, images, order, when_idle, mode) = match &command.body {
+    let (
+        kind,
+        message,
+        images,
+        order,
+        when_idle,
+        mode,
+        expand_prompt_templates,
+        unknown_command_as_text,
+    ) = match &command.body {
         RpcCommandBody::Steer {
             message,
             images,
             enqueue_order,
             when_idle,
+            expand_prompt_templates,
+            unknown_command_as_text,
             ..
         } => (
             "steer",
@@ -1541,12 +1553,16 @@ async fn run_queued_client_input(
             enqueue_order,
             when_idle,
             maho_ext_api::StreamingBehavior::Steer,
+            *expand_prompt_templates,
+            *unknown_command_as_text,
         ),
         RpcCommandBody::FollowUp {
             message,
             images,
             enqueue_order,
             when_idle,
+            expand_prompt_templates,
+            unknown_command_as_text,
             ..
         } => (
             "follow_up",
@@ -1555,6 +1571,8 @@ async fn run_queued_client_input(
             enqueue_order,
             when_idle,
             maho_ext_api::StreamingBehavior::FollowUp,
+            *expand_prompt_templates,
+            *unknown_command_as_text,
         ),
         _ => unreachable!(),
     };
@@ -1616,6 +1634,7 @@ async fn run_queued_client_input(
         let result = maho_agent::heap_future::heap_future(|| session.prompt(message, maho_core::agent_session::PromptOptions {
             images, streaming_behavior: Some(mode), enqueue_order: order.map(|order| order as u64), source: Some(maho_ext_api::InputSource::Rpc), person_started,
             client_message_id: hooks.client_message_id.clone(), client_turn_id: hooks.client_turn_id.clone(),
+            expand_prompt_templates, unknown_command_as_text: unknown_command_as_text.unwrap_or(false),
             on_queued_input: Some(callback), signal: Some(signal.clone()), preflight_abort: Some(signal.clone()), preflight_claim: claim,
             prompt_admitted: Some(std::sync::Arc::new(move |disposition| {
                 if callback_signal.aborted() { return; }
@@ -1649,6 +1668,8 @@ async fn run_queued_client_input(
                     source: Some(maho_ext_api::InputSource::Rpc),
                     client_message_id: hooks.client_message_id.clone(),
                     client_turn_id: hooks.client_turn_id.clone(),
+                    expand_prompt_templates,
+                    unknown_command_as_text: unknown_command_as_text.unwrap_or(false),
                     on_queued_input: Some(callback),
                     person_started,
                     ..Default::default()
@@ -2318,7 +2339,7 @@ async fn handle_session_command_with_sink(
             let root=maho_core::message_path_resolution::message_path_project_root(&cwd);
             ("resolve_path",Ok(Some(resolved_message_path_json(maho_core::message_path_resolution::resolve_message_path(path,&cwd,root.as_deref())))))
         },
-        RpcCommandBody::GetSubscriptionLimits=>("get_subscription_limits",serde_json::to_value(maho_core::subscription_limits::limit_store::subscription_limits().snapshot()).map(|accounts|Some(serde_json::json!({"accounts":accounts}))).map_err(|error|error.to_string())),
+        RpcCommandBody::GetSubscriptionLimits=>("get_subscription_limits",serde_json::to_value(maho_core::subscription_limits::limit_store::subscription_limits().snapshot()).map(|accounts|Some(serde_json::json!({"accounts":accounts,"readings":maho_core::subscription_limits::usage_poller::subscription_usage_readings()}))).map_err(|error|error.to_string())),
         RpcCommandBody::VerifyApiKey{provider,key,region}=>{
             // senpi#5649: a region moves the probe to the host the region's accounts live on; without one the
             // catalog host is probed, as before.
@@ -5319,6 +5340,7 @@ mod new_session_tests {
                 "durable_client_message_id",
                 "effect_ledger",
                 "steer_when_idle",
+                "steer_as_text",
                 "continue_from_leaf",
                 "abort_keep_queued",
                 "eval_cells",
@@ -8564,6 +8586,34 @@ mod client_message_id_wire_tests {
                 client_message_id, ..
             } => assert_eq!(client_message_id.as_deref(), Some("sl:C1:1.4")),
             other => panic!("expected a follow_up, got {other:?}"),
+        }
+    }
+
+    /// senpi#9594: steer and follow_up take the prompt path's text-only fields.
+    #[test]
+    fn steer_and_follow_up_decode_the_text_only_fields() {
+        for kind in ["steer", "follow_up"] {
+            let command: RpcCommand = serde_json::from_value(serde_json::json!({
+                "id": "r4", "type": kind, "message": "/note hi",
+                "expandPromptTemplates": false, "unknownCommandAsText": true
+            }))
+            .expect("command");
+            match command.body {
+                RpcCommandBody::Steer {
+                    expand_prompt_templates,
+                    unknown_command_as_text,
+                    ..
+                }
+                | RpcCommandBody::FollowUp {
+                    expand_prompt_templates,
+                    unknown_command_as_text,
+                    ..
+                } => {
+                    assert_eq!(expand_prompt_templates, Some(false));
+                    assert_eq!(unknown_command_as_text, Some(true));
+                }
+                other => panic!("expected steer or follow_up, got {other:?}"),
+            }
         }
     }
 
