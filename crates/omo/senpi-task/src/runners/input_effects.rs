@@ -67,7 +67,11 @@ pub struct IdentifiedInput {
         skip_serializing_if = "Option::is_none"
     )]
     pub expand_prompt_templates: Option<bool>,
-    #[serde(rename = "unknownCommandAsText", skip_serializing_if = "is_false")]
+    #[serde(
+        rename = "unknownCommandAsText",
+        default,
+        skip_serializing_if = "is_false"
+    )]
     pub unknown_command_as_text: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_epoch: Option<i64>,
