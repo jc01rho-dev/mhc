@@ -23,6 +23,7 @@ use serde_json::{Map, Value, json};
 use crate::api::anthropic_tool_pairs::sanitize_anthropic_tool_pairs_if_changed;
 use crate::api::anthropic_tool_references::{
     demote_tool_reference_replay, demote_unavailable_tool_references_if_changed,
+    has_replayable_tool_references,
 };
 #[path = "anthropic_federation.rs"]
 mod anthropic_federation;
@@ -3676,10 +3677,9 @@ async fn attempt_request(
                 get_anthropic_compat(model).supports_disabled_thinking,
             );
         }
-        let demoted = demote_tool_reference_replay(&prepared.params);
-        let replays_references = demoted != prepared.params;
-        if demote_references {
-            prepared.params = demoted;
+        let replays_references = has_replayable_tool_references(&prepared.params);
+        if demote_references && replays_references {
+            prepared.params = demote_tool_reference_replay(&prepared.params);
         }
         demote_expired_web_search_replay(&mut prepared.params, &expired);
         let binds_thinking = prepared

@@ -311,8 +311,26 @@ where
     result
 }
 
+/// Why renewing a stored sign-in before a hand-over did not produce a live credential.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HandOverRenewError {
+    /// The account service ended this sign-in; the store was cleared and the device service forgot the device.
+    Ended(String),
+    /// Any other failure; the device service gets nothing and the caller reports the hand-off failure.
+    Other(String),
+}
+
+/// `renew`: answers a stored sign-in with a live token, `None` once signed out. The hand-off asks it
+/// only when a service runs and the sign-in names no account, which is the one case that needs the token.
+pub type HandOverRenew<'a> =
+    Box<dyn FnOnce() -> BoxFuture<'a, Result<Option<Credentials>, HandOverRenewError>> + Send + 'a>;
+
 pub trait DeviceServiceHandoff: Send + Sync {
-    fn adopt<'a>(&'a self, credentials: &'a Credentials) -> BoxFuture<'a, ()>;
+    fn adopt<'a>(
+        &'a self,
+        credentials: &'a Credentials,
+        renew: Option<HandOverRenew<'a>>,
+    ) -> BoxFuture<'a, ()>;
     fn forget(&self) -> BoxFuture<'_, ()>;
     fn machine_device(&self) -> BoxFuture<'_, MachineDeviceState>;
 }
@@ -396,11 +414,40 @@ impl CliDeviceServiceHandoff {
 }
 
 impl DeviceServiceHandoff for CliDeviceServiceHandoff {
-    fn adopt<'a>(&'a self, credentials: &'a Credentials) -> BoxFuture<'a, ()> {
+    fn adopt<'a>(
+        &'a self,
+        credentials: &'a Credentials,
+        renew: Option<HandOverRenew<'a>>,
+    ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             if !device_service_endpoint_path(&self.state_dir).exists() {
                 return;
             }
+            // Only a sign-in that names no account needs its token, so only that one is renewed.
+            let renewed: Option<Credentials> = if credentials.effective_account_id().is_none()
+                && let Some(renew) = renew
+            {
+                match renew().await {
+                    Ok(Some(credentials)) => Some(credentials),
+                    Ok(None) => {
+                        (self.log)(&not_handed_line("this device is no longer signed in"));
+                        return;
+                    }
+                    Err(HandOverRenewError::Ended(message)) => {
+                        (self.log)(&format!(
+                            "OmO device service: this sign-in did not reach it: {message}"
+                        ));
+                        return;
+                    }
+                    Err(HandOverRenewError::Other(message)) => {
+                        (self.log)(&not_handed_line(&message));
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
+            let credentials = renewed.as_ref().unwrap_or(credentials);
             let account = match credentials.effective_account_id() {
                 Some(account) => account.to_owned(),
                 None => match (self.fetch_account)(&self.api, &credentials.access_token).await {

@@ -330,6 +330,7 @@ async fn cached_native_tool_connects_only_on_execute_and_uses_entry_artifacts() 
     let lifecycle =
         maho_ext_mcp::idle::McpConnectionLifecycle::configure(connection.clone(), config);
     let catalog = maho_ext_mcp::catalog_cache::McpCachedServerCatalog {
+        folder_free_hash: None,
         modern: false,
         credential_identity: None,
         config_hash: "hash".into(),
@@ -417,6 +418,7 @@ async fn terminal_auth_refresh_blocks_cached_connect_and_marks_needs_auth() {
     let lifecycle =
         maho_ext_mcp::idle::McpConnectionLifecycle::configure(connection.clone(), config);
     let cached = maho_ext_mcp::catalog_cache::McpCachedServerCatalog {
+        folder_free_hash: None,
         modern: false,
         credential_identity: None,
         config_hash: "hash".into(),
@@ -492,6 +494,7 @@ async fn transient_auth_refresh_does_not_trigger_failed_send_reconnect() {
     let lifecycle =
         maho_ext_mcp::idle::McpConnectionLifecycle::configure(connection.clone(), config);
     let cached = maho_ext_mcp::catalog_cache::McpCachedServerCatalog {
+        folder_free_hash: None,
         modern: false,
         credential_identity: None,
         config_hash: "hash".into(),

@@ -12,6 +12,10 @@ use std::path::{Path, PathBuf};
 /// Environment variable that names the bash to use, before any lookup.
 pub const GIT_BASH_PATH_ENV: &str = "SENPI_GIT_BASH_PATH";
 
+/// The `shellPath` value that asks for the shell of this machine instead of the one the agent
+/// brings (senpi#10005). This port bundles no shell, so it means the same as no `shellPath`.
+pub const SYSTEM_SHELL: &str = "system";
+
 /// What the Windows lookup reads from the machine. Paths are text, so tests run on every host.
 pub struct WindowsSearch<'a> {
     pub env: &'a dyn Fn(&str) -> Option<OsString>,

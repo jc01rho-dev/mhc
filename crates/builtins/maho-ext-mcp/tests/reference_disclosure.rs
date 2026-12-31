@@ -61,6 +61,7 @@ fn persists_a_redacted_catalog_without_changing_the_callers_resources() {
     let root = tempfile::tempdir().expect("agent dir");
     let uri = format!("fixture://{secret}");
     let catalog = McpCachedServerCatalog {
+        folder_free_hash: None,
         modern: false,
         config_hash: "synthetic-hmac".into(),
         credential_identity: Some("none".into()),
@@ -98,6 +99,7 @@ fn persists_catalog_booleans_and_numbers_unchanged_while_redacting_text() {
         root.path(),
         "fixture",
         McpCachedServerCatalog {
+            folder_free_hash: None,
             modern: false,
             config_hash: "synthetic-hmac".into(),
             credential_identity: Some("none".into()),
