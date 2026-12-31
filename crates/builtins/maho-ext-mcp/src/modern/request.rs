@@ -615,11 +615,11 @@ pub async fn mcp_request_with_clock(
     });
     // A background credential resync can dispose the client before the resend dispatch guard runs.
     let credential_close = {
-        let client = client.clone();
         let state = state.clone();
         let credential = operation.credential.clone();
+        let closing = client.clone();
         on_mcp_client_close(client.as_ref(), move || {
-            if client.credential_snapshot() != credential {
+            if closing.credential_snapshot() != credential {
                 state.stop(McpMrtrErrorCode::ContextChanged);
             }
         })
