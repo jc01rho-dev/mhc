@@ -125,8 +125,10 @@ impl RefRegistry {
 
     /// The token of the element `token` names in the window's newest full observation, by its
     /// number alone: a new label does not make it another element. It moves only when the entry
-    /// the token names is certainly the same element: the same native object, or no native
-    /// object on either side and a label both reads knew, on a number that was unique at capture.
+    /// the token names is certainly the same element: the same stable identity (role, native id
+    /// and tree position) and either the same native object or no native object on either side,
+    /// a label both reads knew, and a number that was unique at capture. An element that took
+    /// the number without that identity is a lookalike, not a new token for the same element.
     #[must_use]
     pub fn newest_by_number(&self, token: &str) -> Option<String> {
         let parsed = RefToken::parse(token)?;
@@ -135,6 +137,9 @@ impl RefRegistry {
         let latest = self.latest(window)?;
         let index = latest.position(n)?;
         let certain = match parsed {
+            // A bare token names the newest generation that holds `n`: it already points at the
+            // entry it would move to. `waitFor` is object-mode only, so a bare token is refused
+            // before it reaches this check.
             RefToken::Bare { .. } => true,
             RefToken::Qualified { generation, .. } if generation == latest.number => true,
             RefToken::Qualified { generation, .. } => {
@@ -143,11 +148,12 @@ impl RefRegistry {
                 let entry = &latest.entries[index];
                 let same_object = old.object.is_some() && old.object == entry.object;
                 let no_objects = old.object.is_none() && entry.object.is_none();
-                same_object
-                    || (no_objects
-                        && old.identity.unique_at_capture
-                        && !old.identity.stable_text_unknown
-                        && !entry.identity.stable_text_unknown)
+                old.identity.same_as(&entry.identity)
+                    && (same_object
+                        || (no_objects
+                            && old.identity.unique_at_capture
+                            && !old.identity.stable_text_unknown
+                            && !entry.identity.stable_text_unknown))
             }
         };
         certain.then(|| latest.token(index))

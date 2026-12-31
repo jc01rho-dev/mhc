@@ -454,6 +454,72 @@ fn a_wait_never_moves_to_a_lookalike() {
     }
 }
 
+/// A different-role element that took the element's number is a lookalike, not the element the
+/// wait follows: a visible/enabled wait must not match it, while a gone wait sees the element
+/// itself leave.
+#[test]
+fn a_different_role_element_that_took_the_number_is_not_the_element() {
+    let node = |role: &str, title: &str| {
+        json!({
+            "role": role,
+            "native_role": "AXButton",
+            "title": title,
+            "object": 10,
+        })
+    };
+    let window = |child: serde_json::Value| json!({"role": "window", "title": "Untitled - Notes", "children": [child]});
+    let cases = [
+        (
+            "a different role took the number",
+            "text",
+            "enabled",
+            WaitOutcome::Timeout,
+        ),
+        (
+            "the same role with a new label",
+            "button",
+            "enabled",
+            WaitOutcome::Matched,
+        ),
+        (
+            "a different role took the number (gone)",
+            "text",
+            "gone",
+            WaitOutcome::Matched,
+        ),
+    ];
+    for (why, role, state, outcome) in cases {
+        let mut rig = Rig::new(json!({
+            "ax": {
+                "101": window(node("button", "Loading 3%")),
+                "102": json!({"role": "window", "title": "Untitled - Notes", "children": []}),
+            },
+            "ax_versions": {"101": [window(node(role, "Loading 4%"))]},
+        }));
+        let tree = rig
+            .session
+            .observe(params(json!({"target": "101"})))
+            .expect("observe")
+            .tree
+            .expect("tree");
+        let reference = tree
+            .lines()
+            .find(|line| line.contains("Loading"))
+            .and_then(|line| line.split("[ref=").nth(1))
+            .and_then(|rest| rest.split(']').next())
+            .expect("ref");
+        let result = rig
+            .session
+            .wait_for(params(json!({
+                "target": "101",
+                "predicate": {"ref": reference, "state": state},
+                "timeout": 1000
+            })))
+            .expect("waitFor");
+        assert_eq!(result.outcome, outcome, "{why}");
+    }
+}
+
 /// The wait ends at its deadline while observer events keep coming.
 #[test]
 fn a_wait_ends_at_its_deadline_while_events_keep_coming() {

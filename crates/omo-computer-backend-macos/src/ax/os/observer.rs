@@ -110,32 +110,37 @@ pub(super) fn run_slice() -> i32 {
     unsafe { ffi::CFRunLoopRunInMode(ffi::kCFRunLoopDefaultMode, RUN_LOOP_SLICE_S, false) }
 }
 
-fn register(kept: &mut Kept<Observer>, (pid, registration): Request, sink: &SyncSender<Raw>) {
-    // A process that is gone has no start and nothing to observe: answer the caller at once and
-    // drop the observer an earlier process under this pid left.
-    let Some(start) = process::start(pid) else {
-        if let Some((old, _, _)) = kept.remove(pid) {
-            // SAFETY: this thread's run loop and the old observer's source.
-            unsafe {
-                let source = ffi::AXObserverGetRunLoopSource(old.get());
-                ffi::CFRunLoopRemoveSource(
-                    ffi::CFRunLoopGetCurrent(),
-                    source,
-                    ffi::kCFRunLoopDefaultMode,
-                );
-            }
-        }
-        let _ = registration.answer(false);
-        return;
-    };
-    let kept = kept.register((pid, start), &registration, |r| add(pid, r, sink));
-    let Some(((observer, _, _), replaced)) = kept else {
-        return;
-    };
-    if let Some((old, _, _)) = &replaced {
-        // SAFETY: this thread's run loop and a live observer. Its source goes before its refcon does.
+/// The run-loop source and observer calls of the AX thread, behind a seam so the replacement
+/// order on a reused pid is testable without a live AX observer.
+pub(super) trait AxSeam {
+    type Observer;
+    fn process_start(&mut self, pid: u32) -> Option<u64>;
+    fn make_observer(&mut self, pid: u32, registration: &Registration) -> Option<Self::Observer>;
+    fn remove_source(&mut self, observer: &Self::Observer);
+    fn add_source(&mut self, observer: &Self::Observer);
+}
+
+/// The live seam: the process table, `AXObserverCreate`, and the AX thread's run loop.
+struct LiveSeam<'a> {
+    sink: &'a SyncSender<Raw>,
+}
+
+impl AxSeam for LiveSeam<'_> {
+    type Observer = Observer;
+
+    fn process_start(&mut self, pid: u32) -> Option<u64> {
+        process::start(pid)
+    }
+
+    fn make_observer(&mut self, pid: u32, registration: &Registration) -> Option<Observer> {
+        add(pid, registration, self.sink)
+    }
+
+    fn remove_source(&mut self, observer: &Observer) {
+        let (observer, _, _) = observer;
+        // SAFETY: this thread's run loop and a live observer's source.
         unsafe {
-            let source = ffi::AXObserverGetRunLoopSource(old.get());
+            let source = ffi::AXObserverGetRunLoopSource(observer.get());
             ffi::CFRunLoopRemoveSource(
                 ffi::CFRunLoopGetCurrent(),
                 source,
@@ -143,16 +148,51 @@ fn register(kept: &mut Kept<Observer>, (pid, registration): Request, sink: &Sync
             );
         }
     }
-    // SAFETY: this thread's run loop and the kept observer's source; only a kept observer's
-    // source is added, so a discarded one never fires.
-    unsafe {
-        let source = ffi::AXObserverGetRunLoopSource(observer.get());
-        ffi::CFRunLoopAddSource(
-            ffi::CFRunLoopGetCurrent(),
-            source,
-            ffi::kCFRunLoopDefaultMode,
-        );
+
+    fn add_source(&mut self, observer: &Observer) {
+        let (observer, _, _) = observer;
+        // SAFETY: this thread's run loop and the kept observer's source; only a kept observer's
+        // source is added, so a discarded one never fires.
+        unsafe {
+            let source = ffi::AXObserverGetRunLoopSource(observer.get());
+            ffi::CFRunLoopAddSource(
+                ffi::CFRunLoopGetCurrent(),
+                source,
+                ffi::kCFRunLoopDefaultMode,
+            );
+        }
     }
+}
+
+fn register(kept: &mut Kept<Observer>, request: Request, sink: &SyncSender<Raw>) {
+    let mut seam = LiveSeam { sink };
+    settle_registration(kept, request, &mut seam);
+}
+
+/// Registers `pid`'s observer: a process that is gone has no start and nothing to observe, so
+/// the observer an earlier process under this pid left is dropped and the caller is answered at
+/// once; a replaced process's old run-loop source is removed before the new one is added.
+pub(super) fn settle_registration<T, S: AxSeam<Observer = T>>(
+    kept: &mut Kept<T>,
+    (pid, registration): Request,
+    seam: &mut S,
+) {
+    let Some(start) = seam.process_start(pid) else {
+        if let Some(old) = kept.remove(pid) {
+            seam.remove_source(&old);
+        }
+        let _ = registration.answer(false);
+        return;
+    };
+    let made = kept.register((pid, start), &registration, |r| seam.make_observer(pid, r));
+    let Some((observer, replaced)) = made else {
+        return;
+    };
+    if let Some(old) = &replaced {
+        // The old source goes before its refcon does and before the new source is added.
+        seam.remove_source(old);
+    }
+    seam.add_source(observer);
 }
 
 /// The observer of `pid` on the eleven notifications; `None` when none took or the caller
