@@ -40585,7 +40585,6 @@ async fn another_sessions_prompt_preparation_does_not_bypass_this_sessions_admis
             let captured = Arc::clone(&captured);
             let first_kept_entry_id = first_kept_entry_id.clone();
             Box::pin(async move {
-                use maho_ext_api::ExtensionContextActions;
                 let applied = actions
                     .apply_compaction(
                         maho_ext_api::CompactionResult {

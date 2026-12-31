@@ -188,7 +188,6 @@ fn child_permissions_serialize_under_the_scheduled_job_field_names() {
         exclude_tools: vec!["computer".into()],
         no_memory: true,
         no_mcp: true,
-        ..ChildPermissions::default()
     };
     assert_eq!(
         serde_json::to_value(&full).expect("serialize"),

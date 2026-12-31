@@ -79,7 +79,6 @@ fn a_job_keeps_its_creator_permission_mode_and_older_records_read_without_one() 
         exclude_tools: vec!["computer".into()],
         no_memory: true,
         no_mcp: true,
-        ..ChildPermissions::default()
     };
     let job = create_scheduled_job(
         dir.path(),
