@@ -50,7 +50,7 @@ Give each role its own class name, prefixed or scoped under its chart's parent s
 ### 5. Look at it
 Render four views: **light and dark** × **reply-column width and 390 px** (all four views every time, because a page checked in one theme or one width ships broken in another). In each view, measure two things on every chart: the largest bar's rendered height against value ÷ axis maximum × plot height, and each legend swatch's computed colour against its series' colour; then check that the first and last axis labels are whole. For each view: read the screenshot, read the console, fix, repeat until clean. Measure the rendered content height (document body height) for step 6.
 - Case C: open the file via the `browser` skill; set the window width and the colour scheme there (or emulate `prefers-color-scheme`).
-- If Playwright and a Chromium binary are available locally, `python3 $SKILL_DIR/scripts/preview-local.py <page.html> <out_dir> [--reply-width 720] [--no-js]` does all four views with network blocked and reports height, horizontal overflow, clipped elements and console errors.
+- If Playwright and a Chromium binary are available locally, `python3 $SKILL_DIR/scripts/preview-local.py <page.html> <out_dir> [--reply-width 720] [--no-js]` does all four views with network blocked and reports height, horizontal overflow, clipped elements and console errors. If `python3` is missing or opens the Microsoft Store (common on Windows), use `python`, or `uv run --no-project --python 3.12 python`, in its place.
 - Also check once with JavaScript disabled: the figure must still be there.
 
 ### 6. Show it
