@@ -186,6 +186,11 @@ impl WindowsJob {
     }
 
     /// A job that holds only the processes assigned to it: whatever they start is outside without asking.
+    ///
+    /// `SILENT_BREAKAWAY_OK` is what lets a child leave without asking (Microsoft: "Allows any process
+    /// associated with the job to create child processes that are not associated with the job");
+    /// `BREAKAWAY_OK` also honours an explicit `CREATE_BREAKAWAY_FROM_JOB`, as [`Self::create`] does.
+    /// Neither puts the payload's own children in the job, so a detached host outlives the launcher.
     pub fn create_without_children(
         kernel: Arc<dyn Kernel32Job>,
     ) -> Result<WindowsJob, WindowsJobError> {
@@ -197,7 +202,9 @@ impl WindowsJob {
             ));
         }
         let info = limit_information(
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                | JOB_OBJECT_LIMIT_BREAKAWAY_OK
+                | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
         );
         WindowsJob::limited(kernel, handle, info)
     }
@@ -777,7 +784,8 @@ mod tests {
             info[LIMIT_FLAGS_OFFSET + 2],
             info[LIMIT_FLAGS_OFFSET + 3],
         ]);
-        assert_eq!(flags, 0x3000);
+        // KILL_ON_JOB_CLOSE | BREAKAWAY_OK | SILENT_BREAKAWAY_OK: the payload's children are not in the job.
+        assert_eq!(flags, 0x3800);
     }
 
     #[test]
