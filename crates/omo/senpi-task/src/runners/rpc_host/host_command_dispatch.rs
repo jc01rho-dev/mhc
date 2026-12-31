@@ -70,7 +70,14 @@ pub fn dispatch_host_command(
 ) -> Result<(), HostError> {
     match command["type"].as_str() {
         Some("prompt") => {
-            apply_slash_text_options(&mut command);
+            // A prompt that steers or follows up is a parent's message; a task's first prompt carries no
+            // streaming behavior and keeps the engine's defaults (skills and saved prompts stay expanded).
+            if matches!(
+                command["streamingBehavior"].as_str(),
+                Some("steer" | "followUp")
+            ) {
+                apply_slash_text_options(&mut command);
+            }
             client.command(command)
         }
         Some("steer") => {
@@ -138,18 +145,32 @@ mod tests {
     #[test]
     fn a_slash_message_is_sent_as_text_for_the_child() {
         // omo 98849868d2: a parent's message never runs a command of the child's own session.
-        for command in [
-            serde_json::json!({"type":"prompt","message":"/goal pause"}),
-            serde_json::json!({"type":"prompt","message":"/goal pause","streamingBehavior":"followUp"}),
-            serde_json::json!({"type":"prompt","message":"/goal pause","streamingBehavior":"steer"}),
-        ] {
+        for behavior in ["followUp", "steer"] {
             let client = Client(Default::default());
-            dispatch_host_command(&client, None, command).unwrap();
+            dispatch_host_command(
+                &client,
+                None,
+                serde_json::json!({"type":"prompt","message":"/goal pause","streamingBehavior":behavior}),
+            )
+            .unwrap();
             let sent = client.0.lock().unwrap().clone().expect("command");
             assert_eq!(sent["type"], "prompt");
             assert_eq!(sent["expandPromptTemplates"], false);
             assert!(sent.get("unknownCommandAsText").is_none());
         }
+
+        // A task's first prompt carries no streaming behavior and keeps the engine's defaults.
+        let client = Client(Default::default());
+        dispatch_host_command(
+            &client,
+            None,
+            serde_json::json!({"type":"prompt","message":"/skill:ulw-loop"}),
+        )
+        .unwrap();
+        let sent = client.0.lock().unwrap().clone().expect("command");
+        assert_eq!(sent["type"], "prompt");
+        assert!(sent.get("expandPromptTemplates").is_none());
+        assert!(sent.get("unknownCommandAsText").is_none());
 
         let client = Client(Default::default());
         dispatch_host_command(

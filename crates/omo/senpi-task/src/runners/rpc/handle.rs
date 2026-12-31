@@ -420,8 +420,19 @@ impl RpcChildHandle {
     ) -> Result<(), RpcClientError> {
         // A parent's message is text for the child: a leading `/` never runs a command of the child's own
         // session. A steer or follow-up command cannot be told to read `/text` as text; a prompt that steers
-        // or follows up can, and it starts or joins a run the same way.
-        let as_text = slash_text_options(text);
+        // or follows up can, and it starts or joins a run the same way. A prompt with no streaming behavior is
+        // the task's first prompt, which keeps the engine's defaults (skills and saved prompts stay expanded).
+        let is_message = match kind {
+            InputCommandType::Steer | InputCommandType::FollowUp => true,
+            InputCommandType::Prompt => {
+                matches!(streaming_behavior, Some("steer" | "followUp"))
+            }
+        };
+        let as_text = if is_message {
+            slash_text_options(text)
+        } else {
+            None
+        };
         let (kind, streaming_behavior) = match (kind, as_text.as_ref()) {
             (InputCommandType::Steer, Some(_)) => (InputCommandType::Prompt, Some("steer")),
             (InputCommandType::FollowUp, Some(_)) => (InputCommandType::Prompt, Some("followUp")),

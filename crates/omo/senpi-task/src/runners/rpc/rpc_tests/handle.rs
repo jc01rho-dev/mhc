@@ -406,6 +406,9 @@ fn stdio_inputs_carry_the_durable_identity_sequence() {
 #[test]
 fn a_slash_message_reaches_the_child_as_text_whatever_the_input_kind() {
     let (handle, client) = harness("st_slash");
+    handle
+        .start_initial_prompt("/skill:ulw-loop first prompt")
+        .expect("initial");
     handle.steer_turn_as("/goal pause", None).expect("steer");
     handle.follow_up_turn("/skill:ulw-loop").expect("follow up");
     handle.follow_up_turn("plain").expect("plain");
@@ -419,16 +422,21 @@ fn a_slash_message_reaches_the_child_as_text_whatever_the_input_kind() {
             )
         })
         .collect();
-    assert_eq!(inputs.len(), 3, "{commands:?}");
+    assert_eq!(inputs.len(), 4, "{commands:?}");
+    // The task's first prompt keeps the engine's defaults.
     assert_eq!(inputs[0]["type"], "prompt");
-    assert_eq!(inputs[0]["streamingBehavior"], "steer");
-    assert_eq!(inputs[0]["expandPromptTemplates"], false);
+    assert!(inputs[0].get("streamingBehavior").is_none());
+    assert!(inputs[0].get("expandPromptTemplates").is_none());
+    assert!(inputs[0].get("unknownCommandAsText").is_none());
     assert_eq!(inputs[1]["type"], "prompt");
-    assert_eq!(inputs[1]["streamingBehavior"], "followUp");
-    assert_eq!(inputs[1]["unknownCommandAsText"], true);
+    assert_eq!(inputs[1]["streamingBehavior"], "steer");
+    assert_eq!(inputs[1]["expandPromptTemplates"], false);
     assert_eq!(inputs[2]["type"], "prompt");
-    assert!(inputs[2].get("expandPromptTemplates").is_none());
-    assert!(inputs[2].get("unknownCommandAsText").is_none());
+    assert_eq!(inputs[2]["streamingBehavior"], "followUp");
+    assert_eq!(inputs[2]["unknownCommandAsText"], true);
+    assert_eq!(inputs[3]["type"], "prompt");
+    assert!(inputs[3].get("expandPromptTemplates").is_none());
+    assert!(inputs[3].get("unknownCommandAsText").is_none());
 }
 
 fn lifecycle_record(background: Value) -> Value {
