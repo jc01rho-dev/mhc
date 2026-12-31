@@ -5,9 +5,31 @@
 //! the lazy boundary has no separate module here.
 pub use dom_query::Document;
 
+/// Browsers nest no deeper; result pages stay well under 40 levels (`MAX_PAGE_DEPTH`).
+pub const MAX_PAGE_DEPTH: usize = 512;
+
 /// `parseHtmlDocument`.
 pub fn parse_html_document(html: &str) -> Document {
     Document::from(html)
+}
+
+/// `checkPageDepth`: refuses a page nested deeper than the limit before a document is read for results.
+/// The walk is iterative and counts every element below the document node, so a deep tree cannot recurse.
+pub fn check_page_depth(html: &str) -> Result<(), String> {
+    let document = Document::from(html);
+    let mut stack = vec![(document.root(), 0usize)];
+    while let Some((node, depth)) = stack.pop() {
+        let child_depth = depth + 1;
+        for child in node.element_children() {
+            if child_depth > MAX_PAGE_DEPTH {
+                return Err(format!(
+                    "Page is nested deeper than {MAX_PAGE_DEPTH} levels"
+                ));
+            }
+            stack.push((child, child_depth));
+        }
+    }
+    Ok(())
 }
 
 /// `element.closest(selector)`: the node itself or its nearest matching ancestor.
@@ -68,5 +90,22 @@ mod tests {
             Some("S")
         );
         assert!(closest(&heading, "section").is_none());
+    }
+
+    #[test]
+    fn refuses_a_page_nested_deeper_than_the_limit() {
+        let nested = |levels: usize| {
+            format!(
+                "{}<p>Article</p>{}",
+                "<div>".repeat(levels),
+                "</div>".repeat(levels)
+            )
+        };
+        assert!(check_page_depth(&nested(400)).is_ok());
+        assert!(check_page_depth("<ul><li>a<li>b<li>c</ul><br><img src=x>").is_ok());
+        assert_eq!(
+            check_page_depth(&nested(600)),
+            Err("Page is nested deeper than 512 levels".into())
+        );
     }
 }

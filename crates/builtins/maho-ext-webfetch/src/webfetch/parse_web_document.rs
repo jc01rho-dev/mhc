@@ -447,6 +447,68 @@ pub fn normalize_web_url(
         NormalizedWebUrl::Set(url.into())
     })
 }
+/// Browsers nest no deeper; ordinary pages stay under 40 levels (`MAX_PAGE_DEPTH`).
+pub const MAX_PAGE_DEPTH: usize = 512;
+
+/// Counts open elements the way the inert parser stacks them, without building a document.
+struct DepthSink {
+    stack: Vec<String>,
+    too_deep: bool,
+}
+impl TokenSink for DepthSink {
+    type Handle = ();
+    fn process_token(&mut self, token: Token, _line: u64) -> TokenSinkResult<()> {
+        let Token::TagToken(tag) = token else {
+            return TokenSinkResult::Continue;
+        };
+        let name = tag.name.as_ref();
+        if tag.kind == TagKind::StartTag {
+            while self
+                .stack
+                .last()
+                .is_some_and(|current| implies_close(name, current))
+            {
+                self.stack.pop();
+            }
+            if !is_void(name) {
+                self.stack.push(name.to_owned());
+                self.too_deep |= self.stack.len() > MAX_PAGE_DEPTH;
+            }
+            return match name {
+                "script" | "style" | "xmp" | "textarea" => {
+                    TokenSinkResult::RawData(RawKind::Rawtext)
+                }
+                "title" => TokenSinkResult::RawData(RawKind::Rcdata),
+                _ => TokenSinkResult::Continue,
+            };
+        }
+        if let Some(index) = self.stack.iter().rposition(|open| open.as_str() == name) {
+            self.stack.truncate(index);
+        }
+        TokenSinkResult::Continue
+    }
+}
+
+/// `checkPageDepth`: refuses a page nested deeper than the limit before a document is built from it.
+pub fn check_page_depth(html: &str) -> Result<(), String> {
+    let input = BufferQueue::default();
+    let tokenizer = Tokenizer::new(
+        DepthSink {
+            stack: Vec::new(),
+            too_deep: false,
+        },
+        TokenizerOpts::default(),
+    );
+    input.push_back(html.into());
+    let _ = tokenizer.feed(&input);
+    tokenizer.end();
+    if tokenizer.sink.too_deep {
+        return Err(format!(
+            "Page is nested deeper than {MAX_PAGE_DEPTH} levels"
+        ));
+    }
+    Ok(())
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -637,6 +699,30 @@ mod tests {
                 "https://example.com/"
             ),
             NormalizedWebUrl::Set("https://example.com/image.png".into())
+        );
+    }
+    #[test]
+    fn refuses_a_page_nested_deeper_than_the_limit_and_reads_one_at_the_limit() {
+        let nested = |levels: usize| {
+            format!(
+                "{}<p>Article</p>{}",
+                "<div>".repeat(levels),
+                "</div>".repeat(levels)
+            )
+        };
+        assert!(check_page_depth(&nested(MAX_PAGE_DEPTH - 1)).is_ok());
+        assert_eq!(
+            check_page_depth(&nested(MAX_PAGE_DEPTH)),
+            Err("Page is nested deeper than 512 levels".into())
+        );
+        // Void elements and implied closes do not nest, and raw text is not markup.
+        assert!(check_page_depth("<ul><li>a<li>b<li>c</ul><br><img src=x>").is_ok());
+        assert!(
+            check_page_depth(&format!(
+                "<script>{}</script>",
+                "<div>".repeat(MAX_PAGE_DEPTH + 1)
+            ))
+            .is_ok()
         );
     }
 }

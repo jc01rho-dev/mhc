@@ -91,6 +91,7 @@ fn provider(value: &str) -> Option<SearchProvider> {
         "public" => SearchProvider::Public,
         "synthetic" => SearchProvider::Synthetic,
         "tinyfish" => SearchProvider::Tinyfish,
+        "searchapi" => SearchProvider::Searchapi,
         _ => return None,
     })
 }

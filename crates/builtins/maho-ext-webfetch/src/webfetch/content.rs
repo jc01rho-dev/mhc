@@ -2188,7 +2188,8 @@ pub fn extract_readable_article(
         has_heading,
     })
 }
-pub fn html_to_markdown(html: &str, url: &str) -> String {
+pub fn html_to_markdown(html: &str, url: &str) -> Result<String, String> {
+    super::parse_web_document::check_page_depth(html)?;
     let web = super::parse_web_document::parse_web_document(html, url);
     let article = extract_readable_article(&web);
     let root = if let Some(article) = &article {
@@ -2199,31 +2200,34 @@ pub fn html_to_markdown(html: &str, url: &str) -> String {
     super::parse_web_document::normalize_web_urls(&dom_query::Selection::from(root), &web);
     let markdown = normalize_markdown(&html_fragment_to_markdown(&root));
     let Some(article) = article else {
-        return markdown;
+        return Ok(markdown);
     };
     if article.title.is_empty()
         || article.has_heading
         || markdown.starts_with(&format!("# {}", article.title))
     {
-        markdown
+        Ok(markdown)
     } else {
-        format!("# {}\n\n{markdown}", article.title)
+        Ok(format!("# {}\n\n{markdown}", article.title)
             .trim_matches(js_whitespace)
-            .to_owned()
+            .to_owned())
     }
 }
-pub fn html_to_text(html: &str, url: &str) -> String {
+pub fn html_to_text(html: &str, url: &str) -> Result<String, String> {
+    super::parse_web_document::check_page_depth(html)?;
     let web = super::parse_web_document::parse_web_document(html, url);
     let Some(article) = extract_readable_article(&web) else {
-        return html_fragment_to_plain_text(&web.document.select("body").nodes()[0]);
+        return Ok(html_fragment_to_plain_text(
+            &web.document.select("body").nodes()[0],
+        ));
     };
     let body = html_fragment_to_plain_text(&article.document.tree.get_unchecked(&article.root));
     if article.title.is_empty() || article.has_heading || body.starts_with(&article.title) {
-        body
+        Ok(body)
     } else {
-        format!("{}\n\n{body}", article.title)
+        Ok(format!("{}\n\n{body}", article.title)
             .trim_matches(js_whitespace)
-            .to_owned()
+            .to_owned())
     }
 }
 pub fn extract_explicit_article(document: &dom_query::Document) -> Option<ReadableArticle> {
@@ -2370,18 +2374,47 @@ mod tests {
     #[test]
     fn converter_entrypoints_select_article_and_resolve_urls() {
         let html = "<title>Article title</title><div class='entry-content'><p>A sufficiently long explicit article paragraph for extraction.</p><a href='child'>Link</a></div><aside>noise</aside>";
-        let markdown = html_to_markdown(html, "https://example.test/posts/a");
+        let markdown = html_to_markdown(html, "https://example.test/posts/a").unwrap();
         assert!(markdown.starts_with("# Article title\n\n"));
         assert!(markdown.contains("[Link](https://example.test/posts/child)"));
         assert!(!markdown.contains("noise"));
-        let text = html_to_text(html, "https://example.test/posts/a");
+        let text = html_to_text(html, "https://example.test/posts/a").unwrap();
         assert!(text.starts_with("Article title\n\n"));
         assert!(!text.contains("https://"));
         let html = "<title>Fallback title</title><article><p>A readable fallback paragraph with enough words to pass the configured eighty character threshold in the reader.</p></article>";
         assert!(
-            html_to_markdown(html, "https://example.test/").contains("readable fallback paragraph")
+            html_to_markdown(html, "https://example.test/")
+                .unwrap()
+                .contains("readable fallback paragraph")
         );
-        assert!(html_to_text(html, "https://example.test/").starts_with("Fallback title\n\n"));
+        assert!(
+            html_to_text(html, "https://example.test/")
+                .unwrap()
+                .starts_with("Fallback title\n\n")
+        );
+    }
+    #[test]
+    fn reads_a_page_nested_as_deep_as_the_limit_and_refuses_a_deeper_one() {
+        let nested = |levels: usize| {
+            format!(
+                "{}<p>Article</p>{}",
+                "<div>".repeat(levels),
+                "</div>".repeat(levels)
+            )
+        };
+        assert!(
+            html_to_markdown(&nested(511), "https://example.test/")
+                .unwrap()
+                .contains("Article")
+        );
+        assert_eq!(
+            html_to_markdown(&nested(512), "https://example.test/"),
+            Err("Page is nested deeper than 512 levels".into())
+        );
+        assert_eq!(
+            html_to_text(&nested(512), "https://example.test/"),
+            Err("Page is nested deeper than 512 levels".into())
+        );
     }
     #[test]
     fn reader_relative_uris_preserve_hashes_and_javascript_child_shapes() {

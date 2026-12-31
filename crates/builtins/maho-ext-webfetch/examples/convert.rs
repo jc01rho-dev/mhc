@@ -9,8 +9,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let html = case["html"].as_str().ok_or("html must be a string")?;
         let url = case["url"].as_str().ok_or("url must be a string")?;
         outputs.push(serde_json::json!({
-            "markdown": maho_ext_webfetch::webfetch::content::html_to_markdown(html, url),
-            "text": maho_ext_webfetch::webfetch::content::html_to_text(html, url),
+            "markdown": maho_ext_webfetch::webfetch::content::html_to_markdown(html, url)?,
+            "text": maho_ext_webfetch::webfetch::content::html_to_text(html, url)?,
         }));
     }
     println!("{}", serde_json::to_string(&outputs)?);
