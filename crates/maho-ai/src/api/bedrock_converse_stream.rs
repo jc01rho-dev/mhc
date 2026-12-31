@@ -1267,10 +1267,11 @@ async fn drive(
         have_strict_tools_been_rejected(options.session_id.as_deref());
     let mut thinking_recovery =
         crate::api::anthropic_thinking_binding::ThinkingBindingRecovery::new(
-            options
-                .session_id
-                .as_deref()
-                .map(|session| format!("{session}\0{}\0{}", model.base_url, model.id)),
+            options.session_id.as_deref().map(|session| {
+                let base_url = &model.base_url;
+                let model_id = &model.id;
+                format!("{session}\0{base_url}\0{model_id}")
+            }),
         );
 
     let mut inference_config = Map::new();

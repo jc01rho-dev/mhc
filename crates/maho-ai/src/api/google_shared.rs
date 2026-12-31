@@ -543,12 +543,8 @@ pub fn convert_messages(
                             .unwrap_or_else(|_| "{}".to_owned()),
                     );
                     let mut parts = vec![text_part(format!(
-                        "[Tool Result: {}{}]{}\nInput: {}{}",
+                        "[Tool Result: {}{call_id_part}]{error_marker}\nInput: {input}{body}",
                         sanitize_surrogates(&result.tool_name),
-                        call_id_part,
-                        error_marker,
-                        input,
-                        body,
                     ))];
                     parts.extend(image_content.iter().map(|image| image_part(image)));
                     contents.push(GoogleContent {
