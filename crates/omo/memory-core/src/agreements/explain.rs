@@ -60,7 +60,7 @@ mod tests {
     use crate::agreements::types::{
         AgreementExtractionRecord, AgreementScope, DEFAULT_AGREEMENTS_POLICY,
     };
-    use crate::agreements::{apply_agreement_records, render_agreements_file};
+    use crate::agreements::{apply_agreement_records, render_agreements_file_with_receipts};
 
     #[test]
     fn an_explanation_reports_metadata_and_exact_receipt_membership() {
@@ -94,10 +94,10 @@ mod tests {
                 ..DEFAULT_AGREEMENTS_POLICY
             },
         );
-        let content = render_agreements_file(
+        let content = render_agreements_file_with_receipts(
             Some("---\ndescription: Private header\nexpires: 2026-02-01\n---\n"),
             &changed.items,
-            Some(&changed.receipts),
+            Some(changed.receipts.as_slice()),
         )
         .expect("render");
         let matched = explain_agreement(Some(&content), &id, Some(&source));

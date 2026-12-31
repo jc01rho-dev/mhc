@@ -263,7 +263,7 @@ fn session_model_for(
     let own = &input.config["categories"][category];
     if own.get("model").is_some()
         || own.get("models").is_some()
-        || own.get("disable").as_bool() == Some(true)
+        || own.get("disable").and_then(Value::as_bool) == Some(true)
     {
         return Ok(None);
     }
