@@ -279,7 +279,9 @@ async fn authorize_tool_call(
             // nobody answers this session's prompts, so an Ask is refused (never prompted) even when a UI is bound.
             let reply = if ctx.has_ui && !no_answerer && !opener_refuses_approvals {
                 // Another call's "Deny" or "Allow always" answered this one while it waited for its turn.
-                let still_pending = lock_state(state).as_ref().is_some_and(|policy| {
+                // A state that is gone (retired or never attached) is not a settled request: prompt
+                // as before; the pending request's own outcome still decides the call.
+                let still_pending = lock_state(state).as_ref().map_or(true, |policy| {
                     policy
                         .service
                         .list()
@@ -287,6 +289,9 @@ async fn authorize_tool_call(
                         .any(|pending| pending.id == request.id)
                 });
                 if !still_pending {
+                    // The request was settled while it waited: its recorded outcome (a Deny, or an
+                    // "Allow always" that covers it) arrives through `future` below, never as an
+                    // allow because no reply of this call's own is applied here.
                     None
                 } else {
                     // A "Deny" refuses every other pending request of the session too (`PermissionService::reply`).
@@ -339,6 +344,8 @@ async fn authorize_tool_call(
                 policy.service.reply(reply);
             }
         }
+        // The request's recorded decision, including one another call settled while this call waited
+        // for its turn: an allowed request resolves `Ok`, a denied one errors and blocks the call.
         if let Err(error) = future.await {
             return Ok(Some(ToolCallEventResult {
                 block: Some(true),
@@ -801,6 +808,7 @@ mod tests {
     struct SingleDialogUi {
         prompts: Arc<std::sync::atomic::AtomicUsize>,
         hold: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+        first_answer: &'static str,
     }
     impl ExtensionUi for SingleDialogUi {
         fn single_dialog(&self) -> bool {
@@ -819,11 +827,12 @@ mod tests {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .take();
+                let answer = self.first_answer;
                 Box::pin(async move {
                     if let Some(hold) = hold {
                         let _ = hold.await;
                     }
-                    Some("Allow once".to_owned())
+                    Some(answer.to_owned())
                 })
             } else {
                 Box::pin(async { Some("Allow once".to_owned()) })
@@ -989,6 +998,7 @@ mod tests {
         let ctx = base_context_with_ui(Arc::new(SingleDialogUi {
             prompts: Arc::clone(&prompts),
             hold: Mutex::new(Some(hold_first)),
+            first_answer: "Allow once",
         }));
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         let first_event = bash_event();
@@ -1030,6 +1040,70 @@ mod tests {
         assert!(first_result.is_none_or(|result| result.block != Some(true)));
         assert!(second_result.is_none_or(|result| result.block != Some(true)));
         assert_eq!(prompts.load(Ordering::Relaxed), 2);
+    }
+
+    /// senpi#9963: a "Deny" answered for the first call refuses the second call that waited for its
+    /// turn. Its recorded reject arrives through the pending request's own channel, never as an
+    /// allow because this call has no reply of its own to apply.
+    #[tokio::test]
+    async fn a_deny_answered_while_a_call_waits_for_its_turn_blocks_it() {
+        use std::future::Future;
+        let agent_dir = tempfile::tempdir().expect("agent tempdir");
+        let project_dir = tempfile::tempdir().expect("project tempdir");
+        let state = setup_policy_with_ask_rule(agent_dir.path(), project_dir.path());
+        let counter = AtomicU64::new(0);
+        let prompt_turn = tokio::sync::Mutex::new(());
+        let prompts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (release_first, hold_first) = tokio::sync::oneshot::channel::<()>();
+        let ctx = base_context_with_ui(Arc::new(SingleDialogUi {
+            prompts: Arc::clone(&prompts),
+            hold: Mutex::new(Some(hold_first)),
+            first_answer: "Deny",
+        }));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let first_event = bash_event();
+        let mut first = Box::pin(authorize_tool_call(
+            &state,
+            &counter,
+            &prompt_turn,
+            &first_event,
+            &ctx,
+            false,
+        ));
+        assert!(
+            first.as_mut().poll(&mut cx).is_pending(),
+            "the first prompt stays open"
+        );
+        let mut second_event = bash_event();
+        second_event.tool_call_id = "call-2".into();
+        let mut second = Box::pin(authorize_tool_call(
+            &state,
+            &counter,
+            &prompt_turn,
+            &second_event,
+            &ctx,
+            false,
+        ));
+        assert!(
+            second.as_mut().poll(&mut cx).is_pending(),
+            "the second call waits for its turn while the first prompt is open"
+        );
+        let _ = release_first.send(());
+        let first_result = first
+            .await
+            .expect("no extension failure")
+            .expect("the denied call is blocked");
+        assert_eq!(first_result.block, Some(true));
+        let second_result = second
+            .await
+            .expect("no extension failure")
+            .expect("the deny recorded while it waited blocks the second call too");
+        assert_eq!(second_result.block, Some(true));
+        assert_eq!(
+            prompts.load(Ordering::Relaxed),
+            1,
+            "the second call is refused by the recorded deny, not by a prompt of its own"
+        );
     }
 
     /// Row 267 / senpi `opener-approvals.ts`: `open_session.context.approvals="refuse"` declares that

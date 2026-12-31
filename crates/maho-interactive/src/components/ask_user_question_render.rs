@@ -92,6 +92,12 @@ pub fn render_question_list(t: &Theme, s: &AskUserQuestionState, focused: bool) 
     ));
     lines
 }
+/// The typed note beside the ticked options of a multi-select draft, unless it only repeats one of
+/// them: the answer path drops the same duplicate (`format.rs::note_beside_picks`).
+fn note_beside_picks<'a>(selected: &[String], text: Option<&'a str>) -> Option<&'a str> {
+    let note = text.map(str::trim).filter(|note| !note.is_empty())?;
+    (!selected.iter().any(|label| label.as_str() == note)).then_some(note)
+}
 pub fn render_submit_summary(t: &Theme, s: &AskUserQuestionState) -> Vec<String> {
     let answers = s.answers();
     s.request
@@ -115,7 +121,10 @@ pub fn render_submit_summary(t: &Theme, s: &AskUserQuestionState) -> Vec<String>
                     } else {
                         let picks = a.selected.join(", ");
                         // A multi-select draft keeps its typed note beside the ticked options (senpi#8211).
-                        match (q.multi_select, a.text.as_deref()) {
+                        match (
+                            q.multi_select,
+                            note_beside_picks(&a.selected, a.text.as_deref()),
+                        ) {
                             (true, Some(note)) => format!("{picks}; {note}"),
                             _ => picks,
                         }
@@ -265,5 +274,40 @@ mod tests {
             summary.contains("Features: OAuth, API keys; SSO later"),
             "{summary}"
         );
+    }
+
+    /// senpi#8211: a multi-select note that only repeats a ticked label is not shown twice, matching
+    /// the answer path (`format.rs::note_beside_picks`).
+    #[test]
+    fn submit_summary_drops_a_multi_select_note_that_repeats_a_tick() {
+        let theme = Theme::builtin("dark", ColorMode::Truecolor).expect("dark theme builds");
+        let request = QuestionRequest {
+            request_id: "r".into(),
+            questions: vec![Question {
+                id: "q1".into(),
+                header: "Features".into(),
+                question: "Which features?".into(),
+                options: vec![
+                    QuestionOption {
+                        label: "OAuth".into(),
+                        description: None,
+                    },
+                    QuestionOption {
+                        label: "API keys".into(),
+                        description: None,
+                    },
+                ],
+                multi_select: true,
+            }],
+            wait_for_answer: false,
+            timeout_ms: 0,
+            required: false,
+        };
+        let mut state = AskUserQuestionState::new(request);
+        state.activate_option("q1", "OAuth");
+        state.activate_option("q1", "API keys");
+        state.set_own_answer("q1", "OAuth");
+        let summary = render_submit_summary(&theme, &state).join("\n");
+        assert_eq!(summary, "  Features: OAuth, API keys", "{summary}");
     }
 }
