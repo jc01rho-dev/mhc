@@ -144,6 +144,8 @@ mod tests {
 
     #[test]
     fn forces_a_single_pi_user_agent_header() {
+        let _guard = crate::wire_identity::WireIdentityTestGuard::lock();
+        crate::wire_identity::reset_wire_identity_for_tests();
         let mut headers: ProviderHeaders = [
             ("user-agent".to_owned(), Some("x".to_owned())),
             ("Accept".to_owned(), None),
@@ -153,9 +155,8 @@ mod tests {
         force_pi_user_agent(&mut headers);
         assert_eq!(headers.len(), 2);
         let agent = headers["User-Agent"].clone().expect("agent");
-        let identity = crate::wire_identity::get_wire_identity();
         assert!(
-            agent.starts_with(&format!("{identity} ({} ", node_platform()))
+            agent.starts_with(&format!("senpi ({} ", node_platform()))
                 && agent.ends_with(&format!("; {})", node_arch()))
         );
     }
@@ -163,6 +164,7 @@ mod tests {
     /// senpi#3720: the provider User-Agent renders the configured wire identity.
     #[test]
     fn renders_the_configured_wire_identity() {
+        let _guard = crate::wire_identity::WireIdentityTestGuard::lock();
         crate::wire_identity::reset_wire_identity_for_tests();
         let suffix = format!("({} {}; {})", node_platform(), os_release(), node_arch());
         assert_eq!(get_pi_user_agent(), format!("senpi {suffix}"));
@@ -177,6 +179,5 @@ mod tests {
         force_pi_user_agent(&mut headers);
         assert_eq!(headers["User-Agent"], Some(format!("omo {suffix}")));
         assert_eq!(headers["X-Other"], Some("keep".to_owned()));
-        crate::wire_identity::reset_wire_identity_for_tests();
     }
 }

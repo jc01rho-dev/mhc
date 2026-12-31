@@ -969,6 +969,64 @@ async fn persistent_level_says_once_per_session_that_it_runs_as_max() {
     .await
     .expect("thinking select");
     assert_eq!(notices().len(), 1);
+    // A new session starts with its own notice.
+    let start = h.api.registered.handlers[&EventKind::SessionStart][0].clone();
+    start(
+        &mut ExtensionEvent::SessionStart(SessionStartEvent {
+            sizes_only: false,
+            reason: SessionReason::New,
+            initial_model_provenance: None,
+            previous_session_file: None,
+            attended: None,
+        }),
+        &c,
+    )
+    .await
+    .expect("session start");
+    assert_eq!(notices().len(), 2);
+}
+
+#[tokio::test]
+async fn thinking_level_select_keeps_the_cached_model_for_completions() {
+    let (h, _c) = harness(
+        graded_full(),
+        Host::new(ModelThinkingLevel::High, None, None, None),
+    )
+    .await;
+    let select_model = h.api.registered.handlers[&EventKind::ModelSelect][0].clone();
+    select_model(
+        &mut ExtensionEvent::ModelSelect(ModelSelectEvent {
+            model: graded_full(),
+            previous_model: None,
+            source: ModelSelectSource::Set,
+            system_prompt: String::new(),
+            system_prompt_options: BuildSystemPromptOptions::default(),
+        }),
+        &ctx(plain(), h.ui.clone()),
+    )
+    .await
+    .expect("model select");
+    let select_level = h.api.registered.handlers[&EventKind::ThinkingLevelSelect][0].clone();
+    select_level(
+        &mut ExtensionEvent::ThinkingLevelSelect {
+            level: ModelThinkingLevel::High,
+            previous_level: ModelThinkingLevel::Medium,
+        },
+        &ctx(plain(), h.ui.clone()),
+    )
+    .await
+    .expect("thinking select");
+    assert_eq!(
+        completions(&h, "efforts", "").await,
+        Some(vec![
+            "minimal".into(),
+            "low".into(),
+            "medium".into(),
+            "high".into(),
+            "xhigh".into(),
+            "max".into()
+        ])
+    );
 }
 
 #[tokio::test]

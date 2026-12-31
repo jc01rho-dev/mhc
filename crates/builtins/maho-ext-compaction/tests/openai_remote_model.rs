@@ -5,24 +5,26 @@ use std::collections::BTreeMap;
 /// senpi#3720: remote Codex compaction headers follow the configured wire identity.
 #[test]
 fn codex_headers_follow_the_configured_wire_identity() {
+    let _guard = maho_ai::wire_identity::WireIdentityTestGuard::lock();
+    maho_ai::wire_identity::reset_wire_identity_for_tests();
     let m = model("chatgpt-subscription", "openai-codex-responses", "");
     let headers =
         create_live_openai_remote_compaction_headers(&m, Some("fixture"), &BTreeMap::new(), None)
             .unwrap();
-    let default_identity = maho_ai::wire_identity::get_wire_identity();
-    assert_eq!(headers["originator"], default_identity);
-    assert!(headers["user-agent"].starts_with(&format!("{default_identity} (")));
+    assert_eq!(headers["originator"], "senpi");
+    assert!(headers["user-agent"].starts_with("senpi ("));
 
     maho_ai::wire_identity::set_wire_identity(Some("omo"));
     let headers =
         create_live_openai_remote_compaction_headers(&m, Some("fixture"), &BTreeMap::new(), None)
             .unwrap();
-    maho_ai::wire_identity::reset_wire_identity_for_tests();
     assert_eq!(headers["originator"], "omo");
     assert!(headers["user-agent"].starts_with("omo ("));
 }
 #[test]
 fn live_codex_headers_include_the_running_kernel_and_native_architecture() {
+    let _guard = maho_ai::wire_identity::WireIdentityTestGuard::lock();
+    maho_ai::wire_identity::reset_wire_identity_for_tests();
     let m = model("chatgpt-subscription", "openai-codex-responses", "");
     let headers =
         create_live_openai_remote_compaction_headers(&m, Some("fixture"), &BTreeMap::new(), None)

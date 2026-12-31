@@ -171,16 +171,24 @@ impl Extension for Reasoning {
                     let host = host.clone();
                     let persistent_notice_shown = persistent_notice_shown.clone();
                     Box::pin(async move {
-                        let (model, level) = match event {
-                            ExtensionEvent::ModelSelect(event) => (Some(event.model.clone()), None),
-                            ExtensionEvent::ThinkingLevelSelect { level, .. } => {
-                                (ctx.model.clone(), Some(*level))
+                        if matches!(event, ExtensionEvent::SessionStart(_)) {
+                            persistent_notice_shown.store(false, Ordering::SeqCst);
+                        }
+                        let (model_update, level) = match event {
+                            ExtensionEvent::ModelSelect(event) => {
+                                (Some(Some(event.model.clone())), None)
                             }
-                            _ => (ctx.model.clone(), None),
+                            ExtensionEvent::SessionStart(_) => (Some(ctx.model.clone()), None),
+                            ExtensionEvent::ThinkingLevelSelect { level, .. } => {
+                                (None, Some(*level))
+                            }
+                            _ => (None, None),
                         };
-                        *current
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) = model;
+                        if let Some(model) = model_update {
+                            *current
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = model;
+                        }
                         let level = level
                             .unwrap_or_else(|| host.level(ctx).unwrap_or(ModelThinkingLevel::Off));
                         if level == ModelThinkingLevel::Persistent
