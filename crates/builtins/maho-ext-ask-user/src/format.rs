@@ -21,7 +21,7 @@ fn note_beside_picks<'a>(
         return None;
     }
     let text = typed_text(answer)?;
-    (!answer.selected.iter().any(|label| label == text)).then_some(text)
+    (!answer.selected.iter().any(|label| label.as_str() == text)).then_some(text)
 }
 
 fn answer_body(answer: &QuestionAnswer, question: Option<&Question>) -> Option<String> {
@@ -43,7 +43,10 @@ fn selected_answers(answer: &QuestionAnswer, question: Option<&Question>) -> Vec
         }
         return selected;
     }
-    typed_text(answer).map(str::to_owned).into_iter().collect()
+    match typed_text(answer) {
+        Some(text) => vec![text.to_owned()],
+        None => Vec::new(),
+    }
 }
 pub fn status_name(status: QuestionStatus) -> &'static str {
     match status {
