@@ -235,19 +235,17 @@ impl IsolationWiring {
                 );
             true
         };
-        let result = {
-            let _settling = SettlingGuard::enter(self, task_id);
-            settle_isolation(&SettleIsolationInput {
-                runtime,
-                state_dir: self.store.state_dir(),
-                task_id,
-                isolation: &spec,
-                claim_apply: merge.then_some(&claim_apply as &dyn Fn() -> bool),
-                reason,
-                baseline: binding.as_ref().map(|binding| &binding.baseline),
-                handle: binding.as_ref().map(|binding| &binding.handle),
-            })
-        };
+        let _settling = SettlingGuard::enter(self, task_id);
+        let result = settle_isolation(&SettleIsolationInput {
+            runtime,
+            state_dir: self.store.state_dir(),
+            task_id,
+            isolation: &spec,
+            claim_apply: merge.then_some(&claim_apply as &dyn Fn() -> bool),
+            reason,
+            baseline: binding.as_ref().map(|binding| &binding.baseline),
+            handle: binding.as_ref().map(|binding| &binding.handle),
+        });
         if let Err(error) = self
             .store
             .mutate(task_id, |fresh| match fresh.isolation.as_ref() {
