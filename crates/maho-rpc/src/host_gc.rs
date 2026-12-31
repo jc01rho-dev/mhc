@@ -376,6 +376,7 @@ async fn judge_and_remove(
     judge_evidence(
         socket,
         dir,
+        paths,
         endpoint_in_use(socket, paths).await,
         stale_engine,
         keep_dead_naming_sessions,
@@ -387,6 +388,7 @@ async fn judge_and_remove(
 async fn judge_evidence(
     socket: &str,
     dir: &Path,
+    paths: &crate::host_daemon_paths::HostDaemonPaths,
     evidence: EndpointEvidence,
     stale_engine: Option<&StaleEngineRequest>,
     keep_dead_naming_sessions: bool,
@@ -1138,12 +1140,13 @@ mod credential_tests {
     #[tokio::test]
     async fn an_unreadable_secret_and_a_live_claim_are_kept_without_judging_the_engine() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let (socket, _paths) = dead_endpoint(temp.path());
+        let (socket, paths) = dead_endpoint(temp.path());
         let request = StaleEngineRequest::default();
         for reason in [CREDENTIAL_UNAVAILABLE, "live_claim"] {
             let judged = judge_evidence(
                 &socket,
                 temp.path(),
+                &paths,
                 EndpointEvidence::InUse(reason),
                 Some(&request),
                 false,
