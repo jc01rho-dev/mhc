@@ -367,13 +367,26 @@ impl Walk<'_> {
         &self,
         path: &Path,
         guess: bool,
+        first_missing: Option<&Path>,
     ) -> Result<Option<MovedPath>, MachineOpError> {
         let (canonical, missing) = match self.canonical(path).await {
             Err(error) if guess && is_too_long(&error) => self.location_of_guess(path).await?,
             answer => (answer?, None),
         };
+        let missing = missing.or_else(|| {
+            first_missing
+                .filter(|gone| canonical.starts_with(gone))
+                .map(Path::to_path_buf)
+        });
         let stop = self.home.parent();
-        for root in canonical.ancestors().skip(1) {
+        // No breadcrumb lies in or below a folder known not to exist, so the walk starts above it: a long text
+        // can have thousands of names there (senpi#9517). The home's parent is where the walk has to stop, so
+        // it goes through every name when that lies there.
+        let start = match &missing {
+            Some(gone) if !stop.is_some_and(|stop| stop.starts_with(gone)) => gone.as_path(),
+            _ => canonical.as_path(),
+        };
+        for root in start.ancestors().skip(1) {
             let file = root.join(BREADCRUMB_FILE);
             let below_missing = missing.as_ref().is_some_and(|gone| file.starts_with(gone));
             let read = if below_missing {
@@ -422,13 +435,18 @@ impl Walk<'_> {
         Ok(None)
     }
 
-    async fn hops(&self, path: &Path, guess: bool) -> Result<Option<MovedPath>, MachineOpError> {
+    async fn hops(
+        &self,
+        path: &Path,
+        guess: bool,
+        first_missing: Option<&Path>,
+    ) -> Result<Option<MovedPath>, MachineOpError> {
         let mut found: Option<MovedPath> = None;
         for _ in 0..MAX_HOPS {
             let from = found
                 .as_ref()
                 .map_or(path, |moved| moved.mapped_path.as_path());
-            let Some(next) = self.moved_once(from, guess).await? else {
+            let Some(next) = self.moved_once(from, guess, first_missing).await? else {
                 break;
             };
             found = Some(next);
@@ -444,18 +462,19 @@ impl Walk<'_> {
         guess: bool,
     ) -> Result<Option<MovedPath>, MachineOpError> {
         let folded = resolve(Path::new(""), path);
-        if let Some(moved) = self.hops(&folded, guess).await? {
+        if let Some(moved) = self.hops(&folded, guess, None).await? {
             return Ok(Some(moved));
         }
         if !goes_up(path) {
             return Ok(None);
         }
-        let as_kernel = if guess {
-            self.location_of_guess(path).await?.0
+        let (as_kernel, missing) = if guess {
+            let (location, missing) = self.location_of_guess(path).await?;
+            (location, missing)
         } else {
-            self.followed(path).await?
+            (self.followed(path).await?, None)
         };
-        self.hops(&as_kernel, guess).await
+        self.hops(&as_kernel, guess, missing.as_deref()).await
     }
 
     /// Whether this computer has a folder the desktop moved: a trusted breadcrumb at a legacy data root.
