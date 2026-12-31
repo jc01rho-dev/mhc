@@ -163,9 +163,15 @@ pub fn project_codemode_file(cwd: &Path) -> PathBuf {
 
 /// `path` made absolute and normalized without touching the filesystem (Node's `path.resolve`).
 fn absolute_lexical(path: &Path) -> PathBuf {
-    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
     let mut normalized = PathBuf::new();
-    for component in absolute.components() {
+    for component in joined.components() {
         match component {
             std::path::Component::CurDir => {}
             std::path::Component::ParentDir => {
