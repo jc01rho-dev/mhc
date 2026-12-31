@@ -149,7 +149,7 @@ fn thinking_and_answer() -> Value {
 }
 
 async fn ask(
-    server: &Server,
+    _server: &Server,
     model: &Model,
     messages: Vec<Message>,
     session: Option<&str>,
