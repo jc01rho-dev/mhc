@@ -189,6 +189,7 @@ fn invalid_tools_invalidate_server_entry() {
 fn atomic_cache_write_round_trips_catalog() {
     let root = tempfile::tempdir().unwrap();
     let server = McpCachedServerCatalog {
+        folder_free_hash: None,
         modern: false,
         credential_identity: None,
         config_hash: "hash".into(),
