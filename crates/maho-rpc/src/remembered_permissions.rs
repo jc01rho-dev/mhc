@@ -1,10 +1,10 @@
 //! `list_remembered_permissions` / `remove_remembered_permission` (senpi `modes/rpc/remembered-permissions.ts`,
 //! senpi#8870): the "Always allow" rules a project's person has given, for a settings screen. Both name the
-//! project's folder and need no open session. The permission system owns the file; every open session of the
+//! project's folder and need no open session. The store is `maho_core::permission_storage`; every open session of the
 //! project follows a removal on its next decision.
 use std::path::Path;
 
-use maho_ext_permission_system::storage::{
+use maho_core::permission_storage::{
     RememberedPermission, RememberedPermissionRemoval, list_remembered_permissions,
     remove_remembered_permissions,
 };
