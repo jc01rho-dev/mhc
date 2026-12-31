@@ -185,6 +185,23 @@ impl WindowsJob {
         WindowsJob::limited(kernel, handle, info)
     }
 
+    /// A job that holds only the processes assigned to it: whatever they start is outside without asking.
+    pub fn create_without_children(
+        kernel: Arc<dyn Kernel32Job>,
+    ) -> Result<WindowsJob, WindowsJobError> {
+        let handle = kernel.create_job_object_w(None);
+        if handle == 0 {
+            return Err(WindowsJobError::new(
+                "CreateJobObjectW",
+                kernel.get_last_error(),
+            ));
+        }
+        let info = limit_information(
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
+        );
+        WindowsJob::limited(kernel, handle, info)
+    }
+
     /// An unnamed job holding `pid` and everything it starts from now on. The members live on when the job is closed:
     /// only [`terminate`](Self::terminate) ends them. None can leave: the runtime of Git Bash starts every program with
     /// `CREATE_BREAKAWAY_FROM_JOB` when the job allows it, and only then.
@@ -747,6 +764,20 @@ mod tests {
             info[LIMIT_FLAGS_OFFSET + 3],
         ]);
         assert_eq!(flags, 0x3800);
+    }
+
+    #[test]
+    fn a_job_without_children_lets_them_leave_silently_and_still_ends_its_members_on_close() {
+        let kernel = Recorded::new();
+        WindowsJob::create_without_children(kernel.clone()).unwrap();
+        let info = kernel.limits.lock().unwrap().clone().unwrap();
+        let flags = u32::from_le_bytes([
+            info[LIMIT_FLAGS_OFFSET],
+            info[LIMIT_FLAGS_OFFSET + 1],
+            info[LIMIT_FLAGS_OFFSET + 2],
+            info[LIMIT_FLAGS_OFFSET + 3],
+        ]);
+        assert_eq!(flags, 0x3000);
     }
 
     #[test]
