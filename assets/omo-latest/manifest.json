@@ -5472,8 +5472,8 @@
       },
       {
         "path": "scripts/tui-capture.mjs",
-        "bytes": 15289,
-        "sha256": "4bb2fa70f5cc38f6dd470d8ea46962c985a04d4586ea1abe356550245c4edb99",
+        "bytes": 15308,
+        "sha256": "d4d0426059d81318203539ea90b2f82f49c7fe234a7da4a3cd472594c5cebeaf",
         "source": "packages/shared-skills/skills/visual-qa/scripts/tui-capture.mjs"
       },
       {
