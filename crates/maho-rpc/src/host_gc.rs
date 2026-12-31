@@ -4,7 +4,8 @@
 //! names a live process, no session-path claim has a live owner, and the socket (and every `.next-*` successor
 //! bind) refuses the connection or does not exist. Anything else is kept with the reason. On win32 the pipe name
 //! derives from the socket secret, so a missing or invalid secret keeps the endpoint as `credential_unavailable`
-//! (senpi#4293) and never reaches the stale-engine judgement.
+//! (senpi#4293) and never reaches the stale-engine judgement. A dead endpoint whose parked sessions have work the
+//! next host would reopen is kept as `parked_work` for 7 days (`host_handover_parked_work.rs`, senpi#9728).
 //!
 //! `stale_engine` adds the one case where gc ends a RUNNING host (senpi #3268): an endpoint kept as
 //! `live_generation` or `reachable` is judged by `host_stale_engine` inside the same lock, and a stale
@@ -397,21 +398,34 @@ async fn judge_evidence(
             }
             _ => Ok(Judged::Kept(in_use)),
         },
-        EndpointEvidence::Silent(_)
+        EndpointEvidence::Silent(_) => {
             if keep_dead_naming_sessions
                 && crate::host_tui_session_record::read_tui_session_record(
                     &crate::host_daemon_paths::host_daemon_directory_paths(dir),
                 )
-                .is_some() =>
-        {
-            Ok(Judged::Kept("session_record"))
-        }
-        EndpointEvidence::Silent(silence) => {
-            let skipped = remove_endpoint(socket, dir)?;
-            Ok(Judged::Removed {
-                reason: silence,
-                skipped,
-            })
+                .is_some()
+            {
+                return Ok(Judged::Kept("session_record"));
+            }
+            if crate::host_handover_parked_work::holds_parked_work(
+                dir,
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .await
+            {
+                return Ok(Judged::Kept("parked_work"));
+            }
+            // Reading the parked sessions takes time, and a host started without the ensure lock may have bound meanwhile.
+            match endpoint_in_use(socket, paths).await {
+                EndpointEvidence::InUse(reason) => Ok(Judged::Kept(reason)),
+                EndpointEvidence::Silent(silence) => {
+                    let skipped = remove_endpoint(socket, dir)?;
+                    Ok(Judged::Removed {
+                        reason: silence,
+                        skipped,
+                    })
+                }
+            }
         }
     }
 }
@@ -732,6 +746,33 @@ mod tests {
         assert_eq!(result.removed.len(), 1);
         assert_eq!(result.removed[0].reason, "socket_absent");
         assert!(!paths.dir.exists());
+    }
+    // senpi#9728: a dead endpoint whose parked session has work the next host would reopen is kept as `parked_work`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dead_endpoint_with_parked_work_is_kept_for_the_next_host() {
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("gone.sock").to_string_lossy().into_owned();
+        let paths = endpoint(temp.path(), &socket);
+        let session = temp.path().join("s.jsonl");
+        std::fs::write(&session, "").unwrap();
+        let parked = crate::host_handover_parked::handover_parked_dir(&paths.dir);
+        std::fs::create_dir_all(&parked).unwrap();
+        std::fs::write(
+            parked.join("a.json"),
+            serde_json::json!({
+                "sessionPath": session.to_string_lossy(),
+                "retainOnDisconnect": false,
+                "durableSessionId": "d1",
+                "live": true,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let result = gc_host_endpoints(temp.path(), &HostGcOptions::default()).await;
+        assert!(result.removed.is_empty());
+        assert_eq!(result.kept[0].reason, "parked_work");
+        assert!(paths.dir.exists());
     }
     #[cfg(unix)]
     #[tokio::test]

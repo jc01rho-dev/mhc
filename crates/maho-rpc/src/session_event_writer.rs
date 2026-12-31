@@ -65,6 +65,63 @@ fn compact_delta(value: &Value) -> Option<(&str, f64, &str)> {
         event["delta"].as_str()?,
     ))
 }
+/// senpi `supersededUpdate` (session-event-writer-compaction.ts): what an update still says once a newer one of the
+/// same message carries the whole message: its own event without the cumulative copies (oh-my-openagent#18035).
+/// Every update carries those copies, so keeping them all grows with the square of the blocks. A tool call's start
+/// names its call from the partial it loses.
+pub fn superseded_update(value: &Value) -> Option<Value> {
+    if value.get("type").and_then(Value::as_str) != Some("message_update")
+        || !value
+            .get("message")
+            .is_some_and(|message| !message.is_null())
+    {
+        return None;
+    }
+    let event = value.get("assistantMessageEvent")?.as_object()?;
+    let content_index = event.get("contentIndex")?.as_f64()?;
+    let call = if event.get("type").and_then(Value::as_str) == Some("toolcall_start") {
+        (content_index >= 0.0 && content_index.fract() == 0.0)
+            .then(|| content_index as usize)
+            .and_then(|index| {
+                event
+                    .get("partial")
+                    .and_then(|partial| partial.get("content"))
+                    .and_then(Value::as_array)
+                    .and_then(|content| content.get(index))
+                    .cloned()
+            })
+    } else {
+        None
+    };
+    let mut superseded_event = event
+        .iter()
+        .map(|(key, entry)| {
+            (
+                key.clone(),
+                if key == "partial" {
+                    Value::Null
+                } else {
+                    entry.clone()
+                },
+            )
+        })
+        .collect::<serde_json::Map<_, _>>();
+    superseded_event.entry("partial").or_insert(Value::Null);
+    if let Some(call) = call.as_ref().and_then(Value::as_object) {
+        for (key, name) in [("id", "id"), ("name", "toolName")] {
+            if let Some(value) = call.get(key) {
+                superseded_event.insert(name.into(), value.clone());
+            }
+        }
+    }
+    let mut superseded = value.as_object()?.clone();
+    superseded.insert("message".into(), Value::Null);
+    superseded.insert(
+        "assistantMessageEvent".into(),
+        Value::Object(superseded_event),
+    );
+    Some(Value::Object(superseded))
+}
 use crate::session_record_accounting::{QueueNode, SessionRecordAccounting};
 /// One session's (or target's) records. Each node carries its frozen JSONL line and byte length
 /// (senpi `session-record-accounting.ts`), so the buffered totals are O(1) and a record is serialized once.
@@ -681,6 +738,26 @@ mod tests {
     use serde_json::json;
     fn delta(text: &str) -> Value {
         json!({"type":"message_update","message":{"content":text},"assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":text,"partial":{}}})
+    }
+    #[test]
+    fn superseded_update_drops_cumulative_copies_and_keeps_a_toolcall_name() {
+        // A non-delta update is still an update: its event stays, its message and partial go.
+        let update = json!({"type":"message_update","message":{"content":[{"type":"text","text":"hi"}]},"assistantMessageEvent":{"type":"text_end","contentIndex":0,"partial":{"content":[{"type":"text","text":"hi"}]},"content":"hi"},"sessionId":"s"});
+        let superseded = superseded_update(&update).unwrap();
+        assert!(superseded["message"].is_null());
+        assert!(superseded["assistantMessageEvent"]["partial"].is_null());
+        assert_eq!(superseded["assistantMessageEvent"]["content"], "hi");
+        assert_eq!(superseded["sessionId"], "s");
+        // A tool call's start names its call from the partial it loses.
+        let start = json!({"type":"message_update","message":{"content":[{"type":"toolCall","id":"call1","name":"bash"}]},"assistantMessageEvent":{"type":"toolcall_start","contentIndex":0,"partial":{"content":[{"type":"toolCall","id":"call1","name":"bash"}]}}});
+        let superseded = superseded_update(&start).unwrap();
+        assert!(superseded["assistantMessageEvent"]["partial"].is_null());
+        assert_eq!(superseded["assistantMessageEvent"]["id"], "call1");
+        assert_eq!(superseded["assistantMessageEvent"]["toolName"], "bash");
+        // Only an update with a message and a numeric contentIndex has a superseded form.
+        assert!(superseded_update(&json!({"type":"message_update","message":null,"assistantMessageEvent":{"type":"text_end","contentIndex":0}})).is_none());
+        assert!(superseded_update(&json!({"type":"message_update","message":{},"assistantMessageEvent":{"type":"text_end"}})).is_none());
+        assert!(superseded_update(&json!({"type":"agent_end","message":{}})).is_none());
     }
     #[test]
     fn compact_snapshots_merge_deltas_but_keep_latest_full() {

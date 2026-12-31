@@ -768,22 +768,12 @@ impl SessionEventFanout {
                     }
                     std::borrow::Cow::Borrowed(_) => line.clone(),
                 };
-                let keyed = selected["type"] == "message_update"
-                    && !selected["message"].is_null()
-                    && matches!(
-                        selected["assistantMessageEvent"]["type"].as_str(),
-                        Some("text_delta" | "thinking_delta" | "toolcall_delta")
-                    )
-                    && selected["assistantMessageEvent"]["contentIndex"].is_number()
-                    && selected["assistantMessageEvent"]["delta"].is_string();
-                let demoted_line = if keyed {
-                    Some(
-                        crate::jsonl::serialize_json_line(&demote_snapshot(&selected))
-                            .map_err(|error| error.to_string())?,
-                    )
-                } else {
-                    None
-                };
+                // senpi `supersededUpdate`: an update is keyed by its message, and its superseded form (no cumulative
+                // copies) replaces it once a newer update of the same message arrives (oh-my-openagent#18035).
+                let demoted_line = crate::session_event_writer::superseded_update(&selected)
+                    .map(|superseded| crate::jsonl::serialize_json_line(&superseded))
+                    .transpose()
+                    .map_err(|error| error.to_string())?;
                 *slot = Some((line, demoted_line));
             }
             let (line, demoted_line) = slot.clone().unwrap_or_default();
@@ -1026,8 +1016,23 @@ impl ConnectionTargets {
 struct SnapshotRecord {
     line: String,
     placeholder_line: Option<String>,
+    has_message: bool,
     may_carry_media: bool,
     rendered: bool,
+    /// senpi `supersededLine`: the update without its cumulative copies, kept so a newer record of the same message
+    /// replaces it (senpi#4239, oh-my-openagent#18035).
+    superseded_line: Option<String>,
+}
+/// A superseded update keeps its event and position; its cumulative fields are null, so it carries no media either.
+fn superseded_record(superseded_line: String) -> SnapshotRecord {
+    SnapshotRecord {
+        line: superseded_line.clone(),
+        placeholder_line: Some(superseded_line),
+        has_message: false,
+        may_carry_media: false,
+        rendered: false,
+        superseded_line: None,
+    }
 }
 /// senpi `snapshotPlaceholderLine`: the placeholder variant of a remembered record, derived and memoized on first use.
 fn snapshot_placeholder_line(record: &mut SnapshotRecord) -> Result<String, serde_json::Error> {
@@ -1045,61 +1050,13 @@ fn snapshot_placeholder_line(record: &mut SnapshotRecord) -> Result<String, serd
     record.placeholder_line = Some(line.clone());
     Ok(line)
 }
-/// `record` with `message` and `assistantMessageEvent.partial` nulled, built by copying the small
-/// entries instead of deep-cloning the cumulative snapshots first. Key order matches assigning
-/// both fields on a clone: existing keys keep their slot, a missing `partial` is appended.
-fn demote_snapshot(record: &Value) -> Value {
-    let Some(object) = record.as_object() else {
-        return record.clone();
-    };
-    let demote_event = |event: &Value| match event.as_object() {
-        Some(event) => {
-            let mut event = event
-                .iter()
-                .map(|(key, value)| {
-                    (
-                        key.clone(),
-                        if key == "partial" {
-                            Value::Null
-                        } else {
-                            value.clone()
-                        },
-                    )
-                })
-                .collect::<serde_json::Map<_, _>>();
-            event.entry("partial").or_insert(Value::Null);
-            Value::Object(event)
-        }
-        None => {
-            let mut event = event.clone();
-            event["partial"] = Value::Null;
-            event
-        }
-    };
-    let mut demoted = object
-        .iter()
-        .map(|(key, value)| {
-            (
-                key.clone(),
-                match key.as_str() {
-                    "message" => Value::Null,
-                    "assistantMessageEvent" => demote_event(value),
-                    _ => value.clone(),
-                },
-            )
-        })
-        .collect::<serde_json::Map<_, _>>();
-    demoted.entry("message").or_insert(Value::Null);
-    if !demoted.contains_key("assistantMessageEvent") {
-        demoted.insert("assistantMessageEvent".into(), demote_event(&Value::Null));
-    }
-    Value::Object(demoted)
-}
 #[derive(Default)]
 pub struct SessionSnapshots {
     lifecycle: BTreeMap<String, String>,
     snapshots: BTreeMap<String, Vec<SnapshotRecord>>,
     questions: BTreeMap<String, serde_json::Map<String, Value>>,
+    /// Index of the newest record of the session's active message that carries its cumulative `message`.
+    snapshot_at: BTreeMap<String, usize>,
 }
 impl SessionSnapshots {
     /// Whether [`Self::remember`] keeps `value` in the session's replay list (questions keep their
@@ -1165,22 +1122,48 @@ impl SessionSnapshots {
             }
             return;
         }
+        let superseded_line = crate::session_event_writer::superseded_update(value)
+            .and_then(|superseded| crate::jsonl::serialize_json_line(&superseded).ok());
         let record = SnapshotRecord {
             line,
             placeholder_line,
+            has_message: value
+                .get("message")
+                .is_some_and(|message| !message.is_null()),
             may_carry_media,
             rendered: value[RENDERED_COMPONENT_RECORD] == true,
+            superseded_line,
         };
+        let has_message = record.has_message;
         if kind == Some("message_start")
             || (kind == Some("message_update")
                 && value["assistantMessageEvent"]["type"] == "text_start")
         {
             self.snapshots.insert(session_id.into(), vec![record]);
+            if has_message {
+                self.snapshot_at.insert(session_id.into(), 0);
+            } else {
+                self.snapshot_at.remove(session_id);
+            }
         } else if let Some(records) = self.snapshots.get_mut(session_id) {
+            // A newer record that carries the message replaces the previous update with its superseded form: every
+            // event stays in order, only the newest keeps the cumulative copies.
+            if has_message
+                && let Some(at) = self.snapshot_at.get(session_id).copied()
+                && let Some(previous) = records.get_mut(at)
+                && let Some(superseded_line) = previous.superseded_line.take()
+            {
+                *previous = superseded_record(superseded_line);
+            }
             records.push(record);
+            if has_message {
+                self.snapshot_at
+                    .insert(session_id.into(), records.len() - 1);
+            }
         }
         if kind == Some("message_end") {
             self.snapshots.remove(session_id);
+            self.snapshot_at.remove(session_id);
         }
     }
     pub fn replay(
@@ -1238,6 +1221,7 @@ impl SessionSnapshots {
         self.lifecycle.remove(session_id);
         self.snapshots.remove(session_id);
         self.questions.remove(session_id);
+        self.snapshot_at.remove(session_id);
     }
 }
 #[cfg(test)]
@@ -1336,26 +1320,48 @@ mod tests {
         assert_ne!(redacted[0], line);
     }
     #[test]
-    fn demoted_snapshot_matches_clone_then_null_bytes() {
-        let record = json!({"type":"message_update","message":{"content":"abc"},"assistantMessageEvent":{"type":"text_delta","partial":{"content":"abc"},"contentIndex":0,"delta":"c"},"sessionId":"s"});
-        let mut expected = record.clone();
-        expected["message"] = Value::Null;
-        expected["assistantMessageEvent"]["partial"] = Value::Null;
-        assert_eq!(
-            serde_json::to_string(&demote_snapshot(&record)).unwrap(),
-            serde_json::to_string(&expected).unwrap()
+    fn a_newer_whole_message_keeps_the_older_update_as_its_superseded_form() {
+        let mut snapshots = SessionSnapshots::default();
+        let start = json!({"type":"message_start","message":{"role":"assistant","content":[]}});
+        snapshots.remember(
+            "s",
+            &start,
+            crate::jsonl::serialize_json_line(&start).unwrap(),
+            None,
+            false,
         );
-        let mut without = record.clone();
-        without["assistantMessageEvent"]
-            .as_object_mut()
-            .unwrap()
-            .remove("partial");
-        let mut expected = without.clone();
-        expected["message"] = Value::Null;
-        expected["assistantMessageEvent"]["partial"] = Value::Null;
+        let first = json!({"type":"message_update","message":{"content":[{"type":"text","text":"a"}]},"assistantMessageEvent":{"type":"text_end","contentIndex":0,"partial":{"content":[{"type":"text","text":"a"}]},"content":"a"},"sessionId":"s"});
+        snapshots.remember(
+            "s",
+            &first,
+            crate::jsonl::serialize_json_line(&first).unwrap(),
+            None,
+            false,
+        );
+        let second = json!({"type":"message_update","message":{"content":[{"type":"text","text":"ab"}]},"assistantMessageEvent":{"type":"text_delta","contentIndex":0,"partial":{"content":[{"type":"text","text":"ab"}]},"delta":"b"},"sessionId":"s"});
+        let second_line = crate::jsonl::serialize_json_line(&second).unwrap();
+        snapshots.remember("s", &second, second_line.clone(), None, false);
+        let replay = snapshots.replay("s", false, false, 0.).unwrap();
+        assert_eq!(replay.len(), 3);
+        // The older update keeps its event and position with its cumulative copies gone.
+        let superseded: Value = serde_json::from_str(&replay[1]).unwrap();
+        assert!(superseded["message"].is_null());
+        assert!(superseded["assistantMessageEvent"]["partial"].is_null());
+        assert_eq!(superseded["assistantMessageEvent"]["content"], "a");
+        // The newest update still carries the whole message.
+        assert_eq!(replay[2], second_line);
+        // A record that carries no message never supersedes it.
+        let tool = json!({"type":"tool_execution_update","partialResult":{}});
+        snapshots.remember(
+            "s",
+            &tool,
+            crate::jsonl::serialize_json_line(&tool).unwrap(),
+            None,
+            false,
+        );
         assert_eq!(
-            serde_json::to_string(&demote_snapshot(&without)).unwrap(),
-            serde_json::to_string(&expected).unwrap()
+            snapshots.replay("s", false, false, 0.).unwrap()[2],
+            second_line
         );
     }
     #[test]

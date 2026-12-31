@@ -17,16 +17,11 @@ pub const HANDOVER_PARKED_REOPEN_POLL_MS: u64 = 250;
 pub const HANDOVER_PARKED_REOPEN_MAX_ATTEMPTS: u32 = 8;
 pub const HANDOVER_PARKED_REOPEN_QUIET_STREAK: u32 = 8;
 pub const HANDOVER_PARKED_PREDECESSOR_POLL_MS: u64 = 2_000;
-/// `task_status` values after which a parked session is never reopened.
-pub const TERMINAL_TASK_STATUSES: [&str; 6] = [
-    "completed",
-    "cancelled",
-    "error",
-    "failed",
-    "lost",
-    "interrupted",
-];
 pub use crate::host_handover_parked::HandoverParkedEntry;
+/// `task_status` values after which a parked session is never reopened.
+pub use crate::host_handover_parked_work::{
+    TERMINAL_TASK_STATUSES, ended_task_status as terminal_task_status, served_when_host_ended,
+};
 /// A refusal from the opener; `session_path_in_use` means the predecessor still holds the path's claim.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReopenError {
@@ -39,12 +34,6 @@ impl std::fmt::Display for ReopenError {
     }
 }
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-/// senpi#7426 `servedWhenHostEnded`: only a park written while its session was loaded (`live`, senpi#7020) counts as
-/// this watch's to reopen; an absent flag is a plain park (an idle sweep's, an unload's, an older host's) and stays
-/// this generation and every later one until a client opens or prompts it.
-pub fn served_when_host_ended(entry: &HandoverParkedEntry) -> bool {
-    entry.live == Some(true)
-}
 /// The per-entry parked-session record.
 pub trait HandoverParkedStore: Send + Sync {
     /// Every park, a claimed one that a host which died mid-reopen left behind included.
@@ -141,23 +130,6 @@ async fn inherited_parks(
                 || entry.parked_by.as_deref() != holder.map(|holder| holder.host_instance.as_str())
         })
         .collect()
-}
-/// The terminal `task_status` of an entry: its own overlay key wins, else the session context's.
-pub fn terminal_task_status(entry: &HandoverParkedEntry) -> Option<&str> {
-    let status = match entry
-        .context_overlay
-        .as_ref()
-        .and_then(Value::as_object)
-        .filter(|overlay| overlay.contains_key("task_status"))
-    {
-        Some(overlay) => overlay.get("task_status"),
-        None => entry
-            .session_context
-            .as_ref()
-            .and_then(|context| context.get("task_status")),
-    }
-    .and_then(Value::as_str)?;
-    TERMINAL_TASK_STATUSES.contains(&status).then_some(status)
 }
 pub async fn reopen_handover_parked_sessions(
     store: &dyn HandoverParkedStore,
