@@ -102,10 +102,9 @@ impl ReductionHandoff {
             let _active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
             if self.requests.load(Ordering::SeqCst) != request.id {
                 Next::Done
-            } else if self.activity.load(Ordering::SeqCst) != request.activity {
-                self.failures.store(0, Ordering::SeqCst);
-                Next::Done
-            } else if failure.code.as_deref() == Some(COMPACTION_USER_ABORT_CODE) {
+            } else if self.activity.load(Ordering::SeqCst) != request.activity
+                || failure.code.as_deref() == Some(COMPACTION_USER_ABORT_CODE)
+            {
                 self.failures.store(0, Ordering::SeqCst);
                 Next::Done
             } else {
