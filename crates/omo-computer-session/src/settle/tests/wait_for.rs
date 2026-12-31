@@ -332,3 +332,71 @@ fn a_wait_for_a_window_outside_the_scope_is_refused_before_it_waits() {
         "the scope bind at open and the read admission; the wait never ran"
     );
 }
+
+/// A label that counts up is the same element: it is gone when it left, not at its first change.
+#[test]
+fn an_element_with_a_new_label_is_not_gone() {
+    let loading = |title: &str| {
+        json!({"role": "window", "title": "Untitled - Notes", "children": [{
+            "role": "button", "native_role": "AXButton", "native_id": "progress", "title": title,
+        }]})
+    };
+    let empty = || json!({"role": "window", "title": "Untitled - Notes", "children": []});
+    let timeline = json!([
+        {"t_ms": 1_100, "window": "101", "kind": "AXValueChanged"},
+        {"t_ms": 1_200, "window": "101", "kind": "AXValueChanged"},
+    ]);
+    for (last, outcome) in [
+        (loading("Loading 5%"), WaitOutcome::Timeout),
+        (empty(), WaitOutcome::Matched),
+    ] {
+        let mut rig = Rig::new(json!({
+            "ax": {"101": loading("Loading 3%"), "102": empty()},
+            "ax_versions": {"101": [loading("Loading 4%"), last]},
+            "ax_notification_timeline": timeline,
+        }));
+        let tree = rig
+            .session
+            .observe(params(json!({"target": "101"})))
+            .expect("observe")
+            .tree;
+        let tree = tree.expect("tree");
+        let line = tree
+            .lines()
+            .find(|line| line.contains("Loading"))
+            .expect("line");
+        let reference = line
+            .split("[ref=")
+            .nth(1)
+            .and_then(|rest| rest.split(']').next())
+            .expect("ref");
+        let result = rig
+            .session
+            .wait_for(params(json!({
+                "target": "101",
+                "predicate": {"ref": reference, "state": "gone"},
+                "timeout": 5000
+            })))
+            .expect("waitFor");
+        assert_eq!(result.outcome, outcome);
+    }
+}
+
+/// The wait ends at its deadline while observer events keep coming.
+#[test]
+fn a_wait_ends_at_its_deadline_while_events_keep_coming() {
+    for predicate in [
+        json!({"text": "never"}),
+        json!({"window": {"state": "appeared", "title": "never"}}),
+    ] {
+        let mut rig = Rig::new(json!({}));
+        rig.flood();
+        let result = rig
+            .session
+            .wait_for(params(
+                json!({"target": "101", "predicate": predicate, "timeout": 1_000}),
+            ))
+            .expect("waitFor");
+        assert_eq!(result.outcome, WaitOutcome::Timeout, "{predicate}");
+    }
+}
