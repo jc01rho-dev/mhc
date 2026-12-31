@@ -1079,6 +1079,7 @@ pub async fn run(
         screen.borrow_mut().after_terminal_stop(&mut terminal, true);
         screen.borrow_mut().base_mut().reset_for_stop();
         screen.replace(mount_screen(&session, &mode.extension_ui, TuiMode::Regular, mode.active_theme().clone(), show_hardware_cursor, &right_click_paste, &document_lines, &dock_lines, &rendered).screen);
+        mode.set_mounted_renderer(screen.clone());
         screen.borrow_mut().base_mut().set_clear_on_shrink(clear_on_shrink);
         fullscreen = false;
         rendered.borrow_mut().0 = mode.render_frame(usize::from(terminal.columns()));
@@ -2344,5 +2345,71 @@ mod tests {
             "\x1b[97;1:3u"
         ])));
         assert!(input_has_content(&chunks(&["\x1b[200~paste\x1b[201~"])));
+    }
+
+    /// senpi writes the debug log on Shift+Ctrl+D. The mode renders through the screen the host
+    /// shares with it, so the key must not be handled while that screen is borrowed.
+    #[tokio::test]
+    async fn the_debug_key_renders_through_the_shared_screen_without_a_reentrant_borrow() {
+        use maho_interactive::interactive_mode::InteractiveMode;
+        use maho_test_support::faux::FauxScript;
+        use maho_test_support::faux_session::FauxSession;
+        struct Host;
+        impl EditorTuiHost for Host {
+            fn request_render(&self) {}
+            fn terminal_rows(&self) -> usize {
+                24
+            }
+        }
+        let handle = FauxSession::new(FauxScript {
+            name: "debug-key".into(),
+            prompt: String::new(),
+            responses: vec![],
+        })
+        .run_native_handle()
+        .await
+        .expect("private session");
+        let theme = maho_interactive::theme::Theme::builtin(
+            "dark",
+            maho_interactive::theme::ColorMode::Truecolor,
+        )
+        .expect("theme");
+        let mut mode = InteractiveMode::new(
+            Arc::new(handle.agent_session().clone()),
+            theme.clone(),
+            Rc::new(Host),
+        );
+        let directory = tempfile::tempdir().expect("directory");
+        let log = directory.path().join("debug.log");
+        mode.set_debug_log_path(Some(log.to_string_lossy().into_owned()));
+        let screen = Rc::new(RefCell::new(
+            maho_interactive::tui_renderer::create_interactive_tui(
+                maho_interactive::tui_renderer::InteractiveTuiOptions {
+                    tui_mode: maho_interactive::tui_renderer::TuiMode::Regular,
+                    show_hardware_cursor: false,
+                    bottom_shortcut: String::new(),
+                },
+                theme,
+            ),
+        ));
+        mode.set_mounted_renderer(screen.clone());
+        let root: Rc<RefCell<dyn Component>> = Rc::new(RefCell::new(
+            maho_tui::components::text::Text::with_padding("root", 0, 0),
+        ));
+        screen.borrow_mut().base_mut().set_focus(Some(root.clone()));
+        let mut terminal = ExitTerminal::default();
+        let consumed = route_terminal_input(
+            &screen,
+            &mut terminal,
+            &mut mode,
+            &root,
+            "\x1b[27;6;100~",
+            0,
+        );
+        assert!(consumed.is_none(), "the debug key is consumed by the route");
+        assert!(
+            log.exists(),
+            "the debug key renders through the shared screen and writes its log"
+        );
     }
 }

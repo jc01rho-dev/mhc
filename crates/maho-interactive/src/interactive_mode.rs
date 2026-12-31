@@ -1826,16 +1826,20 @@ impl InteractiveMode {
     pub fn set_terminal_dimensions(&self, columns: u16, rows: u16) {
         self.terminal_dimensions.set((columns, rows));
     }
-    /// The columns a mounted, visible side column leaves for the transcript and the dock.
+    /// The columns a mounted, visible side column leaves for the transcript and the dock. Callers
+    /// pass the terminal width; the fullscreen layout hands its chat viewport the pane width itself
+    /// and renders `render_document`/`render_dock` directly, so the subtraction happens once here.
     fn transcript_width(&self, terminal: usize) -> usize {
         // A fullscreen renderer borrows itself for the whole frame while it renders the mode, so
-        // asking the renderer again here panics; the mounted column exists only there.
-        let fullscreen = self.mounted_side_column.is_some()
-            && self
-                .mounted_renderer
-                .as_ref()
-                .and_then(std::rc::Weak::upgrade)
-                .is_some();
+        // ask it only while it is free; a mounted column exists only in fullscreen.
+        let fullscreen = self
+            .mounted_renderer
+            .as_ref()
+            .and_then(std::rc::Weak::upgrade)
+            .is_some_and(|renderer| match renderer.try_borrow() {
+                Ok(renderer) => !renderer.is_regular(),
+                Err(_) => self.mounted_side_column.is_some(),
+            });
         match &self.side_column {
             Some(column) if fullscreen && terminal >= column.min_columns => terminal
                 .saturating_sub((column.width)(terminal))
@@ -9685,25 +9689,25 @@ impl InteractiveMode {
                 }
                 applied
             },
-            |mode, applied| {
-                mode.clipboard_blocks_submission = false;
-                for result in applied {
-                    match result {
-                        Ok(CopyOutcome::Copied(sequence)) => {
-                            if let Some(sequence) = sequence {
-                                mode.pending_terminal_writes.push_str(&sequence);
-                            }
-                            mode.show_status("Copied selected message to clipboard".into());
-                        }
-                        Ok(CopyOutcome::Empty) => {
-                            mode.show_error("Selected entry has no text to copy")
-                        }
-                        Err(error) => mode.show_error(&error),
-                    }
-                }
-            },
+            |mode, applied| mode.finish_tree_copies(applied),
         );
         true
+    }
+
+    fn finish_tree_copies(&mut self, applied: Vec<Result<CopyOutcome, String>>) {
+        self.clipboard_blocks_submission = false;
+        for result in applied {
+            match result {
+                Ok(CopyOutcome::Copied(sequence)) => {
+                    if let Some(sequence) = sequence {
+                        self.pending_terminal_writes.push_str(&sequence);
+                    }
+                    self.show_status("Copied selected message to clipboard".into());
+                }
+                Ok(CopyOutcome::Empty) => self.show_error("Selected entry has no text to copy"),
+                Err(error) => self.show_error(&error),
+            }
+        }
     }
 
     fn park_tree_navigation(
@@ -19061,5 +19065,91 @@ mod tests {
             prepare_import_destination(&free, &session_dir).expect("free destination"),
             session_dir.join("other.jsonl")
         );
+    }
+
+    /// Builds a mode for the copy-frame tests: no extension UI and no provider call.
+    async fn copy_frame_mode() -> InteractiveMode {
+        use maho_test_support::{faux::FauxScript, faux_session::FauxSession};
+        struct Host;
+        impl maho_tui::components::editor::EditorTuiHost for Host {
+            fn request_render(&self) {}
+            fn terminal_rows(&self) -> usize {
+                24
+            }
+        }
+        let handle = FauxSession::new(FauxScript {
+            name: "copy-frame".into(),
+            prompt: String::new(),
+            responses: vec![],
+        })
+        .run_native_handle()
+        .await
+        .expect("private session");
+        InteractiveMode::new(
+            std::sync::Arc::new(handle.agent_session().clone()),
+            crate::theme::Theme::builtin("dark", crate::theme::ColorMode::Truecolor)
+                .expect("theme"),
+            std::rc::Rc::new(Host),
+        )
+    }
+
+    /// Records what the UI writes to the terminal that owns it.
+    #[derive(Default)]
+    struct RecordingTerminal {
+        writes: String,
+    }
+    impl maho_tui::terminal::Terminal for RecordingTerminal {
+        fn start(
+            &mut self,
+            _on_input: maho_tui::terminal::InputHandler,
+            _on_resize: maho_tui::terminal::ResizeHandler,
+        ) {
+        }
+        fn stop(&mut self) -> Result<(), maho_tui::terminal::TerminalError> {
+            Ok(())
+        }
+        fn drain_input(&mut self, _max_ms: u64, _idle_ms: u64) {}
+        fn write(&mut self, data: &str) {
+            self.writes.push_str(data);
+        }
+        fn columns(&self) -> u16 {
+            80
+        }
+        fn rows(&self) -> u16 {
+            24
+        }
+        fn kitty_protocol_active(&self) -> bool {
+            false
+        }
+        fn move_by(&mut self, _lines: i64) {}
+        fn hide_cursor(&mut self) {}
+        fn show_cursor(&mut self) {}
+        fn clear_line(&mut self) {}
+        fn clear_from_cursor(&mut self) {}
+        fn clear_screen(&mut self) {}
+        fn set_title(&mut self, _title: &str) {}
+        fn set_progress(&mut self, _active: bool) {}
+    }
+
+    /// senpi writes OSC 52 on the terminal the UI owns: a copy frame waits in the mode and the host
+    /// writes it once, never through process stdout.
+    #[tokio::test]
+    async fn osc52_copy_frames_wait_for_the_terminal_the_ui_owns() {
+        let frame = "\x1b]52;c;aGVsbG8=\x07";
+        let mut mode = copy_frame_mode().await;
+        let mut terminal = RecordingTerminal::default();
+
+        mode.finish_text_copy(
+            Ok(Some(frame.to_string())),
+            CopyFlash::Status("Copied!".into()),
+        );
+        mode.flush_terminal_writes(&mut terminal);
+        mode.flush_terminal_writes(&mut terminal);
+        assert_eq!(terminal.writes, frame);
+
+        mode.finish_tree_copies(vec![Ok(CopyOutcome::Copied(Some(frame.to_string())))]);
+        mode.flush_terminal_writes(&mut terminal);
+        mode.flush_terminal_writes(&mut terminal);
+        assert_eq!(terminal.writes, format!("{frame}{frame}"));
     }
 }
