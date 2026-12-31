@@ -69,7 +69,11 @@ fn proxy_retry_rung(record: &TaskRecord, failure_message: &str) -> Option<Resolv
             .count(),
         None => 1,
     };
-    (tries < 2).then(|| current.clone())
+    if tries < 2 {
+        Some(current.clone())
+    } else {
+        None
+    }
 }
 // A provider answer that no other model on the SAME provider can fix: the stored credential is
 // rejected (401, an invalid key, a lapsed subscription), has expired with only a fresh /login to renew

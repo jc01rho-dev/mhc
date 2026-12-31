@@ -165,7 +165,11 @@ fn channel_entries(
     }
     let since_ms = last_activity_ms(state_dir, &id, started_ms);
     let is_silent = now - since_ms >= CHILD_SILENCE_LIMIT_MS;
-    let silent = is_silent.then(|| json!({"id":id,"description":description,"sinceMs":since_ms}));
+    let silent = if is_silent {
+        Some(json!({"id":id,"description":description,"sinceMs":since_ms}))
+    } else {
+        None
+    };
     let check_in_ms = if is_silent {
         CHILD_SILENCE_LIMIT_MS
     } else {
