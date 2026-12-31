@@ -1093,7 +1093,7 @@ fn inherited_reasoning_fills_both_fields() {
         reasoning: Some("high".into()),
         ..base_model()
     };
-    let inherited = inherit_reasoning(&base_model(), Some(&current));
+    let inherited = inherit_reasoning(base_model(), Some(&current));
     assert_eq!(inherited.reasoning.as_deref(), Some("high"));
     assert_eq!(inherited.reasoning_effort.as_deref(), Some("high"));
 }

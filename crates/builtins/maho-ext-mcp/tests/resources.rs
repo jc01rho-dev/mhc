@@ -324,6 +324,7 @@ async fn templates_are_collected_from_the_server_and_round_trip_the_cache() {
     assert_eq!(templates.len(), 1);
     assert_eq!(templates[0]["uriTemplate"], "fixture://template/{id}");
     let catalog = McpCachedServerCatalog {
+        folder_free_hash: None,
         modern: false,
         config_hash: "hash".into(),
         credential_identity: None,

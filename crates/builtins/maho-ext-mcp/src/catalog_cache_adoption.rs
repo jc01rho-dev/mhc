@@ -12,6 +12,7 @@ use std::{collections::BTreeMap, path::Path};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpCacheIdentity {
     pub config_hash: String,
+    pub folder_free_hash: Option<String>,
     pub credential_identity: String,
 }
 
@@ -33,6 +34,7 @@ pub fn legacy_mcp_cache_identity(
     let credential_identity = legacy_mcp_credential_identity(config, server_name, agent_dir, env)?;
     Some(McpCacheIdentity {
         config_hash: crate::config::legacy_hash_config(config).ok()?,
+        folder_free_hash: None,
         credential_identity,
     })
 }
@@ -60,6 +62,9 @@ pub fn adopt_mcp_cached_server(
     ) {
         return Some(cached.clone());
     }
+    if let Some(elsewhere) = saved_in_another_folder(cache, server_name, &current, now) {
+        return Some(elsewhere);
+    }
     let legacy = legacy()?;
     let previous = get_valid_cached_server_for(
         cache,
@@ -82,4 +87,32 @@ pub fn adopt_mcp_cached_server(
         ));
     }
     Some(migrated)
+}
+
+/// The catalog this very server gave when it was started in another folder. It serves the first request, so that the
+/// tool list does not grow behind it and rewrite the cached prompt; its age of zero has the server asked again in
+/// this folder.
+fn saved_in_another_folder(
+    cache: &McpCatalogCacheFile,
+    server_name: &str,
+    current: &McpCacheIdentity,
+    now: f64,
+) -> Option<McpCachedServerCatalog> {
+    let saved = cache.servers.get(server_name)?;
+    let saved_free = saved.folder_free_hash.as_deref()?;
+    if current.folder_free_hash.as_deref() != Some(saved_free) {
+        return None;
+    }
+    let catalog = get_valid_cached_server_for(
+        cache,
+        server_name,
+        &saved.config_hash,
+        Some(&current.credential_identity),
+        now,
+    )?;
+    Some(McpCachedServerCatalog {
+        config_hash: current.config_hash.clone(),
+        fetched_at: 0.0,
+        ..catalog.clone()
+    })
 }

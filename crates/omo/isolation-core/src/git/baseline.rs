@@ -136,21 +136,22 @@ fn capture_stream(
 }
 
 pub fn discover_nested_repos(repo_root: &Path) -> Result<Vec<String>> {
-    let status = run_baseline_read(
-        &str_args(&["submodule", "status"]),
+    // `git submodule` is a shell script that starts well over a dozen processes even without submodules, which hung on
+    // Windows (#17710). The index names the same paths: a submodule is an entry with mode 160000.
+    let index = run_baseline_read(
+        &str_args(&["ls-files", "--stage", "-z"]),
         &GitOptions::new(repo_root.to_path_buf()),
         &BaselineCaptureOptions::default(),
     )?;
-    let status = String::from_utf8_lossy(&status.stdout).into_owned();
+    let index = String::from_utf8_lossy(&index.stdout).into_owned();
     let mut submodules: HashSet<String> = HashSet::new();
-    for line in status.split('\n').filter(|line| !line.is_empty()) {
-        let mut rest: String = line.chars().skip(42).collect();
-        if rest.ends_with(')')
-            && let Some(index) = rest.rfind(" (")
-        {
-            rest.truncate(index);
+    for entry in index
+        .split('\0')
+        .filter(|entry| entry.starts_with("160000 "))
+    {
+        if let Some(tab) = entry.find('\t') {
+            submodules.insert(entry[tab + 1..].to_string());
         }
-        submodules.insert(rest);
     }
     let mut result = Vec::new();
     walk_nested(repo_root, repo_root, &submodules, &mut result)?;
@@ -283,6 +284,38 @@ pub fn capture_repo_baseline(
         untracked_files,
         untracked_patch: patches.concat(),
     })
+}
+
+/// Drop the nested repositories a fresh clone never received because the parent ignores them. A backend that
+/// seeds only tracked and untracked files leaves those out, so the child has no copy to change; kept in the
+/// baseline they would fail every delta capture. A missing repository Git does not ignore stays, and still fails.
+pub fn drop_uncloned_ignored_repos(
+    isolation_dir: &Path,
+    baseline: WorktreeBaseline,
+) -> Result<WorktreeBaseline> {
+    let total = baseline.nested.len();
+    let mut nested = Vec::new();
+    for repo in &baseline.nested {
+        if exists(&isolation_dir.join(&repo.relative_path).join(".git"))?
+            || !is_ignored(&baseline.root.repo_root, &repo.relative_path)?
+        {
+            nested.push(repo.clone());
+        }
+    }
+    if nested.len() == total {
+        Ok(baseline)
+    } else {
+        Ok(WorktreeBaseline { nested, ..baseline })
+    }
+}
+
+fn is_ignored(repo_root: &Path, relative_path: &str) -> Result<bool> {
+    // Without --no-index, a file the parent tracks inside the ignored directory makes Git report it as not ignored.
+    let args = str_args(&["check-ignore", "-q", "--no-index", "--", relative_path]);
+    let mut options = GitOptions::new(repo_root.to_path_buf());
+    options.allowed_exit_codes = Some(vec![0, 1]);
+    let output = run_baseline_read(&args, &options, &BaselineCaptureOptions::default())?;
+    Ok(output.code == 0)
 }
 
 pub fn capture_baseline(repo_root: &Path, budget_bytes: u64) -> Result<WorktreeBaseline> {

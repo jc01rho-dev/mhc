@@ -91,6 +91,12 @@ impl ExtensionUi for LifecycleUi {
         }
         self.inner.supports_secret_input()
     }
+    fn single_dialog(&self) -> bool {
+        if self.runtime.assert_active().is_err() {
+            return false;
+        }
+        self.inner.single_dialog()
+    }
     fn input_secret<'a>(
         &'a self,
         title: &'a str,

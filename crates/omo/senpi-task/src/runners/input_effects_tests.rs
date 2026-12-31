@@ -59,6 +59,8 @@ fn steer(message: &str, id: Option<&str>) -> InputCommand {
         message: message.to_string(),
         streaming_behavior: None,
         client_message_id: id.map(str::to_string),
+        expand_prompt_templates: None,
+        unknown_command_as_text: false,
     }
 }
 
@@ -126,6 +128,8 @@ fn ids_are_persisted_before_writes_and_never_reused() {
         message: "initial".into(),
         streaming_behavior: None,
         client_message_id: None,
+        expand_prompt_templates: None,
+        unknown_command_as_text: false,
     })
     .expect("send");
     let reloaded = reload(&fx.store);
@@ -304,6 +308,8 @@ fn an_earlier_run_input_is_not_delivered_into_a_later_run() {
         message: "old run".into(),
         streaming_behavior: None,
         client_message_id: None,
+        expand_prompt_templates: None,
+        unknown_command_as_text: false,
     };
     assert!(first.send(prompt).expect_err("uncertain").is_uncertain());
     bump_run_epoch(&fx.store);
@@ -620,4 +626,102 @@ fn uncertain_inputs_round_trip_through_the_record_parser() {
     assert_eq!(inputs[0].kind, InputCommandType::Steer);
     assert_eq!(inputs[0].message, "kept");
     assert_eq!(inputs[0].client_message_id, "ps-9");
+}
+
+#[test]
+fn slash_text_options_survive_the_uncertain_input_round_trip() {
+    for (message, expand, as_text, wire) in [
+        (
+            "/goal pause",
+            Some(false),
+            false,
+            serde_json::json!({"type": "steer", "message": "/goal pause", "clientMessageId": "ps-opt", "expandPromptTemplates": false}),
+        ),
+        (
+            "/skill:ulw-loop",
+            None,
+            true,
+            serde_json::json!({"type": "steer", "message": "/skill:ulw-loop", "clientMessageId": "ps-opt", "unknownCommandAsText": true}),
+        ),
+    ] {
+        let fx = fixture();
+        let first = effects(&fx.store, |_| Err(timeout()), None);
+        first.stop_retrying();
+        assert!(
+            first
+                .send(InputCommand {
+                    kind: InputCommandType::Steer,
+                    message: message.to_string(),
+                    streaming_behavior: None,
+                    client_message_id: Some("ps-opt".to_string()),
+                    expand_prompt_templates: expand,
+                    unknown_command_as_text: as_text,
+                })
+                .expect_err("uncertain")
+                .is_uncertain()
+        );
+        let record = reload(&fx.store).load(TASK).expect("load").expect("record");
+        let inputs = record.uncertain_inputs.expect("uncertain");
+        assert_eq!(inputs[0].expand_prompt_templates, expand);
+        assert_eq!(inputs[0].unknown_command_as_text, as_text);
+        let stored = serde_json::to_value(&inputs[0]).expect("json");
+        assert_eq!(stored["message"], message);
+        assert_eq!(
+            stored.get("expandPromptTemplates").is_some(),
+            expand.is_some()
+        );
+        assert_eq!(stored.get("unknownCommandAsText").is_some(), as_text);
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&sent);
+        effects(
+            &reload(&fx.store),
+            move |command| {
+                seen.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(command.wire());
+                Ok(())
+            },
+            None,
+        )
+        .reconcile();
+        assert_eq!(
+            *sent.lock().unwrap_or_else(PoisonError::into_inner),
+            vec![wire]
+        );
+    }
+}
+
+#[test]
+fn uncertain_inputs_without_text_options_parse_as_defaults() {
+    use crate::store::input_effects_parse::parse_uncertain_inputs;
+    let missing = serde_json::json!([
+        {"type": "steer", "message": "/goal pause", "clientMessageId": "ps-1"}
+    ]);
+    let parsed = parse_uncertain_inputs(Some(&missing))
+        .expect("parse")
+        .expect("inputs");
+    assert_eq!(parsed[0].expand_prompt_templates, None);
+    assert!(!parsed[0].unknown_command_as_text);
+    let present = serde_json::json!([
+        {"type": "steer", "message": "/goal pause", "clientMessageId": "ps-1", "expandPromptTemplates": false, "unknownCommandAsText": true}
+    ]);
+    let parsed = parse_uncertain_inputs(Some(&present))
+        .expect("parse")
+        .expect("inputs");
+    assert_eq!(parsed[0].expand_prompt_templates, Some(false));
+    assert!(parsed[0].unknown_command_as_text);
+    let bad_expand = serde_json::json!([
+        {"type": "steer", "message": "m", "clientMessageId": "ps-1", "expandPromptTemplates": "no"}
+    ]);
+    assert_eq!(
+        parse_uncertain_inputs(Some(&bad_expand)).expect_err("expand"),
+        "expandPromptTemplates is not a boolean"
+    );
+    let bad_text = serde_json::json!([
+        {"type": "steer", "message": "m", "clientMessageId": "ps-1", "unknownCommandAsText": 1}
+    ]);
+    assert_eq!(
+        parse_uncertain_inputs(Some(&bad_text)).expect_err("text"),
+        "unknownCommandAsText is not a boolean"
+    );
 }

@@ -62,6 +62,7 @@ async fn spawns_zero_interpreter_probe_processes_during_session_start() {
         RuntimePreparationOptions {
             cwd: &cwd,
             home_dir: &home,
+            agent_dir: None,
             environment: &Default::default(),
             event: &event,
             session_file: Some(&root.path().join("session.jsonl")),

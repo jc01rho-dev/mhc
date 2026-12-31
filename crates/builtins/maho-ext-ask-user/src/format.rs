@@ -3,15 +3,49 @@ use maho_ext_api::{
     Question, QuestionAnswer, QuestionResolvedBy, QuestionResponse, QuestionStatus,
 };
 use serde_json::{Map, Value, json};
-fn answer_body(answer: &QuestionAnswer) -> Option<String> {
+fn typed_text(answer: &QuestionAnswer) -> Option<&str> {
+    answer
+        .text
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+}
+
+/// The user's note beside the ticked options of a multi-select question (senpi#8211). On a
+/// single-select question a picked option wins over typed text, as before.
+fn note_beside_picks<'a>(
+    answer: &'a QuestionAnswer,
+    question: Option<&Question>,
+) -> Option<&'a str> {
+    if !question.is_some_and(|question| question.multi_select) || answer.selected.is_empty() {
+        return None;
+    }
+    let text = typed_text(answer)?;
+    (!answer.selected.iter().any(|label| label.as_str() == text)).then_some(text)
+}
+
+fn answer_body(answer: &QuestionAnswer, question: Option<&Question>) -> Option<String> {
     if !answer.selected.is_empty() {
-        Some(answer.selected.join(", "))
-    } else {
-        answer
-            .text
-            .as_ref()
-            .map(|text| text.trim().to_owned())
-            .filter(|text| !text.is_empty())
+        let picks = answer.selected.join(", ");
+        return Some(match note_beside_picks(answer, question) {
+            Some(note) => format!("{picks}; {note}"),
+            None => picks,
+        });
+    }
+    typed_text(answer).map(str::to_owned)
+}
+
+fn selected_answers(answer: &QuestionAnswer, question: Option<&Question>) -> Vec<String> {
+    if !answer.selected.is_empty() {
+        let mut selected = answer.selected.clone();
+        if let Some(note) = note_beside_picks(answer, question) {
+            selected.push(note.to_owned());
+        }
+        return selected;
+    }
+    match typed_text(answer) {
+        Some(text) => vec![text.to_owned()],
+        None => Vec::new(),
     }
 }
 pub fn status_name(status: QuestionStatus) -> &'static str {
@@ -39,19 +73,14 @@ pub fn format_result_details(
     for (id, answer) in &response.answers {
         match variant {
             AskUserVariant::Codex => {
-                let selected = if !answer.selected.is_empty() {
-                    answer.selected.clone()
-                } else {
-                    answer_body(answer).into_iter().collect()
-                };
+                let question = questions.iter().find(|question| question.id == *id);
+                let selected = selected_answers(answer, question);
                 answers.insert(id.clone(), json!({"answers":selected}));
             }
             AskUserVariant::Claude => {
-                if let Some(body) = answer_body(answer) {
-                    let key = questions
-                        .iter()
-                        .find(|question| question.id == *id)
-                        .map_or(id.as_str(), |question| question.question.as_str());
+                let question = questions.iter().find(|question| question.id == *id);
+                if let Some(body) = answer_body(answer, question) {
+                    let key = question.map_or(id.as_str(), |question| question.question.as_str());
                     answers.insert(key.into(), body.into());
                 }
             }
@@ -89,20 +118,22 @@ fn answered_lines(response: &QuestionResponse, questions: &[Question]) -> Vec<St
     let mut lines = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for question in questions {
-        if let Some(body) = response.answers.get(&question.id).and_then(answer_body) {
+        if let Some(body) = response
+            .answers
+            .get(&question.id)
+            .and_then(|answer| answer_body(answer, Some(question)))
+        {
             lines.push(format!("{}: {body}", question.header));
             seen.insert(question.id.as_str());
         }
     }
     for (id, answer) in &response.answers {
-        if !seen.contains(id.as_str())
-            && let Some(body) = answer_body(answer)
-        {
-            let header = questions
-                .iter()
-                .find(|question| question.id == *id)
-                .map_or(id.as_str(), |question| question.header.as_str());
-            lines.push(format!("{header}: {body}"));
+        if !seen.contains(id.as_str()) {
+            let question = questions.iter().find(|question| question.id == *id);
+            if let Some(body) = answer_body(answer, question) {
+                let header = question.map_or(id.as_str(), |question| question.header.as_str());
+                lines.push(format!("{header}: {body}"));
+            }
         }
     }
     lines

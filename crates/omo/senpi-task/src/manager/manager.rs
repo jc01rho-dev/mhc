@@ -58,8 +58,8 @@ use crate::runners::types::RpcRunnerSpec;
 use crate::shared::DagTaskOwner;
 use crate::state::{
     IsolationRecord, ResidencyState, SpawnSpecV1, TaskRecord, TaskRunStats, TaskSpawnSpec,
-    TaskStatus, TaskTransition, create_task_record, parse_task_id, resolved_reasoning_fields,
-    sync_task_id_floor,
+    TaskStatus, TaskTransition, create_task_record, inherit_reasoning, parse_task_id,
+    resolved_reasoning_fields, sync_task_id_floor,
 };
 use crate::steering::{
     CancelOptions, CancelOutcome, DestructionPort, InterruptOutcome, RevivalAdmission, SendInput,
@@ -4871,7 +4871,8 @@ impl Inner {
                     crate::manager::start_credentials_refusal::chain_without_refusing_provider(
                         &record, refusal,
                     );
-                let next = chain.first()?.clone();
+                let next =
+                    inherit_reasoning(chain.first()?.clone(), record.resolved_model.as_ref());
                 (next, chain[1..].to_vec())
             }
             None => {
@@ -4879,7 +4880,10 @@ impl Inner {
                     &record,
                     &failure.message,
                 );
-                let next = candidates.remaining.first()?.clone();
+                let next = inherit_reasoning(
+                    candidates.remaining.first()?.clone(),
+                    record.resolved_model.as_ref(),
+                );
                 (next, candidates.chain_after_hop())
             }
         };
@@ -5753,7 +5757,10 @@ impl Inner {
             &record,
             &input.failure.message,
         );
-        let next_model = candidates.remaining.first()?.clone();
+        let next_model = inherit_reasoning(
+            candidates.remaining.first()?.clone(),
+            record.resolved_model.as_ref(),
+        );
         let state = lock(&self.state);
         let live = state.live.get(&input.task_id)?;
         if !Arc::ptr_eq(&live.handle, &input.handle) {

@@ -160,6 +160,19 @@ fn an_unknown_name_and_an_empty_profile_carry_their_reason() {
 }
 
 #[test]
+fn a_listed_colon_tagged_model_keeps_its_name_in_the_rung_view() {
+    let view = describe_model_profile(
+        &json!({"model_profile": "mine", "model_profiles": {"mine": {"models": ["ollama/model:max"]}}}),
+        &available(&["ollama/model:max"]),
+    );
+    assert_eq!(view.profile, "mine");
+    assert_eq!(view.applied.as_deref(), Some("ollama/model:max"));
+    assert_eq!(view.rungs.len(), 1);
+    assert_eq!(view.rungs[0].model, "ollama/model:max");
+    assert_eq!(view.rungs[0].state, ModelProfileRungState::Applied);
+}
+
+#[test]
 fn a_default_lane_that_cannot_resolve_reports_its_rungs_as_no_login() {
     // With the execution gate on, the Fable rung reads as excluded by it instead of no login.
     let view = describe_model_profile(

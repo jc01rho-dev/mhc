@@ -204,7 +204,7 @@ pub async fn execute_mcp_catalog_entry(
                     ),
                 ),
                 structured_content: None,
-                is_error: None,
+                is_error: Some(true),
             })
         }
         super::call::McpCallOutcome::Called {

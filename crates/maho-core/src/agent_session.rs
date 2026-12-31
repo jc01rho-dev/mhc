@@ -26423,6 +26423,7 @@ impl AgentSession {
         }
         self.agent
             .set_abort_server_side_fallback(Some(self.abort_server_side_fallback_enabled()));
+        self.state().required_compaction_admission_error = None;
         self.flush_model_switch_markers();
         // The agent's run starts without another wait, so from here an abort reaches it.
         drop(scheduled);
@@ -26442,10 +26443,17 @@ impl AgentSession {
         }
         drop(_work);
         drop(_admission);
+        // Read, not taken: the settle below decides this end's continuation from it, and clears it.
+        let required_compaction_error = self.state().required_compaction_admission_error.clone();
         if finish_error.is_none() || self.agent.signal().is_none() {
             self.emit_agent_settled().await;
         }
         if let Some(error) = finish_error {
+            return Err(ContinueSessionError::Failed(error));
+        }
+        // A continuation has no `prompt()` caller to reject: a notice stranded behind its failed
+        // compaction must surface here, and the stored rejection must not outlive the turn.
+        if let Some(error) = required_compaction_error {
             return Err(ContinueSessionError::Failed(error));
         }
         Ok(())
@@ -29113,6 +29121,7 @@ impl AgentSession {
         self.hydrate_runtime_messages_for_run_offloaded().await;
         self.agent
             .set_abort_server_side_fallback(Some(self.abort_server_side_fallback_enabled()));
+        self.state().required_compaction_admission_error = None;
         // senpi `_promptAgent` (senpi#6524): a switch noted while idle is written before the request
         // an extension message starts.
         if !self.is_streaming() {
@@ -29140,10 +29149,17 @@ impl AgentSession {
         }
         drop(_work);
         drop(_admission);
+        // Read, not taken: the settle below decides this end's continuation from it, and clears it.
+        let required_compaction_error = self.state().required_compaction_admission_error.clone();
         if finish_error.is_none() || self.agent.signal().is_none() {
             self.emit_agent_settled().await;
         }
         if let Some(error) = finish_error {
+            return Err(error);
+        }
+        // A wake turn has no `prompt()` caller to reject: a notice stranded behind its failed
+        // compaction must surface as the turn's error, and the stored rejection must not outlive it.
+        if let Some(error) = required_compaction_error {
             return Err(error);
         }
         Ok(true)
@@ -29814,6 +29830,7 @@ impl AgentSession {
         lock(&self.mcp_wire_status_retention).take();
         lock(&self.extension_rpc_event_forwarding).take();
         lock(&self.extension_rpc_event_listeners).clear();
+        *lock(&self.control_endpoint_host) = None;
         {
             // senpi#7785 (PR #7801, ledger row 150): a bare dispose() delivers `session_shutdown` before retiring the
             // generation, so a built-in timer (the handoff hint's prompt-cache ping) stops with the session instead
@@ -29840,6 +29857,7 @@ impl AgentSession {
                 runner.invalidate(
                     "This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx after ctx.newSession(), ctx.fork(), ctx.switchSession(), or ctx.reload(). For newSession, fork, and switchSession, move post-replacement work into withSession and use the ctx passed to withSession. For reload, do not use the old ctx after await ctx.reload().",
                 );
+                let _ = runner.runtime.dispose_providers();
             }
         }
         // In-process offload jobs are closed with the child: replacement awaits both before the next session runs.
@@ -29878,6 +29896,11 @@ impl AgentSession {
             state.base_system_prompt = String::new();
             state.resolved_system_prompt = None;
             state.abort_provenance = Default::default();
+            state.extension_runner_snapshot = None;
+            state.extension_tool_context = None;
+            state.extension_command_catalog = None;
+            state.extension_bound_ui = None;
+            state.extension_commands.clear();
         }
         self.with_session_manager_mut(|manager| manager.dispose());
         maho_tool_child::allocator::reclaim_unused_heap();

@@ -9,6 +9,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use maho_agent::shell_lookup::SYSTEM_SHELL;
+
 pub const KERNEL_BASH_ENV: &str = "SENPI_KERNEL_BASH";
 pub const GIT_BASH_PATH_ENV: &str = "SENPI_GIT_BASH_PATH";
 
@@ -389,10 +391,12 @@ pub fn kernel_shell_env_with_bun(
     };
     let windows = options.windows.unwrap_or(cfg!(windows));
     let bash = if windows {
+        // `shellPath: "system"` asks for the shell of this machine (senpi#10005), which is
+        // the default here, so it falls through like an unset `shellPath`.
         let configured = options
             .read_shell_path
             .and_then(|read| read())
-            .filter(|value| !value.is_empty())
+            .filter(|value| !value.is_empty() && value != SYSTEM_SHELL)
             .or_else(|| {
                 env_value_ci(base, GIT_BASH_PATH_ENV)
                     .cloned()
@@ -524,9 +528,12 @@ fn is_bash_like(path: &str) -> bool {
 
 // The WSL launcher is <SystemRoot>\System32\bash.exe (or Sysnative for a 32-bit process),
 // whatever the Windows directory is called; C:\Windows covers an environment without
-// SystemRoot.
+// SystemRoot. The Store puts a second one on PATH.
 fn is_wsl_launcher(path: &str, system_root: Option<&str>) -> bool {
     let file = comparable(path);
+    if file.ends_with(&comparable(r"\Microsoft\WindowsApps\bash.exe")) {
+        return true;
+    }
     let mut roots: Vec<&str> = vec![r"C:\Windows"];
     if let Some(root) = system_root.filter(|root| !root.is_empty()) {
         roots.push(root);
