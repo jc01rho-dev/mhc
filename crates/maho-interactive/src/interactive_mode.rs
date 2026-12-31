@@ -1828,11 +1828,14 @@ impl InteractiveMode {
     }
     /// The columns a mounted, visible side column leaves for the transcript and the dock.
     fn transcript_width(&self, terminal: usize) -> usize {
-        let fullscreen = self
-            .mounted_renderer
-            .as_ref()
-            .and_then(std::rc::Weak::upgrade)
-            .is_some_and(|renderer| !renderer.borrow().is_regular());
+        // A fullscreen renderer borrows itself for the whole frame while it renders the mode, so
+        // asking the renderer again here panics; the mounted column exists only there.
+        let fullscreen = self.mounted_side_column.is_some()
+            && self
+                .mounted_renderer
+                .as_ref()
+                .and_then(std::rc::Weak::upgrade)
+                .is_some();
         match &self.side_column {
             Some(column) if fullscreen && terminal >= column.min_columns => terminal
                 .saturating_sub((column.width)(terminal))
