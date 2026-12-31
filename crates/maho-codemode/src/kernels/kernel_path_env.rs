@@ -9,6 +9,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use maho_agent::shell_lookup::SYSTEM_SHELL;
+
 pub const KERNEL_BASH_ENV: &str = "SENPI_KERNEL_BASH";
 pub const GIT_BASH_PATH_ENV: &str = "SENPI_GIT_BASH_PATH";
 
@@ -389,10 +391,12 @@ pub fn kernel_shell_env_with_bun(
     };
     let windows = options.windows.unwrap_or(cfg!(windows));
     let bash = if windows {
+        // `shellPath: "system"` asks for the shell of this machine (senpi#10005), which is
+        // the default here, so it falls through like an unset `shellPath`.
         let configured = options
             .read_shell_path
             .and_then(|read| read())
-            .filter(|value| !value.is_empty())
+            .filter(|value| !value.is_empty() && value != SYSTEM_SHELL)
             .or_else(|| {
                 env_value_ci(base, GIT_BASH_PATH_ENV)
                     .cloned()

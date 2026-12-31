@@ -22,7 +22,8 @@ use super::super::types::{
 };
 use super::super::utils::output_capture::{OutputCapture, OutputCaptureHandlers};
 use crate::shell_lookup::{
-    configured_bash, find_system_unix_bash, find_system_windows_bash, shell_behind_git_launcher,
+    SYSTEM_SHELL, configured_bash, find_system_unix_bash, find_system_windows_bash,
+    shell_behind_git_launcher,
 };
 
 const MAX_TIMEOUT_MS: u64 = 2_147_483_647;
@@ -416,7 +417,7 @@ pub(super) fn run_command_bounded(
 pub(crate) fn get_shell_config(
     custom_shell_path: Option<&str>,
 ) -> Result<ShellConfig, ExecutionError> {
-    if let Some(custom) = custom_shell_path {
+    if let Some(custom) = custom_shell_path.filter(|path| *path != SYSTEM_SHELL) {
         if path_exists(custom) {
             return ok(get_bash_shell_config(custom));
         }
