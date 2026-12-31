@@ -173,7 +173,8 @@ fn hold_codes(keys: &[KeyName]) -> CoreResult<Vec<u16>> {
     let strokes = keys
         .iter()
         .map(|&key| {
-            named_virtual_key(key).map_or_else(|| char_stroke(key), |vk| Ok(Stroke::plain(vk)))
+            named_virtual_key(key)
+                .map_or_else(|| char_stroke(key, None), |vk| Ok(Stroke::plain(vk)))
         })
         .collect::<CoreResult<Vec<_>>>()?;
     Ok(chord_virtual_keys(&strokes))
