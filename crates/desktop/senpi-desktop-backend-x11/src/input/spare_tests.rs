@@ -8,14 +8,14 @@ use senpi_desktop_core::error::{CoreResult, DesktopError, ErrorCode};
 use senpi_desktop_core::types::Target;
 use xkeysym::Keysym;
 
+use super::X11Input;
 use super::fake::{
-    three_group_keymap, wide_keymap, Call, FakeInputServer, KEY_A, KEY_LEVEL3, KEY_Q, SPARE_1,
-    SPARE_2,
+    Call, FakeInputServer, KEY_A, KEY_LEVEL3, KEY_Q, SPARE_1, SPARE_2, three_group_keymap,
+    wide_keymap,
 };
 use super::keys::Stroke;
 use super::server::{FakeInput, SentEvent};
 use super::tests::fake_key;
-use super::X11Input;
 
 /// The keysyms of U+D55C and U+AE00 ("Hangul" in Hangul).
 const HAN: u32 = 0x0100_d55c;
@@ -148,6 +148,28 @@ fn a_failure_midway_restores_the_keymap() {
         error.message
     );
     assert_keymap_restored(&input);
+}
+
+#[test]
+fn a_failed_text_flushes_the_keys_before_waiting_for_their_lookups() {
+    let mut input = input();
+    // The press of the second character fails, so the normal flush at the end
+    // of delivery never runs.
+    input.server.fail_at.set(Some(2));
+
+    assert!(type_text(&mut input, "\u{d55c}\u{ae00}").is_err());
+
+    let calls = input.server.calls();
+    let await_at = calls
+        .iter()
+        .position(|&call| call == Call::AwaitLookups)
+        .expect("the keymap wait");
+    let flushes = input.server.flushes();
+    assert!(
+        flushes.contains(&await_at),
+        "queued keys must be flushed before the lookup wait: calls={calls:?} flushes={flushes:?}"
+    );
+    assert_eq!(calls[await_at + 1], Call::SetKeysym(SPARE_1, 0));
 }
 
 #[test]

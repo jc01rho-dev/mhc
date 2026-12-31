@@ -12,10 +12,11 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse as kbm;
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
 use super::held::{HeldKey, Route};
+use super::holds::hold_codes;
 use super::native::Window;
 use super::typing::desktop_unit;
 use super::typing_progress::run_text_steps;
-use super::{keys, messages, Win32Input};
+use super::{Win32Input, keys, messages};
 use crate::delivery::TextUnit;
 use crate::integrity::{self, IntegrityRid};
 use crate::stop_path::chord;
@@ -290,6 +291,17 @@ fn release_all_posts_the_release_of_a_key_left_held() {
         [(wm::WM_KEYUP, usize::from(keys::VK_SHIFT))]
     );
     assert!(input.held.is_empty());
+}
+
+#[test]
+fn hold_codes_look_up_a_character_through_the_receivers_thread() {
+    let probe = ProbeWindow::new("SenpiHoldCodesProbe");
+    let window = Window::from_hwnd(probe.hwnd).unwrap();
+    assert_eq!(
+        hold_codes(&[KeyName::Char('a')], Some(window)),
+        hold_codes(&[KeyName::Char('a')], None)
+    );
+    assert!(hold_codes(&[KeyName::Ctrl, KeyName::Char('a')], Some(window)).is_ok());
 }
 
 #[test]

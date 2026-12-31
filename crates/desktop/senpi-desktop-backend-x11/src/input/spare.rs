@@ -5,9 +5,9 @@
 use senpi_desktop_core::error::{CoreResult, DesktopError};
 use xkeysym::Keysym;
 
+use super::X11Input;
 use super::keys::{Layout, TextKey};
 use super::server::InputServer;
-use super::X11Input;
 
 /// A spare keycode and the keysym this backend put on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +85,10 @@ impl<S: InputServer> X11Input<S> {
         if self.bindings.is_empty() {
             return Ok(());
         }
+        // The keys sent through these keycodes must reach the server before
+        // clients are given time to look them up, not at the round trip after
+        // the wait.
+        self.server.flush()?;
         self.server.await_key_lookups();
         let keymap = self.server.keymap().map_err(still_bound)?;
         let empty = vec![Keysym::NoSymbol.raw(); usize::from(keymap.keysyms_per_keycode).max(1)];

@@ -132,6 +132,8 @@ pub enum Call {
 
 pub struct FakeInputServer {
     pub calls: RefCell<Vec<Call>>,
+    /// Indices into `calls` at which the queued requests were flushed.
+    flushes: RefCell<Vec<usize>>,
     pub active: Cell<Option<Window>>,
     pub focus: Cell<Window>,
     pub pointer: Cell<(i16, i16)>,
@@ -169,6 +171,7 @@ impl FakeInputServer {
     pub fn new(active: Option<Window>) -> Self {
         Self {
             calls: RefCell::default(),
+            flushes: RefCell::default(),
             active: Cell::new(active),
             focus: Cell::new(active.unwrap_or(ROOT)),
             pointer: Cell::new((0, 0)),
@@ -254,6 +257,12 @@ impl FakeInputServer {
 
     pub fn calls(&self) -> Vec<Call> {
         self.calls.borrow().clone()
+    }
+
+    /// The call positions at which a flush happened, so tests can tell that
+    /// queued requests reached the server before a later call.
+    pub fn flushes(&self) -> Vec<usize> {
+        self.flushes.borrow().clone()
     }
 
     pub fn without_ewmh_activation(self) -> Self {
@@ -414,6 +423,7 @@ impl InputServer for FakeInputServer {
     }
 
     fn flush(&self) -> CoreResult<()> {
+        self.flushes.borrow_mut().push(self.calls.borrow().len());
         if let Some(point) = self.pointer_after_flush.take() {
             self.pointer.set(point);
         }

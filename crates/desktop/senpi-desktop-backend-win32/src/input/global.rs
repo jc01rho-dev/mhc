@@ -8,10 +8,10 @@
 use senpi_desktop_core::backend::{MouseButton, PointerEvent};
 use senpi_desktop_core::error::{CoreResult, DesktopError};
 
-use super::dispatch::{to_physical, Via, Win32Input};
+use super::dispatch::{Via, Win32Input, to_physical};
 use super::held::{HeldButton, Route};
 use super::keys::modifier_virtual_keys;
-use super::messages::{scroll_steps, WHEEL_DELTA};
+use super::messages::{WHEEL_DELTA, scroll_steps};
 use super::native::{self, Window};
 use super::system;
 
@@ -82,7 +82,12 @@ impl Win32Input {
 
     /// The physical point of a button press or wheel. Without a `target` that
     /// was already checked, the window under the point must not be elevated.
-    fn reachable_point(&self, x: f64, y: f64, target: Option<Window>) -> CoreResult<(i32, i32)> {
+    pub(super) fn reachable_point(
+        &self,
+        x: f64,
+        y: f64,
+        target: Option<Window>,
+    ) -> CoreResult<(i32, i32)> {
         let point = to_physical(x, y)?;
         if target.is_none() {
             if let Some(window) = native::root_at(point) {

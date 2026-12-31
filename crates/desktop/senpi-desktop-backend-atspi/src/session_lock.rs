@@ -17,6 +17,7 @@ use zbus::{Connection, Proxy};
 const PROBE_BUDGET: Duration = Duration::from_millis(500);
 
 const LOGIND: &str = "org.freedesktop.login1";
+const SCREENSAVER: &str = "org.freedesktop.ScreenSaver";
 /// The caller's own session, or the user's graphical one for a caller outside
 /// every session (a user service).
 const OWN_SESSION: &str = "/org/freedesktop/login1/session/auto";
@@ -122,20 +123,58 @@ fn ask(runtime: &Runtime, kept: &mut Option<Connection>, bus: Bus) -> Result<boo
 /// when it is graphical, else the user's display session, so that a process
 /// started over ssh sees the desktop's lock and not its own terminal's.
 async fn locked_hint(connection: &Connection) -> zbus::Result<bool> {
-    let own = proxy(connection, OWN_SESSION, "org.freedesktop.login1.Session").await?;
+    let own = proxy(
+        connection,
+        LOGIND,
+        OWN_SESSION,
+        "org.freedesktop.login1.Session",
+    )
+    .await?;
     let kind: zbus::Result<String> = own.get_property("Type").await;
-    if kind.is_ok_and(|kind| is_graphical(&kind)) {
+    let own_graphical = kind.as_ref().is_ok_and(|kind| is_graphical(kind));
+    if own_graphical {
         return own.get_property("LockedHint").await;
     }
-    let user = proxy(connection, OWN_USER, "org.freedesktop.login1.User").await?;
+    let user = proxy(connection, LOGIND, OWN_USER, "org.freedesktop.login1.User").await?;
     let (id, path): (String, OwnedObjectPath) = user.get_property("Display").await?;
-    if id.is_empty() {
-        return own.get_property("LockedHint").await;
+    match hint_source(own_graphical, &id) {
+        HintSource::Own => own.get_property("LockedHint").await,
+        HintSource::Display(_) => {
+            proxy(
+                connection,
+                LOGIND,
+                path.as_str(),
+                "org.freedesktop.login1.Session",
+            )
+            .await?
+            .get_property("LockedHint")
+            .await
+        }
+        HintSource::Screensaver => Err(zbus::Error::Failure(
+            "the user has no graphical session whose LockedHint describes the screen".to_owned(),
+        )),
     }
-    proxy(connection, path.as_str(), "org.freedesktop.login1.Session")
-        .await?
-        .get_property("LockedHint")
-        .await
+}
+
+/// Where logind's `LockedHint` for the user's screen comes from: the caller's
+/// own session only when it is graphical (never an ssh terminal), else the
+/// user's display session; when the user has none, logind cannot answer and
+/// the screensaver must.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HintSource<'a> {
+    Own,
+    Display(&'a str),
+    Screensaver,
+}
+
+fn hint_source(own_graphical: bool, display_id: &str) -> HintSource<'_> {
+    if own_graphical {
+        HintSource::Own
+    } else if display_id.is_empty() {
+        HintSource::Screensaver
+    } else {
+        HintSource::Display(display_id)
+    }
 }
 
 fn is_graphical(session_type: &str) -> bool {
@@ -146,11 +185,12 @@ fn is_graphical(session_type: &str) -> bool {
 /// nothing reads the connection between probes.
 async fn proxy(
     connection: &Connection,
+    destination: &'static str,
     path: &str,
     interface: &'static str,
 ) -> zbus::Result<Proxy<'static>> {
     zbus::proxy::Builder::<Proxy<'static>>::new(connection)
-        .destination(LOGIND)?
+        .destination(destination)?
         .path(path.to_owned())?
         .interface(interface)?
         .cache_properties(CacheProperties::No)
@@ -159,11 +199,14 @@ async fn proxy(
 }
 
 async fn screensaver_active(connection: &Connection) -> zbus::Result<bool> {
-    let screensaver = Proxy::new(
+    // Uncached like the logind proxies: a cached proxy registers match rules
+    // and calls Properties.GetAll without NoAutoStart, which would launch an
+    // activatable screensaver service just to probe it.
+    let screensaver = proxy(
         connection,
-        "org.freedesktop.ScreenSaver",
+        SCREENSAVER,
         "/org/freedesktop/ScreenSaver",
-        "org.freedesktop.ScreenSaver",
+        SCREENSAVER,
     )
     .await?;
     // A probe must not launch a screensaver.
@@ -217,5 +260,13 @@ mod tests {
         ] {
             assert_eq!(is_graphical(kind), graphical, "{kind}");
         }
+    }
+
+    #[test]
+    fn a_terminal_session_without_a_display_asks_the_screensaver() {
+        assert_eq!(hint_source(true, ""), HintSource::Own);
+        assert_eq!(hint_source(true, "c2"), HintSource::Own);
+        assert_eq!(hint_source(false, "c2"), HintSource::Display("c2"));
+        assert_eq!(hint_source(false, ""), HintSource::Screensaver);
     }
 }
