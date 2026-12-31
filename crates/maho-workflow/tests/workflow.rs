@@ -1222,6 +1222,76 @@ async fn acceptance_17_skills_prepended_once() {
     assert!(!record.nodes["a"].prompt.contains("Changed."));
 }
 
+/// Skill text can contain `{{...}}`; only the node's own prompt is rendered, so placeholders
+/// in a skill stay literal.
+#[tokio::test]
+async fn skill_text_placeholders_are_not_substituted() {
+    let mut h = harness();
+    let skill_dir = h.dir.path().join("skills").join("style");
+    std::fs::create_dir_all(&skill_dir).expect("mkdir");
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: style\n---\nKeep {{a}} as written.",
+    )
+    .expect("write");
+    let mut b = node("b", &["a"]);
+    b.prompt = "use {{a}}".into();
+    b.load_skills = vec!["style".into()];
+    h.scheduler
+        .start(&h.caller, def("skillref", vec![node("a", &[]), b]))
+        .expect("start");
+    let a = h.next_start().await;
+    h.exec.complete(&a.task);
+    let b = h.next_start().await;
+    assert!(b.prompt.contains("Keep {{a}} as written."), "{}", b.prompt);
+    assert!(
+        b.prompt.ends_with(&format!("\nuse result of {}", a.task)),
+        "{}",
+        b.prompt
+    );
+}
+
+/// A record whose stored prompt does not start with its skill prefix still renders only the
+/// definition's prompt: the prefix is prepended as stored and skill text never becomes the body.
+#[tokio::test]
+async fn a_record_without_its_skill_prefix_renders_the_definition_prompt() {
+    let mut h = harness();
+    let skill_dir = h.dir.path().join("skills").join("style");
+    std::fs::create_dir_all(&skill_dir).expect("mkdir");
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: style\n---\nSkill text with {{a}}.",
+    )
+    .expect("write");
+    let mut b = node("b", &["a"]);
+    b.prompt = "use {{a}}".into();
+    b.load_skills = vec!["style".into()];
+    let out = h
+        .scheduler
+        .start(&h.caller, def("mismatch", vec![node("a", &[]), b]))
+        .expect("start");
+    let run = out.run.run_id.clone();
+    let first = h.next_start().await;
+    h.scheduler.shutdown();
+    let mut record = h.scheduler.store().load(&run).expect("record");
+    record.nodes.get_mut("b").expect("node b").skill_prefix = "Stored prefix.\n".into();
+    h.scheduler.store().save(&record).expect("save");
+    h.scheduler = scheduler_at(h.dir.path(), &h.exec, DagSettings::default());
+    h.events = h.scheduler.subscribe();
+    h.scheduler.recover(&h.caller.session_id);
+    h.exec.complete(&first.task);
+    let b = h.next_start().await;
+    assert_eq!(b.node, "b");
+    assert!(b.prompt.starts_with("Stored prefix.\n"), "{}", b.prompt);
+    assert!(!b.prompt.contains("Skill text with {{a}}."), "{}", b.prompt);
+    assert!(
+        b.prompt
+            .ends_with(&format!("\nuse result of {}", first.task)),
+        "{}",
+        b.prompt
+    );
+}
+
 /// Issue #35: the child gets the output; key reuse still sees the definition as submitted.
 #[tokio::test]
 async fn dependent_child_receives_upstream_output_and_stored_prompt_keeps_placeholder() {

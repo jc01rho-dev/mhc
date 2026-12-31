@@ -7,7 +7,7 @@
 //! amended or recovered dependent gets the upstream outputs of that moment.
 use crate::scheduler_ops::NodeResult;
 use crate::state::NodeState;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::PathBuf;
 
@@ -66,17 +66,24 @@ pub fn new_fence() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
-/// The largest per-output cap that keeps outputs of these lengths within `total`; what short ones
-/// leave unused goes to the long ones.
-fn fair_cap(mut lens: Vec<usize>, total: usize) -> usize {
-    lens.sort_unstable();
+/// The largest per-occurrence cap that keeps the outputs within `total`. Each entry is one
+/// distinct output's `(length, occurrences)`; a dependency referenced N times inlines its
+/// excerpt N times, so its length counts once per occurrence against the shared bound. What
+/// short outputs leave unused goes to the long ones.
+fn fair_cap(mut outputs: Vec<(usize, usize)>, total: usize) -> usize {
+    outputs.sort_unstable_by_key(|&(len, _)| len);
     let mut left = total;
-    for (index, len) in lens.iter().enumerate() {
-        let share = left / (lens.len() - index);
-        if *len > share {
+    let mut occurrences: usize = outputs.iter().map(|&(_, count)| count).sum();
+    for (len, count) in outputs {
+        if occurrences == 0 {
+            break;
+        }
+        let share = left / occurrences;
+        if len > share {
             return share;
         }
-        left -= len;
+        left -= len * count;
+        occurrences -= count;
     }
     total
 }
@@ -119,16 +126,23 @@ pub fn render_prompt(prompt: &str, upstream: &[NodeOutput], fence: &str) -> Stri
         .filter_map(|(range, name)| Some((range, upstream.iter().find(|up| up.id == name)?)))
         .collect();
     let referenced: BTreeSet<&str> = references.iter().map(|(_, up)| up.id.as_str()).collect();
+    // Deduplicate by dependency id when computing the cap: one entry per distinct dependency,
+    // however many times the prompt references it. Each occurrence still inlines the output, so
+    // the entry carries its occurrence count and weighs that many times against `INLINE_BYTES`
+    // (an unreferenced dependency is supplied once).
+    let mut occurrences: BTreeMap<&str, usize> = BTreeMap::new();
+    for (_, up) in &references {
+        *occurrences.entry(up.id.as_str()).or_default() += 1;
+    }
+    let mut counted: BTreeSet<&str> = BTreeSet::new();
     let cap = fair_cap(
-        references
+        upstream
             .iter()
-            .map(|(_, up)| *up)
-            .chain(
-                upstream
-                    .iter()
-                    .filter(|up| !referenced.contains(up.id.as_str())),
-            )
-            .map(|up| up.text.len())
+            .filter(|up| counted.insert(up.id.as_str()))
+            .map(|up| {
+                let count = occurrences.get(up.id.as_str()).copied().unwrap_or(1);
+                (up.text.len(), count)
+            })
             .collect(),
         INLINE_BYTES,
     );
@@ -161,13 +175,17 @@ pub fn render_prompt(prompt: &str, upstream: &[NodeOutput], fence: &str) -> Stri
 /// What the parent reads about a settled run's nodes: each state with its error or output, and
 /// what "completed" does not tell. `path_of` gives a node's result file.
 pub fn report(results: &[NodeResult], path_of: impl Fn(&str) -> PathBuf, fence: &str) -> String {
-    let cap = fair_cap(
-        results
-            .iter()
-            .filter_map(|result| result.output.as_ref().map(String::len))
-            .collect(),
-        INLINE_BYTES,
-    );
+    let lens: Vec<(usize, usize)> = results
+        .iter()
+        .filter_map(|result| result.output.as_ref().map(|text| (text.len(), 1)))
+        .collect();
+    // No output to show means the cap is never used; keep that explicit rather than relying
+    // on `fair_cap` over an empty list.
+    let cap = if lens.is_empty() {
+        INLINE_BYTES
+    } else {
+        fair_cap(lens, INLINE_BYTES)
+    };
     let mut out = String::from(
         "\"completed\" means the node's child ended normally, not that it did its task. Before \
          reporting success, read each output below and check the requested deliverable itself. The \
@@ -244,6 +262,44 @@ mod tests {
         let prompt = render_prompt("go", &[up("a", hostile)], &one);
         assert!(prompt.contains(&format!("<<<OUTPUT {one}>>>\n{hostile}\n<<<END {one}>>>")));
         assert_eq!(prompt.matches(&format!("<<<END {one}>>>")).count(), 1);
+    }
+
+    #[test]
+    fn repeated_references_inline_the_same_excerpt_within_the_bound() {
+        let long = "\u{e9}".repeat(INLINE_BYTES);
+        let upstream: Vec<NodeOutput> = (0..20).map(|i| up(&format!("n{i}"), &long)).collect();
+        let twice = render_prompt("{{n0}} {{n0}}", &upstream, "F");
+        let inlined = twice.matches('\u{e9}').count() * 2;
+        assert!(inlined <= INLINE_BYTES, "{inlined}");
+        assert!(inlined > INLINE_BYTES * 9 / 10, "{inlined}");
+        let (first, second) = task(&twice).split_once(' ').expect("two excerpts");
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn report_without_any_output_keeps_its_default_cap() {
+        let results = vec![
+            NodeResult {
+                id: "a".into(),
+                state: NodeState::Completed,
+                attempt: 1,
+                error: None,
+                output: None,
+                output_bytes: None,
+            },
+            NodeResult {
+                id: "b".into(),
+                state: NodeState::Failed,
+                attempt: 1,
+                error: None,
+                output: None,
+                output_bytes: None,
+            },
+        ];
+        let text = report(&results, |id| PathBuf::from(format!("/r/{id}.txt")), "F");
+        assert!(text.contains("- a: completed"));
+        assert!(text.contains("Its result file cannot be read: /r/a.txt"));
+        assert!(text.contains("- b: failed"));
     }
 
     #[test]

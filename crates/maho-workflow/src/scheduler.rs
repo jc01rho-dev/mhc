@@ -656,11 +656,13 @@ impl WorkflowScheduler {
         };
         let started = self.upstream_outputs(&run_id, &spec).and_then(|upstream| {
             // Skill text may show template code; only the node's own prompt is rendered.
-            let body = node
-                .prompt
-                .strip_prefix(node.skill_prefix.as_str())
-                .unwrap_or(&node.prompt);
-            let prefix = &node.prompt[..node.prompt.len() - body.len()];
+            // `node.prompt` is `node.skill_prefix` followed by the definition's prompt
+            // (start/amend/retry); split on the stored prefix, and when a record does not
+            // carry it, render the definition's prompt so skill text is never the task body.
+            let (prefix, body) = match node.prompt.strip_prefix(node.skill_prefix.as_str()) {
+                Some(body) => (node.skill_prefix.as_str(), body),
+                None => (node.skill_prefix.as_str(), spec.prompt.as_str()),
+            };
             let mut prompt = format!("{prefix}{}", render_prompt(body, &upstream, &new_fence()));
             if !node.pending_guidance.is_empty() {
                 prompt.push_str("\n\n# Guidance from the user\n\n");

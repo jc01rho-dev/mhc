@@ -26,6 +26,13 @@ pub struct GraphInfo {
     pub bottlenecks: Vec<Bottleneck>,
 }
 
+/// Whether `dep` is a graph edge of `node_id`: a known node id and not the node itself.
+/// [`dependency_map`] and [`GraphInfo::of`] both use this rule, so malformed self and unknown
+/// dependencies are dropped identically.
+fn is_edge_dep(node_id: &str, dep: &str, is_known: impl Fn(&str) -> bool) -> bool {
+    dep != node_id && is_known(dep)
+}
+
 /// Dependencies of each node (deduplicated, known ids only, no self edges).
 pub fn dependency_map(definition: &WorkflowDefinition) -> BTreeMap<String, BTreeSet<String>> {
     let ids: BTreeSet<&str> = definition.nodes.iter().map(|n| n.id.as_str()).collect();
@@ -36,7 +43,7 @@ pub fn dependency_map(definition: &WorkflowDefinition) -> BTreeMap<String, BTree
             let deps = node
                 .depends_on
                 .iter()
-                .filter(|dep| *dep != &node.id && ids.contains(dep.as_str()))
+                .filter(|dep| is_edge_dep(&node.id, dep.as_str(), |id| ids.contains(id)))
                 .cloned()
                 .collect();
             (node.id.clone(), deps)
@@ -173,16 +180,18 @@ impl GraphInfo {
         let id_to_idx: HashMap<&str, usize> =
             ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
 
-        // Forward (`node -> deps`) adjacency list; last-wins on duplicate node ids matches
-        // `dependency_map`'s `BTreeMap::from_iter`.
+        // Forward (`node -> deps`) adjacency list built with `dependency_map`'s exact edge set
+        // (`is_edge_dep`: self and unknown ids dropped, duplicates collapsed) and last-wins on
+        // duplicate node ids matching its `BTreeMap::from_iter`.
         let mut deps_adj: Vec<Vec<usize>> = vec![Vec::new(); n];
         for node in &definition.nodes {
             if let Some(&u) = id_to_idx.get(node.id.as_str()) {
                 let d = &mut deps_adj[u];
                 d.clear();
                 for dep in &node.depends_on {
-                    if dep != &node.id
-                        && let Some(&v) = id_to_idx.get(dep.as_str())
+                    if is_edge_dep(node.id.as_str(), dep.as_str(), |id| {
+                        id_to_idx.contains_key(id)
+                    }) && let Some(&v) = id_to_idx.get(dep.as_str())
                     {
                         d.push(v);
                     }
@@ -265,6 +274,9 @@ impl GraphInfo {
             let mut rank: Vec<usize> = vec![0; n];
             for (w_idx, bucket) in wave_buckets.iter_mut().enumerate() {
                 if w_idx == 0 {
+                    // Sort wave 1 explicitly by id so the lexicographic tie-break never depends
+                    // on the order the Kahn queue happened to be filled in.
+                    bucket.sort_unstable_by_key(|&u| ids[u]);
                     for (pos, &u) in bucket.iter().enumerate() {
                         rank[u] = pos;
                     }
@@ -620,6 +632,52 @@ mod tests {
         let info2 = GraphInfo::of(&d2);
         assert_eq!(info2.critical_path, ["r1", "m2", "t1"]);
         assert_full_parity(&d2);
+    }
+
+    #[test]
+    fn self_unknown_and_duplicate_deps_match_reference() {
+        // Self and unknown dependencies are not edges in `dependency_map`; duplicates collapse to
+        // one edge. The dense implementation must drop exactly the same entries and keep the rest.
+        let d = def(vec![
+            node("a", &[]),
+            node("self_dep", &["self_dep"]),
+            node("unknown_dep", &["ghost"]),
+            node("dup_dep", &["a", "a", "a"]),
+            node("mixed", &["a", "missing", "mixed", "a"]),
+        ]);
+        let info = GraphInfo::of(&d);
+        assert_eq!(
+            info.waves,
+            vec![
+                vec!["a".to_owned(), "self_dep".into(), "unknown_dep".into()],
+                vec!["dup_dep".into(), "mixed".into()],
+            ]
+        );
+        assert_eq!(
+            info.edges,
+            vec![
+                Edge {
+                    from: "a".into(),
+                    to: "dup_dep".into(),
+                },
+                Edge {
+                    from: "a".into(),
+                    to: "mixed".into(),
+                },
+            ]
+        );
+        assert_eq!(info.critical_path, ["a", "dup_dep"]);
+        assert_full_parity(&d);
+
+        // Duplicate node ids keep the last occurrence's dependencies for waves and edges, as
+        // `dependency_map` does.
+        let duplicate_ids = def(vec![
+            node("a", &["b"]),
+            node("a", &["c"]),
+            node("b", &[]),
+            node("c", &[]),
+        ]);
+        assert_full_parity(&duplicate_ids);
     }
 
     #[test]
