@@ -24,7 +24,7 @@ pub use atomic::{
     replace_file_with, replace_private_file, resolve_replace_target, unique_temp_path,
     write_atomically, write_atomically_with, write_exclusive,
 };
-pub use dir_link::{create_dir_link, remove_dir_link};
+pub use dir_link::{create_dir_link, is_missing_symlink_right, remove_dir_link};
 pub use env::{args_lossy, env_vars, utf8_args, utf8_args_from, utf8_vars};
 pub use git_env::{clear_repository_env, is_repository_env};
 pub use home::{account_home, home_dir, home_dir_from};
