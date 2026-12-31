@@ -6,7 +6,7 @@
 //! app finished.
 
 use omo_computer_core::observation::{BusyIndicator, ObservationSettle, SettleOutcome};
-use omo_computer_core::settle_profile::{RegimeNumbers, SettleRegime, SETTLE_PROFILE};
+use omo_computer_core::settle_profile::{RegimeNumbers, SETTLE_PROFILE, SettleRegime};
 
 use super::feed::Feed;
 use super::kinds::is_navigation;
@@ -115,8 +115,12 @@ pub fn quiet_window(
         let now = feed.now_ms();
         if indicator.is_some() || now >= last_change.saturating_add(bounds.quiet_ms) {
             // An indicator the backend cannot read cannot hold the call: it reads as clear.
+            let was_busy = indicator.is_some();
             indicator = feed.busy(window).unwrap_or_default();
-            if indicator.is_some() {
+            // While an indicator is shown, and at the moment it clears, the quiet timer
+            // starts over: silence under one is not quiet, and the quiet window runs
+            // from the clear, not from when the indicator first appeared.
+            if indicator.is_some() || was_busy {
                 last_change = now;
             }
         }

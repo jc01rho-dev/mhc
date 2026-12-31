@@ -8,7 +8,7 @@ use omo_computer_core::results::WaitOutcome;
 
 use crate::refs::Unresolved;
 use crate::session::Session;
-use crate::settle::{feed, Feed};
+use crate::settle::feed;
 
 impl Session {
     pub(super) fn wait_text(
