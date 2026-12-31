@@ -89,6 +89,7 @@ pub fn inherit_reasoning(
     }
     ResolvedModelRecord {
         reasoning: level.map(str::to_owned),
+        reasoning_effort: level.map(str::to_owned),
         ..next
     }
 }

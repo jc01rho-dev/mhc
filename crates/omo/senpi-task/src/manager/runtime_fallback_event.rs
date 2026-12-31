@@ -328,4 +328,146 @@ mod parity_tests {
             Some("high")
         );
     }
+
+    #[test]
+    fn a_fallback_hop_records_the_kept_reasoning_level_and_reverts_to_the_original() {
+        use crate::state::{TaskRecordInput, create_task_record};
+        struct Store(std::sync::Mutex<TaskRecord>);
+        impl RuntimeFallbackStore for Store {
+            fn load_record(&self, _: &str) -> Option<TaskRecord> {
+                Some(self.0.lock().expect("store").clone())
+            }
+            fn supports_replace(&self) -> bool {
+                true
+            }
+            fn replace_record(&self, record: &TaskRecord) {
+                *self.0.lock().expect("store") = record.clone();
+            }
+        }
+        let running = ResolvedModelRecord {
+            reasoning: Some("high".into()),
+            reasoning_effort: Some("high".into()),
+            ..ResolvedModelRecord::new(ResolvedModelSource::Category, "kimi", "kimi-k2")
+        };
+        let record = create_task_record(
+            TaskRecordInput {
+                resolved_model: Some(running),
+                fallback_models: Some(vec![
+                    ResolvedModelRecord::new(ResolvedModelSource::Category, "alt", "rung"),
+                    ResolvedModelRecord::new(ResolvedModelSource::Category, "alt", "next"),
+                ]),
+                ..TaskRecordInput::default()
+            },
+            None,
+        )
+        .expect("record");
+        let store = Store(std::sync::Mutex::new(record));
+        apply_runtime_fallback_event(
+            &store,
+            "st_test",
+            &ManagedChildEvent {
+                event_type: "retry_fallback_applied".into(),
+                from: Some("kimi/kimi-k2".into()),
+                to: Some("alt/rung".into()),
+                ..ManagedChildEvent::default()
+            },
+        );
+        let after = store.load_record("st_test").expect("record");
+        let resolved = after.resolved_model.clone().expect("resolved");
+        assert_eq!(resolved.provider, "alt");
+        assert_eq!(resolved.model_id, "rung");
+        assert_eq!(resolved.reasoning.as_deref(), Some("high"));
+        assert_eq!(resolved.reasoning_effort.as_deref(), Some("high"));
+        let effective = after.effective_model.clone().expect("effective");
+        assert_eq!(effective.source, EffectiveModelSource::Fallback);
+        assert_eq!(effective.reasoning.as_deref(), Some("high"));
+        assert_eq!(effective.reasoning_effort.as_deref(), Some("high"));
+        let remaining = after.fallback_models.clone().expect("remaining");
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].model_id, "next");
+        let attempts = after.fallback_attempts.clone().expect("attempts");
+        assert!(
+            attempts
+                .iter()
+                .any(|model| model.provider == "kimi" && model.model_id == "kimi-k2")
+        );
+        assert!(
+            attempts
+                .iter()
+                .any(|model| model.provider == "alt" && model.model_id == "rung")
+        );
+        apply_runtime_fallback_event(
+            &store,
+            "st_test",
+            &ManagedChildEvent {
+                event_type: "retry_fallback_reverted".into(),
+                from: Some("alt/rung".into()),
+                to: Some("kimi/kimi-k2".into()),
+                ..ManagedChildEvent::default()
+            },
+        );
+        let back = store.load_record("st_test").expect("record");
+        let resolved = back.resolved_model.clone().expect("resolved");
+        assert_eq!(resolved.provider, "kimi");
+        assert_eq!(resolved.model_id, "kimi-k2");
+        assert_eq!(resolved.reasoning.as_deref(), Some("high"));
+        assert_eq!(resolved.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(
+            back.effective_model.map(|model| model.source),
+            Some(EffectiveModelSource::FallbackRevert)
+        );
+    }
+
+    #[test]
+    fn a_chain_entrys_own_level_wins_over_the_running_one() {
+        use crate::state::{TaskRecordInput, create_task_record};
+        struct Store(std::sync::Mutex<TaskRecord>);
+        impl RuntimeFallbackStore for Store {
+            fn load_record(&self, _: &str) -> Option<TaskRecord> {
+                Some(self.0.lock().expect("store").clone())
+            }
+            fn supports_replace(&self) -> bool {
+                true
+            }
+            fn replace_record(&self, record: &TaskRecord) {
+                *self.0.lock().expect("store") = record.clone();
+            }
+        }
+        let running = ResolvedModelRecord {
+            reasoning: Some("high".into()),
+            reasoning_effort: Some("high".into()),
+            ..ResolvedModelRecord::new(ResolvedModelSource::Category, "kimi", "kimi-k2")
+        };
+        let rung = ResolvedModelRecord {
+            reasoning: Some("low".into()),
+            reasoning_effort: Some("low".into()),
+            ..ResolvedModelRecord::new(ResolvedModelSource::Category, "alt", "rung")
+        };
+        let record = create_task_record(
+            TaskRecordInput {
+                resolved_model: Some(running),
+                fallback_models: Some(vec![rung]),
+                ..TaskRecordInput::default()
+            },
+            None,
+        )
+        .expect("record");
+        let store = Store(std::sync::Mutex::new(record));
+        apply_runtime_fallback_event(
+            &store,
+            "st_test",
+            &ManagedChildEvent {
+                event_type: "retry_fallback_applied".into(),
+                from: Some("kimi/kimi-k2".into()),
+                to: Some("alt/rung".into()),
+                ..ManagedChildEvent::default()
+            },
+        );
+        let resolved = store
+            .load_record("st_test")
+            .and_then(|record| record.resolved_model)
+            .expect("resolved");
+        assert_eq!(resolved.reasoning.as_deref(), Some("low"));
+        assert_eq!(resolved.reasoning_effort.as_deref(), Some("low"));
+    }
 }

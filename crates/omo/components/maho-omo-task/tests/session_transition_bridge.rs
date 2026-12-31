@@ -102,12 +102,12 @@ fn a_refused_switch_delivers_the_held_completion() {
     f.bridge.on_before_switch(Some("session-a"));
     f.buffer_completion();
     assert_eq!(f.delivered.load(Ordering::SeqCst), 0);
+    let failure = f.bridge.on_switch_failed(Some("session-a"));
     assert_eq!(
-        f.bridge
-            .on_switch_failed(Some("session-a"))
-            .expect("release"),
+        failure.flush.expect("release"),
         Some(FlushResult::Flushed(1))
     );
+    assert!(failure.restored);
     assert_eq!(f.delivered.load(Ordering::SeqCst), 1);
     assert_eq!(f.state(), ParentState::Idle);
 }
@@ -118,12 +118,9 @@ fn a_failed_switch_leaves_a_running_compaction_holding_the_buffer() {
     f.bridge.on_before_compact(Some("session-a"));
     f.buffer_completion();
     f.bridge.on_before_switch(Some("session-a"));
-    assert_eq!(
-        f.bridge
-            .on_switch_failed(Some("session-a"))
-            .expect("refused"),
-        None
-    );
+    let failure = f.bridge.on_switch_failed(Some("session-a"));
+    assert_eq!(failure.flush.expect("refused"), None);
+    assert!(failure.restored);
     assert_eq!(f.delivered.load(Ordering::SeqCst), 0);
     assert_eq!(f.state(), ParentState::Compacting);
     assert_eq!(
@@ -148,34 +145,64 @@ fn a_compaction_ending_before_a_refused_switch_delivers_only_when_the_switch_fai
     );
     assert_eq!(f.delivered.load(Ordering::SeqCst), 0);
     assert_eq!(f.state(), ParentState::SessionSwitching);
+    let failure = f.bridge.on_switch_failed(Some("session-a"));
     assert_eq!(
-        f.bridge
-            .on_switch_failed(Some("session-a"))
-            .expect("refused"),
+        failure.flush.expect("refused"),
         Some(FlushResult::Flushed(1))
     );
+    assert!(failure.restored);
     assert_eq!(f.delivered.load(Ordering::SeqCst), 1);
     assert_eq!(f.state(), ParentState::Idle);
 }
 
 #[test]
-fn a_compaction_that_fails_during_a_switch_keeps_the_switch_marked() {
+fn a_failed_switch_with_none_pending_restores_nothing() {
+    let mut f = held();
+    let failure = f.bridge.on_switch_failed(Some("session-a"));
+    assert_eq!(failure.flush.expect("ignored"), None);
+    assert!(!failure.restored);
+    assert_eq!(f.state(), ParentState::Idle);
+}
+
+#[test]
+fn a_failed_switch_after_shutdown_keeps_the_session_closed() {
+    let mut f = held();
+    f.bridge.on_before_switch(Some("session-a"));
+    f.bridge.on_shutdown(Some("session-a"));
+    let failure = f.bridge.on_switch_failed(Some("session-a"));
+    assert_eq!(failure.flush.expect("refused"), None);
+    assert!(!failure.restored);
+    assert_eq!(f.state(), ParentState::SessionShutdown);
+}
+
+#[test]
+fn a_failed_switch_during_a_compaction_restores_the_session_and_keeps_the_buffer() {
     let mut f = held();
     f.bridge.on_before_compact(Some("session-a"));
-    f.buffer_completion();
     f.bridge.on_before_switch(Some("session-a"));
-    assert_eq!(
-        f.bridge
-            .on_compact(Some("session-a"))
-            .expect("compact failed"),
-        None
-    );
+    f.buffer_completion();
+    let failure = f.bridge.on_switch_failed(Some("session-a"));
+    assert_eq!(failure.flush.expect("refused"), None);
+    assert!(failure.restored);
+    assert_eq!(f.state(), ParentState::Compacting);
     assert_eq!(f.delivered.load(Ordering::SeqCst), 0);
-    assert_eq!(f.state(), ParentState::SessionSwitching);
+}
+
+#[test]
+fn a_transition_without_a_session_keeps_the_buffered_session() {
+    let mut f = held();
+    f.bridge.on_before_switch(Some("session-a"));
+    f.buffer_completion();
+    f.bridge.on_before_compact(None);
     assert_eq!(
         f.bridge
             .on_switch_failed(Some("session-a"))
-            .expect("refused"),
+            .flush
+            .expect("release"),
+        None
+    );
+    assert_eq!(
+        f.bridge.on_compact(Some("session-a")).expect("compact end"),
         Some(FlushResult::Flushed(1))
     );
     assert_eq!(f.delivered.load(Ordering::SeqCst), 1);
@@ -190,7 +217,10 @@ fn two_announced_switches_both_failing_keep_the_buffer_until_the_compaction_ends
     f.bridge.on_before_switch(Some("session-a"));
     f.bridge.on_before_switch(Some("session-a"));
     assert_eq!(
-        f.bridge.on_switch_failed(Some("session-a")).expect("first"),
+        f.bridge
+            .on_switch_failed(Some("session-a"))
+            .flush
+            .expect("first"),
         None
     );
     assert_eq!(f.delivered.load(Ordering::SeqCst), 0);
@@ -198,6 +228,7 @@ fn two_announced_switches_both_failing_keep_the_buffer_until_the_compaction_ends
     assert_eq!(
         f.bridge
             .on_switch_failed(Some("session-a"))
+            .flush
             .expect("second"),
         None
     );

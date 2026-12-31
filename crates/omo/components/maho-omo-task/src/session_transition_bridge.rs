@@ -20,6 +20,14 @@ pub struct SessionTransitionBridge {
     shutdown: bool,
     buffered: Option<String>,
 }
+/// What a failed switch answered: the buffer release, and whether the session's RPC and status
+/// return to it. `restored` is true only when this failure closed the last pending switch while no
+/// shutdown is in progress; a stray failure, another pending switch or a shutdown leaves them away.
+/// A buffer release that fails still restores: the switch is closed whatever the store answered.
+pub struct SwitchFailure {
+    pub flush: Result<Option<FlushResult>, StoreError>,
+    pub restored: bool,
+}
 impl SessionTransitionBridge {
     pub fn new(runtime: Arc<Mutex<TaskRuntimeContext>>, notifier: CompletionNotifier) -> Self {
         Self {
@@ -83,7 +91,9 @@ impl SessionTransitionBridge {
             TransitionReason::SessionSwitching => self.switches += 1,
             TransitionReason::SessionShutdown => self.shutdown = true,
         }
-        self.buffered = session_id.map(str::to_owned);
+        if let Some(session_id) = session_id {
+            self.buffered = Some(session_id.to_owned());
+        }
         let strongest = self.strongest();
         self.set_runtime(strongest);
     }
@@ -97,15 +107,17 @@ impl SessionTransitionBridge {
     }
 
     /// The announced switch did not happen: the session stays open.
-    pub fn on_switch_failed(
-        &mut self,
-        current_session_id: Option<&str>,
-    ) -> Result<Option<FlushResult>, StoreError> {
+    pub fn on_switch_failed(&mut self, current_session_id: Option<&str>) -> SwitchFailure {
         if self.switches == 0 {
-            return Ok(None);
+            return SwitchFailure {
+                flush: Ok(None),
+                restored: false,
+            };
         }
         self.switches -= 1;
-        self.sync(current_session_id)
+        let restored = self.switches == 0 && !self.shutdown;
+        let flush = self.sync(current_session_id);
+        SwitchFailure { flush, restored }
     }
 
     pub fn on_before_compact(&mut self, session_id: Option<&str>) {

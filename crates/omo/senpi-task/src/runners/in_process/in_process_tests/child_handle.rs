@@ -482,6 +482,41 @@ fn given_a_slash_message_when_delivered_then_the_session_reads_it_as_text_with_i
 }
 
 #[test]
+fn given_an_idle_child_when_a_slash_follow_up_revives_it_then_the_session_reads_it_as_text() {
+    use crate::manager::child_handle::InputIdentity;
+    let fake = FakeSession::new("slash-idle");
+    let handle = InProcessChildHandle::restored("task-1", fake.clone());
+    handle.start_initial_turn("do the work").unwrap();
+    fake.wait_prompt_calls(1);
+    fake.set_last_text("done");
+    fake.resolve_prompt();
+    assert_eq!(handle.wait_for_idle(), RunnerOutcome::completed("done"));
+    handle.follow_up_turn("/goal pause").expect("revive");
+    fake.wait_prompt_calls(2);
+    fake.set_last_text("first");
+    fake.resolve_prompt();
+    assert_eq!(handle.wait_for_idle(), RunnerOutcome::completed("first"));
+    handle
+        .follow_up_turn_as(
+            "/skill:ulw-loop",
+            &InputIdentity {
+                client_message_id: "ps-9".to_string(),
+            },
+        )
+        .expect("revive with id");
+    fake.wait_prompt_calls(3);
+    assert_eq!(
+        fake.text_options(),
+        vec![
+            "prompt:Some(false):false:none".to_string(),
+            "prompt:None:true:ps-9".to_string(),
+        ]
+    );
+    fake.resolve_prompt();
+    handle.wait_for_idle();
+}
+
+#[test]
 fn given_a_running_child_when_marked_stopping_then_queued_input_is_cleared_without_aborting_the_turn()
  {
     let fake = FakeSession::new("child-session-1");

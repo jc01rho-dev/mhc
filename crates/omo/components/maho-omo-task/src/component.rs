@@ -703,22 +703,27 @@ impl TaskComponent {
                                     .clear_ui();
                             }
                             ExtensionEvent::SessionSwitchFailed { .. } => {
-                                // The session stays open, so its RPC and status return to it whatever the
-                                // buffer release answers: a store error must not leave the switch half undone.
-                                let flushed = component
+                                // The session stays open only when this failure closed the last pending
+                                // switch: the RPC and status return to it then, and a store error must
+                                // not leave the switch half undone.
+                                let failure = component
                                     .transitions
                                     .lock()
                                     .unwrap_or_else(PoisonError::into_inner)
                                     .on_switch_failed(Some(session));
-                                component.status.schedule_sync();
-                                if let Some(rpc) =
-                                    &*component.rpc.lock().unwrap_or_else(PoisonError::into_inner)
-                                {
-                                    rpc.attach();
+                                if failure.restored {
+                                    component.status.schedule_sync();
+                                    if let Some(rpc) =
+                                        &*component.rpc.lock().unwrap_or_else(PoisonError::into_inner)
+                                    {
+                                        rpc.attach();
+                                    }
                                 }
-                                flushed.map_err(|error| {
-                                    maho_ext_api::ExtensionFailure::new(error.to_string())
-                                })?;
+                                if let Err(error) = failure.flush {
+                                    return Err(maho_ext_api::ExtensionFailure::new(
+                                        error.to_string(),
+                                    ));
+                                }
                             }
                             ExtensionEvent::SessionBeforeCompact(_) => {
                                 component

@@ -77,6 +77,21 @@ fn the_live_row_counts_run_time_from_the_start_and_reads_queued_while_pending() 
 }
 
 #[test]
+fn an_unreadable_start_time_falls_back_to_the_creation_time() {
+    use senpi_task::state::*;
+    let now = 1_783_382_460_000i64;
+    let mut record = create_task_record(TaskRecordInput::default(), Some(1)).unwrap();
+    record.task_id = "st_unreadable".into();
+    record.status = TaskStatus::Running;
+    record.created_at = "2026-07-07T00:00:00.000Z".into();
+    record.started_at = Some("not a timestamp".into());
+    let no_stats = |_: &str| -> Option<TaskRunStats> { None };
+    let row =
+        background_widget_rows(&[record], &BTreeMap::new(), now, &no_stats, Some(220)).remove(0);
+    assert!(row.ends_with(" · 1m 0s"), "{row}");
+}
+
+#[test]
 fn parent_fallback_status_distinguishes_selected_from_observed() {
     use senpi_task::state::*;
     let mut record = create_task_record(TaskRecordInput::default(), Some(1)).unwrap();
