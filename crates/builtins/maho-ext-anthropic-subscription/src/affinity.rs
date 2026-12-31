@@ -479,6 +479,56 @@ mod tests {
             .rate_limited_until
     }
     #[test]
+    fn weekly_reset_tie_break_swaps_new_sessions_only_without_stored_order() {
+        let lane = Lane::default();
+        let pool = slots(&["alpha", "beta"]);
+        let weekly = |used: f64, hours: f64| LimitWindow {
+            id: "claude:7d".into(),
+            label: "7d".into(),
+            window_minutes: Some(10_080),
+            used_percent: used,
+            resets_at: Some(crate::model_blocks::iso_ms(NOW + hours * HOUR_MS)),
+        };
+        lane.report(
+            "anthropic-subscription",
+            "alpha",
+            &[weekly(40.0, 48.0)],
+            NOW,
+        );
+        lane.report("anthropic-subscription", "beta", &[weekly(45.0, 2.0)], NOW);
+        let options = |weekly_reset_tie_break: bool| AffinityOptions {
+            session_id: Some("weekly"),
+            account_strategy: Some(AccountStrategy::FillFirst),
+            weekly_reset_tie_break: Some(weekly_reset_tie_break),
+            ..Default::default()
+        };
+        assert_eq!(lane.choose(&pool, &options(false)), "alpha");
+        assert_eq!(lane.choose(&pool, &options(true)), "beta");
+        let stored = owned(&["alpha", "beta"]);
+        let with_order = AffinityOptions {
+            account_order: Some(stored.as_slice()),
+            ..options(true)
+        };
+        assert_eq!(lane.choose(&pool, &with_order), "alpha");
+        let preferred = AffinityOptions {
+            preferred_account: Some("alpha"),
+            ..options(true)
+        };
+        assert_eq!(lane.choose(&pool, &preferred), "alpha");
+        let pinned = AffinityOptions {
+            pinned_account: Some("alpha"),
+            ..options(true)
+        };
+        assert_eq!(lane.choose(&pool, &pinned), "alpha");
+        let empty: Vec<String> = Vec::new();
+        let with_empty_order = AffinityOptions {
+            account_order: Some(empty.as_slice()),
+            ..options(true)
+        };
+        assert_eq!(lane.choose(&pool, &with_empty_order), "beta");
+    }
+
+    #[test]
     fn a_pool_waiting_only_on_rate_limits_reports_the_soonest_reset() {
         let pool = [
             blocked_until("a", 900.0, "rate_limit"),
