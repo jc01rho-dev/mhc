@@ -164,6 +164,19 @@ fn skips_the_wsl_launcher_under_a_renamed_system_root_with_a_trailing_backslash_
 }
 
 #[test]
+fn skips_the_stores_wsl_alias_on_path() {
+    let alias = r"C:\Users\Jane\AppData\Local\Microsoft\WindowsApps\bash.exe";
+    let is_file = windows_disk(&[alias]);
+    let probe: &(dyn Fn(&str) -> bool + Send + Sync) = &is_file;
+    let entry = entry_for(
+        &windows_env(&[("Path", r"C:\Users\Jane\AppData\Local\Microsoft\WindowsApps")]),
+        None,
+        probe,
+    );
+    assert_eq!(entry, no_bash());
+}
+
+#[test]
 fn finds_a_bash_later_on_path_past_the_wsl_launcher_without_running_where() {
     let usr_bin = r"C:\msys64\usr\bin";
     let usr_bash = r"C:\msys64\usr\bin\bash.exe";
