@@ -122,8 +122,15 @@ pub fn register(
         ),
     ));
     let notifier = Arc::new(Mutex::new(extension::eval_notifier::EvalNotifier::default()));
-    let cells =
-        create_extension_cells(&host, &state, &ticker, &notifier, &Default::default(), None);
+    let cells = create_extension_cells(
+        &host,
+        &state,
+        &ticker,
+        &notifier,
+        &Default::default(),
+        None,
+        None,
+    );
     state.lock().expect("extension state").cells = cells;
     api.register_removed_tool_hint("exec","exec was removed; use eval({ language: \"js\", code }) instead. Long eval cells detach on their own and notify when complete.");
     api.register_removed_tool_hint(
@@ -279,6 +286,14 @@ pub fn register(
                     return Ok(());
                 }
                 notifier.lock().expect("notifier").reset();
+                let ledger = Arc::new(Mutex::new(
+                    extension::detached_cell_ledger::DetachedCellLedger::open(
+                        context
+                            .session_manager
+                            .session_file()
+                            .map(|_| runtime.artifacts_dir.as_path()),
+                    ),
+                ));
                 let cells = create_extension_cells(
                     &host,
                     &state,
@@ -286,6 +301,7 @@ pub fn register(
                     &notifier,
                     &runtime.settings,
                     Some(runtime.artifacts_dir.clone()),
+                    Some(ledger.clone()),
                 );
                 {
                     let mut state = state.lock().expect("extension state");
@@ -298,6 +314,28 @@ pub fn register(
                     .lock()
                     .expect("cell manager")
                     .publish_wake_source_state();
+                {
+                    let mut ledger = ledger.lock().expect("detached cell ledger");
+                    let inherited = ledger.inherited().to_vec();
+                    if !inherited.is_empty() {
+                        let lost: Vec<_> = inherited
+                            .iter()
+                            .map(extension::detached_cell_ledger::lost_cell_notification)
+                            .collect();
+                        let notified = notifier
+                            .lock()
+                            .expect("notifier")
+                            .notify_lost(
+                                &host.lock().expect("extension api"),
+                                Some(&context),
+                                &lost,
+                            )
+                            .map_err(|error| ExtensionFailure::new(error.to_string()))?;
+                        if notified {
+                            ledger.settle_inherited();
+                        }
+                    }
+                }
                 let mut api = host.lock().expect("extension api");
                 install_eval(&mut api, &host, &state, &proxy, &options)?;
                 Ok(())
@@ -522,6 +560,7 @@ fn create_extension_cells(
     notifier: &Arc<Mutex<extension::eval_notifier::EvalNotifier>>,
     settings: &config::settings::CodemodeSettings,
     artifacts_dir: Option<PathBuf>,
+    ledger: Option<Arc<Mutex<extension::detached_cell_ledger::DetachedCellLedger>>>,
 ) -> Arc<Mutex<EvalDetachedCellManager>> {
     let wake_host = Arc::downgrade(host);
     let notify_host = Arc::downgrade(host);
@@ -532,6 +571,7 @@ fn create_extension_cells(
     Arc::new(Mutex::new(EvalDetachedCellManager::new(
         DetachedCellManagerOptions {
             artifacts_dir,
+            ledger,
             hard_limit_seconds: settings.hard_limit_seconds,
             run_budget_seconds: settings.run_budget_seconds,
             max_detached_cells: settings.max_detached_cells.ceil() as usize,
@@ -1089,7 +1129,8 @@ mod status_ticker_wiring_tests {
             status_ticker,
             ..Default::default()
         };
-        let cells = create_extension_cells(&host, &state, &ticker, &notifier, &settings, None);
+        let cells =
+            create_extension_cells(&host, &state, &ticker, &notifier, &settings, None, None);
         (cells, ticker)
     }
 
