@@ -185,7 +185,8 @@ def main(
 ) -> None:
     """Run Lighthouse audit via real Playwright Chrome."""
     # The report holds check marks a legacy code page (cp949, cp1252) cannot print.
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
     # Check node deps
     if not _check_node_deps():

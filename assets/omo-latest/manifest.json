@@ -194,8 +194,8 @@
       },
       {
         "path": "scripts/ast_grep_helper.py",
-        "bytes": 27919,
-        "sha256": "dac9bbdf2cc04440935b0aa8e9ec7ae13e8ac153b62c3df8315ad82d3a832eb3",
+        "bytes": 27966,
+        "sha256": "61c235fab2a7c841af3e32925c19ce4485f7da03d487cfdf7a381baf4d25c982",
         "source": "lazycodex@e809c369:plugins/omo/skills/ast-grep/scripts/ast_grep_helper.py (MIT)"
       },
       {
@@ -3412,8 +3412,8 @@
       },
       {
         "path": "scripts/perfection/lighthouse-audit.py",
-        "bytes": 7159,
-        "sha256": "532a651e46a310c789a5e6367a34167e00e59dca4cf4fe7d1178c462a1b99e54",
+        "bytes": 7206,
+        "sha256": "c98059b4b6218758e784fd422ef0a215f8b5859ff91dd275cd55992895cb6735",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/frontend/scripts/perfection/lighthouse-audit.py"
       }
     ],
@@ -3492,8 +3492,8 @@
       },
       {
         "path": "scripts/verify.py",
-        "bytes": 3690,
-        "sha256": "86494f8080b42946c392009834fa33512820984ef306aa242e42744acd0792e0",
+        "bytes": 3737,
+        "sha256": "44f1d2c49144ace1156c5557f270288393f9ee16c5ac3c9bef1093abe4a7e570",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/init-deep/scripts/verify.py"
       }
     ],

@@ -51,13 +51,13 @@ fn has_rust_regex_divergence(pattern: &str) -> bool {
             let Some(&next) = bytes.get(i + 1) else {
                 return true;
             };
-            if matches!(next, b'p' | b'P' | b'A' | b'z' | b'Z') {
+            if matches!(next, b'a' | b'U' | b'p' | b'P' | b'A' | b'z' | b'Z') {
                 return true;
             }
             if matches!(next, b'u' | b'x') && bytes.get(i + 2) == Some(&b'{') {
                 return true;
             }
-            if in_class && next == b'b' {
+            if next == b'b' && (in_class || bytes.get(i + 2) == Some(&b'{')) {
                 return true;
             }
             i += 2;

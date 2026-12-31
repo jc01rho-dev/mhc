@@ -755,7 +755,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[list[str]] = None) -> int:
     global _QUIET
     # Source text can hold characters a legacy code page (cp949, cp1252) cannot print.
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     parser = build_parser()
     args = parser.parse_args(argv)
     _QUIET = bool(getattr(args, "quiet", False))

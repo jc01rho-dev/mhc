@@ -31,12 +31,45 @@ pub fn senpi_grep_abi_sentinel() -> String {
 
 #[cfg(test)]
 pub(crate) mod test_stats {
+    use crate::{CancelToken, GrepError, GrepOptions, GrepResult};
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
     pub(crate) static READ_BYTES: AtomicUsize = AtomicUsize::new(0);
     pub(crate) static SEARCHER_BUILDS: AtomicUsize = AtomicUsize::new(0);
     pub(crate) static CHUNK_BARRIERS: AtomicUsize = AtomicUsize::new(0);
     pub(crate) static WALK_LOCK_ACQUISITIONS: AtomicUsize = AtomicUsize::new(0);
+
+    // Perf tests inspect process-wide counters; every other test's search holds
+    // the shared side so those counters only reflect the measured search.
+    static SEARCH_GATE: RwLock<()> = RwLock::new(());
+
+    pub(crate) fn shared() -> RwLockReadGuard<'static, ()> {
+        SEARCH_GATE
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn exclusive() -> RwLockWriteGuard<'static, ()> {
+        SEARCH_GATE
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn search(options: &GrepOptions, cancel: &CancelToken) -> Result<GrepResult, GrepError> {
+        let _guard = shared();
+        crate::search(options, cancel)
+    }
+
+    pub(crate) fn search_guarded(
+        options: &GrepOptions,
+        cancel: &CancelToken,
+        identities: &[String],
+        excluded_directories: &[String],
+    ) -> Result<GrepResult, GrepError> {
+        let _guard = shared();
+        crate::search_guarded(options, cancel, identities, excluded_directories)
+    }
 
     pub(crate) fn reset() {
         READ_BYTES.store(0, Ordering::Relaxed);

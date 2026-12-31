@@ -849,6 +849,17 @@ mod tests {
                 vec![r"plain_ok", r"x(?!y)z"],
                 TtsrInterruptMode::Never,
             ),
+            ("js-esc-a", vec![r"\a"], TtsrInterruptMode::Always),
+            (
+                "js-esc-unicode-upper",
+                vec![r"\U00000041"],
+                TtsrInterruptMode::Never,
+            ),
+            (
+                "js-brace-boundary",
+                vec![r"x\b{start}"],
+                TtsrInterruptMode::Always,
+            ),
             (
                 "std-last",
                 vec![r"(?s)start.*end"],
@@ -862,7 +873,8 @@ mod tests {
             assert!(fast.add_rule(r.clone()));
             assert!(naive.add_rule(r));
         }
-        let stream = "ALPHA7 foobar pre_hit abc-abc qmark a\rcrline\rb a start\nend xaz";
+        let stream =
+            "ALPHA7 foobar pre_hit abc-abc qmark a\rcrline\rb a start\nend xaz U00000041 x{start}";
         let ctx = context("mixed");
         for ch in stream.as_bytes().chunks(3) {
             let delta = std::str::from_utf8(ch).unwrap();
@@ -872,7 +884,7 @@ mod tests {
         }
         let pf = fast.prefilter.as_ref().unwrap();
         assert!(pf.set.is_some());
-        assert_eq!(pf.fallback_rules, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(pf.fallback_rules, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
     }
     #[test]
     fn non_ascii_cjk_emoji_and_surrogate_trim_match_naive_and_recover_to_ascii() {

@@ -1,21 +1,17 @@
 use super::corpus::Corpus;
 use crate::test_stats;
 use std::sync::atomic::Ordering;
-use std::sync::Mutex;
-
-// Serialize tests that inspect global test_stats counters.
-static STATS_LOCK: Mutex<()> = Mutex::new(());
 
 #[test]
 fn single_pass_read_no_double_scan() {
-    let _guard = STATS_LOCK.lock().unwrap();
+    let _guard = test_stats::exclusive();
     let c = Corpus::new();
     let payload = "no match on this line\n".repeat(12_000); // ~264 KiB
     let payload_len = payload.len();
     c.put("large.txt", payload);
 
     test_stats::reset();
-    let r = c.search(&c.options());
+    let r = c.search_unlocked(&c.options());
     assert!(r.matches.is_empty());
     let read_bytes = test_stats::READ_BYTES.load(Ordering::Relaxed);
     assert!(
@@ -26,7 +22,7 @@ fn single_pass_read_no_double_scan() {
 
 #[test]
 fn avoids_per_file_searcher_walk_lock_and_101_barriers() {
-    let _guard = STATS_LOCK.lock().unwrap();
+    let _guard = test_stats::exclusive();
     let c = Corpus::new();
     for i in 0..1_500 {
         c.put(&format!("dir_{:02}/file_{:04}.rs", i / 100, i), "fn foo() {}\n");
@@ -37,7 +33,7 @@ fn avoids_per_file_searcher_walk_lock_and_101_barriers() {
 
     test_stats::reset();
     let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
-    let r = pool.install(|| c.search(&o));
+    let r = pool.install(|| c.search_unlocked(&o));
     assert!(r.matches.is_empty());
     assert_eq!(r.files_searched, 1_500);
 

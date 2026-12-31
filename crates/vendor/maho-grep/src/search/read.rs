@@ -238,6 +238,7 @@ mod tests {
         use std::sync::mpsc;
         use std::time::Duration;
 
+        let _gate = crate::test_stats::shared();
         let temp = tempfile::tempdir().expect("tempdir");
         let path = temp.path().join("candidate");
         std::fs::write(&path, "regular file").expect("candidate");
@@ -298,6 +299,7 @@ mod tests {
     #[test]
     fn a_candidate_that_is_an_identity_when_opened_is_skipped_unread() {
         // Given: the walk saw alias.txt as an ordinary file; opened now, it is a hard link to the identity
+        let _gate = crate::test_stats::shared();
         let dir = tempfile::tempdir().unwrap();
         let identity = dir.path().join("device-identity.json");
         std::fs::write(&identity, "needle in the identity\n").unwrap();

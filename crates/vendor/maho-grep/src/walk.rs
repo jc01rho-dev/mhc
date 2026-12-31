@@ -85,7 +85,7 @@ fn in_git(path: &Path) -> bool {
 pub(crate) fn display_path(path: &Path, cwd: &Path) -> String {
     if let Ok(rel) = path.strip_prefix(cwd) {
         let s = rel.to_string_lossy();
-        return if s.contains('\\') {
+        return if cfg!(windows) && s.contains('\\') {
             s.replace('\\', "/")
         } else {
             s.into_owned()
