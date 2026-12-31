@@ -117,11 +117,15 @@ fn exclude_models(config: &JsonValue) -> Option<Vec<String>> {
 
 /// Upstream `rungsOf`: the labels of one profile's chain and where they came from. A pin is a
 /// one-rung chain of itself, an unknown id has no rungs.
-fn rungs_of(profile: &str, config: &JsonValue) -> Vec<(String, ModelProfileRungSource)> {
+fn rungs_of(
+    profile: &str,
+    config: &JsonValue,
+    available: &indexmap::IndexSet<String>,
+) -> Vec<(String, ModelProfileRungSource)> {
     if profile.contains('/') {
         return vec![(profile.to_owned(), ModelProfileRungSource::Pin)];
     }
-    let merged = merge_model_profiles(user_profiles(config), &indexmap::IndexSet::new());
+    let merged = merge_model_profiles(user_profiles(config), available);
     let Some(definition) = merged.get(profile) else {
         return Vec::new();
     };
@@ -144,6 +148,7 @@ fn view(
     selection: ModelProfileSelection,
     resolution: &ModelProfileResolution,
     config: &JsonValue,
+    available: &indexmap::IndexSet<String>,
 ) -> ModelProfileView {
     let (applied, applied_index): (Option<String>, i64) = match resolution {
         ModelProfileResolution::Resolved {
@@ -156,7 +161,7 @@ fn view(
     };
     let patterns = exclude_models(config);
     let block_fable = fable_blocked_in(config);
-    let rungs = rungs_of(profile, config)
+    let rungs = rungs_of(profile, config, available)
         .into_iter()
         .enumerate()
         .map(|(index, (label, source))| {
@@ -240,6 +245,7 @@ pub fn describe_model_profile(config: &JsonValue, available_models: &[String]) -
                 .and_then(|profiles| profiles.get(*name))
                 .is_none())
     });
+    let available_set: indexmap::IndexSet<String> = available.iter().cloned().collect();
     let resolve = |active: &str| {
         resolve_model_profile(&ResolveModelProfileInput {
             profiles: user_profiles(config),
@@ -250,7 +256,13 @@ pub fn describe_model_profile(config: &JsonValue, available_models: &[String]) -
     };
     if let Some(explicit) = explicit {
         let resolution = resolve(explicit);
-        return view(explicit, ModelProfileSelection::Set, &resolution, config);
+        return view(
+            explicit,
+            ModelProfileSelection::Set,
+            &resolution,
+            config,
+            &available_set,
+        );
     }
     let first = DEFAULT_MODEL_PROFILE_ORDER[0];
     let lane = DEFAULT_MODEL_PROFILE_ORDER
@@ -259,5 +271,11 @@ pub fn describe_model_profile(config: &JsonValue, available_models: &[String]) -
         .find(|id| matches!(resolve(id), ModelProfileResolution::Resolved { .. }))
         .unwrap_or(first);
     let resolution = resolve(lane);
-    view(lane, ModelProfileSelection::Default, &resolution, config)
+    view(
+        lane,
+        ModelProfileSelection::Default,
+        &resolution,
+        config,
+        &available_set,
+    )
 }

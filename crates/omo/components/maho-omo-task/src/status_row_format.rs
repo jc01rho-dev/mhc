@@ -220,14 +220,19 @@ fn live_row(
     // A child its run's Stop paused is not working: it reads paused with a still mark and no clock
     // climbing from its creation (#12249).
     let paused = record.status == TaskStatus::Paused;
-    // Queue time is not run time: the clock counts from the start, falling back to creation for an old record.
-    let started = chrono::DateTime::parse_from_rfc3339(
-        record
-            .started_at
-            .as_deref()
-            .unwrap_or(record.created_at.as_str()),
-    )
-    .map_or(now, |date| date.timestamp_millis());
+    // Queue time is not run time: the clock counts from the start, falling back to creation for an old
+    // or unreadable start, and to `now` only when neither timestamp parses.
+    let parse = |value: &str| {
+        chrono::DateTime::parse_from_rfc3339(value)
+            .map(|date| date.timestamp_millis())
+            .ok()
+    };
+    let started = record
+        .started_at
+        .as_deref()
+        .and_then(parse)
+        .or_else(|| parse(&record.created_at))
+        .unwrap_or(now);
     let seconds = now.saturating_sub(started).max(0) / 1000;
     let elapsed = (!paused).then(|| {
         if seconds < 60 {

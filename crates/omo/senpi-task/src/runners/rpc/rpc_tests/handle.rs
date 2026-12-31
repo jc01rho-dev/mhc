@@ -402,6 +402,35 @@ fn stdio_inputs_carry_the_durable_identity_sequence() {
     assert_eq!(record.last_effect_id.as_deref(), Some("ps-1-entry"));
 }
 
+/// omo 98849868d2: a parent's message is text for the child whatever the input kind.
+#[test]
+fn a_slash_message_reaches_the_child_as_text_whatever_the_input_kind() {
+    let (handle, client) = harness("st_slash");
+    handle.steer_turn_as("/goal pause", None).expect("steer");
+    handle.follow_up_turn("/skill:ulw-loop").expect("follow up");
+    handle.follow_up_turn("plain").expect("plain");
+    let commands = client.commands.lock().expect("commands");
+    let inputs: Vec<&Value> = commands
+        .iter()
+        .filter(|command| {
+            matches!(
+                command["type"].as_str(),
+                Some("prompt" | "steer" | "follow_up")
+            )
+        })
+        .collect();
+    assert_eq!(inputs.len(), 3, "{commands:?}");
+    assert_eq!(inputs[0]["type"], "prompt");
+    assert_eq!(inputs[0]["streamingBehavior"], "steer");
+    assert_eq!(inputs[0]["expandPromptTemplates"], false);
+    assert_eq!(inputs[1]["type"], "prompt");
+    assert_eq!(inputs[1]["streamingBehavior"], "followUp");
+    assert_eq!(inputs[1]["unknownCommandAsText"], true);
+    assert_eq!(inputs[2]["type"], "prompt");
+    assert!(inputs[2].get("expandPromptTemplates").is_none());
+    assert!(inputs[2].get("unknownCommandAsText").is_none());
+}
+
 fn lifecycle_record(background: Value) -> Value {
     json!({
         "type": "session_lifecycle",

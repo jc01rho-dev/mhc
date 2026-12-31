@@ -70,9 +70,7 @@ pub fn dispatch_host_command(
 ) -> Result<(), HostError> {
     match command["type"].as_str() {
         Some("prompt") => {
-            if command["streamingBehavior"] == "followUp" {
-                apply_slash_text_options(&mut command);
-            }
+            apply_slash_text_options(&mut command);
             client.command(command)
         }
         Some("steer") => {
@@ -84,7 +82,16 @@ pub fn dispatch_host_command(
             }
             client.command(command)
         }
-        Some("followUp" | "abort") => client.command(command),
+        Some("followUp") => {
+            // A follow-up command cannot be told to read `/text` as text; a prompt that follows up can.
+            if let Some(options) = command["message"].as_str().and_then(slash_text_options) {
+                command["type"] = serde_json::json!("prompt");
+                command["streamingBehavior"] = serde_json::json!("followUp");
+                apply_text_options(&mut command, &options);
+            }
+            client.command(command)
+        }
+        Some("abort") => client.command(command),
         Some("set_session_context") => {
             if let Some(id) = routing_id {
                 command["sessionId"] = serde_json::json!(id);
@@ -131,17 +138,30 @@ mod tests {
     #[test]
     fn a_slash_message_is_sent_as_text_for_the_child() {
         // omo 98849868d2: a parent's message never runs a command of the child's own session.
+        for command in [
+            serde_json::json!({"type":"prompt","message":"/goal pause"}),
+            serde_json::json!({"type":"prompt","message":"/goal pause","streamingBehavior":"followUp"}),
+            serde_json::json!({"type":"prompt","message":"/goal pause","streamingBehavior":"steer"}),
+        ] {
+            let client = Client(Default::default());
+            dispatch_host_command(&client, None, command).unwrap();
+            let sent = client.0.lock().unwrap().clone().expect("command");
+            assert_eq!(sent["type"], "prompt");
+            assert_eq!(sent["expandPromptTemplates"], false);
+            assert!(sent.get("unknownCommandAsText").is_none());
+        }
+
         let client = Client(Default::default());
         dispatch_host_command(
             &client,
             None,
-            serde_json::json!({"type":"prompt","message":"/goal pause","streamingBehavior":"followUp"}),
+            serde_json::json!({"type":"followUp","message":"/goal pause"}),
         )
         .unwrap();
         let sent = client.0.lock().unwrap().clone().expect("command");
         assert_eq!(sent["type"], "prompt");
+        assert_eq!(sent["streamingBehavior"], "followUp");
         assert_eq!(sent["expandPromptTemplates"], false);
-        assert!(sent.get("unknownCommandAsText").is_none());
 
         let client = Client(Default::default());
         dispatch_host_command(

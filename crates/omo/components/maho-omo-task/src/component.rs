@@ -703,20 +703,22 @@ impl TaskComponent {
                                     .clear_ui();
                             }
                             ExtensionEvent::SessionSwitchFailed { .. } => {
-                                component
+                                // The session stays open, so its RPC and status return to it whatever the
+                                // buffer release answers: a store error must not leave the switch half undone.
+                                let flushed = component
                                     .transitions
                                     .lock()
                                     .unwrap_or_else(PoisonError::into_inner)
-                                    .on_switch_failed(Some(session))
-                                    .map_err(|error| {
-                                        maho_ext_api::ExtensionFailure::new(error.to_string())
-                                    })?;
+                                    .on_switch_failed(Some(session));
                                 component.status.schedule_sync();
                                 if let Some(rpc) =
                                     &*component.rpc.lock().unwrap_or_else(PoisonError::into_inner)
                                 {
                                     rpc.attach();
                                 }
+                                flushed.map_err(|error| {
+                                    maho_ext_api::ExtensionFailure::new(error.to_string())
+                                })?;
                             }
                             ExtensionEvent::SessionBeforeCompact(_) => {
                                 component

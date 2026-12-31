@@ -693,12 +693,13 @@ impl ChildSession for NativeChild {
     fn prompt_with_text_options(
         &self,
         text: &str,
-        _identity: Option<&senpi_task::manager::child_handle::InputIdentity>,
+        identity: Option<&senpi_task::manager::child_handle::InputIdentity>,
         options: &senpi_task::runners::message_text::MessageTextOptions,
     ) -> Result<(), HostError> {
         let session = self.ensure_session()?;
         session.switch_extension_mode_on_next_run(maho_ext_api::ExtensionMode::Rpc);
         let prompt_options = maho_core::agent_session::PromptOptions {
+            client_message_id: identity.map(|identity| identity.client_message_id.clone()),
             expand_prompt_templates: options.expand_prompt_templates,
             unknown_command_as_text: options.unknown_command_as_text,
             ..Default::default()
@@ -722,11 +723,12 @@ impl ChildSession for NativeChild {
     fn steer_with_text_options(
         &self,
         text: &str,
-        _identity: Option<&senpi_task::manager::child_handle::InputIdentity>,
+        identity: Option<&senpi_task::manager::child_handle::InputIdentity>,
         options: &senpi_task::runners::message_text::MessageTextOptions,
     ) -> Result<(), HostError> {
         let session = self.ensure_session()?;
         let queued = maho_core::agent_session::QueuedInputOptions {
+            client_message_id: identity.map(|identity| identity.client_message_id.clone()),
             expand_prompt_templates: options.expand_prompt_templates,
             unknown_command_as_text: options.unknown_command_as_text,
             ..Default::default()
@@ -757,11 +759,12 @@ impl ChildSession for NativeChild {
     fn follow_up_with_text_options(
         &self,
         text: &str,
-        _identity: Option<&senpi_task::manager::child_handle::InputIdentity>,
+        identity: Option<&senpi_task::manager::child_handle::InputIdentity>,
         options: &senpi_task::runners::message_text::MessageTextOptions,
     ) -> Result<(), HostError> {
         let session = self.ensure_session()?;
         let queued = maho_core::agent_session::QueuedInputOptions {
+            client_message_id: identity.map(|identity| identity.client_message_id.clone()),
             expand_prompt_templates: options.expand_prompt_templates,
             unknown_command_as_text: options.unknown_command_as_text,
             ..Default::default()
