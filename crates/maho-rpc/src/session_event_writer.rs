@@ -71,9 +71,7 @@ fn compact_delta(value: &Value) -> Option<(&str, f64, &str)> {
 /// names its call from the partial it loses.
 pub fn superseded_update(value: &Value) -> Option<Value> {
     if value.get("type").and_then(Value::as_str) != Some("message_update")
-        || !value
-            .get("message")
-            .is_some_and(|message| !message.is_null())
+        || value.get("message").is_none_or(|message| message.is_null())
     {
         return None;
     }
@@ -81,7 +79,7 @@ pub fn superseded_update(value: &Value) -> Option<Value> {
     let content_index = event.get("contentIndex")?.as_f64()?;
     let call = if event.get("type").and_then(Value::as_str) == Some("toolcall_start") {
         (content_index >= 0.0 && content_index.fract() == 0.0)
-            .then(|| content_index as usize)
+            .then_some(content_index as usize)
             .and_then(|index| {
                 event
                     .get("partial")

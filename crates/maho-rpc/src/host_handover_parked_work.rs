@@ -90,7 +90,7 @@ pub async fn holds_parked_work(daemon_dir: &Path, now_ms: i64) -> bool {
     let agent_dir = daemon_dir
         .parent()
         .and_then(Path::parent)
-        .unwrap_or_else(|| Path::new(""));
+        .unwrap_or(Path::new(""));
     let mut classify = ParkClassifier::new(Some(agent_dir));
     for file in &files {
         if is_work(file, agent_dir, &mut classify, now_ms) {
