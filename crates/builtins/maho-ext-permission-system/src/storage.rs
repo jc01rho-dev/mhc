@@ -280,26 +280,3 @@ pub fn append_approved(agent_dir: &Path, project_dir: &Path, rules: &[Rule]) -> 
     }
     Ok(())
 }
-
-pub fn clear_approved(agent_dir: &Path, project_dir: &Path) -> io::Result<()> {
-    let path = approved_store_path(agent_dir, project_dir);
-    if is_symlink(&path) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "refusing symlinked approval store",
-        ));
-    }
-    match fs::remove_file(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        result => result,
-    }
-}
-
-pub fn compact_approved(agent_dir: &Path, project_dir: &Path) -> io::Result<()> {
-    let path = approved_store_path(agent_dir, project_dir);
-    if !path.exists() || is_symlink(&path) {
-        return Ok(());
-    }
-    let _lock = StoreLock::acquire(&path)?;
-    rewrite_unique(agent_dir, project_dir, &path)
-}

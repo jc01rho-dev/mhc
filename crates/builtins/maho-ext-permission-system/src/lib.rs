@@ -125,7 +125,8 @@ fn record_setup_failure(
     }
     ExtensionFailure::new(failure)
 }
-/// Rejects a request whose prompt was abandoned before it was answered.
+/// Withdraws a request whose prompt was abandoned before it was answered. A stopped call ends only
+/// its own request, not the other waiting calls of the session (senpi#9963).
 struct PendingRequest<'a> {
     state: &'a PolicyState,
     id: Option<String>,
@@ -134,13 +135,7 @@ impl Drop for PendingRequest<'_> {
     fn drop(&mut self) {
         let Some(id) = self.id.take() else { return };
         if let Some(policy) = lock_state(self.state).as_mut() {
-            policy.service.reply(types::ReplyInput {
-                refusal: None,
-                request_id: id,
-                reply: types::Reply::Reject,
-                message: None,
-                always: None,
-            });
+            policy.service.withdraw(&id);
         }
     }
 }
@@ -256,7 +251,8 @@ async fn authorize_tool_call(
         if pending {
             opened.get_or_insert_with(|| path_identity::opened_files(&executed));
             // senpi passes the dispatch abort signal into the prompt; here dropping this future (a
-            // dispatch abort or retirement) rejects the pending request instead of leaving it open.
+            // dispatch abort or retirement) withdraws its own pending request instead of leaving it open
+            // or refusing the session's other requests.
             let mut unanswered = PendingRequest {
                 state,
                 id: Some(request.id.clone()),
@@ -476,6 +472,9 @@ impl Extension for PermissionSystem {
                 let retire_preset=preset_registry::register_permission_preset_reader(ctx.session_manager.session_id(),Arc::new(move||Some(preset_in_force)));
                 let previous_preset=preset_retirement.lock().unwrap_or_else(std::sync::PoisonError::into_inner).replace(Box::new(retire_preset));
                 if let Some(previous)=previous_preset{previous();}
+                // The store's version from before `approved` is read, so a rule removed while the session
+                // starts is seen on the first decision (senpi#8870).
+                let loaded_at=storage::approved_file_version(&ctx.agent_dir,&ctx.cwd);
                 let approved=storage::load_approved(&ctx.agent_dir,&ctx.cwd);
                 let initial_approved=approved.len();let actions=runtime.session_actions()?;let active=actions.get_active_tools()?;
                 let disabled=config::disabled(&active,&rules);actions.set_active_tools(active.into_iter().filter(|name|!disabled.contains(name)).collect())?;
@@ -492,8 +491,16 @@ impl Extension for PermissionSystem {
                     events::PermissionEventEmitter { bus },
                     Some(active_preset),
                 )
-                .with_store_paths(&ctx.agent_dir, &ctx.cwd);
+                .with_store_paths_loaded_at(&ctx.agent_dir, &ctx.cwd, loaded_at);
                 service.set_refuse_approvals(opener_refuses_approvals);
+                // The answers the service before this one still holds, those the store does not, carry
+                // over a reload (senpi#8870).
+                {
+                    let guard = lock_state(&state);
+                    if let Some(previous) = guard.as_ref() {
+                        service.carry_answers(&previous.service);
+                    }
+                }
                 *lock_state(&state) = Some(SessionPolicy {
                     service,
                     registry,
@@ -743,6 +750,69 @@ mod tests {
             maho_ext_api::Theme::default()
         }
     }
+    /// Holds every prompt open until the test answers it, so a call can be stopped while its prompt
+    /// waits and the test can see which calls asked.
+    struct HoldUi {
+        prompts: tokio::sync::mpsc::UnboundedSender<(
+            String,
+            tokio::sync::oneshot::Sender<Option<String>>,
+        )>,
+    }
+    impl ExtensionUi for HoldUi {
+        fn select<'a>(
+            &'a self,
+            title: &'a str,
+            _: &'a [String],
+            _: ExtensionUiDialogOptions,
+        ) -> UiFuture<'a, Option<String>> {
+            let title = title.to_owned();
+            let prompts = self.prompts.clone();
+            Box::pin(async move {
+                let (answer, wait) = tokio::sync::oneshot::channel();
+                if prompts.send((title, answer)).is_err() {
+                    return None;
+                }
+                wait.await.unwrap_or(None)
+            })
+        }
+        fn confirm<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: ExtensionUiDialogOptions,
+        ) -> UiFuture<'a, bool> {
+            Box::pin(async { false })
+        }
+        fn input<'a>(
+            &'a self,
+            _: &'a str,
+            _: Option<&'a str>,
+            _: ExtensionUiDialogOptions,
+        ) -> UiFuture<'a, Option<String>> {
+            Box::pin(async { None })
+        }
+        fn notify(&self, _: &str, _: NotificationType) {}
+        fn set_status(&self, _: &str, _: Option<&str>) {}
+        fn set_widget(&self, _: &str, _: Option<WidgetContent>, _: ExtensionWidgetOptions) {}
+        fn set_header(&self, _: Option<ComponentFactory>) {}
+        fn set_footer(&self, _: Option<ComponentFactory>) {}
+        fn set_title(&self, _: &str) {}
+        fn paste_to_editor(&self, _: &str) {}
+        fn set_editor_text(&self, _: &str) {}
+        fn get_editor_text(&self) -> String {
+            String::new()
+        }
+        fn custom(
+            &self,
+            _: ComponentFactory,
+            _: CustomUiOptions,
+        ) -> maho_ext_api::ExtensionFuture<'_, maho_ext_api::JsonValue> {
+            Box::pin(async { Err(maho_ext_api::ExtensionFailure::new("no ui")) })
+        }
+        fn theme(&self) -> maho_ext_api::Theme {
+            maho_ext_api::Theme::default()
+        }
+    }
     struct NoModels;
     impl ModelRegistry for NoModels {
         fn get_all(&self) -> Vec<maho_ext_api::Model> {
@@ -909,6 +979,56 @@ mod tests {
         assert!(
             result.is_none_or(|r| r.block != Some(true)),
             "answering Allow once must let the call through"
+        );
+    }
+
+    /// senpi#9963: stopping one call withdraws only its own request; the other calls of the session
+    /// still ask and run.
+    #[tokio::test]
+    async fn stopping_one_call_leaves_the_other_calls_asking() {
+        let agent_dir = tempfile::tempdir().expect("agent tempdir");
+        let project_dir = tempfile::tempdir().expect("project tempdir");
+        let state = setup_policy_with_ask_rule(agent_dir.path(), project_dir.path());
+        let counter = AtomicU64::new(0);
+        let (prompts, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = base_context_with_ui(Arc::new(HoldUi { prompts }));
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let (stopped_tx, stopped_rx) = tokio::sync::oneshot::channel::<()>();
+        let event = |command: &str, call: &str| ToolCallEvent {
+            tool_name: "bash".into(),
+            tool_call_id: call.into(),
+            parent_tool_call_id: None,
+            input: serde_json::json!({"command": command}),
+        };
+        let stopped_event = event("echo stopped", "call-1");
+        let kept_event = event("echo kept", "call-2");
+        let stopped = async {
+            tokio::select! {
+                _ = authorize_tool_call(&state, &counter, &stopped_event, &ctx, false) => {}
+                _ = stop_rx => {}
+            }
+            let _ = stopped_tx.send(());
+        };
+        let kept = authorize_tool_call(&state, &counter, &kept_event, &ctx, false);
+        let driver = async {
+            let mut kept_answer = None;
+            for _ in 0..2 {
+                let (title, answer) = asked.recv().await.expect("prompt");
+                if title.contains("echo kept") {
+                    kept_answer = Some(answer);
+                }
+            }
+            stop_tx.send(()).expect("stop the first call");
+            stopped_rx.await.expect("the first call dropped");
+            kept_answer
+                .expect("the kept call asked")
+                .send(Some("Allow once".into()))
+                .expect("answer");
+        };
+        let ((), kept_result, ()) = tokio::join!(stopped, kept, driver);
+        assert!(
+            kept_result.expect("no extension failure").is_none(),
+            "stopping one call must not refuse the other calls of the session"
         );
     }
 

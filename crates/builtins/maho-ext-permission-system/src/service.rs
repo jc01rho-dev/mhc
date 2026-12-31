@@ -731,6 +731,22 @@ impl PermissionService {
             maho_ext_api::diagnostic(&format!("Error in permission_replied handler: {error}"));
         }
     }
+    /// Ends one pending request whose call was stopped. Nobody answered, so the other requests of the
+    /// session stay (senpi#9963).
+    pub fn withdraw(&mut self, request_id: &str) {
+        let Some(index) = self
+            .pending
+            .iter()
+            .position(|entry| entry.info.id == request_id)
+        else {
+            return;
+        };
+        let entry = self.pending.remove(index);
+        self.emit_replied(&entry.info, PermissionDecision::Reject);
+        if entry.sender.send(Err(PermissionError::Rejected)).is_err() {
+            maho_ext_api::diagnostic("Permission requester dropped before rejection");
+        }
+    }
     pub fn reply(&mut self, input: ReplyInput) {
         let Some(index) = self
             .pending
@@ -823,9 +839,20 @@ impl PermissionService {
             .collect()
     }
     pub fn with_store_paths(
+        self,
+        agent_dir: &std::path::Path,
+        project_dir: &std::path::Path,
+    ) -> Self {
+        let approved_version = crate::storage::approved_file_version(agent_dir, project_dir);
+        self.with_store_paths_loaded_at(agent_dir, project_dir, approved_version)
+    }
+    /// Binds the store paths with the version the caller read before it loaded `approved`, so a
+    /// rule removed while the session starts is seen on the first decision (senpi#8870).
+    pub fn with_store_paths_loaded_at(
         mut self,
         agent_dir: &std::path::Path,
         project_dir: &std::path::Path,
+        approved_version: Option<String>,
     ) -> Self {
         self.agent_dir = Some(agent_dir.to_path_buf());
         self.project_dir = Some(project_dir.to_path_buf());
@@ -833,7 +860,6 @@ impl PermissionService {
             agent_dir,
             project_dir,
         ));
-        let approved_version = crate::storage::approved_file_version(agent_dir, project_dir);
         *self.approved_version.borrow_mut() = approved_version;
         self
     }
@@ -857,6 +883,19 @@ impl PermissionService {
     }
     pub fn get_approved(&self) -> Ruleset {
         self.approved.borrow().clone()
+    }
+    /// Takes over the answers the service before this one still holds; a re-read of the store
+    /// leaves them alone (senpi#8870).
+    pub fn carry_answers(&mut self, previous: &PermissionService) {
+        let current = previous.approved.borrow();
+        let local = current
+            .get(previous.persisted_approved_count.get()..)
+            .unwrap_or_default()
+            .to_vec();
+        drop(current);
+        if !local.is_empty() {
+            self.approved.borrow_mut().extend(local);
+        }
     }
 }
 
