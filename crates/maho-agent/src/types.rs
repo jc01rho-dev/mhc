@@ -353,6 +353,9 @@ pub struct AgentLoopConfig {
     /// Receives loop events together with the assistant capture they carry (the TS WeakMap
     /// carrier on the event object). Without it the loop emits bare events through the sink.
     pub(crate) captured_event_sink: Option<crate::internal_events::CapturedEventSink>,
+    /// senpi `onResponseOpen` (senpi#10148): told how to end the response being streamed, and `None`
+    /// once it is over.
+    pub(crate) on_response_open: Option<crate::internal_events::ResponseOpenCallback>,
 }
 
 impl AgentLoopConfig {
@@ -387,6 +390,7 @@ impl AgentLoopConfig {
             after_tool_call: None,
             internal_progress_sink: None,
             captured_event_sink: None,
+            on_response_open: None,
         }
     }
 

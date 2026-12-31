@@ -296,21 +296,27 @@ impl ToolSearchService {
             })
             .collect()
     }
-    fn refresh_extension_docs(&mut self) -> Result<(), ExtensionFailure> {
-        let mut docs: Vec<_> = self
-            .actions
-            .get_all_tools()?
+    /// senpi `peekCatalog` (senpi#9784): a read-only catalog snapshot that never mutates state, registers
+    /// `tool_search`, or changes active tools.
+    pub fn peek_catalog(&self) -> Vec<ToolSearchDocument> {
+        if self.is_disposed() {
+            return Vec::new();
+        }
+        let extension_docs = match self.actions.get_all_tools() {
+            Ok(tools) => extension_documents(tools),
+            // Pre-bind runtimes cannot list tools yet; return whatever catalog docs are already known.
+            Err(_) => self.extension_docs.clone(),
+        };
+        self.feeds
+            .get(&ToolSearchSource::Mcp)
             .into_iter()
-            .filter(|tool| tool.exposure == ToolExposure::Search && tool.allow_lazy_activation)
-            .filter_map(extension_document)
-            .collect();
-        static COLLATOR: std::sync::LazyLock<icu_collator::CollatorBorrowed<'static>> =
-            std::sync::LazyLock::new(|| {
-                icu_collator::Collator::try_new(Default::default(), Default::default())
-                    .unwrap_or_else(|error| std::panic::panic_any(error))
-            });
-        let collator = &*COLLATOR;
-        docs.sort_by(|a, b| collator.compare(&a.name, &b.name));
+            .flat_map(|feed| feed.docs.iter())
+            .chain(&extension_docs)
+            .cloned()
+            .collect()
+    }
+    fn refresh_extension_docs(&mut self) -> Result<(), ExtensionFailure> {
+        let docs = extension_documents(self.actions.get_all_tools()?);
         if docs == self.extension_docs {
             return Ok(());
         }
@@ -340,6 +346,22 @@ impl ToolSearchService {
         }
         actions.set_active_tools(current)
     }
+}
+/// The discoverable extension tools a runtime lists, sorted by name like senpi's `extensionDocuments`.
+fn extension_documents(tools: Vec<ToolInfo>) -> Vec<ToolSearchDocument> {
+    let mut docs: Vec<_> = tools
+        .into_iter()
+        .filter(|tool| tool.exposure == ToolExposure::Search && tool.allow_lazy_activation)
+        .filter_map(extension_document)
+        .collect();
+    static COLLATOR: std::sync::LazyLock<icu_collator::CollatorBorrowed<'static>> =
+        std::sync::LazyLock::new(|| {
+            icu_collator::Collator::try_new(Default::default(), Default::default())
+                .unwrap_or_else(|error| std::panic::panic_any(error))
+        });
+    let collator = &*COLLATOR;
+    docs.sort_by(|a, b| collator.compare(&a.name, &b.name));
+    docs
 }
 fn extension_document(tool: ToolInfo) -> Option<ToolSearchDocument> {
     if tool.name.is_empty() {

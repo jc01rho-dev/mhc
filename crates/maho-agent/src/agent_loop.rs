@@ -27,8 +27,8 @@ use maho_ai::utils::validation::validate_tool_arguments;
 use tokio::sync::oneshot;
 
 use crate::assistant_terminal_state::{
-    AgentStreamError, PROVIDER_RETRY_WATCHDOG_ABORT_ERROR_NAME, StreamRuleAbortError,
-    TerminalAssistantMessageEvent, create_terminal_failure_assistant_message,
+    AgentStreamError, PROVIDER_RETRY_WATCHDOG_ABORT_ERROR_NAME, ResponseEndedError,
+    StreamRuleAbortError, TerminalAssistantMessageEvent, create_terminal_failure_assistant_message,
     is_stream_idle_timeout_error, normalize_terminal_assistant_message, now_ms, settle_stop_reason,
     should_finalize_idle_as_stop, should_terminate_assistant_turn,
 };
@@ -1036,6 +1036,21 @@ struct ThinkingTiming {
     ended_at: Option<i64>,
 }
 
+/// What the loop shares with the `endResponse` callback of the response it is streaming (senpi#10148).
+#[derive(Default)]
+struct ResponseEndState {
+    /// The response has emitted its partial message (`Start`).
+    partial: bool,
+    /// The partial message holds a tool call: an action the model meant, so the response is left to finish.
+    tool_call: bool,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Stream an assistant response from the LLM.
 /// This is where AgentMessage[] gets transformed to Message[] for the LLM.
 async fn stream_assistant_response(
@@ -1068,6 +1083,32 @@ async fn stream_assistant_response(
             let listener = signal.add_abort_listener(move |_| controller.abort(reason.reason()));
             detach_caller_abort = Some(listener);
         }
+    }
+
+    // senpi `onResponseOpen` (senpi#10148): a stream rule may end this response as a completed reply while the
+    // run it belongs to goes on.
+    let response_end_state: Arc<Mutex<ResponseEndState>> = Arc::default();
+    if let Some(on_response_open) = config.on_response_open.as_ref() {
+        let controller = request_abort_controller.clone();
+        let state = Arc::clone(&response_end_state);
+        let tool_results = Arc::clone(&provider_tool_results);
+        on_response_open(Some(Arc::new(move || {
+            // A call whose arguments are still arriving is an action the model meant: that response is left to finish.
+            if controller.signal().aborted() {
+                return false;
+            }
+            {
+                let state = lock(&state);
+                if !state.partial || state.tool_call {
+                    return false;
+                }
+            }
+            if !lock(&tool_results).is_empty() {
+                return false;
+            }
+            controller.abort(Some(ResponseEndedError.into_abort_reason()));
+            true
+        })));
     }
 
     let silence_watch: Arc<Mutex<Option<crate::transport_silence::TransportSilenceWatch>>> =
@@ -1246,6 +1287,15 @@ async fn stream_assistant_response(
                     _ => None,
                 };
                 if let Some(terminal) = terminal {
+                    // The provider can report the abort before the reader does (senpi#10148).
+                    if matches!(terminal, TerminalAssistantMessageEvent::Error { .. })
+                        && request_abort_controller
+                            .signal()
+                            .reason()
+                            .is_some_and(|reason| reason.payload::<ResponseEndedError>().is_some())
+                    {
+                        return Err(AgentStreamError::ResponseEnded);
+                    }
                     let final_message = settle_stop_reason(normalize_terminal_assistant_message(
                         result().await?,
                         terminal,
@@ -1258,6 +1308,7 @@ async fn stream_assistant_response(
                         response_timing.started();
                         context.messages.push(assistant_event(partial));
                         added_partial = true;
+                        lock(&response_end_state).partial = true;
                         send_captured(
                             emit,
                             captured_sink,
@@ -1292,8 +1343,15 @@ async fn stream_assistant_response(
                                 started_at,
                                 ended_at,
                             );
-                            emit_message_update(emit, captured_sink, context, updated, &captured)
-                                .await;
+                            emit_message_update(
+                                emit,
+                                captured_sink,
+                                context,
+                                updated,
+                                &captured,
+                                &response_end_state,
+                            )
+                            .await;
                             if stamped {
                                 send_timing_progress(
                                     sink.as_ref(),
@@ -1322,8 +1380,15 @@ async fn stream_assistant_response(
                                     timing.ended_at,
                                 );
                             }
-                            emit_message_update(emit, captured_sink, context, updated, &captured)
-                                .await;
+                            emit_message_update(
+                                emit,
+                                captured_sink,
+                                context,
+                                updated,
+                                &captured,
+                                &response_end_state,
+                            )
+                            .await;
                         }
                     }
                     AssistantMessageEvent::ThinkingEnd {
@@ -1346,8 +1411,15 @@ async fn stream_assistant_response(
                                     stamped = Some((started_at, ended_at));
                                 }
                             }
-                            emit_message_update(emit, captured_sink, context, updated, &captured)
-                                .await;
+                            emit_message_update(
+                                emit,
+                                captured_sink,
+                                context,
+                                updated,
+                                &captured,
+                                &response_end_state,
+                            )
+                            .await;
                             if let Some((started_at, ended_at)) = stamped {
                                 send_timing_progress(
                                     sink.as_ref(),
@@ -1374,6 +1446,7 @@ async fn stream_assistant_response(
                                 context,
                                 partial.clone(),
                                 &captured,
+                                &response_end_state,
                             )
                             .await;
                         }
@@ -1457,18 +1530,27 @@ async fn stream_assistant_response(
             } else {
                 None
             };
-            if is_stream_idle_timeout_error(&error)
-                && should_finalize_idle_as_stop(partial_message, &buffered, |call| {
-                    is_cursor_exec_resolved(call, &buffered)
-                })
+            // The response a stream rule ended (senpi#10148) is a completed reply; the run goes on.
+            let ended_by_rule = matches!(error, AgentStreamError::ResponseEnded)
+                && !signal.as_ref().is_some_and(AbortSignal::aborted);
+            if ended_by_rule
+                || (is_stream_idle_timeout_error(&error)
+                    && should_finalize_idle_as_stop(partial_message, &buffered, |call| {
+                        is_cursor_exec_resolved(call, &buffered)
+                    }))
             {
                 let partial = partial_message.cloned();
+                let mut content = partial
+                    .as_ref()
+                    .map(|message| message.content.clone())
+                    .unwrap_or_else(|| vec![ContentBlock::text("")]);
+                if ended_by_rule {
+                    // A call that opened while the end was on its way has truncated arguments and must not run.
+                    content.retain(|block| !matches!(block, ContentBlock::ToolCall(_)));
+                }
                 let final_message = AssistantMessage {
                     credential_served_recently: None,
-                    content: partial
-                        .as_ref()
-                        .map(|message| message.content.clone())
-                        .unwrap_or_else(|| vec![ContentBlock::text("")]),
+                    content,
                     api: partial
                         .as_ref()
                         .map(|m| m.api.clone())
@@ -1596,6 +1678,9 @@ async fn stream_assistant_response(
         }
     };
 
+    if let Some(on_response_open) = config.on_response_open.as_ref() {
+        on_response_open(None);
+    }
     if let Some(watch) = silence_watch
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1637,11 +1722,24 @@ async fn emit_message_update(
     context: &mut AgentContext,
     updated: AssistantMessage,
     event: &CapturedEvent,
+    response_end: &Mutex<ResponseEndState>,
 ) {
     let updated = snapshot_at_push(event, &updated);
     let message = AgentMessage::Llm(Message::Assistant(std::sync::Arc::new(updated)));
     if let Some(last) = context.messages.last_mut() {
         *last = message.clone();
+    }
+    // The partial is in place before the update is emitted, so a handler that ends this response sees
+    // any tool call it already holds (senpi#10148).
+    if !lock(response_end).tool_call
+        && message.as_assistant().is_some_and(|assistant| {
+            assistant
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::ToolCall(_)))
+        })
+    {
+        lock(response_end).tool_call = true;
     }
     send_captured(
         emit,
@@ -1749,6 +1847,9 @@ fn abort_error(signal: Option<&AbortSignal>) -> AgentStreamError {
                 .payload::<crate::transport_silence::StreamTransportSilentError>()
                 .map_or(0, |error| error.timeout_ms);
             AgentStreamError::TransportSilent { timeout_ms }
+        }
+        Some(reason) if reason.payload::<ResponseEndedError>().is_some() => {
+            AgentStreamError::ResponseEnded
         }
         Some(reason) if reason.payload::<StreamRuleAbortError>().is_some() => {
             let rule = reason

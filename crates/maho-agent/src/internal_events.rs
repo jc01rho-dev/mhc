@@ -28,6 +28,14 @@ pub(crate) type CapturedEventSink =
 /// lives in the crate-private `AgentLoopConfig::internal_progress_sink` field.
 pub(crate) type InternalLoopConfig = AgentLoopConfig;
 
+/// `onResponseOpen`'s `end` (senpi#10148): ends the response being streamed as a completed reply, answering
+/// `false` when that response is already over, was aborted or holds a tool call.
+pub(crate) type ResponseEndFn = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// `InternalLoopConfig.onResponseOpen` (senpi#10148): told how to end the response being streamed, and `None`
+/// once it is over.
+pub(crate) type ResponseOpenCallback = Arc<dyn Fn(Option<ResponseEndFn>) + Send + Sync>;
+
 /// `InternalEvent = { event } | { progress }`; the event keeps the assistant capture it carries.
 #[derive(Debug, Clone)]
 pub enum InternalEvent {

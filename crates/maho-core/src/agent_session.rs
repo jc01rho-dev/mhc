@@ -1236,6 +1236,9 @@ struct AgentSessionState {
     /// (senpi#6524). Written right before a request starts, so the answering model reads them.
     model_switch_markers: crate::model_switch_marker::PendingModelSwitchMarkers,
     extension_event_signal: Option<maho_ext_api::AbortSignal>,
+    /// senpi `_extensionEventResponseId` (senpi#10148): the response the extension event being dispatched came
+    /// from, while a `message_update` handler runs.
+    extension_event_response_id: Option<u64>,
     /// The context signal of each extension command still running, by invocation. A user abort
     /// fires them; a command runs before any turn exists, so no turn signal reaches it.
     extension_command_signals: BTreeMap<String, maho_ext_api::AbortSignal>,
@@ -3562,6 +3565,15 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
                 holds: state.run_start_holds.clone(),
             });
         }
+    }
+    /// senpi `ctx.endResponse` (senpi#10148): ends the response the dispatched `message_update` belongs to as a
+    /// completed reply; the run goes on.
+    fn end_response(&self) -> bool {
+        let Ok(session) = self.session() else {
+            return false;
+        };
+        let response_id = session.state().extension_event_response_id;
+        response_id.is_some_and(|id| session.agent.end_response(id))
     }
     fn abort(&self, source: Option<maho_ext_api::AbortSource>) {
         if let Ok(session) = self.session() {
@@ -6549,6 +6561,7 @@ impl AgentSession {
             pending_custom_messages: Vec::new(),
             model_switch_markers: crate::model_switch_marker::PendingModelSwitchMarkers::default(),
             extension_event_signal: None,
+            extension_event_response_id: None,
             extension_command_signals: BTreeMap::new(),
             compaction_extension_signal: None,
             branch_summary_abort_controller: None,
@@ -7838,6 +7851,12 @@ impl AgentSession {
     ) {
         use maho_agent::types::AgentEvent;
         use maho_ext_api::{EventKind, ExtensionEvent};
+        // senpi `_updateResponseIds` (senpi#10148): the response this update came from, read before any await so
+        // `ctx.endResponse()` answers a verdict about it and not about the response after it.
+        let response_id = match event {
+            AgentEvent::MessageUpdate { .. } => self.agent.response_id(),
+            _ => None,
+        };
         if matches!(event, AgentEvent::AgentEnd { .. }) {
             // senpi `_pendingAgentEnd`: an agent_end awaits the host's continuation decision (senpi#3900).
             let mut state = self.state();
@@ -7931,8 +7950,15 @@ impl AgentSession {
                 parent_tool_call_id: parent_tool_call_id.clone(),
             },
         };
+        if response_id.is_some() {
+            self.state().extension_event_response_id = response_id;
+        }
         // Boxed so the runner's `emit` state machine is not inlined into every caller's future.
-        if let Err(error) = Box::pin(runner.emit(extension_event)).await {
+        let result = Box::pin(runner.emit(extension_event)).await;
+        if response_id.is_some() {
+            self.state().extension_event_response_id = None;
+        }
+        if let Err(error) = result {
             self.emit(AgentSessionEvent::ContinuationError {
                 error_message: error.to_string(),
             });

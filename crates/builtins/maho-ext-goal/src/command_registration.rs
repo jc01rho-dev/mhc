@@ -173,5 +173,11 @@ async fn show_and_queue(
         ),
         NotificationType::Info,
     );
-    (deps.queue_goal_continuation)(ctx, goal).await
+    // senpi#10098: the session was closed or replaced meanwhile; the goal goes on when it is opened again.
+    if let Err(error) = (deps.queue_goal_continuation)(ctx, goal).await
+        && !crate::stale_context::is_stale_extension_context_error(&error)
+    {
+        return Err(error);
+    }
+    Ok(())
 }

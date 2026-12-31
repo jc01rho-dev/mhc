@@ -52,6 +52,21 @@ impl ToolSearchExtension {
                 registered.store(true, std::sync::atomic::Ordering::SeqCst);
                 Ok(())
             }));
+        // senpi `registerToolSearchServiceForExtensionLoad` (senpi#9784): the extension load's runtime answers
+        // `pi.getToolSearchCatalog()` from this service's read-only snapshot.
+        let catalog_reader = service.clone();
+        api.runtime.bind_tool_search_catalog(Arc::new(move || {
+            catalog_reader
+                .try_lock()
+                .map(|service| {
+                    service
+                        .peek_catalog()
+                        .into_iter()
+                        .map(tool_search_catalog_entry)
+                        .collect()
+                })
+                .unwrap_or_default()
+        }));
         register_session_hooks(api, service.clone());
         // A retired generation's activator declines, so the current generation's activator answers.
         let lazy = service.clone();
@@ -259,6 +274,21 @@ impl ToolSearchExtension {
                 })
             }),
         );
+    }
+}
+/// senpi `toCatalogEntry` (senpi#9784): the read-only catalog entry an extension sees.
+fn tool_search_catalog_entry(doc: ToolSearchDocument) -> maho_ext_api::ToolSearchCatalogEntry {
+    maho_ext_api::ToolSearchCatalogEntry {
+        name: doc.name,
+        label: doc.label,
+        source: match doc.source {
+            ToolSearchSource::Mcp => maho_ext_api::ToolSearchCatalogSource::Mcp,
+            ToolSearchSource::Extension => maho_ext_api::ToolSearchCatalogSource::Extension,
+        },
+        group: doc.group,
+        owner_label: doc.owner_label,
+        aliases: doc.aliases,
+        description: doc.description,
     }
 }
 pub fn register_session_hooks(
@@ -618,5 +648,128 @@ mod tests {
         let catalog = [document(ToolSearchSource::Mcp)];
         assert!(!is_deferrable("read", &catalog, &[], false));
         assert!(is_deferrable("read", &catalog, &["read".into()], true));
+    }
+    /// senpi#9784: `pi.getToolSearchCatalog()` answers a read-only snapshot and registers nothing.
+    #[tokio::test]
+    async fn tool_search_catalog_reads_the_live_catalog_without_registering_or_activating() {
+        struct LazyActions;
+        impl maho_ext_api::ExtensionActions for LazyActions {
+            fn send_message(
+                &self,
+                _: maho_ext_api::CustomMessage,
+                _: maho_ext_api::SendMessageOptions,
+            ) -> Result<(), maho_ext_api::ExtensionFailure> {
+                panic!("not used")
+            }
+            fn send_user_message(
+                &self,
+                _: maho_ext_api::UserMessageContent,
+                _: maho_ext_api::SendUserMessageOptions,
+            ) -> Result<(), maho_ext_api::ExtensionFailure> {
+                panic!("not used")
+            }
+            fn append_entry(
+                &self,
+                _: &str,
+                _: Option<serde_json::Value>,
+            ) -> Result<(), maho_ext_api::ExtensionFailure> {
+                panic!("not used")
+            }
+            fn get_all_tools(
+                &self,
+            ) -> Result<Vec<maho_ext_api::ToolInfo>, maho_ext_api::ExtensionFailure> {
+                Ok(vec![maho_ext_api::ToolInfo {
+                    name: "read_docs".into(),
+                    label: "Read documentation".into(),
+                    description: "Read documentation".into(),
+                    parameters: serde_json::json!({"type": "object"}),
+                    prompt_guidelines: None,
+                    source_info: maho_ext_api::SourceInfo {
+                        path: "builtin:docs".into(),
+                        ..Default::default()
+                    },
+                    exposure: maho_ext_api::ToolExposure::Search,
+                    search_text: None,
+                    search_keywords: vec![],
+                    search_group: Some("docs".into()),
+                    allow_lazy_activation: true,
+                    kernel_prelude: None,
+                    eval_only: false,
+                }])
+            }
+        }
+        let mut api = maho_ext_api::ExtensionApi::new(
+            maho_ext_api::LoadedExtension::new(
+                "tool-search",
+                Default::default(),
+                maho_ext_api::SourceInfo {
+                    source: "builtin".into(),
+                    ..Default::default()
+                },
+            ),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        );
+        api.runtime
+            .bind_session_actions(std::sync::Arc::new(SessionActions::default()));
+        let service = std::sync::Arc::new(tokio::sync::Mutex::new(
+            crate::service::ToolSearchService::new(
+                api.runtime.clone(),
+                std::sync::Arc::new(LazyActions),
+            ),
+        ));
+        ToolSearchExtension {
+            actions: std::sync::Arc::new(LazyActions),
+            mcp_native_enabled: std::sync::Arc::new(|| false),
+        }
+        .register_with_service(&mut api, service.clone());
+        let extension = maho_ext_api::ToolSearchCatalogEntry {
+            name: "read_docs".into(),
+            label: "Read documentation".into(),
+            source: maho_ext_api::ToolSearchCatalogSource::Extension,
+            group: "docs".into(),
+            owner_label: "builtin:docs".into(),
+            aliases: vec![],
+            description: Some("Read documentation".into()),
+        };
+        // The snapshot lists the lazy extension tools and registers or activates nothing.
+        assert_eq!(
+            api.get_tool_search_catalog().expect("catalog"),
+            vec![extension.clone()]
+        );
+        assert!(api.runtime.live_tools("tool-search").unwrap().is_empty());
+        assert!(
+            api.runtime
+                .session_actions()
+                .unwrap()
+                .get_active_tools()
+                .unwrap()
+                .is_empty()
+        );
+        // The MCP feed the session supplies is part of the same snapshot.
+        service
+            .lock()
+            .await
+            .feed(
+                vec![document(ToolSearchSource::Mcp)],
+                std::sync::Arc::new(|_| Ok(())),
+            )
+            .expect("feed");
+        assert_eq!(
+            api.get_tool_search_catalog().expect("catalog"),
+            vec![
+                maho_ext_api::ToolSearchCatalogEntry {
+                    name: "read".into(),
+                    label: "Read".into(),
+                    source: maho_ext_api::ToolSearchCatalogSource::Mcp,
+                    group: "test".into(),
+                    owner_label: "test".into(),
+                    aliases: vec![],
+                    description: None,
+                },
+                extension,
+            ]
+        );
     }
 }
