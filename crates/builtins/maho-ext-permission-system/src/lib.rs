@@ -991,11 +991,12 @@ mod tests {
             hold: Mutex::new(Some(hold_first)),
         }));
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let first_event = bash_event();
         let mut first = Box::pin(authorize_tool_call(
             &state,
             &counter,
             &prompt_turn,
-            &bash_event(),
+            &first_event,
             &ctx,
             false,
         ));

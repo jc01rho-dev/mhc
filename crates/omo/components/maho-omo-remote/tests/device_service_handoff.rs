@@ -295,11 +295,11 @@ async fn logout_with_a_stopped_service_clears_the_local_device_identity() {
         !identity.exists(),
         "the stale local device identity is gone"
     );
+    let lines = lock(&logs).clone();
     assert!(
-        lock(&logs)
+        lines
             .iter()
             .all(|line| !line.contains("cleared the local device identity")),
-        "the stopped-service clearing is silent: {:?}",
-        lock(&logs)
+        "the stopped-service clearing is silent: {lines:?}"
     );
 }
