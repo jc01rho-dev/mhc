@@ -86,6 +86,9 @@ struct ShellConfig {
 }
 
 const GIT_BASH_PATH_ENV: &str = "SENPI_GIT_BASH_PATH";
+/// The `shellPath` value that asks for the shell of this machine (senpi#10005); this port
+/// bundles no shell, so it means the same as no `shellPath`.
+const SYSTEM_SHELL: &str = "system";
 
 /// `resolveShellKind` + `getShellConfigForPath` for a POSIX shell path: cmd -> `/c`, powershell -> `-NoProfile
 /// -Command`, anything else `-c`.
@@ -123,7 +126,8 @@ fn find_executable_on_path(name: &str) -> Option<String> {
 fn get_shell_config(custom_shell_path: Option<&str>) -> Result<ShellConfig, ToolChildJobError> {
     // `getShellConfig` throws plain errors; the entry labels those `tool_child_job_failed`.
     let failed = |message: String| ToolChildJobError::new("tool_child_job_failed", message);
-    if let Some(custom) = custom_shell_path.filter(|path| !path.is_empty()) {
+    if let Some(custom) = custom_shell_path.filter(|path| !path.is_empty() && *path != SYSTEM_SHELL)
+    {
         if Path::new(custom).exists() {
             return Ok(shell_config_for_path(custom));
         }
@@ -519,6 +523,14 @@ mod tests {
         assert_eq!(
             shell_config_for_path("/usr/bin/pwsh").args,
             vec!["-NoProfile", "-Command"]
+        );
+    }
+
+    #[test]
+    fn system_asks_for_the_shell_of_the_machine() {
+        assert_eq!(
+            get_shell_config(Some(SYSTEM_SHELL)).ok(),
+            get_shell_config(None).ok()
         );
     }
 

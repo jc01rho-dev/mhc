@@ -61,7 +61,7 @@ pub fn root_suffix(root: &RootRead) -> String {
     format!(
         " app={} win={}/{}/{}",
         bare(&root.app),
-        root.window.id,
+        bare(&root.window.id),
         root.window.pid,
         root.window.process_start
     )
