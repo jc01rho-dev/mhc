@@ -60,6 +60,47 @@ struct Registry {
     darwin: bool,
     poll_interval: std::time::Duration,
 }
+#[cfg(not(target_os = "linux"))]
+fn legacy_watcher_factory() -> WatcherFactory {
+    Arc::new(|path, recursive, callback| {
+        let mut watcher = notify::recommended_watcher(callback)?;
+        watcher.watch(
+            path,
+            if recursive {
+                RecursiveMode::Recursive
+            } else {
+                RecursiveMode::NonRecursive
+            },
+        )?;
+        Ok(Box::new(watcher))
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn default_watcher_factory() -> WatcherFactory {
+    // PERF-DIVERGENCE: Exclude IN_OPEN on Linux via notify 9's EventKindMask so directory
+    // reads in watched ancestor directories do not wake the config watcher thread.
+    Arc::new(|path, recursive, callback| {
+        let config = notify::Config::default()
+            .with_event_kinds(notify::EventKindMask::CORE | notify::EventKindMask::ACCESS_CLOSE);
+        let mut watcher = notify::RecommendedWatcher::new(callback, config)?;
+        watcher.watch(
+            path,
+            if recursive {
+                RecursiveMode::Recursive
+            } else {
+                RecursiveMode::NonRecursive
+            },
+        )?;
+        Ok(Box::new(watcher))
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn default_watcher_factory() -> WatcherFactory {
+    legacy_watcher_factory()
+}
+
 impl Default for Registry {
     fn default() -> Self {
         Self {
@@ -69,18 +110,7 @@ impl Default for Registry {
             offloaded: cfg!(any(target_os = "linux", target_os = "macos")),
             darwin: cfg!(target_os = "macos"),
             poll_interval: ENTRY_POLL_INTERVAL,
-            factory: Arc::new(|path, recursive, callback| {
-                let mut watcher = notify::recommended_watcher(callback)?;
-                watcher.watch(
-                    path,
-                    if recursive {
-                        RecursiveMode::Recursive
-                    } else {
-                        RecursiveMode::NonRecursive
-                    },
-                )?;
-                Ok(Box::new(watcher))
-            }),
+            factory: default_watcher_factory(),
         }
     }
 }
@@ -317,6 +347,10 @@ fn subscribe_in(
                         (subscription.on_error)(error.to_string(), subscription.path.clone())
                     }
                     Ok(event) => {
+                        if event.need_rescan() {
+                            (subscription.listener)("change", None);
+                            return;
+                        }
                         let event_type = if matches!(
                             event.kind,
                             notify::EventKind::Create(_)
@@ -547,6 +581,10 @@ fn run_worker_with_factory(
                             (subscription.on_error)(error.to_string(), subscription.path.clone())
                         }
                         Ok(event) => {
+                            if event.need_rescan() {
+                                (subscription.listener)("change", None);
+                                return;
+                            }
                             let event_type = if matches!(
                                 event.kind,
                                 notify::EventKind::Create(_)
@@ -759,5 +797,48 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(5))
             .unwrap();
         subscription.close().unwrap();
+    }
+    // The Linux watcher asks the kernel for changes and for files closed after writing, so reading a file in a
+    // watched directory does not wake it. The default mask of notify also asks for opens.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_watcher_does_not_wake_on_read_only_opens() {
+        use std::sync::atomic::AtomicUsize;
+        let root = tempfile::tempdir().unwrap();
+        let probe = root.path().join("probe.txt");
+        let sentinel = root.path().join("sentinel.json");
+        std::fs::write(&probe, "x").unwrap();
+        let probe_events = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&probe_events);
+        let (done_tx, done_rx) = mpsc::channel();
+        let watcher = default_watcher_factory()(
+            root.path(),
+            false,
+            Box::new(move |result| {
+                if let Ok(event) = result {
+                    for path in &event.paths {
+                        if path.file_name().is_some_and(|name| name == "sentinel.json") {
+                            let _ = done_tx.send(());
+                        } else if path.file_name().is_some_and(|name| name == "probe.txt") {
+                            counted.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        for _ in 0..200 {
+            let _file = std::fs::File::open(&probe).unwrap();
+        }
+        std::fs::write(&sentinel, "{}").unwrap();
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the write of a watched file must still be reported");
+        drop(watcher);
+        assert_eq!(
+            probe_events.load(Ordering::Relaxed),
+            0,
+            "read-only opens must not wake the watcher"
+        );
     }
 }
