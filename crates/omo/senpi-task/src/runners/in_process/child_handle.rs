@@ -11,6 +11,7 @@ use crate::manager::child_handle::{
     InputIdentity, ManagedChildHandle, ManagedChildListener, Unsubscribe,
 };
 use crate::runners::async_work_hold::PendingAsyncWork;
+use crate::runners::message_text::{MessageTextOptions, slash_text_options};
 use crate::runners::rpc::handle::managed_event;
 use crate::runners::rpc::turn_outcome::extract_assistant_text;
 
@@ -194,6 +195,43 @@ pub trait ChildSession: Send + Sync {
     ) -> Result<(), HostError> {
         let _ = identity;
         self.follow_up(text)
+    }
+    /// `prompt(text, options)`: a parent's message is text for the child, never a command of its session.
+    fn prompt_with_text_options(
+        &self,
+        text: &str,
+        identity: Option<&InputIdentity>,
+        options: &MessageTextOptions,
+    ) -> Result<(), HostError> {
+        let _ = options;
+        match identity {
+            Some(identity) => self.prompt_with_identity(text, identity),
+            None => self.prompt(text),
+        }
+    }
+    fn steer_with_text_options(
+        &self,
+        text: &str,
+        identity: Option<&InputIdentity>,
+        options: &MessageTextOptions,
+    ) -> Result<(), HostError> {
+        let _ = options;
+        match identity {
+            Some(identity) => self.steer_with_identity(text, identity),
+            None => self.steer(text),
+        }
+    }
+    fn follow_up_with_text_options(
+        &self,
+        text: &str,
+        identity: Option<&InputIdentity>,
+        options: &MessageTextOptions,
+    ) -> Result<(), HostError> {
+        let _ = options;
+        match identity {
+            Some(identity) => self.follow_up_with_identity(text, identity),
+            None => self.follow_up(text),
+        }
     }
     fn rebind_workpool_identity(
         &self,
@@ -791,6 +829,15 @@ impl InProcessChildHandle {
         text: &str,
         identity: Option<InputIdentity>,
     ) -> crate::pause::ports::ResumedChildTurn {
+        self.begin_turn_with(text, identity, None)
+    }
+
+    fn begin_turn_with(
+        &self,
+        text: &str,
+        identity: Option<InputIdentity>,
+        text_options: Option<MessageTextOptions>,
+    ) -> crate::pause::ports::ResumedChildTurn {
         // The host snapshots its transcript to answer this, so read it before taking the lock the
         // session event observer also needs; no turn is active here, so no event can race it.
         let baseline =
@@ -825,9 +872,12 @@ impl InProcessChildHandle {
         let text = text.to_string();
         let exact_tracked = Arc::clone(&tracked);
         thread::spawn(move || {
-            let prompted = match &identity {
-                Some(identity) => session.prompt_with_identity(&text, identity),
-                None => session.prompt(&text),
+            let prompted = match (&identity, &text_options) {
+                (identity, Some(options)) => {
+                    session.prompt_with_text_options(&text, identity.as_ref(), options)
+                }
+                (Some(identity), None) => session.prompt_with_identity(&text, identity),
+                (None, None) => session.prompt(&text),
             };
             tracked.wait_for_continuation(turn);
             let current = session.pending_async_work();
@@ -945,20 +995,33 @@ impl InProcessChildHandle {
     }
 
     pub fn follow_up_turn(&self, text: &str) -> Result<(), HostError> {
+        let options = slash_text_options(text);
         if self.turn_active() {
-            return self.session.follow_up(text);
+            return match &options {
+                Some(options) => self
+                    .session
+                    .follow_up_with_text_options(text, None, options),
+                None => self.session.follow_up(text),
+            };
         }
-        self.begin_turn(text);
+        self.begin_turn_with(text, None, options);
         Ok(())
     }
 
     /// While a turn runs a follow-up is queued under its id; once idle it REVIVES the child with
     /// a fresh turn whose prompt carries the id.
     pub fn follow_up_turn_as(&self, text: &str, identity: &InputIdentity) -> Result<(), HostError> {
+        let options = slash_text_options(text);
         if self.turn_active() {
-            return self.session.follow_up_with_identity(text, identity);
+            return match &options {
+                Some(options) => {
+                    self.session
+                        .follow_up_with_text_options(text, Some(identity), options)
+                }
+                None => self.session.follow_up_with_identity(text, identity),
+            };
         }
-        self.begin_turn_as(text, Some(identity.clone()));
+        self.begin_turn_with(text, Some(identity.clone()), options);
         Ok(())
     }
 
@@ -1017,7 +1080,10 @@ impl ManagedChildHandle for InProcessChildHandle {
     }
 
     fn steer(&self, text: &str) -> Result<(), HostError> {
-        self.session.steer(text)
+        match slash_text_options(text) {
+            Some(options) => self.session.steer_with_text_options(text, None, &options),
+            None => self.session.steer(text),
+        }
     }
 
     fn follow_up(&self, text: &str) -> Result<(), HostError> {
@@ -1025,7 +1091,12 @@ impl ManagedChildHandle for InProcessChildHandle {
     }
 
     fn steer_with_identity(&self, text: &str, identity: &InputIdentity) -> Result<(), HostError> {
-        self.session.steer_with_identity(text, identity)
+        match slash_text_options(text) {
+            Some(options) => self
+                .session
+                .steer_with_text_options(text, Some(identity), &options),
+            None => self.session.steer_with_identity(text, identity),
+        }
     }
 
     fn follow_up_with_identity(

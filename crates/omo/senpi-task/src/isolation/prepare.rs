@@ -73,6 +73,27 @@ pub fn prepare_isolation(input: &PrepareIsolationInput<'_>) -> IsolationPreparat
         }
     };
 
+    // Before anything compares the clone with the baseline.
+    let baseline = match input
+        .runtime
+        .drop_uncloned_ignored_repos(&handle.merged_dir, baseline)
+    {
+        Ok(baseline) => baseline,
+        Err(error) => {
+            if let Err(cleanup) = input.runtime.cleanup(&handle) {
+                utils::logger::log(
+                    "senpi-task isolation cleanup failed",
+                    Some(
+                        &serde_json::json!({ "taskId": input.task_id, "error": cleanup.to_string() }),
+                    ),
+                );
+            }
+            return IsolationPreparation::Refused {
+                reason: format!("baseline could not be matched to the clone: {error}"),
+            };
+        }
+    };
+
     if let Err(error) = write_baseline(input.state_dir, input.task_id, &baseline) {
         if let Err(cleanup) = input.runtime.cleanup(&handle) {
             utils::logger::log(
