@@ -640,7 +640,7 @@ mod tests {
             .expect("resolve");
             assert!(
                 matches!(
-                    resolution,
+                    &resolution,
                     KibitzerSidecarModelResolution::Unavailable { .. }
                 ),
                 "expected unavailable, got {resolution:?}"
