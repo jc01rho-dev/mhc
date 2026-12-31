@@ -762,32 +762,33 @@ fn carries_the_obsessive_caution_onto_the_resolved_profile_and_an_overlay_inheri
 fn keeps_a_tag_behind_a_colon_as_part_of_the_models_name() {
     // omo d1d4234d2c6 (#17742): a tag behind a colon is part of the model's name unless it is a reasoning level.
     const TAGGED: &str = "ollama/deepseek-v4.1-flash:1214";
+    const TAGGED_ID: &str = "deepseek-v4.1-flash:1214";
     const BASE: &str = "ollama/deepseek-v4.1-flash";
     let lane = |model: JsonValue| Some(json!({"mine": {"models": [model]}}));
     let cases: Vec<(&str, JsonValue, &str, Option<&str>)> = vec![
-        ("a literal pin", json!(TAGGED), TAGGED, None),
+        ("a literal pin", json!(TAGGED), TAGGED_ID, None),
         (
             "a pin with a level",
             json!(format!("{TAGGED}:high")),
-            TAGGED,
+            TAGGED_ID,
             Some("high"),
         ),
         (
             "a profile entry",
             lane(json!(TAGGED)).unwrap(),
-            TAGGED,
+            TAGGED_ID,
             None,
         ),
         (
             "an entry with a level",
             lane(json!(format!("{TAGGED}:high"))).unwrap(),
-            TAGGED,
+            TAGGED_ID,
             Some("high"),
         ),
         (
             "an object entry",
             lane(json!({"model": TAGGED, "reasoning": "high"})).unwrap(),
-            TAGGED,
+            TAGGED_ID,
             Some("high"),
         ),
         (
