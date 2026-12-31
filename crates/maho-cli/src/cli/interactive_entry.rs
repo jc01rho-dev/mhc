@@ -862,6 +862,19 @@ pub async fn run(
             let size = (terminal.columns(), terminal.rows());
             let resized = size != last_size;
             last_size = size;
+            if let maho_interactive::tui_renderer::InteractiveTui::Fullscreen(alt) = &screen {
+                let scrolled_up = !alt.is_following_output();
+                let searching = alt.is_search_active();
+                mode.set_transcript_rearm_on_resize_suppressed(scrolled_up || searching);
+                if (searching || (scrolled_up && alt.viewport_top() == 0))
+                    && mode.is_transcript_hydrating()
+                    && mode.publish_all_transcript()
+                {
+                    mode.mark_frame_dirty();
+                }
+            } else {
+                mode.set_transcript_rearm_on_resize_suppressed(true);
+            }
             let host_requested = host.render.replace(false);
             let host_invalidate = host.invalidate.replace(false);
             let full_redraw_requested = host.full_redraw.replace(false);
@@ -934,6 +947,14 @@ pub async fn run(
                 screen.do_render(&mut terminal);
                 host.full_redraws.set(screen.base_mut().full_redraws());
             }
+            let mut warm_completed = false;
+            if mode.can_warm_transcript()
+                && mode.warm_transcript_chunk()
+                && terminal.columns() == size.0
+            {
+                mode.mark_frame_dirty();
+                warm_completed = true;
+            }
             // After the frame, whose render drains the extension requests that carry the report.
             if stdout_is_tty { mode.write_program_status(&mut screen, &mut terminal); }
             // First poll of a turn started this iteration, and any action parked so this frame
@@ -977,6 +998,11 @@ pub async fn run(
                 mode.has_pending_autocomplete(),
                 frame_ms,
             );
+            let wait_ms = if warm_completed || (mode.can_warm_transcript() && !mode.frame_is_animating()) {
+                0
+            } else {
+                wait_ms
+            };
             let wait_now = u64::try_from(clock.elapsed().as_millis()).map_err(|error| error.to_string())?;
             let wait_ms = mode.quit_window_wait_ms(wait_now).map_or(wait_ms, |due| due.min(wait_ms));
             let wait_ms = if terminal.is_write_backpressured() {
