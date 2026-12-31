@@ -866,7 +866,7 @@ pub async fn run(
                 let scrolled_up = !alt.is_following_output();
                 let searching = alt.is_search_active();
                 mode.set_transcript_rearm_on_resize_suppressed(scrolled_up || searching);
-                if (searching || (scrolled_up && alt.viewport_top() == 0))
+                if (searching || scrolled_up)
                     && mode.is_transcript_hydrating()
                     && mode.publish_all_transcript()
                 {
@@ -998,8 +998,14 @@ pub async fn run(
                 mode.has_pending_autocomplete(),
                 frame_ms,
             );
-            let wait_ms = if warm_completed || (mode.can_warm_transcript() && !mode.frame_is_animating()) {
+            // While hydration is still in progress, keep the frame cadence for its next chunk
+            // without dropping the input wait: `wait_ms == 0` skips stdin readiness, which would
+            // spin the loop until hydration ends. Only the completion frame (about to publish the
+            // full transcript) is due immediately.
+            let wait_ms = if warm_completed {
                 0
+            } else if mode.can_warm_transcript() {
+                wait_ms.min(frame_ms)
             } else {
                 wait_ms
             };
