@@ -2413,13 +2413,12 @@ mod tests {
             std::os::unix::net::UnixStream::pair().expect("unix socket pair");
         read_end.set_nonblocking(true).expect("nonblocking");
         let mut input = InputWait::on(read_end.as_raw_fd()).expect("input wait");
-        let pid = i32::try_from(std::process::id()).expect("pid fits i32");
+        // `raise` targets this thread, so every handler run lands before the first wait starts.
+        // A process-directed `kill(getpid(), SIGWINCH)` is delivered to another thread of the
+        // test process (the group leader) and can land after the first wake already consumed the
+        // coalesced burst; that late signal would end the follow-up idle wait at once.
         for _ in 0..10 {
-            nix::sys::signal::kill(
-                nix::unistd::Pid::from_raw(pid),
-                nix::sys::signal::Signal::SIGWINCH,
-            )
-            .expect("send SIGWINCH");
+            nix::sys::signal::raise(nix::sys::signal::Signal::SIGWINCH).expect("raise SIGWINCH");
         }
         // First wait consumes the coalesced burst immediately.
         let first_start = std::time::Instant::now();
