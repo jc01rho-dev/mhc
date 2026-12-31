@@ -742,20 +742,34 @@ fn parse_legacy_encrypted_reasoning_detail(signature: Option<&str>) -> Option<Va
     .then_some(parsed)
 }
 
-fn with_provider_thought_signature(
+fn with_provider_thought_signatures(
     mut call: Map<String, Value>,
-    thought_signature: Option<&str>,
+    tool_call: &ToolCall,
 ) -> Map<String, Value> {
-    let Some(signature) = thought_signature.filter(|signature| !signature.is_empty()) else {
-        return call;
-    };
-    if parse_legacy_encrypted_reasoning_detail(Some(signature)).is_some() {
+    let legacy = tool_call
+        .thought_signature
+        .as_deref()
+        .filter(|signature| !signature.is_empty())
+        .filter(|signature| parse_legacy_encrypted_reasoning_detail(Some(signature)).is_none());
+    let native = tool_call
+        .open_ai_completions_google_thought_signature
+        .as_deref()
+        .filter(|signature| !signature.is_empty());
+    if legacy.is_none() && native.is_none() {
         return call;
     }
-    call.insert(
-        String::from("provider_specific_fields"),
-        json!({ "thought_signature": signature }),
-    );
+    if let Some(signature) = legacy {
+        call.insert(
+            String::from("provider_specific_fields"),
+            json!({ "thought_signature": signature }),
+        );
+    }
+    if let Some(signature) = native {
+        call.insert(
+            String::from("extra_content"),
+            json!({ "google": { "thought_signature": signature } }),
+        );
+    }
     call
 }
 
@@ -1324,7 +1338,7 @@ pub fn convert_messages(
                             .as_ref()
                             .and_then(|properties| properties.get(&tool_call.name));
                         if let Some(property) = custom_input_property {
-                            calls.push(Value::Object(with_provider_thought_signature(
+                            calls.push(Value::Object(with_provider_thought_signatures(
                                 json!({
                                     "id": tool_call.id,
                                     "type": "custom",
@@ -1339,11 +1353,11 @@ pub fn convert_messages(
                                 .as_object()
                                 .cloned()
                                 .unwrap_or_default(),
-                                tool_call.thought_signature.as_deref(),
+                                tool_call,
                             )));
                             continue;
                         }
-                        calls.push(Value::Object(with_provider_thought_signature(
+                        calls.push(Value::Object(with_provider_thought_signatures(
                             json!({
                                 "id": tool_call.id,
                                 "type": "function",
@@ -1355,7 +1369,7 @@ pub fn convert_messages(
                             .as_object()
                             .cloned()
                             .unwrap_or_default(),
-                            tool_call.thought_signature.as_deref(),
+                            tool_call,
                         )));
                     }
                     assistant_message.insert("tool_calls".to_owned(), Value::Array(calls));
@@ -3200,6 +3214,16 @@ async fn run_stream_inner(
                         if let Some(signature) = thought_signature {
                             block.call.thought_signature = Some(signature.to_owned());
                         }
+                        let google_thought_signature = tool_call
+                            .get("extra_content")
+                            .and_then(|content| content.get("google"))
+                            .and_then(|google| google.get("thought_signature"))
+                            .and_then(Value::as_str)
+                            .filter(|signature| !signature.is_empty());
+                        if let Some(signature) = google_thought_signature {
+                            block.call.open_ai_completions_google_thought_signature =
+                                Some(signature.to_owned());
+                        }
                     }
                     if let Some(id) = tool_call_id.filter(|id| !id.is_empty()) {
                         state.tool_call_blocks_by_id.insert(id.to_owned(), index);
@@ -4142,17 +4166,45 @@ mod audit_compat_tests {
     }
 
     #[test]
-    fn replays_provider_thought_signature_without_duplicating_legacy_encrypted_details() {
-        let plain = with_provider_thought_signature(
+    fn replays_provider_thought_signatures_without_duplicating_legacy_encrypted_details() {
+        let call = |thought_signature: Option<&str>, google: Option<&str>| ToolCall {
+            id: "call_1".into(),
+            name: "read".into(),
+            arguments: Map::new(),
+            thought_signature: thought_signature.map(str::to_owned),
+            open_ai_completions_google_thought_signature: google.map(str::to_owned),
+            ..ToolCall::default()
+        };
+        let base = || {
             json!({ "id": "call_1", "type": "function" })
                 .as_object()
                 .cloned()
-                .unwrap_or_default(),
-            Some("gemini-sig-123"),
-        );
+                .unwrap_or_default()
+        };
+        let plain = with_provider_thought_signatures(base(), &call(Some("gemini-sig-123"), None));
         assert_eq!(
             plain.get("provider_specific_fields"),
             Some(&json!({ "thought_signature": "gemini-sig-123" }))
+        );
+        assert!(!plain.contains_key("extra_content"));
+        let native =
+            with_provider_thought_signatures(base(), &call(None, Some("Z29vZ2xlLXNpZ25hdHVyZQ==")));
+        assert_eq!(
+            native.get("extra_content"),
+            Some(&json!({ "google": { "thought_signature": "Z29vZ2xlLXNpZ25hdHVyZQ==" } }))
+        );
+        assert!(!native.contains_key("provider_specific_fields"));
+        let both = with_provider_thought_signatures(
+            base(),
+            &call(Some("gemini-sig-123"), Some("Z29vZ2xlLXNpZ25hdHVyZQ==")),
+        );
+        assert_eq!(
+            both.get("provider_specific_fields"),
+            Some(&json!({ "thought_signature": "gemini-sig-123" }))
+        );
+        assert_eq!(
+            both.get("extra_content"),
+            Some(&json!({ "google": { "thought_signature": "Z29vZ2xlLXNpZ25hdHVyZQ==" } }))
         );
         let encrypted = json!({
             "type": "reasoning.encrypted",
@@ -4160,14 +4212,9 @@ mod audit_compat_tests {
             "data": "ciphertext"
         })
         .to_string();
-        let legacy = with_provider_thought_signature(
-            json!({ "id": "call_2", "type": "function" })
-                .as_object()
-                .cloned()
-                .unwrap_or_default(),
-            Some(&encrypted),
-        );
+        let legacy = with_provider_thought_signatures(base(), &call(Some(&encrypted), None));
         assert!(!legacy.contains_key("provider_specific_fields"));
+        assert!(!legacy.contains_key("extra_content"));
     }
 
     fn routed_model(provider: &str, base_url: &str, id: &str) -> Model {

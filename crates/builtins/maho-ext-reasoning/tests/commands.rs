@@ -929,3 +929,77 @@ async fn classifies_current_model_not_session_first_model() {
     );
     assert_eq!(completions(&h, "efforts", "").await, None);
 }
+
+/// senpi#9837: persistent runs as max until OpenAI's mode is built, said once per session.
+#[tokio::test]
+async fn persistent_level_says_once_per_session_that_it_runs_as_max() {
+    let (h, c) = harness(
+        graded_full(),
+        Host::new(ModelThinkingLevel::Persistent, None, None, None),
+    )
+    .await;
+    let notices = || -> Vec<(String, NotificationType)> {
+        h.ui.0
+            .lock()
+            .expect("ui")
+            .iter()
+            .filter(|(message, _)| message.contains("max reasoning instead"))
+            .cloned()
+            .collect()
+    };
+    assert_eq!(notices().len(), 1);
+    assert_eq!(notices()[0].1, NotificationType::Info);
+    let select = h.api.registered.handlers[&EventKind::ThinkingLevelSelect][0].clone();
+    select(
+        &mut ExtensionEvent::ThinkingLevelSelect {
+            level: ModelThinkingLevel::High,
+            previous_level: ModelThinkingLevel::Persistent,
+        },
+        &c,
+    )
+    .await
+    .expect("thinking select");
+    select(
+        &mut ExtensionEvent::ThinkingLevelSelect {
+            level: ModelThinkingLevel::Persistent,
+            previous_level: ModelThinkingLevel::High,
+        },
+        &c,
+    )
+    .await
+    .expect("thinking select");
+    assert_eq!(notices().len(), 1);
+}
+
+#[tokio::test]
+async fn choosing_persistent_says_once_that_it_runs_as_max() {
+    let (h, c) = harness(
+        graded_full(),
+        Host::new(ModelThinkingLevel::Max, None, None, None),
+    )
+    .await;
+    let notices = || -> Vec<(String, NotificationType)> {
+        h.ui.0
+            .lock()
+            .expect("ui")
+            .iter()
+            .filter(|(message, _)| message.contains("max reasoning instead"))
+            .cloned()
+            .collect()
+    };
+    assert!(notices().is_empty());
+    let select = h.api.registered.handlers[&EventKind::ThinkingLevelSelect][0].clone();
+    for _ in 0..2 {
+        select(
+            &mut ExtensionEvent::ThinkingLevelSelect {
+                level: ModelThinkingLevel::Persistent,
+                previous_level: ModelThinkingLevel::High,
+            },
+            &c,
+        )
+        .await
+        .expect("thinking select");
+    }
+    assert_eq!(notices().len(), 1);
+    assert_eq!(notices()[0].1, NotificationType::Info);
+}

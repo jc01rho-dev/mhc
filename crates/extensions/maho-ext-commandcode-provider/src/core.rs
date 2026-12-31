@@ -353,6 +353,7 @@ impl GenerateOutput {
                         error_message: None,
                         thought_signature: None,
                         namespace: None,
+                        open_ai_completions_google_thought_signature: None,
                     }));
                 let index = self.message.content.len() - 1;
                 self.tools.insert(id.to_owned(), (index, String::new()));

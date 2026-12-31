@@ -1835,6 +1835,7 @@ pub fn synthesize_cursor_exec_tool_call(
         error_message: None,
         thought_signature: None,
         namespace: None,
+        open_ai_completions_google_thought_signature: None,
     });
     let index = output.content.len();
     output.content.push(block.clone());
@@ -2079,6 +2080,7 @@ fn process_interaction_update_inner(
                     error_message: None,
                     thought_signature: None,
                     namespace: None,
+                    open_ai_completions_google_thought_signature: None,
                 };
                 let index = output.content.len();
                 output.content.push(ContentBlock::ToolCall(block.clone()));
@@ -2116,6 +2118,7 @@ fn process_interaction_update_inner(
                     error_message: None,
                     thought_signature: None,
                     namespace: None,
+                    open_ai_completions_google_thought_signature: None,
                 };
                 let index = output.content.len();
                 output.content.push(ContentBlock::ToolCall(block.clone()));
@@ -6983,6 +6986,7 @@ mod tests {
                     error_message: None,
                     thought_signature: None,
                     namespace: None,
+                    open_ai_completions_google_thought_signature: None,
                 })
             })
             .collect();
@@ -7284,6 +7288,7 @@ mod tests {
                         error_message: None,
                         thought_signature: None,
                         namespace: None,
+                        open_ai_completions_google_thought_signature: None,
                     }),
                 ],
                 ..assistant_for_tests()
@@ -8125,6 +8130,7 @@ mod tests {
             error_message: None,
             thought_signature: None,
             namespace: None,
+            open_ai_completions_google_thought_signature: None,
         }));
         state.streaming.insert(
             0,

@@ -79,12 +79,16 @@ fn sysinfo_release() -> Option<String> {
     None
 }
 
-/// `pi (<platform> <release>; <arch>)` with Node's platform and arch names.
+/// `<wire identity> (<platform> <release>; <arch>)` with Node's platform and arch names.
 pub fn get_pi_user_agent() -> String {
-    static AGENT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-        format!("pi ({} {}; {})", node_platform(), os_release(), node_arch())
+    static OS_SUFFIX: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!("({} {}; {})", node_platform(), os_release(), node_arch())
     });
-    AGENT.clone()
+    format!(
+        "{} {}",
+        crate::wire_identity::get_wire_identity(),
+        OS_SUFFIX.as_str()
+    )
 }
 
 pub fn force_pi_user_agent(headers: &mut ProviderHeaders) {
@@ -149,9 +153,30 @@ mod tests {
         force_pi_user_agent(&mut headers);
         assert_eq!(headers.len(), 2);
         let agent = headers["User-Agent"].clone().expect("agent");
+        let identity = crate::wire_identity::get_wire_identity();
         assert!(
-            agent.starts_with(&format!("pi ({} ", node_platform()))
+            agent.starts_with(&format!("{identity} ({} ", node_platform()))
                 && agent.ends_with(&format!("; {})", node_arch()))
         );
+    }
+
+    /// senpi#3720: the provider User-Agent renders the configured wire identity.
+    #[test]
+    fn renders_the_configured_wire_identity() {
+        crate::wire_identity::reset_wire_identity_for_tests();
+        let suffix = format!("({} {}; {})", node_platform(), os_release(), node_arch());
+        assert_eq!(get_pi_user_agent(), format!("senpi {suffix}"));
+        crate::wire_identity::set_wire_identity(Some("omo"));
+        assert_eq!(get_pi_user_agent(), format!("omo {suffix}"));
+        let mut headers: ProviderHeaders = [
+            ("user-agent".to_owned(), Some("legacy/1.0".to_owned())),
+            ("X-Other".to_owned(), Some("keep".to_owned())),
+        ]
+        .into_iter()
+        .collect();
+        force_pi_user_agent(&mut headers);
+        assert_eq!(headers["User-Agent"], Some(format!("omo {suffix}")));
+        assert_eq!(headers["X-Other"], Some("keep".to_owned()));
+        crate::wire_identity::reset_wire_identity_for_tests();
     }
 }

@@ -264,6 +264,7 @@ impl StreamMessageProjection {
                 error_message: Some("Tool call stream ended before completion".into()),
                 thought_signature: None,
                 namespace: None,
+                open_ai_completions_google_thought_signature: None,
             };
             self.message.content[content_index] = ContentBlock::ToolCall(final_tool_call.clone());
             self.partial_tool_calls.remove(&content_index);
@@ -379,6 +380,7 @@ impl StreamMessageProjection {
             error_message: None,
             thought_signature: None,
             namespace: None,
+            open_ai_completions_google_thought_signature: None,
         }));
         self.partial_tool_calls
             .insert(content_index, PartialToolCallState::default());
