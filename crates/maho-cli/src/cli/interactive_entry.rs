@@ -344,7 +344,7 @@ pub async fn run(
     // senpi `onRightClickPaste`: the alternate screen flags the press; the loop reads the clipboard.
     let right_click_paste = Rc::new(Cell::new(false));
     let MountedScreen {
-        mut screen,
+        screen,
         mut component,
         mut transcript,
     } = mount_screen(
@@ -362,6 +362,11 @@ pub async fn run(
         &dock_lines,
         &rendered,
     );
+    // Shared with the mode, which mounts the extension side column and overlays in it. A borrow may
+    // not span a call that can reach either, nor an await.
+    let screen = Rc::new(RefCell::new(screen));
+    mode.set_terminal_dimensions(terminal.columns(), terminal.rows());
+    mode.set_mounted_renderer(screen.clone());
     let mut fullscreen = fullscreen;
     // senpi focuses the editor (`ui.setFocus(this.editor)`); a focused editor emits the cursor
     // marker the renderer turns into the per-frame hardware cursor restore (row move + absolute
@@ -395,8 +400,8 @@ pub async fn run(
         session.with_settings_manager(|settings| settings.get_terminal_mouse()) != "off";
     // senpi `init()`: `takeOverInteractiveStderr()` immediately before `ui.start()`.
     maho_interactive::interactive_stderr_guard::take_over_interactive_stderr();
-    screen.base_mut().prepare_start();
-    screen.before_terminal_start(
+    screen.borrow_mut().base_mut().prepare_start();
+    screen.borrow_mut().before_terminal_start(
         &mut terminal,
         mouse_enabled,
         maho_tui::tui_alt_screen::prefers_button_motion_mouse(),
@@ -405,9 +410,12 @@ pub async fn run(
         Box::new(move |chunk| captured.borrow_mut().push(chunk.into())),
         Box::new(|| {}),
     );
-    screen.base_mut().after_terminal_start(&mut terminal);
-    mode.resume_question_mouse_capture(&mut screen, &mut terminal);
-    mode.bind_terminal_theme(&mut screen, theme_setting);
+    screen
+        .borrow_mut()
+        .base_mut()
+        .after_terminal_start(&mut terminal);
+    mode.resume_question_mouse_capture(&mut screen.borrow_mut(), &mut terminal);
+    mode.bind_terminal_theme(&mut screen.borrow_mut(), theme_setting);
     // senpi `init()`: paint the header, editor and footer before the expensive history rebuild and
     // extension binding, so a large session shows the prompt immediately.
     mode.mount_startup_chrome();
@@ -416,10 +424,10 @@ pub async fn run(
         *document_lines.borrow_mut() = document;
         *dock_lines.borrow_mut() = dock;
     } else {
-        screen.base_mut().clear_staged_raw_tail();
+        screen.borrow_mut().base_mut().clear_staged_raw_tail();
         rendered.borrow_mut().0 = mode.render_frame(usize::from(terminal.columns()));
     }
-    screen.do_render(&mut terminal);
+    screen.borrow_mut().do_render(&mut terminal);
     mode.after_frame_written();
     // Upstream defers one bounded prune of the bytecode cache this process chose past the first
     // paint (#11389), so a large cache never delays the prompt.
@@ -455,14 +463,9 @@ pub async fn run(
             let chunks = std::mem::take(&mut *input.borrow_mut());
             let had_input = input_has_content(&chunks);
             for chunk in chunks {
-                if let Some(data) = route_terminal_input(
-                    &mut screen,
-                    &mut terminal,
-                    &mut mode,
-                    &component,
-                    &chunk,
-                    now,
-                ) && let Err(error) = mode.handle_filtered_runtime_input(&data, now).await
+                if let Some(data) =
+                    route_terminal_input(&screen, &mut terminal, &mut mode, &component, &chunk, now)
+                    && let Err(error) = mode.handle_filtered_runtime_input(&data, now).await
                 {
                     binding_error = Some(error);
                 }
@@ -472,23 +475,28 @@ pub async fn run(
                 *document_lines.borrow_mut() = document;
                 *dock_lines.borrow_mut() = dock;
             } else {
-                screen.base_mut().clear_staged_raw_tail();
+                screen.borrow_mut().base_mut().clear_staged_raw_tail();
                 rendered.borrow_mut().0 = mode.render_frame(usize::from(terminal.columns()));
             }
             if had_input {
-                screen.base_mut().request_render_from(false, "input", now);
+                screen
+                    .borrow_mut()
+                    .base_mut()
+                    .request_render_from(false, "input", now);
             }
-            if screen
+            let due = screen
+                .borrow_mut()
                 .base_mut()
-                .take_due_render_for_terminal(now, &terminal)
-            {
-                screen.do_render(&mut terminal);
+                .take_due_render_for_terminal(now, &terminal);
+            if due {
+                screen.borrow_mut().do_render(&mut terminal);
             }
             // The binding's session_start handlers progress during the input wait and end it.
             #[cfg(unix)]
             let pumped = match &input_wait {
                 Some(input) => {
-                    let wait_ms = terminal.input_wait_ms(screen.base().min_render_interval_ms());
+                    let wait_ms =
+                        terminal.input_wait_ms(screen.borrow().base().min_render_interval_ms());
                     tokio::select! {
                         biased;
                         () = &mut binding => break,
@@ -496,10 +504,10 @@ pub async fn run(
                     }
                     terminal.pump(0)
                 }
-                None => terminal.pump(screen.base().min_render_interval_ms()),
+                None => terminal.pump(screen.borrow().base().min_render_interval_ms()),
             };
             #[cfg(not(unix))]
-            let pumped = terminal.pump(screen.base().min_render_interval_ms());
+            let pumped = terminal.pump(screen.borrow().base().min_render_interval_ms());
             match pumped {
                 Ok(()) => {}
                 Err(error) if error.is_hangup() => {
@@ -598,7 +606,7 @@ pub async fn run(
             maho_core::timings::time("interactiveMode.init", maho_core::timings::TimingLabel::Main);
             rendered.borrow_mut().0 = mode.render_frame(usize::from(terminal.columns()));
             // senpi's `start()` requests an ordinary (unforced) first frame; paint it now.
-            screen.do_render(&mut terminal);
+            screen.borrow_mut().do_render(&mut terminal);
             terminal.pump(150).map_err(|error| error.to_string())?;
             return Ok(0);
         }
@@ -705,8 +713,8 @@ pub async fn run(
             let chunks = std::mem::take(&mut *input.borrow_mut());
             let had_input = input_has_content(&chunks);
             for chunk in chunks {
-                if let Some(data) = route_terminal_input(&mut screen, &mut terminal, &mut mode, &component, &chunk, now) {
-                    mode.set_selection_copy_available(!screen.get_copy_on_select() && screen.has_active_selection());
+                if let Some(data) = route_terminal_input(&screen, &mut terminal, &mut mode, &component, &chunk, now) {
+                    mode.set_selection_copy_available(!screen.borrow().get_copy_on_select() && screen.borrow().has_active_selection());
                     mode.handle_filtered_runtime_input(&data, now).await?;
                     // The key may have closed the dialog that held back what was typed during a reload.
                     mode.deliver_reload_input().await?;
@@ -717,30 +725,32 @@ pub async fn run(
             if let Some(text) = mode.take_parked_clipboard_text() {
                 let target = right_click_target.take();
                 if let (Some(text), Some(target)) = (text, target)
-                    && screen.base().get_focused_component().is_some_and(|focused| Rc::ptr_eq(&focused, &target))
+                    && screen.borrow().base().get_focused_component().is_some_and(|focused| Rc::ptr_eq(&focused, &target))
                 {
                     let paste = format!("\x1b[200~{text}\x1b[201~");
                     if Rc::ptr_eq(&target, &component) { mode.handle_filtered_runtime_input(&paste, now).await?; } else { target.borrow_mut().handle_input(&paste); }
-                    screen.base_mut().request_render(false, now);
+                    screen.borrow_mut().base_mut().request_render(false, now);
                 }
             }
-            if right_click_paste.replace(false)
-                && let Some(target) = screen.base().get_focused_component()
-            {
+            let pressed_on = right_click_paste
+                .replace(false)
+                .then(|| screen.borrow().base().get_focused_component())
+                .flatten();
+            if let Some(target) = pressed_on {
                 right_click_target = Some(target);
                 mode.park_external_clipboard_text(crate::utils::clipboard::read_clipboard_text());
             }
             // senpi `handleCopyCommand({ preferSelection: true })`: the selection copy needs the terminal.
-            if mode.take_pending_selection_copy() { screen.copy_active_selection_to_clipboard(&mut terminal); }
+            if mode.take_pending_selection_copy() { screen.borrow_mut().copy_active_selection_to_clipboard(&mut terminal); }
             if let Some(request) = mode.take_terminal_request() {
                 // senpi `handleCtrlZ` / `handleOpenExternalEditor`: release the terminal (and the
                 // stderr takeover), run the step, then restart and force a full redraw.
-                mode.pause_question_mouse_capture(&mut screen, &mut terminal);
-                screen.base_mut().begin_stop(&mut terminal);
-                screen.before_terminal_stop(&mut terminal, mouse_enabled);
-                screen.base_mut().finish_stop_output(&mut terminal, fullscreen);
+                mode.pause_question_mouse_capture(&mut screen.borrow_mut(), &mut terminal);
+                screen.borrow_mut().base_mut().begin_stop(&mut terminal);
+                screen.borrow_mut().before_terminal_stop(&mut terminal, mouse_enabled);
+                screen.borrow_mut().base_mut().finish_stop_output(&mut terminal, fullscreen);
                 terminal.stop().map_err(|error| error.to_string())?;
-                screen.after_terminal_stop(&mut terminal, fullscreen);
+                screen.borrow_mut().after_terminal_stop(&mut terminal, fullscreen);
                 maho_interactive::interactive_stderr_guard::restore_interactive_stderr();
                 match request {
                     maho_interactive::interactive_mode::TerminalRequest::ExternalEditor => mode.open_external_editor().await,
@@ -763,76 +773,79 @@ pub async fn run(
                     drain_interrupt_signals(interrupt).await;
                 }
                 maho_interactive::interactive_stderr_guard::take_over_interactive_stderr();
-                screen.base_mut().reset_for_stop();
-                screen.base_mut().prepare_start();
-                screen.before_terminal_start(&mut terminal, mouse_enabled, maho_tui::tui_alt_screen::prefers_button_motion_mouse());
+                screen.borrow_mut().base_mut().reset_for_stop();
+                screen.borrow_mut().base_mut().prepare_start();
+                screen.borrow_mut().before_terminal_start(&mut terminal, mouse_enabled, maho_tui::tui_alt_screen::prefers_button_motion_mouse());
                 let captured = input.clone();
                 terminal.start(Box::new(move |chunk| captured.borrow_mut().push(chunk.into())), Box::new(|| {}));
-                screen.base_mut().after_terminal_start(&mut terminal);
-                mode.resume_question_mouse_capture(&mut screen, &mut terminal);
-                screen.base_mut().invalidate();
+                screen.borrow_mut().base_mut().after_terminal_start(&mut terminal);
+                mode.resume_question_mouse_capture(&mut screen.borrow_mut(), &mut terminal);
+                screen.borrow_mut().base_mut().invalidate();
                 mode.mark_frame_dirty();
                 if !fullscreen {
-                    screen.base_mut().request_render(true, now);
+                    screen.borrow_mut().base_mut().request_render(true, now);
                 }
             }
-            mode.sync_question_mouse_capture(&mut screen, &mut terminal);
+            mode.sync_question_mouse_capture(&mut screen.borrow_mut(), &mut terminal);
             // senpi `switchTuiMode` for `/settings` `tuiMode` / `terminalMouse`: refused while an
             // overlay is open; otherwise the setting is saved and the renderer is recreated in
             // place (the old one keeps the screen), keeping the mode mounted and focused.
-            let current_mode = if screen.is_regular() { TuiMode::Regular } else { TuiMode::Fullscreen };
+            let current_mode = if screen.borrow().is_regular() { TuiMode::Regular } else { TuiMode::Fullscreen };
             if let Some((next_mode, next_mouse)) = mode.pending_terminal_setting(current_mode) {
                 let next_mouse_enabled = next_mouse != "off";
                 if next_mode == current_mode && next_mouse_enabled == mouse_enabled {
                     // senpi `switchTuiMode` returns early for the mounted mode; lease changes
                     // (`whilePending` <-> `always`) follow in `sync_question_mouse_capture`.
                     mode.commit_terminal_setting();
-                } else if screen.base().has_overlay() {
+                } else if screen.borrow().base().has_overlay() {
                     mode.reject_terminal_setting(current_mode);
                 } else if mode.commit_terminal_setting() {
-                    mode.pause_question_mouse_capture(&mut screen, &mut terminal);
-                    screen.base_mut().begin_stop(&mut terminal);
-                    screen.before_terminal_stop(&mut terminal, mouse_enabled);
-                    screen.base_mut().finish_stop_output(&mut terminal, true);
-                    screen.after_terminal_stop(&mut terminal, true);
-                    screen.base_mut().reset_for_stop();
+                    mode.pause_question_mouse_capture(&mut screen.borrow_mut(), &mut terminal);
+                    screen.borrow_mut().base_mut().begin_stop(&mut terminal);
+                    screen.borrow_mut().before_terminal_stop(&mut terminal, mouse_enabled);
+                    screen.borrow_mut().base_mut().finish_stop_output(&mut terminal, true);
+                    screen.borrow_mut().after_terminal_stop(&mut terminal, true);
+                    screen.borrow_mut().base_mut().reset_for_stop();
                     mouse_enabled = next_mouse_enabled;
-                    let mut mounted = mount_screen(&session, &mode.extension_ui, next_mode, mode.active_theme().clone(), screen.base().get_show_hardware_cursor(), &right_click_paste, &document_lines, &dock_lines, &rendered);
-                    mounted.screen.take_program_status_from(&mut screen);
-                    (screen, component, transcript) = (mounted.screen, mounted.component, mounted.transcript);
+                    let mut mounted = mount_screen(&session, &mode.extension_ui, next_mode, mode.active_theme().clone(), screen.borrow().base().get_show_hardware_cursor(), &right_click_paste, &document_lines, &dock_lines, &rendered);
+                    mounted.screen.take_program_status_from(&mut screen.borrow_mut());
+                    (component, transcript) = (mounted.component, mounted.transcript);
+                    screen.replace(mounted.screen);
+                    mode.set_mounted_renderer(screen.clone());
                     fullscreen = next_mode == TuiMode::Fullscreen;
-                    screen.base_mut().prepare_start();
-                    screen.before_terminal_start(&mut terminal, mouse_enabled, maho_tui::tui_alt_screen::prefers_button_motion_mouse());
-                    screen.base_mut().after_terminal_start(&mut terminal);
-                    mode.resume_question_mouse_capture(&mut screen, &mut terminal);
-                    mode.rebind_terminal_theme(&mut screen, &mut terminal);
-                    screen.base_mut().invalidate();
+                    screen.borrow_mut().base_mut().prepare_start();
+                    screen.borrow_mut().before_terminal_start(&mut terminal, mouse_enabled, maho_tui::tui_alt_screen::prefers_button_motion_mouse());
+                    screen.borrow_mut().base_mut().after_terminal_start(&mut terminal);
+                    mode.resume_question_mouse_capture(&mut screen.borrow_mut(), &mut terminal);
+                    mode.rebind_terminal_theme(&mut screen.borrow_mut(), &mut terminal);
+                    screen.borrow_mut().base_mut().invalidate();
                     mode.mark_frame_dirty();
                     // senpi `switchTuiMode` only calls `nextUi.start()`, whose render is unforced.
-                    screen.base_mut().request_render(false, now);
+                    screen.borrow_mut().base_mut().request_render(false, now);
                 }
             }
             // senpi `applyFullscreenScrollbarSetting`.
             if let Some(transcript) = &transcript { transcript.borrow_mut().set_scrollbar(fullscreen_scrollbar(&session)); }
             // senpi `createInteractiveTui`'s `wheelScrollLines` option.
-            screen.set_fullscreen_wheel_scroll_lines(mode.fullscreen_wheel_scroll_lines());
-            mode.poll_terminal_theme(&mut screen, &mut terminal);
+            screen.borrow_mut().set_fullscreen_wheel_scroll_lines(mode.fullscreen_wheel_scroll_lines());
+            mode.poll_terminal_theme(&mut screen.borrow_mut(), &mut terminal);
             mode.pump_turn_with(&parked_waker).await;
             // senpi#7494: keep OSC 7577 resume record in sync (session file may change on switch/new/resume).
             sync_resume(&mode, &mut resume_reporter, &mut last_resume_session_file, false);
             // senpi `showHardwareCursor` / `clearOnShrink` (re-applied on settings changes), the
             // OSC 9;4 progress indicator and the window title.
             let (show_hardware_cursor, clear_on_shrink, _) = mode.terminal_settings();
-            screen.base_mut().set_show_hardware_cursor(show_hardware_cursor);
-            screen.base_mut().set_clear_on_shrink(clear_on_shrink);
+            screen.borrow_mut().base_mut().set_show_hardware_cursor(show_hardware_cursor);
+            screen.borrow_mut().base_mut().set_clear_on_shrink(clear_on_shrink);
             let progress = mode.terminal_progress_active();
             if progress != *progress_active { terminal.set_progress(progress); *progress_active = progress; }
-            // senpi rings on ask-user question arrival (`ui.terminal.write("\x07")`).
-            if mode.take_pending_bell() { terminal.write("\x07"); }
+            // senpi rings on ask-user question arrival (`ui.terminal.write("\x07")`), and OSC 52
+            // copies go to the terminal this loop owns.
+            mode.flush_terminal_writes(&mut terminal);
             // senpi `applyTerminalTitle`: the TUI writes the title with its next frame, and not at all when the
             // terminal already shows it.
             let title = mode.terminal_window_title();
-            screen.base_mut().set_title(&mut terminal, &title, now);
+            screen.borrow_mut().base_mut().set_title(&mut terminal, &title, now);
             // senpi repaints only on `requestRender`: the mode's lines are rebuilt when input, a
             // resize, a host repaint request or a mode state change asks for it, or while a
             // time-driven element runs. A long idle transcript is not re-laid-out every frame; a
@@ -840,13 +853,14 @@ pub async fn run(
             let size = (terminal.columns(), terminal.rows());
             let resized = size != last_size;
             last_size = size;
+            mode.set_terminal_dimensions(size.0, size.1);
             let host_requested = host.render.replace(false);
             let host_invalidate = host.invalidate.replace(false);
             let full_redraw_requested = host.full_redraw.replace(false);
             if host_invalidate {
                 mode.invalidate();
                 mode.mark_frame_dirty();
-                screen.base_mut().invalidate();
+                screen.borrow_mut().base_mut().invalidate();
             }
             let backstop = now.saturating_sub(last_rebuild_ms) >= IDLE_REBUILD_BACKSTOP_MS;
             let mode_requested = mode.take_frame_rebuild(clock.elapsed().as_secs_f64() * 1000.0);
@@ -869,7 +883,7 @@ pub async fn run(
                         let mut rendered = rendered.borrow_mut();
                         if rendered.0.lines()[doc_len..] != dock[..] {
                             rendered.0.replace_rows_from(doc_len, dock.clone());
-                            screen.base_mut().stage_raw_tail_update(doc_len, dock);
+                            screen.borrow_mut().base_mut().stage_raw_tail_update(doc_len, dock);
                             content_changed = true;
                         }
                     } else if fullscreen {
@@ -877,7 +891,7 @@ pub async fn run(
                         if *document_lines.borrow() != document { *document_lines.borrow_mut() = document; content_changed = true; }
                         if *dock_lines.borrow() != dock { *dock_lines.borrow_mut() = dock; content_changed = true; }
                     } else {
-                        screen.base_mut().clear_staged_raw_tail();
+                        screen.borrow_mut().base_mut().clear_staged_raw_tail();
                         let frame = mode.render_frame(width);
                         let mut rendered = rendered.borrow_mut();
                         if rendered.0.lines() != frame.lines() { content_changed = true; }
@@ -888,7 +902,7 @@ pub async fn run(
                     if *document_lines.borrow() != document { *document_lines.borrow_mut() = document; content_changed = true; }
                     if *dock_lines.borrow() != dock { *dock_lines.borrow_mut() = dock; content_changed = true; }
                 } else {
-                    screen.base_mut().clear_staged_raw_tail();
+                    screen.borrow_mut().base_mut().clear_staged_raw_tail();
                     let frame = mode.render_frame(width);
                     let mut rendered = rendered.borrow_mut();
                     if rendered.0.lines() != frame.lines() { content_changed = true; }
@@ -897,23 +911,24 @@ pub async fn run(
             }
             // senpi `applySmoothStreamingRenderFps` + `requestRender(false, "input")`: the frame
             // cap follows the smooth-streaming FPS, and keystroke frames skip the throttle.
-            screen.poll_timers(now);
-            screen.tick(now);
+            screen.borrow_mut().poll_timers(now);
+            screen.borrow_mut().tick(now);
             // `/settings` persists fullscreenCopyOnSelect; senpi pushes it with setCopyOnSelect.
-            screen.set_copy_on_select(session.with_settings_manager(|settings| settings.get_bool("fullscreenCopyOnSelect")).unwrap_or(true));
-            screen.base_mut().set_max_render_fps(mode.smooth_streaming_render_fps());
+            screen.borrow_mut().set_copy_on_select(session.with_settings_manager(|settings| settings.get_bool("fullscreenCopyOnSelect")).unwrap_or(true));
+            screen.borrow_mut().base_mut().set_max_render_fps(mode.smooth_streaming_render_fps());
             if full_redraw_requested {
-                screen.base_mut().request_render(true, now);
-            } else if had_input { screen.base_mut().request_render_from(false, "input", now); } else if content_changed || resized || host_requested { screen.base_mut().request_render(false, now); }
-            if screen
+                screen.borrow_mut().base_mut().request_render(true, now);
+            } else if had_input { screen.borrow_mut().base_mut().request_render_from(false, "input", now); } else if content_changed || resized || host_requested { screen.borrow_mut().base_mut().request_render(false, now); }
+            let due = screen
+                .borrow_mut()
                 .base_mut()
-                .take_due_render_for_terminal(now, &terminal)
-            {
-                screen.do_render(&mut terminal);
-                host.full_redraws.set(screen.base_mut().full_redraws());
+                .take_due_render_for_terminal(now, &terminal);
+            if due {
+                screen.borrow_mut().do_render(&mut terminal);
+                host.full_redraws.set(screen.borrow_mut().base_mut().full_redraws());
             }
             // After the frame, whose render drains the extension requests that carry the report.
-            if stdout_is_tty { mode.write_program_status(&mut screen, &mut terminal); }
+            if stdout_is_tty { mode.write_program_status(&mut screen.borrow_mut(), &mut terminal); }
             // First poll of a turn started this iteration, and any action parked so this frame
             // could paint, run only after paint. Input is read next (`terminal.pump`).
             parked_wake.woken.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -922,7 +937,7 @@ pub async fn run(
             // once per frame cost one frame of stdin wait per await. Keep advancing it while its
             // waker fires (the runtime's timers and IO run at each yield), up to one frame of
             // budget, then paint and read input.
-            let frame_ms = screen.base().min_render_interval_ms();
+            let frame_ms = screen.borrow().base().min_render_interval_ms();
             let budget = std::time::Instant::now() + std::time::Duration::from_millis(frame_ms);
             // Work that was parked when this frame painted may finish inside the loop below; the
             // frame that shows its result has not been requested yet, so the wait keeps the frame
@@ -961,7 +976,7 @@ pub async fn run(
                 // Coalesced frame: wake promptly to notice the drain (senpi#9405).
                 wait_ms.min(WRITE_BACKPRESSURE_POLL_MS)
             } else {
-                screen.base().render_wait_ms(wait_now).map_or(wait_ms, |due| due.min(wait_ms))
+                screen.borrow().base().render_wait_ms(wait_now).map_or(wait_ms, |due| due.min(wait_ms))
             };
             // A widget request raised off the render loop ends the wait like the parked waker:
             // the channel's other senders (a reloaded runtime's extension UI) carry no wake hook.
@@ -1036,6 +1051,8 @@ pub async fn run(
     // keeps it too, so a crashed or failed session can still be reopened rather than losing its resume target.
     clear_resume_record_on_exit(signal_exit || result.is_err(), &mut resume_reporter);
     mode.dispose_session_control().await;
+    // A copy made just before the exit still has to reach the terminal.
+    mode.flush_terminal_writes(&mut terminal);
     // senpi `shutdown`: drain in-flight Kitty key release events before stopping, so escape
     // sequences cannot leak to the parent shell over slow SSH (signal and interactive quit alike).
     terminal.drain_input(1000, 50);
@@ -1044,29 +1061,33 @@ pub async fn run(
         terminal.set_progress(false);
     }
     // senpi `stop()`: clear the program status before handing the terminal back.
-    screen.set_program_status(None, Some(&maho_core::config::app_command()), &mut terminal);
+    screen.borrow_mut().set_program_status(
+        None,
+        Some(&maho_core::config::app_command()),
+        &mut terminal,
+    );
     // senpi `stopInteractiveTui`: the "transcript" exit output switches fullscreen to the regular
     // renderer (without starting it) and renders once, so the transcript lands in scrollback.
     if fullscreen && (mode.fatal_runtime_error || mode.fullscreen_exit_output() == maho_interactive::components::settings_selector::FullscreenExitOutput::Transcript) {
-        while screen.base().has_overlay() { screen.base_mut().hide_overlay(); }
-        let show_hardware_cursor = screen.base().get_show_hardware_cursor();
-        let clear_on_shrink = screen.base().get_clear_on_shrink();
-        mode.pause_question_mouse_capture(&mut screen, &mut terminal);
-        screen.base_mut().begin_stop(&mut terminal);
-        screen.before_terminal_stop(&mut terminal, mouse_enabled);
-        screen.base_mut().finish_stop_output(&mut terminal, true);
-        screen.after_terminal_stop(&mut terminal, true);
-        screen.base_mut().reset_for_stop();
-        screen = mount_screen(&session, &mode.extension_ui, TuiMode::Regular, mode.active_theme().clone(), show_hardware_cursor, &right_click_paste, &document_lines, &dock_lines, &rendered).screen;
-        screen.base_mut().set_clear_on_shrink(clear_on_shrink);
+        while screen.borrow().base().has_overlay() { screen.borrow_mut().base_mut().hide_overlay(); }
+        let show_hardware_cursor = screen.borrow().base().get_show_hardware_cursor();
+        let clear_on_shrink = screen.borrow().base().get_clear_on_shrink();
+        mode.pause_question_mouse_capture(&mut screen.borrow_mut(), &mut terminal);
+        screen.borrow_mut().base_mut().begin_stop(&mut terminal);
+        screen.borrow_mut().before_terminal_stop(&mut terminal, mouse_enabled);
+        screen.borrow_mut().base_mut().finish_stop_output(&mut terminal, true);
+        screen.borrow_mut().after_terminal_stop(&mut terminal, true);
+        screen.borrow_mut().base_mut().reset_for_stop();
+        screen.replace(mount_screen(&session, &mode.extension_ui, TuiMode::Regular, mode.active_theme().clone(), show_hardware_cursor, &right_click_paste, &document_lines, &dock_lines, &rendered).screen);
+        screen.borrow_mut().base_mut().set_clear_on_shrink(clear_on_shrink);
         fullscreen = false;
         rendered.borrow_mut().0 = mode.render_frame(usize::from(terminal.columns()));
-        screen.do_render(&mut terminal);
+        screen.borrow_mut().do_render(&mut terminal);
     }
     // senpi `stopInteractiveTui`: release mouse leases, then `ui.stop({ preserveScreen: fullscreen })`.
-    mode.pause_question_mouse_capture(&mut screen, &mut terminal);
+    mode.pause_question_mouse_capture(&mut screen.borrow_mut(), &mut terminal);
     let (stopped, last_write_ok) = stop_terminal_for_exit(
-        &mut screen,
+        &mut screen.borrow_mut(),
         &mut terminal,
         mouse_enabled,
         fullscreen,
@@ -1414,36 +1435,41 @@ fn mount_screen(
 /// focus delivery whichever component is focused, Shift+Ctrl+D writes the debug log
 /// (`ui.onDebug = handleDebugCommand`), overlay focus is restored, and input for a focused overlay
 /// is delivered through the renderer. Returns the (listener-filtered) input for the interactive
-/// mode when the mounted root holds focus.
+/// mode when the mounted root holds focus. The screen is borrowed per step: the mode renders for the
+/// debug log, and rendering reaches the shared screen.
 fn route_terminal_input(
-    screen: &mut maho_interactive::tui_renderer::InteractiveTui,
+    screen: &RefCell<maho_interactive::tui_renderer::InteractiveTui>,
     terminal: &mut dyn Terminal,
     mode: &mut maho_interactive::interactive_mode::InteractiveMode,
     root: &Rc<RefCell<dyn Component>>,
     chunk: &str,
     now_ms: u64,
 ) -> Option<String> {
-    let data = screen.base_mut().consume_terminal_protocol_input(chunk)?;
-    if screen.handle_mouse_input(&data, i64::try_from(now_ms).unwrap_or(i64::MAX), terminal) {
-        return None;
-    }
     let root_focused = |screen: &maho_interactive::tui_renderer::InteractiveTui| {
         screen
             .base()
             .get_focused_component()
             .is_some_and(|focused| Rc::ptr_eq(&focused, root))
     };
-    // The mounted root is a line buffer, so the mode answers for the editor or dialog behind it.
-    if root_focused(&*screen)
-        && let maho_interactive::tui_renderer::InteractiveTui::Fullscreen(alt) = &mut *screen
-        && alt.handle_viewport_input_for(
-            &data,
-            maho_tui::keys::is_key_release(&data),
-            mode.captures_viewport_input(),
-        )
-    {
-        return None;
-    }
+    let data = {
+        let mut screen = screen.borrow_mut();
+        let data = screen.base_mut().consume_terminal_protocol_input(chunk)?;
+        if screen.handle_mouse_input(&data, i64::try_from(now_ms).unwrap_or(i64::MAX), terminal) {
+            return None;
+        }
+        // The mounted root is a line buffer, so the mode answers for the editor or dialog behind it.
+        if root_focused(&screen)
+            && let maho_interactive::tui_renderer::InteractiveTui::Fullscreen(alt) = &mut *screen
+            && alt.handle_viewport_input_for(
+                &data,
+                maho_tui::keys::is_key_release(&data),
+                mode.captures_viewport_input(),
+            )
+        {
+            return None;
+        }
+        data
+    };
     let data = mode.filter_terminal_input(&data)?;
     if data.is_empty() {
         return None;
@@ -1452,8 +1478,9 @@ fn route_terminal_input(
         mode.handle_debug_command();
         return None;
     }
+    let mut screen = screen.borrow_mut();
     screen.base_mut().apply_input_focus_rules();
-    if root_focused(&*screen) {
+    if root_focused(&screen) {
         // senpi `handleTerminalInput`: key release events reach the focused component only when it
         // opts in with `wantsKeyRelease`.
         if maho_tui::keys::is_key_release(&data) && !root.borrow().wants_key_release() {

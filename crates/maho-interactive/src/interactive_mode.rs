@@ -1220,8 +1220,10 @@ pub struct InteractiveMode {
     pub terminal_title: Option<String>,
     /// senpi `setProgramStatus`: the latest extension report the host has not written yet.
     pending_program_status: Option<Option<maho_ext_api::ProgramStatus>>,
-    /// senpi `ui.terminal.write("\x07")` on ask-user question arrival, written by the host on the next frame.
-    pending_bell: bool,
+    /// Bytes for the terminal itself, written by the host on the next frame: the bell of an arriving question
+    /// (senpi `ui.terminal.write("\x07")`) and OSC 52 copies. While the UI runs, the process-wide stdout
+    /// writer leads to the debug log.
+    pending_terminal_writes: String,
     /// senpi `activeToolExecutions` (insertion-ordered) and `activeToolExecutionTerminalTitle`.
     active_tool_executions: Vec<(String, String)>,
     active_tool_execution_terminal_title: Option<String>,
@@ -1821,11 +1823,22 @@ impl InteractiveMode {
             self.install_native_tool_renderers(name, renderers);
         }
     }
-    pub(crate) fn set_terminal_dimensions(&self, columns: usize, rows: usize) {
-        self.terminal_dimensions.set((
-            u16::try_from(columns).unwrap_or(u16::MAX),
-            u16::try_from(rows).unwrap_or(u16::MAX),
-        ));
+    pub fn set_terminal_dimensions(&self, columns: u16, rows: u16) {
+        self.terminal_dimensions.set((columns, rows));
+    }
+    /// The columns a mounted, visible side column leaves for the transcript and the dock.
+    fn transcript_width(&self, terminal: usize) -> usize {
+        let fullscreen = self
+            .mounted_renderer
+            .as_ref()
+            .and_then(std::rc::Weak::upgrade)
+            .is_some_and(|renderer| !renderer.borrow().is_regular());
+        match &self.side_column {
+            Some(column) if fullscreen && terminal >= column.min_columns => terminal
+                .saturating_sub((column.width)(terminal))
+                .max(column.min_transcript_columns.min(terminal)),
+            _ => terminal,
+        }
     }
     /// An aborted run may never emit `AgentEnd`; move the scrollback hold to `until-input`
     /// there too so it cannot stay armed past the turn (#2836).
@@ -1851,7 +1864,7 @@ impl InteractiveMode {
         }
     }
 
-    pub(crate) fn set_mounted_renderer(
+    pub fn set_mounted_renderer(
         &mut self,
         renderer: Rc<RefCell<crate::tui_renderer::InteractiveTui>>,
     ) {
@@ -3841,7 +3854,7 @@ impl InteractiveMode {
             widgets: Vec::new(),
             terminal_title: None,
             pending_program_status: None,
-            pending_bell: false,
+            pending_terminal_writes: String::new(),
             markdown_transformers: built_in_markdown_transformers.clone(),
             built_in_markdown_transformers,
             reveal: crate::streaming_reveal::StreamingRevealController::new(smooth, fps, hide),
@@ -7191,9 +7204,11 @@ impl InteractiveMode {
     pub fn take_pending_selection_copy(&mut self) -> bool {
         std::mem::take(&mut self.pending_selection_copy)
     }
-    /// A pending terminal bell (BEL) for the loop that owns the terminal.
-    pub fn take_pending_bell(&mut self) -> bool {
-        std::mem::take(&mut self.pending_bell)
+    /// Sends what waits for the terminal, called by the loop that owns it.
+    pub fn flush_terminal_writes(&mut self, terminal: &mut dyn maho_tui::terminal::Terminal) {
+        if !self.pending_terminal_writes.is_empty() {
+            terminal.write(&std::mem::take(&mut self.pending_terminal_writes));
+        }
     }
     /// senpi: `if (opts?.notifyArrival !== false && settingsManager.getAskUserSettings().bell) terminal.write("\x07")`.
     /// Native questions carry no host `askedAtMs`, so every in-process arrival is new.
@@ -7202,7 +7217,7 @@ impl InteractiveMode {
             .session
             .with_settings_manager(|settings| settings.get_ask_user_settings().bell)
         {
-            self.pending_bell = true;
+            self.pending_terminal_writes.push('\x07');
         }
     }
     /// A `/settings` `tuiMode`/`terminalMouse` change for the host loop (senpi `switchTuiMode`):
@@ -9562,7 +9577,7 @@ impl InteractiveMode {
         match result {
             Ok(sequence) => {
                 if let Some(sequence) = sequence {
-                    maho_tui::process_stdio::stdout_write(&sequence);
+                    self.pending_terminal_writes.push_str(&sequence);
                 }
                 match flash {
                     CopyFlash::Status(message) => self.show_status(message),
@@ -9673,7 +9688,7 @@ impl InteractiveMode {
                     match result {
                         Ok(CopyOutcome::Copied(sequence)) => {
                             if let Some(sequence) = sequence {
-                                maho_tui::process_stdio::stdout_write(&sequence);
+                                mode.pending_terminal_writes.push_str(&sequence);
                             }
                             mode.show_status("Copied selected message to clipboard".into());
                         }
@@ -17448,6 +17463,7 @@ impl InteractiveMode {
         self.drain_events();
         self.tick(self.clock.elapsed().as_secs_f64() * 1000.0);
         self.reuse_cached_document = false;
+        let width = self.transcript_width(width);
         let rendered = (self.render_document_frame(width), self.render_dock(width));
         self.finish_render_frame();
         rendered
@@ -17460,6 +17476,7 @@ impl InteractiveMode {
         dock_follows_document: bool,
     ) -> Option<(usize, Vec<String>)> {
         let reuse = std::mem::take(&mut self.reuse_cached_document);
+        let width = self.transcript_width(width);
         let (cached_width, doc_len) = self.cached_document_meta?;
         if !reuse
             || cached_width != width

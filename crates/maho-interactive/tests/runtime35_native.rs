@@ -3809,9 +3809,8 @@ async fn answer_list_numbering_and_unknown_numbers_reject_cleanly() {
 }
 
 #[tokio::test]
-async fn an_arriving_question_asks_for_the_bell_once() {
+async fn an_arriving_question_rings_the_terminal_once() {
     let (mut mode, _directory) = native_mode();
-    assert!(!mode.take_pending_bell());
     let (reply, _received) = tokio::sync::oneshot::channel();
     mode.handle_ui_request(
         maho_interactive::interactive_extension_ui::UiRequest::Question {
@@ -3820,8 +3819,81 @@ async fn an_arriving_question_asks_for_the_bell_once() {
             reply,
         },
     );
-    assert!(mode.take_pending_bell());
-    assert!(!mode.take_pending_bell());
+    let mut terminal = ScreenTerminal {
+        writes: String::new(),
+        screen: maho_test_support::vterm::VirtualTerminal::new(80, 24),
+        input: None,
+        stopped: false,
+    };
+    mode.flush_terminal_writes(&mut terminal);
+    mode.flush_terminal_writes(&mut terminal);
+    assert_eq!(terminal.writes, "\x07");
+}
+
+/// The entry loop renders the transcript and the dock itself, so they must leave the mounted
+/// column its cells; below its minimum the column hides and they take the whole width again.
+#[tokio::test]
+async fn side_column_takes_its_cells_from_the_transcript_and_the_dock() {
+    use maho_interactive::interactive_extension_ui::UiRequest;
+    use maho_interactive::tui_renderer::{InteractiveTuiOptions, TuiMode, create_interactive_tui};
+    use maho_tui::{components::text::Text, tui::Component, utils::visible_width};
+    let (mut mode, _directory) = native_mode_at(Some("/tmp"));
+    let theme = maho_interactive::theme::Theme::builtin(
+        "dark",
+        maho_interactive::theme::ColorMode::Truecolor,
+    )
+    .expect("theme");
+    let mut screen = create_interactive_tui(
+        InteractiveTuiOptions {
+            tui_mode: TuiMode::Fullscreen,
+            show_hardware_cursor: false,
+            bottom_shortcut: String::new(),
+        },
+        theme,
+    );
+    let text = |text: &str| Text::with_padding(text, 0, 0);
+    let root: std::rc::Rc<std::cell::RefCell<dyn Component>> =
+        std::rc::Rc::new(std::cell::RefCell::new(text("transcript")));
+    screen.set_render_root(root);
+    let screen = std::rc::Rc::new(std::cell::RefCell::new(screen));
+    mode.set_terminal_dimensions(200, 40);
+    mode.set_mounted_renderer(screen.clone());
+    let widest = |mode: &mut maho_interactive::interactive_mode::InteractiveMode,
+                  columns: usize| {
+        let (document, dock) = mode.render_split(columns);
+        let width = |lines: Vec<String>| lines.iter().map(|line| visible_width(line)).max();
+        width(document).max(width(dock)).expect("lines")
+    };
+    let full = widest(&mut mode, 200);
+    assert!(
+        full > 52,
+        "the dock is laid out to the width it is given: {full}"
+    );
+    mode.handle_ui_request(UiRequest::SideColumn(Some(
+        maho_ext_api::ExtensionSideColumn {
+            factory: std::sync::Arc::new(move |_| Box::new(text("panel"))),
+            width: std::sync::Arc::new(|_| 52),
+            min_columns: 120,
+            min_transcript_columns: 60,
+        },
+    )));
+    assert_eq!(widest(&mut mode, 200), full - 52);
+    let narrow_with_column = widest(&mut mode, 100);
+    let frame = maho_tui::layout::render_layout_frame(
+        &screen.borrow().base().get_mouse_layout_roots()[0],
+        200,
+        40,
+    );
+    let widths: Vec<_> = frame
+        .root
+        .children
+        .iter()
+        .map(|child| child.rect.width)
+        .collect();
+    assert_eq!(widths, [full - 52, 52]);
+    mode.handle_ui_request(UiRequest::SideColumn(None));
+    assert_eq!(widest(&mut mode, 200), full);
+    assert_eq!(widest(&mut mode, 100), narrow_with_column);
 }
 
 fn retained_question(id: &str, wait_for_answer: bool) -> maho_ext_api::QuestionRequest {
