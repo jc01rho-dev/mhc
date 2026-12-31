@@ -425,14 +425,17 @@ fn interpret_page(
             retry_after_seconds: None,
         });
     }
-    if super::providers::search_response_is_html(config.provider)
-        && let Err(message) = super::html_document::check_page_depth(&page.body)
-    {
-        return Err(PageFailure {
-            message,
-            blocked: Some(SearchBlockReason::Network),
-            retry_after_seconds: None,
-        });
+    if super::providers::search_response_is_html(config.provider) {
+        let document = super::html_document::parse_html_document(&page.body);
+        if let Err(message) = super::html_document::check_document_depth(&document) {
+            return Err(PageFailure {
+                message,
+                blocked: Some(SearchBlockReason::Network),
+                retry_after_seconds: None,
+            });
+        }
+        let results = super::providers::normalize_html_document(config.provider, &document);
+        return Ok(PageOutcome { payload, results });
     }
     let results = normalize_search_response(config.provider, &payload);
     Ok(PageOutcome { payload, results })
@@ -509,19 +512,25 @@ async fn provider_search(
             }
         };
         returned += outcome.results.len();
-        let accepted = if config.config.provider == SearchProvider::OpenRouter {
-            let from_config = filter_result_domains(
+        let accepted = match config.config.provider {
+            SearchProvider::OpenRouter => {
+                let from_config = filter_result_domains(
+                    outcome.results,
+                    config.config.allowed_domains.as_deref(),
+                    config.config.blocked_domains.as_deref(),
+                );
+                filter_result_domains(
+                    from_config,
+                    request.allowed_domains.as_deref(),
+                    request.blocked_domains.as_deref(),
+                )
+            }
+            SearchProvider::Searchapi => filter_result_domains(
                 outcome.results,
-                config.config.allowed_domains.as_deref(),
-                config.config.blocked_domains.as_deref(),
-            );
-            filter_result_domains(
-                from_config,
-                request.allowed_domains.as_deref(),
-                request.blocked_domains.as_deref(),
-            )
-        } else {
-            outcome.results
+                filters.allowed.as_deref(),
+                filters.blocked.as_deref(),
+            ),
+            _ => outcome.results,
         };
         for item in accepted {
             if paginates && !seen.insert(super::providers::public::public_dedupe_key(&item.url)) {

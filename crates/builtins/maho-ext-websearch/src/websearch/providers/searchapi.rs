@@ -91,22 +91,34 @@ pub fn normalize_response(data: &Value) -> Vec<SearchResultItem> {
         let url = http_url(item.get("link").and_then(Value::as_str))?;
         // Many links are google.com/goto redirects that open the real page; `domain` (or the
         // publisher name in `source`) names the site behind them.
-        let site = item
-            .get("domain")
-            .and_then(Value::as_str)
-            .or_else(|| item.get("source").and_then(Value::as_str));
+        let domain = item.get("domain").and_then(Value::as_str);
+        let site = domain.or_else(|| item.get("source").and_then(Value::as_str));
         let title = item
             .get("title")
             .and_then(Value::as_str)
             .unwrap_or(url.as_str());
-        result(
+        let mut normalized = result(
             Some(title),
             Some(url.as_str()),
             clean_text(item.get("snippet").and_then(Value::as_str)).as_deref(),
             site,
             None,
-        )
+        )?;
+        normalized.filter_host = filter_host(domain);
+        Some(normalized)
     }))
+}
+
+/// The provider's `domain` field is the destination behind a goto link; accept it only when it is
+/// a bare hostname so a display name or a path cannot stand in for a domain filter.
+fn filter_host(domain: Option<&str>) -> Option<String> {
+    let domain = domain?.trim();
+    if domain.is_empty() || domain.contains(['/', ':', '?', '#', '@', ' ', '\t', '\n', '\r']) {
+        return None;
+    }
+    url::Url::parse(&format!("https://{domain}/"))
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
 }
 
 fn is_truthy(value: &Value) -> bool {
@@ -240,10 +252,12 @@ mod tests {
         assert_eq!(results[0].url, "https://docs.example.com/page");
         assert_eq!(results[0].snippet.as_deref(), Some("SearchApi snippet"));
         assert_eq!(results[0].source.as_deref(), Some("docs.example.com"));
+        assert_eq!(results[0].filter_host.as_deref(), Some("docs.example.com"));
         assert_eq!(results[1].title, "Thread");
         assert_eq!(results[1].url, "https://www.google.com/goto?url=CAESabc");
         assert_eq!(results[1].snippet.as_deref(), Some("A thread"));
         assert_eq!(results[1].source.as_deref(), Some("Reddit · r/typescript"));
+        assert_eq!(results[1].filter_host, None);
     }
 
     #[test]

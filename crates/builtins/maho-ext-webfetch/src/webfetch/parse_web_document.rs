@@ -450,9 +450,210 @@ pub fn normalize_web_url(
 /// Browsers nest no deeper; ordinary pages stay under 40 levels (`MAX_PAGE_DEPTH`).
 pub const MAX_PAGE_DEPTH: usize = 512;
 
+/// The document scaffolding every page carries does not nest content; the websearch DOM check
+/// ignores the same elements so both crates measure one depth for one page. `tbody`, `tr`, and
+/// `colgroup` are included because the parser inserts them implicitly around table rows and columns.
+fn counts_toward_depth(name: &str) -> bool {
+    !matches!(name, "html" | "head" | "body" | "tbody" | "tr" | "colgroup")
+}
+
+const DEFAULT_SCOPE: &[&str] = &[
+    "applet", "caption", "html", "table", "td", "th", "marquee", "object", "template",
+];
+const LIST_ITEM_SCOPE: &[&str] = &[
+    "applet", "caption", "html", "table", "td", "th", "marquee", "object", "template", "ol", "ul",
+];
+const BUTTON_SCOPE: &[&str] = &[
+    "applet", "caption", "html", "table", "td", "th", "marquee", "object", "template", "button",
+];
+const TABLE_SCOPE: &[&str] = &["html", "table", "template"];
+const TABLE_BODY_CONTEXT: &[&str] = &["tbody", "tfoot", "thead", "template", "html", "table"];
+
+#[derive(Clone)]
+struct OpenElement {
+    name: String,
+    foreign: bool,
+}
+
+struct DepthState {
+    stack: Vec<OpenElement>,
+    depth: usize,
+}
+
+impl DepthState {
+    /// Pops the element at `len` and everything opened inside it.
+    fn pop_to(&mut self, len: usize) {
+        while self.stack.len() > len {
+            let Some(element) = self.stack.pop() else {
+                break;
+            };
+            if counts_toward_depth(&element.name) {
+                self.depth -= 1;
+            }
+        }
+    }
+
+    fn pop_one(&mut self) {
+        let len = self.stack.len().saturating_sub(1);
+        self.pop_to(len);
+    }
+
+    /// Closes the nearest target open in scope, as the HTML tree builder does for `<li><span>...<li>`.
+    fn close_in_scope(&mut self, targets: &[&str], boundaries: &[&str]) {
+        for index in (0..self.stack.len()).rev() {
+            let name = self.stack[index].name.as_str();
+            if targets.contains(&name) {
+                self.pop_to(index);
+                return;
+            }
+            if boundaries.contains(&name) {
+                return;
+            }
+        }
+    }
+
+    /// Pops open elements until the top is one of the `boundaries` (or the stack is empty).
+    fn clear_to(&mut self, boundaries: &[&str]) {
+        while self
+            .stack
+            .last()
+            .is_some_and(|element| !boundaries.contains(&element.name.as_str()))
+        {
+            self.pop_one();
+        }
+    }
+}
+
+fn closes_p(name: &str) -> bool {
+    matches!(
+        name,
+        "address"
+            | "article"
+            | "aside"
+            | "blockquote"
+            | "center"
+            | "details"
+            | "dialog"
+            | "dir"
+            | "div"
+            | "dl"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "form"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "header"
+            | "hgroup"
+            | "hr"
+            | "li"
+            | "listing"
+            | "main"
+            | "menu"
+            | "nav"
+            | "ol"
+            | "p"
+            | "plaintext"
+            | "pre"
+            | "section"
+            | "summary"
+            | "table"
+            | "ul"
+            | "xmp"
+    )
+}
+
+/// Applies the tree builder's implied end tags before opening `name`.
+fn auto_close_for_start(name: &str, state: &mut DepthState) {
+    if closes_p(name) {
+        state.close_in_scope(&["p"], BUTTON_SCOPE);
+    }
+    match name {
+        "li" => state.close_in_scope(&["li"], LIST_ITEM_SCOPE),
+        "dd" | "dt" => state.close_in_scope(&["dd", "dt"], DEFAULT_SCOPE),
+        "td" | "th" => state.close_in_scope(&["td", "th"], TABLE_SCOPE),
+        "tr" => state.clear_to(TABLE_BODY_CONTEXT),
+        "thead" | "tbody" | "tfoot" | "caption" | "colgroup" => {
+            state.clear_to(&["table", "template", "html"])
+        }
+        "option" => {
+            if state
+                .stack
+                .last()
+                .is_some_and(|element| element.name == "option")
+            {
+                state.pop_one();
+            }
+        }
+        "optgroup" => {
+            if state
+                .stack
+                .last()
+                .is_some_and(|element| element.name == "option")
+            {
+                state.pop_one();
+            }
+            if state
+                .stack
+                .last()
+                .is_some_and(|element| element.name == "optgroup")
+            {
+                state.pop_one();
+            }
+        }
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+            if state.stack.last().is_some_and(|element| {
+                matches!(
+                    element.name.as_str(),
+                    "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+                )
+            }) {
+                state.pop_one();
+            }
+        }
+        _ => {}
+    }
+    while state
+        .stack
+        .last()
+        .is_some_and(|element| implies_close(name, &element.name))
+    {
+        state.pop_one();
+    }
+}
+
+/// SVG/MathML integration points whose children are parsed as HTML again.
+fn is_integration_point(element: &OpenElement) -> bool {
+    element.foreign
+        && matches!(
+            element.name.as_str(),
+            "foreignobject"
+                | "desc"
+                | "title"
+                | "mi"
+                | "mo"
+                | "mn"
+                | "ms"
+                | "mtext"
+                | "annotation-xml"
+        )
+}
+
+fn starts_foreign_content(stack: &[OpenElement], name: &str) -> bool {
+    let parent_foreign = stack
+        .last()
+        .is_some_and(|parent| parent.foreign && !is_integration_point(parent));
+    parent_foreign || matches!(name, "svg" | "math")
+}
+
 /// Counts open elements the way the inert parser stacks them, without building a document.
 struct DepthSink {
-    stack: RefCell<Vec<String>>,
+    stack: RefCell<DepthState>,
     too_deep: Cell<bool>,
 }
 impl TokenSink for DepthSink {
@@ -462,30 +663,43 @@ impl TokenSink for DepthSink {
             return TokenSinkResult::Continue;
         };
         let name = tag.name.as_ref();
-        let mut stack = self.stack.borrow_mut();
+        let mut state = self.stack.borrow_mut();
         if tag.kind == TagKind::StartTag {
-            while stack
-                .last()
-                .is_some_and(|current| implies_close(name, current))
-            {
-                stack.pop();
+            auto_close_for_start(name, &mut state);
+            let foreign = starts_foreign_content(&state.stack, name);
+            let void = is_void(name) && !foreign;
+            let self_closed = foreign && tag.self_closing;
+            let counted = counts_toward_depth(name);
+            if (void || self_closed) && counted && state.depth + 1 > MAX_PAGE_DEPTH {
+                // A leaf still sits one level below its parent in the document tree.
+                self.too_deep.set(true);
             }
-            if !is_void(name) {
-                stack.push(name.to_owned());
-                self.too_deep
-                    .set(self.too_deep.get() || stack.len() > MAX_PAGE_DEPTH);
-            }
-            drop(stack);
-            return match name {
-                "script" | "style" | "xmp" | "textarea" => {
-                    TokenSinkResult::RawData(RawKind::Rawtext)
+            if !void && !self_closed {
+                state.stack.push(OpenElement {
+                    name: name.to_owned(),
+                    foreign,
+                });
+                if counted {
+                    state.depth += 1;
+                    if state.depth > MAX_PAGE_DEPTH {
+                        self.too_deep.set(true);
+                    }
                 }
+            }
+            drop(state);
+            return match name {
+                "script" | "style" | "xmp" | "textarea" | "iframe" | "noembed" | "noframes"
+                | "plaintext" => TokenSinkResult::RawData(RawKind::Rawtext),
                 "title" => TokenSinkResult::RawData(RawKind::Rcdata),
                 _ => TokenSinkResult::Continue,
             };
         }
-        if let Some(index) = stack.iter().rposition(|open| open.as_str() == name) {
-            stack.truncate(index);
+        if let Some(index) = state
+            .stack
+            .iter()
+            .rposition(|open| open.name.as_str() == name)
+        {
+            state.pop_to(index);
         }
         TokenSinkResult::Continue
     }
@@ -496,7 +710,10 @@ pub fn check_page_depth(html: &str) -> Result<(), String> {
     let input = BufferQueue::default();
     let tokenizer = Tokenizer::new(
         DepthSink {
-            stack: RefCell::new(Vec::new()),
+            stack: RefCell::new(DepthState {
+                stack: Vec::new(),
+                depth: 0,
+            }),
             too_deep: Cell::new(false),
         },
         TokenizerOpts::default(),
@@ -712,19 +929,50 @@ mod tests {
                 "</div>".repeat(levels)
             )
         };
+        let stacked =
+            |levels: usize| format!("{}{}", "<div>".repeat(levels), "</div>".repeat(levels));
+        assert!(check_page_depth(&stacked(MAX_PAGE_DEPTH - 1)).is_ok());
+        assert!(check_page_depth(&stacked(MAX_PAGE_DEPTH)).is_ok());
+        assert_eq!(
+            check_page_depth(&stacked(MAX_PAGE_DEPTH + 1)),
+            Err("Page is nested deeper than 512 levels".into())
+        );
         assert!(check_page_depth(&nested(MAX_PAGE_DEPTH - 1)).is_ok());
         assert_eq!(
             check_page_depth(&nested(MAX_PAGE_DEPTH)),
             Err("Page is nested deeper than 512 levels".into())
         );
-        // Void elements and implied closes do not nest, and raw text is not markup.
+        // Void elements, implied closes, raw text, and self-closing foreign elements do not nest.
         assert!(check_page_depth("<ul><li>a<li>b<li>c</ul><br><img src=x>").is_ok());
+        assert!(check_page_depth(&"<br>".repeat(MAX_PAGE_DEPTH + 1)).is_ok());
+        assert!(
+            check_page_depth(&format!(
+                "<ul>{}</ul>",
+                "<li><span>x".repeat(MAX_PAGE_DEPTH + 1)
+            ))
+            .is_ok()
+        );
         assert!(
             check_page_depth(&format!(
                 "<script>{}</script>",
                 "<div>".repeat(MAX_PAGE_DEPTH + 1)
             ))
             .is_ok()
+        );
+        for raw in ["iframe", "noembed", "noframes", "plaintext"] {
+            assert!(
+                check_page_depth(&format!(
+                    "<{raw}>{}</{raw}>",
+                    "<div>".repeat(MAX_PAGE_DEPTH + 1)
+                ))
+                .is_ok(),
+                "{raw} content is raw text"
+            );
+        }
+        let svg = format!("<svg>{}</svg>", "<path/>".repeat(MAX_PAGE_DEPTH + 100));
+        assert!(check_page_depth(&svg).is_ok());
+        assert!(
+            check_page_depth(&format!("<svg>{}</svg>", "<g>".repeat(MAX_PAGE_DEPTH + 1))).is_err()
         );
     }
 }

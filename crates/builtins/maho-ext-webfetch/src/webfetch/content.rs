@@ -2402,6 +2402,14 @@ mod tests {
                 "</div>".repeat(levels)
             )
         };
+        let stacked =
+            |levels: usize| format!("{}{}", "<div>".repeat(levels), "</div>".repeat(levels));
+        assert!(html_to_markdown(&stacked(511), "https://example.test/").is_ok());
+        assert!(html_to_markdown(&stacked(512), "https://example.test/").is_ok());
+        assert_eq!(
+            html_to_markdown(&stacked(513), "https://example.test/"),
+            Err("Page is nested deeper than 512 levels".into())
+        );
         assert!(
             html_to_markdown(&nested(511), "https://example.test/")
                 .unwrap()

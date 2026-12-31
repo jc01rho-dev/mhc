@@ -422,6 +422,42 @@ async fn tinyfish_walks_every_page_and_drops_repeated_urls() {
 }
 
 #[tokio::test]
+async fn tinyfish_paging_reads_the_page_threshold_from_the_configured_max_results() {
+    let fake = Fake::start(|target| {
+        let body = if tinyfish_page_of(target) == 0 {
+            let results = (1..=6)
+                .map(|index| {
+                    format!(
+                        r#"{{"title":"u{index}","url":"https://u{index}.test/page","snippet":"u{index}"}}"#
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(r#"{{"results":[{results}]}}"#)
+        } else {
+            r#"{"results":[{"title":"u7","url":"https://u7.test/page","snippet":"u7"}]}"#
+                .to_owned()
+        };
+        Some((200, body))
+    })
+    .await;
+    let mut tinyfish = tinyfish_entry(&fake);
+    tinyfish.config.max_results = Some(5.);
+    let details = perform_search(&config(vec![tinyfish]), &request(20.), None, None, None)
+        .await
+        .expect("tinyfish search");
+    assert_eq!(details.error, None);
+    assert_eq!(details.results.len(), 7);
+    assert_eq!(
+        fake.hits()
+            .iter()
+            .map(|target| tinyfish_page_of(target))
+            .collect::<Vec<_>>(),
+        [0, 1]
+    );
+}
+
+#[tokio::test]
 async fn tinyfish_pages_stop_at_the_requested_count() {
     let fake = Fake::start(|target| Some((200, tinyfish_page(tinyfish_page_of(target))))).await;
     let details = perform_search(
@@ -645,6 +681,60 @@ async fn searchapi_stops_at_two_pages_and_when_google_has_no_next_page() {
     assert_eq!(last.hits().len(), 1);
 }
 
+fn goto_page() -> String {
+    r#"{"search_metadata":{"status":"Success"},"organic_results":[
+        {"title":"Docs","link":"https://www.google.com/goto?url=CAESdocs","domain":"docs.example.com","snippet":"docs"},
+        {"title":"Spam","link":"https://www.google.com/goto?url=CAESspam","domain":"spam.example.org","snippet":"spam"},
+        {"title":"Direct","link":"https://blog.example.com/post","domain":"blog.example.com","snippet":"direct"}
+    ],"pagination":{"current":1}}"#
+        .to_owned()
+}
+
+#[tokio::test]
+async fn searchapi_goto_links_are_filtered_by_their_destination_domain() {
+    let fake = Fake::start(|_| Some((200, goto_page()))).await;
+    let mut search = request(10.);
+    search.allowed_domains = Some(vec!["example.com".into()]);
+    let allowed = perform_search(
+        &config(vec![searchapi_entry(&fake)]),
+        &search,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("searchapi search");
+    assert_eq!(allowed.error, None);
+    assert_eq!(
+        allowed
+            .results
+            .iter()
+            .map(|item| item.title.as_str())
+            .collect::<Vec<_>>(),
+        ["Docs", "Direct"]
+    );
+    let mut search = request(10.);
+    search.blocked_domains = Some(vec!["example.com".into()]);
+    let blocked = perform_search(
+        &config(vec![searchapi_entry(&fake)]),
+        &search,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("searchapi search");
+    assert_eq!(blocked.error, None);
+    assert_eq!(
+        blocked
+            .results
+            .iter()
+            .map(|item| item.title.as_str())
+            .collect::<Vec<_>>(),
+        ["Spam"]
+    );
+}
+
 #[tokio::test]
 async fn searchapi_treats_googles_no_results_answer_as_an_empty_result() {
     let fake = Fake::start(|_| {
@@ -733,10 +823,12 @@ async fn a_results_page_nested_deeper_than_the_limit_is_refused_and_a_deep_one_s
     .expect("mojeek search");
     assert_eq!(flat_details.results.len(), 1);
 
+    // `<div>` wrappers plus the four-element chain `ul > li > h2 > a` inside MINIMAL_MOJEK.
+    let at_limit = maho_ext_websearch::websearch::html_document::MAX_PAGE_DEPTH - 5;
     let deep_body = format!(
         "{}<div>{MINIMAL_MOJEK}</div>{}",
-        "<div>".repeat(400),
-        "</div>".repeat(400)
+        "<div>".repeat(at_limit),
+        "</div>".repeat(at_limit)
     );
     let deep = Fake::start(move |_| Some((200, deep_body.clone()))).await;
     let mut mojeek = SearchProviderConfig::new(SearchProvider::Mojeek);
@@ -753,10 +845,11 @@ async fn a_results_page_nested_deeper_than_the_limit_is_refused_and_a_deep_one_s
     assert_eq!(deep_details.error, None);
     assert_eq!(deep_details.results, flat_details.results);
 
+    let over_limit = at_limit + 1;
     let too_deep_body = format!(
         "{}<div>{MINIMAL_MOJEK}</div>{}",
-        "<div>".repeat(600),
-        "</div>".repeat(600)
+        "<div>".repeat(over_limit),
+        "</div>".repeat(over_limit)
     );
     let too_deep = Fake::start(move |_| Some((200, too_deep_body.clone()))).await;
     let mut mojeek = SearchProviderConfig::new(SearchProvider::Mojeek);

@@ -8,6 +8,9 @@ pub struct SearchResultItem {
     pub source: Option<String>,
     pub score: Option<f64>,
     pub published_at: Option<String>,
+    /// A host the provider reported for a result whose link points at a redirect, so domain
+    /// filtering judges the destination rather than the redirector.
+    pub filter_host: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct BuiltSearchRequest {
@@ -126,17 +129,22 @@ pub fn filter_result_domains(
     items
         .into_iter()
         .filter(|item| {
-            let host = url::Url::parse(&item.url)
+            let url_host = url::Url::parse(&item.url)
                 .ok()
                 .and_then(|url| url.host_str().map(str::to_owned));
+            let filter_host = item.filter_host.as_deref();
             if let Some(blocked) = blocked
-                && blocked_host_matches(blocked, host.as_deref())
+                && (blocked_host_matches(blocked, url_host.as_deref())
+                    || blocked_host_matches(blocked, filter_host))
             {
                 return false;
             }
             match allowed {
                 None => true,
-                Some(allowed) => allowed_host_matches(allowed, host.as_deref()),
+                Some(allowed) => {
+                    allowed_host_matches(allowed, url_host.as_deref())
+                        || allowed_host_matches(allowed, filter_host)
+                }
             }
         })
         .collect()
@@ -209,6 +217,7 @@ pub fn result(
         source: source.filter(|s| !s.is_empty()).map(str::to_owned),
         score,
         published_at: None,
+        filter_host: None,
     })
 }
 pub fn normalize_results(
@@ -401,6 +410,29 @@ mod tests {
     }
 
     #[test]
+    fn http_url_rejects_control_characters_overlong_links_and_non_http_schemes() {
+        assert_eq!(http_url(None), None);
+        assert_eq!(http_url(Some("")), None);
+        assert_eq!(http_url(Some("https://example.com/a\tb")), None);
+        assert_eq!(http_url(Some("https://example.com/a\nb")), None);
+        assert_eq!(http_url(Some("https://example.com/a\rb")), None);
+        assert_eq!(http_url(Some("ftp://files.example.com/a")), None);
+        assert_eq!(http_url(Some("javascript:alert(1)")), None);
+        assert_eq!(http_url(Some("mailto:reader@example.com")), None);
+        assert_eq!(http_url(Some("//example.com/a")), None);
+        assert_eq!(
+            http_url(Some("https://example.com/a")),
+            Some("https://example.com/a".into())
+        );
+        let base = "https://example.com/";
+        let exact = format!("{base}{}", "a".repeat(2048 - base.len()));
+        assert_eq!(exact.len(), 2048);
+        assert_eq!(http_url(Some(&exact)), Some(exact.clone()));
+        let overlong = format!("{exact}b");
+        assert_eq!(overlong.len(), 2049);
+        assert_eq!(http_url(Some(&overlong)), None);
+    }
+    #[test]
     fn domain_matching_stops_at_the_label_boundary() {
         assert!(host_matches_domain("example.com", "example.com"));
         assert!(host_matches_domain("docs.example.com", "example.com"));
@@ -413,6 +445,25 @@ mod tests {
 
     fn domain_item(url: &str) -> SearchResultItem {
         result(Some("t"), Some(url), None, None, None).expect("result")
+    }
+
+    #[test]
+    fn result_filter_uses_a_reported_filter_host_for_redirect_links() {
+        let mut goto = domain_item("https://www.google.com/goto?url=CAESdocs");
+        goto.filter_host = Some("docs.example.com".into());
+        let direct = domain_item("https://other.test/c");
+        let allowed = vec!["example.com".into()];
+        let kept: Vec<_> =
+            filter_result_domains(vec![goto.clone(), direct.clone()], Some(&allowed), None)
+                .into_iter()
+                .map(|item| item.url)
+                .collect();
+        assert_eq!(kept, ["https://www.google.com/goto?url=CAESdocs"]);
+        let kept: Vec<_> = filter_result_domains(vec![goto, direct], None, Some(&allowed))
+            .into_iter()
+            .map(|item| item.url)
+            .collect();
+        assert_eq!(kept, ["https://other.test/c"]);
     }
 
     #[test]

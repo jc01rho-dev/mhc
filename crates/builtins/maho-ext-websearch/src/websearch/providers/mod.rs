@@ -34,6 +34,7 @@ pub mod tinyfish;
 pub mod xai;
 pub mod z_ai;
 use super::{
+    html_document::Document,
     provider_endpoints::SearchProvider,
     types::{SearchProviderConfig, SearchRequest},
 };
@@ -264,6 +265,20 @@ pub fn normalize_search_response(
         SearchProvider::Tinyfish => tinyfish::normalize_response(payload),
         SearchProvider::Searchapi => searchapi::normalize_response(payload),
         SearchProvider::Public => Vec::new(),
+    }
+}
+/// Normalizes an HTML results document the caller already parsed and depth-checked.
+pub fn normalize_html_document(
+    provider: SearchProvider,
+    document: &Document,
+) -> Vec<SearchResultItem> {
+    match provider {
+        SearchProvider::DuckduckgoHtml => duckduckgo_html::normalize_document(document),
+        SearchProvider::Startpage => startpage::normalize_document(document),
+        SearchProvider::Mojeek => mojeek::normalize_document(document),
+        SearchProvider::Ecosia => ecosia::normalize_document(document),
+        SearchProvider::GoogleHtml => google_html::normalize_document(document),
+        _ => Vec::new(),
     }
 }
 #[cfg(test)]

@@ -14,13 +14,19 @@ pub fn parse_html_document(html: &str) -> Document {
 }
 
 /// `checkPageDepth`: refuses a page nested deeper than the limit before a document is read for results.
-/// The walk is iterative and counts every element below the document node, so a deep tree cannot recurse.
-pub fn check_page_depth(html: &str) -> Result<(), String> {
-    let document = Document::from(html);
+/// The walk is iterative and counts every content element below the document scaffolding
+/// (`html`/`head`/`body` and the table wrappers `tbody`/`tr`/`colgroup` the parser inserts
+/// implicitly), the same open-element stack the webfetch tokenizer check measures, so one page
+/// has one depth in both crates.
+pub fn check_document_depth(document: &Document) -> Result<(), String> {
     let mut stack = vec![(document.root(), 0usize)];
     while let Some((node, depth)) = stack.pop() {
-        let child_depth = depth + 1;
         for child in node.element_children() {
+            let child_depth = depth
+                + usize::from(!matches!(
+                    child.node_name().as_deref(),
+                    Some("html" | "head" | "body" | "tbody" | "tr" | "colgroup")
+                ));
             if child_depth > MAX_PAGE_DEPTH {
                 return Err(format!(
                     "Page is nested deeper than {MAX_PAGE_DEPTH} levels"
@@ -30,6 +36,12 @@ pub fn check_page_depth(html: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// `checkPageDepth` over raw HTML; callers that also normalize the page parse once and call
+/// `check_document_depth` instead.
+pub fn check_page_depth(html: &str) -> Result<(), String> {
+    check_document_depth(&parse_html_document(html))
 }
 
 /// `element.closest(selector)`: the node itself or its nearest matching ancestor.
@@ -94,6 +106,8 @@ mod tests {
 
     #[test]
     fn refuses_a_page_nested_deeper_than_the_limit() {
+        let stacked =
+            |levels: usize| format!("{}{}", "<div>".repeat(levels), "</div>".repeat(levels));
         let nested = |levels: usize| {
             format!(
                 "{}<p>Article</p>{}",
@@ -101,11 +115,17 @@ mod tests {
                 "</div>".repeat(levels)
             )
         };
-        assert!(check_page_depth(&nested(400)).is_ok());
-        assert!(check_page_depth("<ul><li>a<li>b<li>c</ul><br><img src=x>").is_ok());
+        assert!(check_page_depth(&stacked(MAX_PAGE_DEPTH - 1)).is_ok());
+        assert!(check_page_depth(&stacked(MAX_PAGE_DEPTH)).is_ok());
         assert_eq!(
-            check_page_depth(&nested(600)),
+            check_page_depth(&stacked(MAX_PAGE_DEPTH + 1)),
             Err("Page is nested deeper than 512 levels".into())
         );
+        assert!(check_page_depth(&nested(MAX_PAGE_DEPTH - 1)).is_ok());
+        assert_eq!(
+            check_page_depth(&nested(MAX_PAGE_DEPTH)),
+            Err("Page is nested deeper than 512 levels".into())
+        );
+        assert!(check_page_depth("<ul><li>a<li>b<li>c</ul><br><img src=x>").is_ok());
     }
 }
