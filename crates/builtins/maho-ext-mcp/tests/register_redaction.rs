@@ -112,6 +112,7 @@ async fn tool_exec_error_text_redacts_resolved_values() {
     let lifecycle =
         maho_ext_mcp::idle::McpConnectionLifecycle::configure(connection.clone(), config);
     let cached = maho_ext_mcp::catalog_cache::McpCachedServerCatalog {
+        folder_free_hash: None,
         modern: false,
         credential_identity: None,
         config_hash: "hash".into(),

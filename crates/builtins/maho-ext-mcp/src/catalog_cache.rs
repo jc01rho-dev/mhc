@@ -12,6 +12,9 @@ pub struct McpCachedServerCatalog {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub modern: bool,
     pub config_hash: String,
+    /// Matches the same local server started in any folder (`folder_free_hash`, senpi#9601).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_free_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_identity: Option<String>,
     pub fetched_at: f64,
@@ -116,6 +119,10 @@ fn normalize_cached_server(value: &Value) -> Option<McpCachedServerCatalog> {
     Some(McpCachedServerCatalog {
         modern,
         config_hash,
+        folder_free_hash: value
+            .get("folderFreeHash")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         credential_identity: value
             .get("credentialIdentity")
             .and_then(Value::as_str)
@@ -146,6 +153,18 @@ fn normalize_cached_server(value: &Value) -> Option<McpCachedServerCatalog> {
         ),
     })
 }
+pub const MCP_CATALOG_CACHE_TTL_MS: f64 = 604800000.0;
+/// Whether a cached catalog has aged past its seven-day bound or a server-provided list TTL (catalog-cache.ts
+/// `cachedCatalogNeedsRefresh`). A catalog adopted from another folder has `fetched_at = 0`, so it serves first
+/// and the server is asked again in the background.
+pub fn cached_catalog_needs_refresh(cached: &McpCachedServerCatalog, now: f64) -> bool {
+    now - cached.fetched_at > MCP_CATALOG_CACHE_TTL_MS
+        || crate::list_cache_hints::mcp_lists_past_ttl(
+            cached,
+            &crate::list_cache_hints::MCP_LIST_KINDS,
+            now,
+        )
+}
 pub fn get_valid_cached_server<'a>(
     cache: &'a McpCatalogCacheFile,
     name: &str,
@@ -154,7 +173,7 @@ pub fn get_valid_cached_server<'a>(
 ) -> Option<&'a McpCachedServerCatalog> {
     cache.servers.get(name).filter(|s| {
         s.config_hash == hash
-            && now - s.fetched_at <= 604800000.0
+            && now - s.fetched_at <= MCP_CATALOG_CACHE_TTL_MS
             // A list the server served with a positive `ttlMs` is stale once that TTL has passed
             // (senpi 3abc4713e6 list-cache-hints): the cached catalog no longer counts as valid.
             && !crate::list_cache_hints::mcp_lists_past_ttl(
@@ -222,7 +241,7 @@ pub async fn collect_server_catalog_for_cache(
     timeout: std::time::Duration,
     config_hash: &str,
 ) -> Result<McpCachedServerCatalog, crate::errors::McpError> {
-    collect_server_catalog_for_cache_in(connection, timeout, config_hash, None).await
+    collect_server_catalog_for_cache_in(connection, timeout, config_hash, None, None).await
 }
 /// Stamps the catalog with the credential it was listed under (catalog-identity.ts), keyed by `agent_dir`.
 pub async fn collect_server_catalog_for_cache_in(
@@ -230,6 +249,7 @@ pub async fn collect_server_catalog_for_cache_in(
     timeout: std::time::Duration,
     config_hash: &str,
     agent_dir: Option<&Path>,
+    folder_free_hash: Option<&str>,
 ) -> Result<McpCachedServerCatalog, crate::errors::McpError> {
     let credential_identity = agent_dir.and_then(|agent_dir| {
         crate::auth::catalog_identity::mcp_credential_identity(
@@ -326,6 +346,7 @@ pub async fn collect_server_catalog_for_cache_in(
         modern: crate::modern::request::is_modern_mcp_client(&client),
         credential_identity,
         config_hash: config_hash.into(),
+        folder_free_hash: folder_free_hash.map(str::to_owned),
         fetched_at: chrono::Utc::now()
             .timestamp_millis()
             .to_string()

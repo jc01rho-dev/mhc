@@ -261,6 +261,7 @@ fn seed_cache(
         agent_dir,
         name,
         maho_ext_mcp::catalog_cache::McpCachedServerCatalog {
+            folder_free_hash: None,
             modern: false,
             credential_identity: None,
             config_hash: hash,
@@ -979,6 +980,7 @@ async fn cached_service_registration_connects_on_first_call_and_reads_current_cl
     let connection_entry = service.connections["fx"].entry.clone();
     let connection = connection_entry.lock().await.connection.clone();
     connection_entry.lock().await.cached_catalog = Some(McpCachedServerCatalog {
+        folder_free_hash: None,
         modern: false,
         credential_identity: None,
         config_hash: "fixture".into(),
