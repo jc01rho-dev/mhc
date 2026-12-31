@@ -118,39 +118,7 @@ pub struct SyncRunnerOptions {
     pub deferred_retry: Option<Duration>,
 }
 
-/// Watches `<git_dir>/logs/HEAD`; every change calls `on_change`. Returns the unwatch.
-pub fn watch_head_log(
-    git_dir: &Path,
-    on_change: Arc<dyn Fn() + Send + Sync>,
-    warn: Arc<dyn Fn(&str) + Send + Sync>,
-) -> Box<dyn FnOnce() + Send> {
-    use notify::Watcher;
-    let log = git_dir.join("logs").join("HEAD");
-    let on_event_warn = warn.clone();
-    let watcher =
-        notify::recommended_watcher(move |event: notify::Result<notify::Event>| match event {
-            Ok(event) if matches!(event.kind, notify::EventKind::Access(_)) => {}
-            Ok(_) => on_change(),
-            Err(error) => on_event_warn(&format!(
-                "memory sync: the HEAD reflog watch stopped ({error})"
-            )),
-        });
-    let started = watcher.and_then(|mut watcher| {
-        watcher
-            .watch(&log, notify::RecursiveMode::NonRecursive)
-            .map(|()| watcher)
-    });
-    match started {
-        Ok(watcher) => Box::new(move || drop(watcher)),
-        Err(error) => {
-            warn(&format!(
-                "memory sync: cannot watch {} for local commits ({error}); local edits sync on the next stream event or restart",
-                log.display()
-            ));
-            Box::new(|| {})
-        }
-    }
-}
+pub use crate::head_log_watch::watch_head_log;
 
 #[derive(Clone)]
 enum Outcome {
@@ -1196,12 +1164,74 @@ mod tests {
     }
 
     #[test]
+    fn the_first_commit_arms_the_reflog_watch_for_later_commits() {
+        assert_reflog_stays_watched(false);
+    }
+
+    #[test]
+    fn an_atomically_replaced_reflog_stays_watched_for_later_commits() {
+        assert_reflog_stays_watched(true);
+    }
+
+    fn assert_reflog_stays_watched(replace: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let git = dir.path().join(".git");
+        std::fs::create_dir(&git).unwrap();
+        let log = git.join("logs").join("HEAD");
+        if replace {
+            std::fs::create_dir(git.join("logs")).unwrap();
+            std::fs::write(&log, "").unwrap();
+        }
+        let observed_log = log.clone();
+        let warnings = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = warnings.clone();
+        const FIRST: &str = "0000 1111 commit 1\n";
+        const SECOND: &str = "0000 1111 commit 1\n1111 2222 commit 2\n";
+        let (first, first_seen) = std::sync::mpsc::channel();
+        let (second, second_seen) = std::sync::mpsc::channel();
+        // Identify the write, not the number of raw filesystem events for one write.
+        let unwatch = watch_head_log(
+            &git,
+            Arc::new(
+                move || match std::fs::read_to_string(&observed_log).ok().as_deref() {
+                    Some(FIRST) => {
+                        let _ = first.send(());
+                    }
+                    Some(SECOND) => {
+                        let _ = second.send(());
+                    }
+                    _ => {}
+                },
+            ),
+            Arc::new(move |message| lock(&seen).push(message.to_owned())),
+        );
+        assert!(lock(&warnings).is_empty());
+        if replace {
+            let replacement = log.with_extension("new");
+            std::fs::write(&replacement, FIRST).unwrap();
+            std::fs::rename(replacement, &log).unwrap();
+        } else {
+            std::fs::create_dir(git.join("logs")).unwrap();
+            std::fs::write(&log, FIRST).unwrap();
+        }
+        first_seen
+            .recv_timeout(Duration::from_secs(3))
+            .expect("did not observe the first HEAD reflog creation or replacement");
+        std::fs::write(&log, SECOND).unwrap();
+        second_seen
+            .recv_timeout(Duration::from_secs(3))
+            .expect("did not observe the second HEAD reflog write");
+        unwatch();
+        assert!(lock(&warnings).is_empty());
+    }
+
+    #[test]
     fn an_unwatchable_head_log_warns_and_returns_a_noop_unwatch() {
         let dir = tempfile::tempdir().unwrap();
         let warnings = Arc::new(Mutex::new(Vec::<String>::new()));
         let seen = warnings.clone();
         let unwatch = watch_head_log(
-            dir.path(),
+            &dir.path().join("missing").join("git"),
             Arc::new(|| {}),
             Arc::new(move |message| lock(&seen).push(message.to_owned())),
         );

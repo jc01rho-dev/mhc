@@ -1,0 +1,175 @@
+//! Port of `packages/omo-senpi/src/components/memory/head-log-watch.ts`.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::{fs, thread};
+
+use notify::event::ModifyKind;
+use notify::{EventKind, RecursiveMode, Watcher};
+
+use crate::device_session::path_created_watch::{stop_on_drop, watch_path_created};
+
+enum Signal {
+    Direct(u64, notify::Result<notify::Event>),
+    Created(u64),
+    Stop,
+}
+
+struct HeadLogWatch {
+    git_dir: PathBuf,
+    log: PathBuf,
+    generation: u64,
+    events: mpsc::Sender<Signal>,
+    // Only one of the direct and creation watches is active at a time.
+    close: Option<Box<dyn FnOnce() + Send>>,
+    stopped: Arc<AtomicBool>,
+    on_change: Arc<dyn Fn() + Send + Sync>,
+    warn: Arc<dyn Fn(&str) + Send + Sync>,
+}
+
+impl HeadLogWatch {
+    fn reset(&mut self) {
+        self.generation += 1;
+        if let Some(close) = self.close.take() {
+            close();
+        }
+    }
+
+    fn arm_waiting_for_creation(&mut self, observed_missing: bool) -> bool {
+        if !self.git_dir.exists() && !self.git_dir.parent().is_some_and(Path::exists) {
+            return false;
+        }
+        self.reset();
+        let generation = self.generation;
+        let events = self.events.clone();
+        self.close = Some(watch_path_created(&self.log, move || {
+            let _ = events.send(Signal::Created(generation));
+        }));
+        // Close the gap between the caller observing absence and watch_path_created:
+        // the latter intentionally ignores a target that exists at its entry.
+        if observed_missing && self.log.exists() {
+            let _ = self.events.send(Signal::Created(generation));
+        }
+        true
+    }
+
+    fn arm_direct(&mut self) {
+        self.reset();
+        let generation = self.generation;
+        let events = self.events.clone();
+        let started = notify::recommended_watcher(move |event| {
+            let _ = events.send(Signal::Direct(generation, event));
+        })
+        .and_then(|mut watcher| {
+            watcher.watch(&self.log, RecursiveMode::NonRecursive)?;
+            Ok(watcher)
+        });
+        match started {
+            Ok(watcher) => self.close = Some(Box::new(move || drop(watcher))),
+            Err(error) => {
+                if !self.arm_waiting_for_creation(!self.log.exists()) {
+                    (self.warn)(&format!(
+                        "memory sync: cannot watch {} for local commits ({error}); local edits sync on the next stream event or restart",
+                        self.log.display()
+                    ));
+                }
+            }
+        }
+    }
+
+    fn file_state(&self) -> Option<(u64, Option<std::time::SystemTime>)> {
+        fs::metadata(&self.log)
+            .ok()
+            .map(|m| (m.len(), m.modified().ok()))
+    }
+
+    fn notify_and_rearm(&mut self) {
+        let before = self.file_state();
+        (self.on_change)();
+        if self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        if self.log.exists() {
+            self.arm_direct();
+        } else {
+            self.arm_waiting_for_creation(true);
+        }
+        // A writer woken by on_change may append before the replacement watch is live.
+        if self.file_state() != before && !self.stopped.load(Ordering::Acquire) {
+            (self.on_change)();
+        }
+    }
+
+    fn handle(&mut self, signal: Signal) {
+        match signal {
+            Signal::Created(generation) if generation == self.generation => self.notify_and_rearm(),
+            Signal::Direct(generation, event) if generation == self.generation => match event {
+                Ok(event) if matches!(event.kind, EventKind::Access(_)) => {}
+                Ok(event) => {
+                    // Some backends report atomic replacement as removal of the watched inode.
+                    if matches!(
+                        event.kind,
+                        EventKind::Modify(ModifyKind::Name(_)) | EventKind::Remove(_)
+                    ) {
+                        self.notify_and_rearm();
+                    } else {
+                        (self.on_change)();
+                    }
+                }
+                Err(error) => {
+                    if !self.arm_waiting_for_creation(!self.log.exists()) {
+                        (self.warn)(&format!(
+                            "memory sync: the HEAD reflog watch stopped ({error})"
+                        ));
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+}
+
+/// Watches `<git_dir>/logs/HEAD` for local commits, including its first creation and replacement.
+pub fn watch_head_log(
+    git_dir: &Path,
+    on_change: Arc<dyn Fn() + Send + Sync>,
+    warn: Arc<dyn Fn(&str) + Send + Sync>,
+) -> Box<dyn FnOnce() + Send> {
+    let (events, rx) = mpsc::channel();
+    let stopped = Arc::new(AtomicBool::new(false));
+    let mut watch = HeadLogWatch {
+        git_dir: git_dir.to_owned(),
+        log: git_dir.join("logs").join("HEAD"),
+        generation: 0,
+        events: events.clone(),
+        close: None,
+        stopped: stopped.clone(),
+        on_change,
+        warn,
+    };
+    if watch.log.exists() || !watch.arm_waiting_for_creation(true) {
+        watch.arm_direct();
+    }
+    if watch.close.is_none() {
+        return Box::new(|| {});
+    }
+    // Serialize transitions away from notify's backend thread, so closing or replacing a
+    // watcher in response to one of its own events cannot wait on that same thread.
+    let worker = thread::spawn(move || {
+        while let Ok(signal) = rx.recv() {
+            if watch.stopped.load(Ordering::Acquire) || matches!(signal, Signal::Stop) {
+                break;
+            }
+            watch.handle(signal);
+        }
+        watch.reset();
+    });
+    stop_on_drop(move || {
+        stopped.store(true, Ordering::Release);
+        let _ = events.send(Signal::Stop);
+        if thread::current().id() != worker.thread().id() {
+            let _ = worker.join();
+        }
+    })
+}

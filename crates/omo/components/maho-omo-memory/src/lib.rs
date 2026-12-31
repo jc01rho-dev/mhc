@@ -44,6 +44,7 @@ pub mod guard_foreign_roots;
 #[cfg(test)]
 #[path = "guard_raw_target_tests.rs"]
 mod guard_raw_target_tests;
+pub mod head_log_watch;
 pub mod identity_adoption;
 pub mod identity_runtime;
 pub mod in_process_memory_child;
