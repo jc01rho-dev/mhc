@@ -168,3 +168,43 @@ impl<T> Kept<T> {
         self.by_pid.is_empty()
     }
 }
+
+/// The run-loop source and observer calls of a registration, behind a seam so the source
+/// replacement order on a reused pid is testable without a live AX observer.
+pub trait AxSeam {
+    type KeptObserver;
+    fn process_start(&mut self, pid: u32) -> Option<u64>;
+    fn make_observer(
+        &mut self,
+        pid: u32,
+        registration: &Registration,
+    ) -> Option<Self::KeptObserver>;
+    fn remove_source(&mut self, observer: &Self::KeptObserver);
+    fn add_source(&mut self, observer: &Self::KeptObserver);
+}
+
+/// Settles one registration: a process that is gone has no start and nothing to observe, so the
+/// observer an earlier process under this pid left is dropped and the caller is answered at
+/// once; a replaced process's old run-loop source is removed before the new one is added.
+pub fn settle_registration<T, S: AxSeam<KeptObserver = T>>(
+    kept: &mut Kept<T>,
+    (pid, registration): (u32, Registration),
+    seam: &mut S,
+) {
+    let Some(start) = seam.process_start(pid) else {
+        if let Some(old) = kept.remove(pid) {
+            seam.remove_source(&old);
+        }
+        let _ = registration.answer(false);
+        return;
+    };
+    let made = kept.register((pid, start), &registration, |r| seam.make_observer(pid, r));
+    let Some((observer, replaced)) = made else {
+        return;
+    };
+    if let Some(old) = &replaced {
+        // The old source goes before its refcon does and before the new source is added.
+        seam.remove_source(old);
+    }
+    seam.add_source(observer);
+}

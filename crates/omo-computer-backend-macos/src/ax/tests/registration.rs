@@ -2,11 +2,12 @@
 //! and an already-kept pid is not registered again.
 
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
-use crate::ax::registration::{Kept, Registration};
+use crate::ax::registration::{settle_registration, AxSeam, Kept, Registration};
 
 const FAR: Duration = Duration::from_secs(600);
 
@@ -148,4 +149,85 @@ fn caller_on_another_thread_reads_the_threads_answer() {
         "the waiting caller wakes on the thread's answer"
     );
     assert_eq!(thread.join().ok().flatten(), Some(()));
+}
+
+/// A recording registration seam: the observer ids it made and every source operation in order.
+struct RecordingSeam {
+    starts: BTreeMap<u32, Option<u64>>,
+    next: u32,
+    ops: Vec<String>,
+}
+
+impl AxSeam for RecordingSeam {
+    type KeptObserver = u32;
+
+    fn process_start(&mut self, pid: u32) -> Option<u64> {
+        self.starts.get(&pid).and_then(|start| *start)
+    }
+
+    fn make_observer(&mut self, _pid: u32, _registration: &Registration) -> Option<u32> {
+        self.next += 1;
+        Some(self.next)
+    }
+
+    fn remove_source(&mut self, observer: &u32) {
+        self.ops.push(format!("remove {observer}"));
+    }
+
+    fn add_source(&mut self, observer: &u32) {
+        self.ops.push(format!("add {observer}"));
+    }
+}
+
+/// A reused pid replaces its observer: the old run-loop source is removed before the new one
+/// is added, so the stale observer can never fire while the new one is installed.
+#[test]
+fn a_reused_pid_removes_the_old_source_before_adding_the_new_one() {
+    let mut kept = Kept::<u32>::default();
+    let mut seam = RecordingSeam {
+        starts: BTreeMap::from([(7, Some(1_000))]),
+        next: 0,
+        ops: Vec::new(),
+    };
+    let first = Registration::new(Instant::now() + FAR);
+    settle_registration(&mut kept, (7, first.clone()), &mut seam);
+    assert!(first.wait());
+    assert_eq!(seam.ops, vec!["add 1".to_owned()]);
+
+    // The process exits and another one takes the same pid with a new start time.
+    seam.starts.insert(7, Some(2_000));
+    let second = Registration::new(Instant::now() + FAR);
+    settle_registration(&mut kept, (7, second.clone()), &mut seam);
+    assert!(second.wait());
+    assert_eq!(
+        seam.ops,
+        vec![
+            "add 1".to_owned(),
+            "remove 1".to_owned(),
+            "add 2".to_owned()
+        ]
+    );
+    assert_eq!(kept.len(), 1);
+}
+
+/// A process that is gone drops the observer an earlier process under its pid left and answers
+/// the caller at once, with no new source added.
+#[test]
+fn a_gone_process_removes_the_old_source_and_refuses() {
+    let mut kept = Kept::<u32>::default();
+    let mut seam = RecordingSeam {
+        starts: BTreeMap::from([(7, Some(1_000))]),
+        next: 0,
+        ops: Vec::new(),
+    };
+    let first = Registration::new(Instant::now() + FAR);
+    settle_registration(&mut kept, (7, first.clone()), &mut seam);
+    assert!(first.wait());
+
+    seam.starts.insert(7, None);
+    let gone = Registration::new(Instant::now() + FAR);
+    settle_registration(&mut kept, (7, gone.clone()), &mut seam);
+    assert!(!gone.wait(), "the caller is refused at once");
+    assert_eq!(seam.ops, vec!["add 1".to_owned(), "remove 1".to_owned()]);
+    assert!(kept.is_empty());
 }
