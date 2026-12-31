@@ -115,3 +115,59 @@ pub fn format_mcp_status(title: &str, rows: &[McpStatusRow]) -> String {
     }
     lines.join("\n")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unavailable_server_line_keeps_no_control_character() {
+        let name = "ev\u{1b}il\u{7}\nna\u{9b}me";
+        let mut snapshot =
+            crate::service_snapshot::build_mcp_server_snapshot(name, None, None, None, 0.0);
+        for (error, expected) in [
+            (
+                format!("MCP server {name} failed during connect: refused\r\nsee\u{1b}log"),
+                "MCP server evilname failed during connect: refused; see; log",
+            ),
+            (
+                "sign in".to_owned(),
+                "MCP server evilname is not available: sign in",
+            ),
+        ] {
+            snapshot.last_error = Some(error);
+            assert_eq!(
+                format_unavailable_server(&snapshot).as_deref(),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn an_unavailable_server_line_names_the_server_once() {
+        let name = "evilname";
+        let mut snapshot =
+            crate::service_snapshot::build_mcp_server_snapshot(name, None, None, None, 0.0);
+        let connect = format!("MCP server {name} failed during connect: ");
+        for (error, expected) in [
+            (
+                format!("{connect}refused"),
+                "MCP server evilname failed during connect: refused",
+            ),
+            (
+                format!("{connect}{connect}refused"),
+                "MCP server evilname failed during connect: refused",
+            ),
+            (
+                "MCP server evilname is not available".to_owned(),
+                "MCP server evilname is not available",
+            ),
+        ] {
+            snapshot.last_error = Some(error);
+            assert_eq!(
+                format_unavailable_server(&snapshot).as_deref(),
+                Some(expected)
+            );
+        }
+    }
+}
