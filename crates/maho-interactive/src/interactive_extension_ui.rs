@@ -939,6 +939,13 @@ mod tests {
         assert_eq!(exported.backgrounds.len(), crate::theme::ThemeBg::ALL.len());
     }
 
+    /// senpi#9963: the terminal shows one dialog, so a second prompt would dismiss the first.
+    #[test]
+    fn the_terminal_ui_shows_one_dialog_at_a_time() {
+        let (ui, _requests) = InteractiveExtensionUi::channel(Theme::default());
+        assert!(ui.single_dialog());
+    }
+
     #[tokio::test]
     async fn host_select_is_bracketed_by_herdr_blocked() {
         let (ui, mut requests) = InteractiveExtensionUi::channel(Theme::default());

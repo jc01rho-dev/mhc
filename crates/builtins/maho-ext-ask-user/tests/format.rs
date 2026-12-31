@@ -435,3 +435,54 @@ fn a_typed_message_never_gates_a_required_call() {
         );
     }
 }
+
+/// senpi#8211: a note that only repeats a ticked option is sent once; the same dedup the submit
+/// summary renders (`note_beside_picks`).
+#[test]
+fn multi_select_note_that_repeats_a_tick_is_sent_once() {
+    let questions = vec![Question {
+        id: "q1".into(),
+        header: "Features".into(),
+        question: "Which features do you want to enable?".into(),
+        options: vec![
+            maho_ext_api::QuestionOption {
+                label: "OAuth".into(),
+                description: None,
+            },
+            maho_ext_api::QuestionOption {
+                label: "API keys".into(),
+                description: None,
+            },
+        ],
+        multi_select: true,
+    }];
+    let response = QuestionResponse {
+        status: QuestionStatus::Answered,
+        answers: BTreeMap::from([(
+            "q1".into(),
+            QuestionAnswer {
+                selected: vec!["OAuth".into(), "API keys".into()],
+                text: Some("OAuth".into()),
+            },
+        )]),
+        comment: None,
+        unanswered: vec![],
+        auto_resolved_after_ms: None,
+        cancel_origin: None,
+        resolved_by: None,
+    };
+    assert_eq!(
+        format_result_text(&response, &questions, false),
+        "Features: OAuth, API keys"
+    );
+    let claude = format_result_details(AskUserVariant::Claude, &response, &questions);
+    assert_eq!(
+        claude["answers"]["Which features do you want to enable?"],
+        "OAuth, API keys"
+    );
+    let codex = format_result_details(AskUserVariant::Codex, &response, &questions);
+    assert_eq!(
+        codex["answers"]["q1"],
+        json!({"answers": ["OAuth", "API keys"]})
+    );
+}

@@ -264,18 +264,22 @@ impl AskUserQuestionState {
     /// Record typed text for the question; empty text is a no-op so existing option selections
     /// survive. On a single-select question the text replaces the picked option (it is the "other"
     /// answer); on a multi-select question it is a note beside the ticked options, which stay
-    /// selected (senpi#8211).
+    /// selected (senpi#8211), so an empty text there clears the note and keeps the ticks.
     pub fn set_own_answer(&mut self, id: &str, text: &str) {
         let text = text.trim();
-        if text.is_empty() {
-            return;
-        }
         let multi_select = self
             .request
             .questions
             .iter()
             .find(|question| question.id == id)
             .is_some_and(|question| question.multi_select);
+        if text.is_empty() {
+            if multi_select {
+                self.texts.remove(id);
+                self.notice = None;
+            }
+            return;
+        }
         if !multi_select {
             self.selected.remove(id);
         }
@@ -428,6 +432,35 @@ mod parity_tests {
         state.set_own_answer("q2", "stale draft");
         assert!(state.selected_for("q2").is_empty());
         assert_eq!(state.text_for("q2"), Some("stale draft"));
+    }
+
+    /// senpi#8211: a multi-select note can be withdrawn by submitting empty text; the ticks stay.
+    #[test]
+    fn multi_select_empty_note_clears_the_note_and_keeps_the_ticks() {
+        let option = |label: &str| QuestionOption {
+            label: label.into(),
+            description: None,
+        };
+        let request = QuestionRequest {
+            request_id: "r".into(),
+            questions: vec![Question {
+                id: "q1".into(),
+                header: "Features".into(),
+                question: "Which features?".into(),
+                options: vec![option("OAuth"), option("API keys")],
+                multi_select: true,
+            }],
+            wait_for_answer: false,
+            timeout_ms: 0,
+            required: false,
+        };
+        let mut state = AskUserQuestionState::new(request);
+        state.activate_option("q1", "OAuth");
+        state.set_own_answer("q1", "SSO later");
+        assert_eq!(state.text_for("q1"), Some("SSO later"));
+        state.set_own_answer("q1", "   ");
+        assert_eq!(state.text_for("q1"), None);
+        assert_eq!(state.selected_for("q1"), ["OAuth"]);
     }
 
     #[test]

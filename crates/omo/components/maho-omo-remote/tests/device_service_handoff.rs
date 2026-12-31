@@ -303,3 +303,84 @@ async fn logout_with_a_stopped_service_clears_the_local_device_identity() {
         "the stopped-service clearing is silent: {lines:?}"
     );
 }
+
+/// omo#17814: a connect failure that does not prove the service stopped (here a generic `failed`)
+/// keeps the local device identity: the service may still be running and holding the device.
+#[tokio::test]
+async fn logout_after_an_unconfirmed_connect_failure_keeps_the_local_device_identity() {
+    let (_tmp, state_dir) = endpoint_dir();
+    let identity = state_dir.join("device-identity.json");
+    std::fs::write(&identity, b"{}").expect("identity file");
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let logs_ref = Arc::clone(&logs);
+    let log: LineSink = Arc::new(move |line: &str| lock(&logs_ref).push(line.to_owned()));
+
+    forget_device_service::<FakeHandoffClient, _, _>(
+        &state_dir,
+        || {
+            Box::pin(async {
+                Err::<FakeHandoffClient, _>(LocalApiError::new(
+                    "failed",
+                    "handshake did not complete",
+                ))
+            })
+        },
+        Some(&log),
+    )
+    .await
+    .expect("forget succeeds even when the connect fails");
+
+    assert!(
+        identity.exists(),
+        "an unconfirmed failure must leave the local device identity alone"
+    );
+    let lines = lock(&logs).clone();
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("failed") && line.contains("treated as not running")),
+        "the connect failure is still reported: {lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .all(|line| !line.contains("cleared the local device identity")),
+        "nothing was cleared: {lines:?}"
+    );
+}
+
+/// omo#17814: an identity path that cannot be removed never fails the logout, but is reported with
+/// its path so a stale identity is not left without a trace.
+#[tokio::test]
+async fn logout_reports_a_local_device_identity_it_could_not_clear() {
+    let (_tmp, state_dir) = endpoint_dir();
+    let identity = state_dir.join("device-identity.json");
+    std::fs::create_dir(&identity).expect("identity path as a directory");
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let logs_ref = Arc::clone(&logs);
+    let log: LineSink = Arc::new(move |line: &str| lock(&logs_ref).push(line.to_owned()));
+
+    forget_device_service::<FakeHandoffClient, _, _>(
+        &state_dir,
+        || {
+            Box::pin(async {
+                Err::<FakeHandoffClient, _>(LocalApiError::new(
+                    "service_not_running",
+                    "dead endpoint",
+                ))
+            })
+        },
+        Some(&log),
+    )
+    .await
+    .expect("forget succeeds even when the identity cannot be removed");
+
+    let lines = lock(&logs).clone();
+    assert!(
+        lines.iter().any(
+            |line| line.contains("could not clear the local device identity")
+                && line.contains("device-identity.json")
+        ),
+        "the failed removal is reported with the path: {lines:?}"
+    );
+}

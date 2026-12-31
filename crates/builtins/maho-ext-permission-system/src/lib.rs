@@ -1106,6 +1106,69 @@ mod tests {
         );
     }
 
+    /// senpi#9963: an "Allow always" answered for the first call settles the second call that waited
+    /// for its turn as allowed: it passes without a prompt of its own.
+    #[tokio::test]
+    async fn an_allow_always_answered_while_a_call_waits_for_its_turn_allows_it() {
+        use std::future::Future;
+        let agent_dir = tempfile::tempdir().expect("agent tempdir");
+        let project_dir = tempfile::tempdir().expect("project tempdir");
+        let state = setup_policy_with_ask_rule(agent_dir.path(), project_dir.path());
+        let counter = AtomicU64::new(0);
+        let prompt_turn = tokio::sync::Mutex::new(());
+        let prompts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (release_first, hold_first) = tokio::sync::oneshot::channel::<()>();
+        let ctx = base_context_with_ui(Arc::new(SingleDialogUi {
+            prompts: Arc::clone(&prompts),
+            hold: Mutex::new(Some(hold_first)),
+            first_answer: "Allow always",
+        }));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let first_event = bash_event();
+        let mut first = Box::pin(authorize_tool_call(
+            &state,
+            &counter,
+            &prompt_turn,
+            &first_event,
+            &ctx,
+            false,
+        ));
+        assert!(
+            first.as_mut().poll(&mut cx).is_pending(),
+            "the first prompt stays open"
+        );
+        let mut second_event = bash_event();
+        second_event.tool_call_id = "call-2".into();
+        let mut second = Box::pin(authorize_tool_call(
+            &state,
+            &counter,
+            &prompt_turn,
+            &second_event,
+            &ctx,
+            false,
+        ));
+        assert!(
+            second.as_mut().poll(&mut cx).is_pending(),
+            "the second call waits for its turn while the first prompt is open"
+        );
+        let _ = release_first.send(());
+        let first_result = first.await.expect("no extension failure");
+        assert!(
+            first_result.is_none_or(|result| result.block != Some(true)),
+            "an always-allow runs the first call"
+        );
+        let second_result = second.await.expect("no extension failure");
+        assert!(
+            second_result.is_none_or(|result| result.block != Some(true)),
+            "the always-allow covers the waiting call"
+        );
+        assert_eq!(
+            prompts.load(Ordering::Relaxed),
+            1,
+            "the waiting call is allowed by the recorded always-allow, not a second prompt"
+        );
+    }
+
     /// Row 267 / senpi `opener-approvals.ts`: `open_session.context.approvals="refuse"` declares that
     /// nobody answers this session's prompts, so an Ask is refused (never prompted) even with a UI.
     /// The spy UI counts `select` calls: 0 prompts proves the refuse branch was taken (removing it
