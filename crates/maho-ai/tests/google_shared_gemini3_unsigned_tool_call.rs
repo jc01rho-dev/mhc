@@ -110,12 +110,12 @@ fn model_turn(contents: &Value) -> Value {
 }
 
 fn function_call_parts(contents: &Value) -> Vec<Value> {
-    model_turn(contents)["parts"]
+    contents
         .as_array()
-        .expect("parts is an array")
+        .expect("contents is an array")
         .iter()
+        .flat_map(|content| content["parts"].as_array().cloned().unwrap_or_default())
         .filter(|part| part.get("functionCall").is_some())
-        .cloned()
         .collect()
 }
 
