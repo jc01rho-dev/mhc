@@ -176,7 +176,7 @@ fn usage_is_tied(first: &AccountLimits, second: &AccountLimits, now: i64) -> boo
         return false;
     }
     let usage = |limits: &AccountLimits| -> std::collections::BTreeMap<String, f64> {
-        let mut result = std::collections::BTreeMap::new();
+        let mut result: std::collections::BTreeMap<String, f64> = std::collections::BTreeMap::new();
         for window in &limits.windows {
             if window
                 .resets_at
