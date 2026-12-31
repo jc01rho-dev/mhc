@@ -345,11 +345,12 @@ impl FakeClock {
 
     fn clock(&self) -> ResumptionChannelClock {
         let now = Arc::clone(&self.now);
+        let now_for_after = Arc::clone(&self.now);
         let scheduled = Arc::clone(&self.scheduled);
         ResumptionChannelClock {
             now: Arc::new(move || *now.lock().expect("clock")),
             after: Arc::new(move |delay_ms, run| -> Arc<dyn SilenceCheckCancel> {
-                let at = *now.lock().expect("clock") + delay_ms;
+                let at = *now_for_after.lock().expect("clock") + delay_ms;
                 *scheduled.lock().expect("scheduled") = Some(FakeScheduled {
                     at,
                     run: Arc::clone(&run),
