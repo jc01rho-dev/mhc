@@ -125,10 +125,11 @@ impl RefRegistry {
 
     /// The token of the element `token` names in the window's newest full observation, by its
     /// number alone: a new label does not make it another element. It moves only when the entry
-    /// the token names is certainly the same element: the same stable identity (role, native id
-    /// and tree position) and either the same native object or no native object on either side,
-    /// a label both reads knew, and a number that was unique at capture. An element that took
-    /// the number without that identity is a lookalike, not a new token for the same element.
+    /// the token names is certainly the same element: the same role and native id with the same
+    /// native object (its position may move), or no native object on either side and the same
+    /// stable identity (role, native id and tree position), a label both reads knew, and a number
+    /// that was unique at capture. An element that took the number without that identity is a
+    /// lookalike, not a new token for the same element.
     #[must_use]
     pub fn newest_by_number(&self, token: &str) -> Option<String> {
         let parsed = RefToken::parse(token)?;
@@ -148,9 +149,12 @@ impl RefRegistry {
                 let entry = &latest.entries[index];
                 let same_object = old.object.is_some() && old.object == entry.object;
                 let no_objects = old.object.is_none() && entry.object.is_none();
-                old.identity.same_as(&entry.identity)
+                let same_role_and_native_id = old.identity.role == entry.identity.role
+                    && old.identity.native_id == entry.identity.native_id;
+                same_role_and_native_id
                     && (same_object
                         || (no_objects
+                            && old.identity.same_as(&entry.identity)
                             && old.identity.unique_at_capture
                             && !old.identity.stable_text_unknown
                             && !entry.identity.stable_text_unknown))

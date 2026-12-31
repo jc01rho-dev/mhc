@@ -148,6 +148,19 @@ impl<T> Kept<T> {
         Some((made, replaced.map(|(_, old)| old)))
     }
 
+    /// Drops the observer kept for `pid` when it watches a process other than `start`.
+    pub fn remove_other_process(&mut self, pid: u32, start: u64) -> Option<T> {
+        if self
+            .by_pid
+            .get(&pid)
+            .is_some_and(|(kept, _)| *kept != start)
+        {
+            self.by_pid.remove(&pid).map(|(_, kept)| kept)
+        } else {
+            None
+        }
+    }
+
     /// Drops the observer kept for `pid`, if any.
     pub fn remove(&mut self, pid: u32) -> Option<T> {
         self.by_pid.remove(&pid).map(|(_, kept)| kept)
@@ -198,6 +211,11 @@ pub fn settle_registration<T, S: AxSeam<KeptObserver = T>>(
         let _ = registration.answer(false);
         return;
     };
+    // A different process under this pid is gone even when the new observer cannot be made or
+    // the caller stops waiting: its source goes before the new registration is attempted.
+    if let Some(old) = kept.remove_other_process(pid, start) {
+        seam.remove_source(&old);
+    }
     let made = kept.register((pid, start), &registration, |r| seam.make_observer(pid, r));
     let Some((observer, replaced)) = made else {
         return;

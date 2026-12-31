@@ -23,8 +23,8 @@ pub struct MacAx<S> {
     pub(crate) server: S,
     pub(crate) handles: Handles,
     pub(crate) surface: Surface,
-    /// The observed apps by pid, with their process start where it is known.
-    observed: BTreeMap<u32, Option<u64>>,
+    /// The observed apps by pid, with the process start that was registered.
+    observed: BTreeMap<u32, u64>,
     /// Windows `(pid, process start, number)` whose empty tree was already woken once.
     woken: BTreeSet<(u32, u64, u32)>,
 }
@@ -53,21 +53,10 @@ impl<S: AxServer> MacAx<S> {
     /// cache cannot tell two processes under one pid apart, so the server's kept set dedups by
     /// `(pid, start)` and the observer is asked again.
     pub(crate) fn ensure_observed(&mut self, pid: u32, start: Option<u64>) {
-        let is_observed = match start {
-            Some(start) => self
-                .observed
-                .get(&pid)
-                .is_some_and(|seen| *seen == Some(start)),
-            None => false,
-        };
+        let is_observed = start.is_some_and(|start| self.observed.get(&pid) == Some(&start));
         if !is_observed && self.server.observe(pid) {
-            match start {
-                Some(start) => {
-                    self.observed.insert(pid, Some(start));
-                }
-                None => {
-                    self.observed.entry(pid).or_insert(None);
-                }
+            if let Some(start) = start {
+                self.observed.insert(pid, start);
             }
         }
     }

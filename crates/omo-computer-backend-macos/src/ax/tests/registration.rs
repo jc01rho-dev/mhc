@@ -156,6 +156,8 @@ struct RecordingSeam {
     starts: BTreeMap<u32, Option<u64>>,
     next: u32,
     ops: Vec<String>,
+    fail_make: bool,
+    abandon_next: bool,
 }
 
 impl AxSeam for RecordingSeam {
@@ -165,7 +167,15 @@ impl AxSeam for RecordingSeam {
         self.starts.get(&pid).and_then(|start| *start)
     }
 
-    fn make_observer(&mut self, _pid: u32, _registration: &Registration) -> Option<u32> {
+    fn make_observer(&mut self, _pid: u32, registration: &Registration) -> Option<u32> {
+        if self.abandon_next {
+            self.abandon_next = false;
+            registration.abandon();
+        }
+        if self.fail_make {
+            self.fail_make = false;
+            return None;
+        }
         self.next += 1;
         Some(self.next)
     }
@@ -179,16 +189,22 @@ impl AxSeam for RecordingSeam {
     }
 }
 
+fn seam_with(start: u64) -> RecordingSeam {
+    RecordingSeam {
+        starts: BTreeMap::from([(7, Some(start))]),
+        next: 0,
+        ops: Vec::new(),
+        fail_make: false,
+        abandon_next: false,
+    }
+}
+
 /// A reused pid replaces its observer: the old run-loop source is removed before the new one
 /// is added, so the stale observer can never fire while the new one is installed.
 #[test]
 fn a_reused_pid_removes_the_old_source_before_adding_the_new_one() {
     let mut kept = Kept::<u32>::default();
-    let mut seam = RecordingSeam {
-        starts: BTreeMap::from([(7, Some(1_000))]),
-        next: 0,
-        ops: Vec::new(),
-    };
+    let mut seam = seam_with(1_000);
     let first = Registration::new(Instant::now() + FAR);
     settle_registration(&mut kept, (7, first.clone()), &mut seam);
     assert!(first.wait());
@@ -215,11 +231,7 @@ fn a_reused_pid_removes_the_old_source_before_adding_the_new_one() {
 #[test]
 fn a_gone_process_removes_the_old_source_and_refuses() {
     let mut kept = Kept::<u32>::default();
-    let mut seam = RecordingSeam {
-        starts: BTreeMap::from([(7, Some(1_000))]),
-        next: 0,
-        ops: Vec::new(),
-    };
+    let mut seam = seam_with(1_000);
     let first = Registration::new(Instant::now() + FAR);
     settle_registration(&mut kept, (7, first.clone()), &mut seam);
     assert!(first.wait());
@@ -230,4 +242,43 @@ fn a_gone_process_removes_the_old_source_and_refuses() {
     assert!(!gone.wait(), "the caller is refused at once");
     assert_eq!(seam.ops, vec!["add 1".to_owned(), "remove 1".to_owned()]);
     assert!(kept.is_empty());
+}
+
+/// The old process's source is removed even when the new observer cannot be created.
+#[test]
+fn a_reused_pid_removes_the_old_source_when_the_new_observer_fails() {
+    let mut kept = Kept::<u32>::default();
+    let mut seam = seam_with(1_000);
+    let first = Registration::new(Instant::now() + FAR);
+    settle_registration(&mut kept, (7, first.clone()), &mut seam);
+    assert!(first.wait());
+
+    seam.starts.insert(7, Some(2_000));
+    seam.fail_make = true;
+    let failed = Registration::new(Instant::now() + FAR);
+    settle_registration(&mut kept, (7, failed.clone()), &mut seam);
+    assert!(!failed.wait(), "the refused registration answers false");
+    assert_eq!(seam.ops, vec!["add 1".to_owned(), "remove 1".to_owned()]);
+    assert!(kept.is_empty(), "the old observer is not left behind");
+}
+
+/// The old process's source is removed even when the caller gives up during creation.
+#[test]
+fn a_reused_pid_removes_the_old_source_when_the_caller_gives_up() {
+    let mut kept = Kept::<u32>::default();
+    let mut seam = seam_with(1_000);
+    let first = Registration::new(Instant::now() + FAR);
+    settle_registration(&mut kept, (7, first.clone()), &mut seam);
+    assert!(first.wait());
+
+    seam.starts.insert(7, Some(2_000));
+    seam.abandon_next = true;
+    let abandoned = Registration::new(Instant::now() + FAR);
+    settle_registration(&mut kept, (7, abandoned.clone()), &mut seam);
+    assert!(
+        !abandoned.wait(),
+        "the abandoned registration answers false"
+    );
+    assert_eq!(seam.ops, vec!["add 1".to_owned(), "remove 1".to_owned()]);
+    assert!(kept.is_empty(), "the old observer is not left behind");
 }

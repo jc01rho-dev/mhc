@@ -522,6 +522,178 @@ fn a_different_role_element_that_took_the_number_is_not_the_element() {
     }
 }
 
+/// The same native object that moved among its siblings and changed its label is still the
+/// element: a gone wait must not report it gone.
+#[test]
+fn a_same_object_that_moved_and_relabelled_is_not_gone() {
+    let button = |title: &str, object: Option<u64>| {
+        let mut node = json!({
+            "role": "button",
+            "native_role": "AXButton",
+            "native_id": "progress",
+            "title": title,
+        });
+        if let Some(object) = object {
+            node["object"] = json!(object);
+        }
+        node
+    };
+    let window = |children: Vec<serde_json::Value>| json!({"role": "window", "title": "Untitled - Notes", "children": children});
+    let mut rig = Rig::new(json!({
+        "ax": {
+            "101": window(vec![button("Loading 3%", Some(10))]),
+            "102": window(Vec::new()),
+        },
+        "ax_versions": {"101": [window(vec![
+            button("Inserted", None),
+            button("Loading 4%", Some(10)),
+        ])]},
+    }));
+    let tree = rig
+        .session
+        .observe(params(json!({"target": "101"})))
+        .expect("observe")
+        .tree
+        .expect("tree");
+    let reference = tree
+        .lines()
+        .find(|line| line.contains("Loading"))
+        .and_then(|line| line.split("[ref=").nth(1))
+        .and_then(|rest| rest.split(']').next())
+        .expect("ref");
+    let result = rig
+        .session
+        .wait_for(params(json!({
+            "target": "101",
+            "predicate": {"ref": reference, "state": "gone"},
+            "timeout": 1000
+        })))
+        .expect("waitFor");
+    assert_eq!(
+        result.outcome,
+        WaitOutcome::Timeout,
+        "the same native object stayed in the tree"
+    );
+}
+
+/// A partial observation cannot prove an element gone: a cut read is not a vanished element.
+#[test]
+fn a_gone_wait_is_not_matched_by_an_incomplete_observation() {
+    let target = json!({
+        "role": "window",
+        "title": "Untitled - Notes",
+        "children": [{"role": "button", "title": "Target"}],
+    });
+    let filler: Vec<_> = (0..2_100)
+        .map(|i| json!({"role": "button", "title": format!("F{i}")}))
+        .collect();
+    let dense = json!({"role": "window", "title": "Untitled - Notes", "children": filler});
+    let mut rig = Rig::new(json!({
+        "ax": {
+            "101": target,
+            "102": json!({"role": "window", "title": "Untitled - Notes", "children": []}),
+        },
+        "ax_versions": {"101": [dense]},
+    }));
+    let tree = rig
+        .session
+        .observe(params(json!({"target": "101"})))
+        .expect("observe")
+        .tree
+        .expect("tree");
+    let reference = tree
+        .lines()
+        .find(|line| line.contains("Target"))
+        .and_then(|line| line.split("[ref=").nth(1))
+        .and_then(|rest| rest.split(']').next())
+        .expect("ref");
+    let result = rig
+        .session
+        .wait_for(params(json!({
+            "target": "101",
+            "predicate": {"ref": reference, "state": "gone"},
+            "timeout": 1000
+        })))
+        .expect("waitFor");
+    assert_eq!(
+        result.outcome,
+        WaitOutcome::Timeout,
+        "an incomplete observation cannot prove the element gone"
+    );
+}
+
+/// An ambiguous reference is waited out, not refused; a refusal other than timeout or
+/// ambiguity is answered as the refusal it is.
+#[test]
+fn an_ambiguous_ref_keeps_waiting_and_other_refusals_are_answered() {
+    let send = || json!({"role": "button", "native_role": "AXButton", "title": "Send"});
+    let window = |children: Vec<serde_json::Value>| json!({"role": "window", "title": "Untitled - Notes", "children": children});
+    let mut ambiguous = Rig::new(json!({
+        "ax": {
+            "101": window(vec![send()]),
+            "102": window(Vec::new()),
+        },
+        "ax_versions": {"101": [window(vec![send(), send()])]},
+    }));
+    let tree = ambiguous
+        .session
+        .observe(params(json!({"target": "101"})))
+        .expect("observe")
+        .tree
+        .expect("tree");
+    let reference = tree
+        .lines()
+        .find(|line| line.contains("Send"))
+        .and_then(|line| line.split("[ref=").nth(1))
+        .and_then(|rest| rest.split(']').next())
+        .expect("ref");
+    let result = ambiguous
+        .session
+        .wait_for(params(json!({
+            "target": "101",
+            "predicate": {"ref": reference, "state": "gone"},
+            "timeout": 1000
+        })))
+        .expect("an ambiguous ref is waited out, not refused");
+    assert_eq!(result.outcome, WaitOutcome::Timeout);
+
+    let ok = || json!({"role": "button", "native_role": "AXButton", "title": "OK"});
+    let mut refused = Rig::new(json!({
+        "ax": {
+            "101": window(vec![ok(), ok()]),
+            "102": window(Vec::new()),
+        },
+        "ax_versions": {"101": [window(vec![send()])]},
+    }));
+    let tree = refused
+        .session
+        .observe(params(json!({"target": "101"})))
+        .expect("observe")
+        .tree
+        .expect("tree");
+    let reference = tree
+        .lines()
+        .find(|line| line.contains("OK"))
+        .and_then(|line| line.split("[ref=").nth(1))
+        .and_then(|rest| rest.split(']').next())
+        .expect("ref");
+    let refused = refused
+        .session
+        .wait_for(params(json!({
+            "target": "101",
+            "predicate": {"ref": reference, "state": "gone"},
+            "timeout": 1000
+        })))
+        .expect_err("a non-timeout refusal is answered");
+    assert_eq!(
+        (refused.refusal.code, refused.refusal.reason),
+        (
+            omo_computer_core::error::EngineCode::StaleRef,
+            Some(Reason::NotUniqueAtCapture)
+        )
+    );
+}
+
 /// The wait ends at its deadline while observer events keep coming.
 #[test]
 fn a_wait_ends_at_its_deadline_while_events_keep_coming() {
