@@ -357,7 +357,8 @@ pub fn convert_messages(
         },
     );
 
-    let mut text_tool_call_ids = std::collections::HashSet::new();
+    let mut text_tool_calls: std::collections::HashMap<String, crate::types::ToolCall> =
+        std::collections::HashMap::new();
     for msg in transformed_messages.into_iter() {
         match msg {
             Message::User(user) => match user.content {
@@ -457,20 +458,7 @@ pub fn convert_messages(
                         }
                         crate::types::ContentBlock::ToolCall(tool_call) => {
                             if replay_unsigned_as_text {
-                                text_tool_call_ids.insert(tool_call.id.clone());
-                                // Describe a past action without modeling a tool invocation in
-                                // assistant prose.
-                                let arguments = serde_json::to_string(&Value::Object(
-                                    tool_call.arguments.clone(),
-                                ))
-                                .unwrap_or_else(|_| "{}".to_owned());
-                                parts.push(text_part(
-                                    sanitize_surrogates(&format!(
-                                        "Previously used {} (id: {}) with input {}.",
-                                        tool_call.name, tool_call.id, arguments,
-                                    ))
-                                    .into_owned(),
-                                ));
+                                text_tool_calls.insert(tool_call.id.clone(), tool_call.clone());
                                 continue;
                             }
                             let thought_signature = resolve_thought_signature(
@@ -536,24 +524,30 @@ pub fn convert_messages(
                 let has_text = !text_result.is_empty();
                 let has_images = !image_content.is_empty();
 
-                if text_tool_call_ids.contains(&result.tool_call_id) {
+                if let Some(text_tool_call) = text_tool_calls.get(&result.tool_call_id) {
                     let has_any_images = result
                         .content
                         .iter()
                         .any(|block| matches!(block, crate::types::ContentBlock::Image(_)));
                     let body = if has_text {
-                        format!("\n{}", sanitize_surrogates(&text_result))
+                        format!("\nOutput:\n{}", sanitize_surrogates(&text_result))
                     } else if !has_any_images {
-                        "\n(no output)".to_owned()
+                        "\nOutput:\n(no output)".to_owned()
                     } else {
                         String::new()
                     };
                     let error_marker = if result.is_error { " (error)" } else { "" };
+                    let call_id_part = format!(" (id: {})", result.tool_call_id);
+                    let input = sanitize_surrogates(
+                        &serde_json::to_string(&Value::Object(text_tool_call.arguments.clone()))
+                            .unwrap_or_else(|_| "{}".to_owned()),
+                    );
                     let mut parts = vec![text_part(format!(
-                        "[Tool Result: {} (id: {})]{}{}",
+                        "[Tool Result: {}{}]{}\nInput: {}{}",
                         sanitize_surrogates(&result.tool_name),
-                        result.tool_call_id,
+                        call_id_part,
                         error_marker,
+                        input,
                         body,
                     ))];
                     parts.extend(image_content.iter().map(|image| image_part(image)));
@@ -1731,9 +1725,13 @@ mod tests {
             ..Default::default()
         };
         let text = convert_messages(&model, &context, ConvertMessagesOptions::default());
-        assert!(text[1].parts[0].contains_key("text"));
-        assert!(!text[1].parts[0].contains_key("functionCall"));
-        assert!(text[2].parts[0].contains_key("text"));
+        assert_eq!(text.len(), 1);
+        assert!(text[0].parts[1].contains_key("text"));
+        assert!(!text[0].parts[1].contains_key("functionCall"));
+        assert_eq!(
+            text[0].parts[1]["text"],
+            serde_json::json!("[Tool Result: lookup (id: call1)]\nInput: {}\nOutput:\nok")
+        );
         let crate::types::ContentBlock::ToolCall(call) = &mut assistant.content[0] else {
             panic!("call")
         };

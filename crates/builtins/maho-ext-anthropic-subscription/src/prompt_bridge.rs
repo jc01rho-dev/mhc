@@ -4,9 +4,20 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-pub fn content_to_text(content: &[Value], custom: &BTreeMap<String, String>) -> String {
+pub fn content_to_text(
+    content: &[Value],
+    model: Option<&maho_ai::types::Model>,
+    message: &Value,
+    custom: &BTreeMap<String, String>,
+) -> String {
+    let same_model = model.is_some_and(|model| {
+        message["provider"].as_str() == Some(model.provider.as_str())
+            && message["api"].as_str() == Some(model.api.as_str())
+            && message["model"].as_str() == Some(model.id.as_str())
+    });
     content
         .iter()
+        .filter(|block| block["type"] != "thinking" || same_model)
         .map(|block| match block["type"].as_str() {
             Some("text") => block["text"].as_str().unwrap_or_default().into(),
             Some("thinking") => block["thinking"].as_str().unwrap_or_default().into(),
@@ -40,7 +51,7 @@ pub fn build_prompt_blocks(
     custom: &BTreeMap<String, String>,
     tool_watch_note: Option<&str>,
 ) -> Vec<Value> {
-    build_prompt_blocks_with(messages, custom, tool_watch_note, None)
+    build_prompt_blocks_with(messages, custom, tool_watch_note, None, None)
 }
 /// senpi `markCacheBreakpoint`: Claude Code drops a breakpoint set on an image, so the last text block of the history
 /// carries it.
@@ -74,11 +85,14 @@ fn join_text_blocks(blocks: &mut Vec<Value>, from: usize) {
 /// [`build_prompt_blocks`] with senpi `PromptBlockOptions.cacheBreakpoint`: the last history text block becomes a
 /// prompt-cache breakpoint with the lifetime Claude Code is pinned to. History only grows by appending, so the next
 /// rebuilt prompt reads it from cache (senpi#2982). Only for one-shot queries.
+/// `model` is senpi `PromptBlockOptions.model`: flat history bypasses the native message transform, so only
+/// thinking replayed from this model is kept (senpi#99999).
 pub fn build_prompt_blocks_with(
     messages: &[Value],
     custom: &BTreeMap<String, String>,
     tool_watch_note: Option<&str>,
     cache_breakpoint: Option<crate::prompt_cache_ttl::PromptCacheTtl>,
+    model: Option<&maho_ai::types::Model>,
 ) -> Vec<Value> {
     let mut blocks = Vec::new();
     let (history, new_turn) = messages.split_at(crate::new_turn::history_length(
@@ -119,6 +133,8 @@ pub fn build_prompt_blocks_with(
             if role == "assistant" {
                 let text = content_to_text(
                     message["content"].as_array().expect("assistant content"),
+                    model,
+                    message,
                     custom,
                 );
                 if !text.is_empty() {
@@ -194,6 +210,7 @@ mod tests {
             &BTreeMap::new(),
             None,
             Some(crate::prompt_cache_ttl::PromptCacheTtl::OneHour),
+            None,
         );
         let closer = blocks
             .iter()
@@ -342,7 +359,7 @@ mod tests {
     fn a_wide_tool_turn_stays_within_the_cache_lookback_issue_2988() {
         let one_hour = Some(crate::prompt_cache_ttl::PromptCacheTtl::OneHour);
         let build = |messages: &[Value]| {
-            build_prompt_blocks_with(messages, &BTreeMap::new(), None, one_hour)
+            build_prompt_blocks_with(messages, &BTreeMap::new(), None, one_hour, None)
         };
         let breakpoint = |blocks: &[Value]| {
             blocks
@@ -410,7 +427,7 @@ mod tests {
         for (n, data) in SHOTS.iter().take(screenshots).enumerate() {
             transcript.extend(shot_call(&format!("shot-{}", n + 1), data));
         }
-        let last = build_prompt_blocks_with(&transcript, &BTreeMap::new(), None, one_hour);
+        let last = build_prompt_blocks_with(&transcript, &BTreeMap::new(), None, one_hour, None);
         let breakpoint = last
             .iter()
             .rposition(|block| block.get("cache_control").is_some())
@@ -418,7 +435,7 @@ mod tests {
         let mut closed = transcript;
         closed.push(json!({"role":"assistant","content":[{"type":"text","text":"QA done: every screen matches."}]}));
         closed.push(json!({"role":"user","content":"Background task finished: build succeeded."}));
-        let next = build_prompt_blocks_with(&closed, &BTreeMap::new(), None, one_hour);
+        let next = build_prompt_blocks_with(&closed, &BTreeMap::new(), None, one_hour, None);
         assert!(first_divergence(&last, &next) > breakpoint);
     }
 
@@ -456,5 +473,40 @@ mod tests {
                 .iter()
                 .all(|block| block["type"] != "image")
         );
+    }
+
+    #[test]
+    fn excludes_foreign_thinking_from_the_flat_fallback() {
+        let model: maho_ai::types::Model = serde_json::from_value(json!({
+            "id": "claude-sonnet-4-5",
+            "name": "Claude Sonnet 4.5",
+            "api": "anthropic-messages",
+            "provider": "anthropic",
+            "baseUrl": "",
+            "reasoning": true,
+            "input": ["text"],
+            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+            "contextWindow": 200000,
+            "maxTokens": 8192
+        }))
+        .expect("model");
+        let messages = [
+            json!({"role":"user","content":"draw"}),
+            json!({"role":"assistant","provider":"openai","api":"openai-completions","model":"other",
+                "content":[{"type":"thinking","thinking":"Plan from another model."},{"type":"text","text":"I will read it."}]}),
+            json!({"role":"assistant","provider":"anthropic","api":"anthropic-messages","model":"claude-sonnet-4-5",
+                "content":[{"type":"thinking","thinking":"Own plan."},{"type":"text","text":"The screenshot shows a login form."}]}),
+            json!({"role":"user","content":"next"}),
+        ];
+        let blocks =
+            build_prompt_blocks_with(&messages, &BTreeMap::new(), None, None, Some(&model));
+        let text: String = blocks
+            .iter()
+            .filter_map(|block| block["text"].as_str())
+            .collect();
+        assert!(!text.contains("Plan from another model."));
+        assert!(text.contains("I will read it."));
+        assert!(text.contains("Own plan."));
+        assert!(text.contains("The screenshot shows a login form."));
     }
 }

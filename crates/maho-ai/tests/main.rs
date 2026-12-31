@@ -91,6 +91,8 @@ pub mod anthropic_common;
 pub mod anthropic_strict_tool_fallback;
 #[path = "bedrock_strict_tool_fallback.rs"]
 pub mod bedrock_strict_tool_fallback;
+#[path = "bedrock_thinking_binding.rs"]
+pub mod bedrock_thinking_binding;
 #[path = "google_fixtures/mod.rs"]
 pub mod google_fixtures;
 #[path = "support/mod.rs"]

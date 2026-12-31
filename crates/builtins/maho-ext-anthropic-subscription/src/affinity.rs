@@ -20,6 +20,8 @@ pub struct AffinityOptions<'a> {
     pub account_order: Option<&'a [String]>,
     /// How a new session picks its account (omo#10146); `None` is cache-affine.
     pub account_strategy: Option<AccountStrategy>,
+    /// For new sessions only, prefer a similarly used weekly window that resets within 24 hours (senpi#6824).
+    pub weekly_reset_tie_break: Option<bool>,
     /// The requested model; an account blocked only for another model stays eligible for it (senpi#2555).
     pub model: Option<&'a str>,
 }
@@ -183,6 +185,8 @@ fn select_unblocked(
             now: now as i64,
             preferred_account: options.preferred_account.map(str::to_owned),
             headroom_memory: None,
+            weekly_reset_tie_break: options.weekly_reset_tie_break == Some(true)
+                && options.account_order.is_none_or(|order| order.is_empty()),
         },
     )
     .into_iter()

@@ -134,15 +134,21 @@ fn still_drops_unsigned_empty_blocks() {
         ],
     );
 
-    let turn = model_turn(&contents);
-    assert_eq!(
-        turn["parts"].as_array().expect("parts is an array").len(),
-        1
-    );
-    assert!(turn["parts"][0].get("functionCall").is_none());
-    assert_eq!(
-        turn["parts"][0]["text"],
-        json!("Previously used bash (id: call_1) with input {\"command\":\"ls\"}.")
+    let model_turn = contents
+        .as_array()
+        .expect("contents is an array")
+        .iter()
+        .find(|content| content["role"] == json!("model"));
+    assert!(model_turn.is_none());
+    assert!(
+        contents
+            .as_array()
+            .expect("contents is an array")
+            .iter()
+            .flat_map(|content| content["parts"].as_array().cloned().unwrap_or_default())
+            .any(|part| part["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("Input: {\"command\":\"ls\"}")))
     );
 }
 
@@ -159,15 +165,21 @@ fn still_drops_signed_empty_blocks_from_a_different_provider_or_model() {
         ],
     );
 
-    let turn = model_turn(&contents);
-    assert_eq!(
-        turn["parts"].as_array().expect("parts is an array").len(),
-        1
+    let model_turn = contents
+        .as_array()
+        .expect("contents is an array")
+        .iter()
+        .find(|content| content["role"] == json!("model"));
+    assert!(model_turn.is_none());
+    assert!(
+        contents
+            .as_array()
+            .expect("contents is an array")
+            .iter()
+            .flat_map(|content| content["parts"].as_array().cloned().unwrap_or_default())
+            .any(|part| part["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("Input: {\"command\":\"ls\"}")))
     );
-    assert!(turn["parts"][0].get("functionCall").is_none());
-    assert_eq!(
-        turn["parts"][0]["text"],
-        json!("Previously used bash (id: call_1) with input {\"command\":\"ls\"}.")
-    );
-    assert!(!turn.to_string().contains(VALID_SIG));
+    assert!(!contents.to_string().contains(VALID_SIG));
 }

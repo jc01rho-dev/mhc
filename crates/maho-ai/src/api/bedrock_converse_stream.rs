@@ -23,8 +23,8 @@ use crate::api::transform_messages::{TransformMessagesOptions, transform_message
 use crate::models::calculate_cost;
 use crate::types::{
     AssistantMessage, AssistantMessageEvent, CacheRetention, ContentBlock, Context, DoneReason,
-    ErrorReason, Model, ProviderEnv, SimpleStreamOptions, StopReason, StreamOptions, TextContent,
-    ThinkingBudgets, ThinkingContent, ThinkingLevel, Tool, ToolCall,
+    ErrorReason, Message, Model, ProviderEnv, SimpleStreamOptions, StopReason, StreamOptions,
+    TextContent, ThinkingBudgets, ThinkingContent, ThinkingLevel, Tool, ToolCall,
 };
 use crate::utils::diagnostics::{
     AssistantMessageDiagnostic, append_assistant_message_diagnostic, now_ms,
@@ -743,12 +743,24 @@ fn is_gov_cloud_bedrock_target(model: &Model, options: &StreamOptions) -> bool {
 }
 
 fn build_additional_model_request_fields(model: &Model, options: &StreamOptions) -> Option<Value> {
+    build_additional_model_request_fields_with(model, options, false, false)
+}
+
+fn build_additional_model_request_fields_with(
+    model: &Model,
+    options: &StreamOptions,
+    suppress_reasoning: bool,
+    binds_thinking: bool,
+) -> Option<Value> {
     if !model.reasoning {
         return None;
     }
 
-    let reasoning =
-        option_str(options, "reasoning").and_then(|level| thinking_level_from_str(&level));
+    let reasoning = if suppress_reasoning {
+        None
+    } else {
+        option_str(options, "reasoning").and_then(|level| thinking_level_from_str(&level))
+    };
 
     if reasoning.is_none() {
         if !is_anthropic_claude_model(model) || !supports_adaptive_thinking(model) {
@@ -822,8 +834,33 @@ fn build_additional_model_request_fields(model: &Model, options: &StreamOptions)
             json!(["interleaved-thinking-2025-05-14"]),
         );
     }
+    // The request replays signed thinking: ask Claude to drop a block bound to another conversation (senpi#9829).
+    if binds_thinking && let Some(object) = result.as_object_mut() {
+        crate::api::anthropic_thinking_binding::bind_replayed_thinking(object);
+        let beta = object
+            .entry("anthropic_beta".to_owned())
+            .or_insert_with(|| json!([]));
+        if let Some(list) = beta.as_array_mut() {
+            list.push(json!(
+                crate::api::anthropic_thinking_binding::THINKING_BINDING_CONTROLS_BETA
+            ));
+        }
+    }
 
     Some(result)
+}
+
+fn last_reply_starts_with_tool_call(messages: &[Message]) -> bool {
+    messages
+        .iter()
+        .rev()
+        .find_map(|message| match message {
+            Message::Assistant(assistant) => Some(assistant),
+            _ => None,
+        })
+        .is_some_and(|assistant| {
+            matches!(assistant.content.first(), Some(ContentBlock::ToolCall(_)))
+        })
 }
 
 fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
@@ -1226,21 +1263,15 @@ async fn drive(
         }
     });
 
-    let messages = convert_messages(
-        context,
-        model,
-        cache_retention,
-        option_str(options, "reasoning").is_some(),
-        env,
-    )
-    .map_err(|message| BedrockFailure {
-        message,
-        code: None,
-        status: None,
-        request_id: None,
-    })?;
     let mut disable_preferred_strict_tools =
         have_strict_tools_been_rejected(options.session_id.as_deref());
+    let mut thinking_recovery =
+        crate::api::anthropic_thinking_binding::ThinkingBindingRecovery::new(
+            options
+                .session_id
+                .as_deref()
+                .map(|session| format!("{session}\0{}\0{}", model.base_url, model.id)),
+        );
 
     let mut inference_config = Map::new();
     if let Some(max_tokens) = inference_max_tokens {
@@ -1252,7 +1283,6 @@ async fn drive(
 
     let mut command_input = Map::new();
     command_input.insert("modelId".into(), Value::from(model.id.clone()));
-    command_input.insert("messages".into(), Value::Array(messages.clone()));
     if let Some(system) = build_system_prompt(
         context.system_prompt.as_deref(),
         model,
@@ -1262,9 +1292,6 @@ async fn drive(
         command_input.insert("system".into(), Value::Array(system));
     }
     command_input.insert("inferenceConfig".into(), Value::Object(inference_config));
-    if let Some(fields) = build_additional_model_request_fields(model, options) {
-        command_input.insert("additionalModelRequestFields".into(), fields);
-    }
     if let Some(metadata) = options.extra.get("requestMetadata")
         && !metadata.is_null()
     {
@@ -1273,6 +1300,27 @@ async fn drive(
 
     let mut sent_preferred_strict_tools;
     let response = loop {
+        let (replay, removed_thinking) = thinking_recovery.strip(context);
+        // Budget-based Claude refuses a last tool turn without its thinking, so that request goes without thinking.
+        let suppress_reasoning = removed_thinking
+            && !supports_adaptive_thinking(model)
+            && last_reply_starts_with_tool_call(&replay.messages);
+        let binds_thinking = thinking_recovery.binding_allowed()
+            && is_anthropic_claude_model(model)
+            && crate::api::anthropic_thinking_binding::replays_signed_thinking(&replay.messages);
+        let messages = convert_messages(
+            &replay,
+            model,
+            cache_retention,
+            option_str(options, "reasoning").is_some(),
+            env,
+        )
+        .map_err(|message| BedrockFailure {
+            message,
+            code: None,
+            status: None,
+            request_id: None,
+        })?;
         let (tool_config, has_preferred_strict_tools) = convert_tool_config(
             context.tools.as_deref(),
             options.extra.get("toolChoice"),
@@ -1286,6 +1334,15 @@ async fn drive(
             request_id: None,
         })?;
         let mut command_input = command_input.clone();
+        command_input.insert("messages".into(), Value::Array(messages));
+        if let Some(fields) = build_additional_model_request_fields_with(
+            model,
+            options,
+            suppress_reasoning,
+            binds_thinking,
+        ) {
+            command_input.insert("additionalModelRequestFields".into(), fields);
+        }
         if let Some(tool_config) = tool_config {
             command_input.insert("toolConfig".into(), tool_config);
         }
@@ -1433,8 +1490,64 @@ async fn drive(
             .map_err(failure_from)?;
 
         if !response.status().is_success() {
+            let error_type = response
+                .headers()
+                .get("x-amzn-errortype")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
             let body = response.text().await.unwrap_or_default();
             let message = format_body_failure(status, &body);
+            let validation_refusal = status == 400
+                && (error_type
+                    .as_deref()
+                    .is_some_and(|kind| kind.split(':').next() == Some("ValidationException"))
+                    || body.contains("ValidationException"));
+            // senpi#9829: rebuild once without the signed thinking that Claude bound to another conversation.
+            if validation_refusal
+                && crate::api::anthropic_thinking_binding::is_thinking_binding_mismatch_text(
+                    &message,
+                )
+            {
+                let removed = thinking_recovery.reject_replayed_thinking(&context.messages);
+                if removed == 0 {
+                    return Err(BedrockFailure {
+                        message: crate::api::anthropic_thinking_binding::thinking_binding_unrecoverable_message(
+                            &message,
+                        ),
+                        code: None,
+                        status: Some(status),
+                        request_id: request_id.clone(),
+                    });
+                }
+                let mut details = Map::new();
+                details.insert("removedThinkingBlocks".into(), Value::from(removed as u64));
+                details.insert(
+                    "message".into(),
+                    Value::from(
+                        "Retried without earlier reasoning the provider bound to a different conversation.",
+                    ),
+                );
+                append_assistant_message_diagnostic(
+                    &mut output.diagnostics,
+                    AssistantMessageDiagnostic {
+                        kind: crate::api::anthropic_thinking_binding::THINKING_BINDING_RECOVERY_DIAGNOSTIC
+                            .into(),
+                        timestamp: now_ms(),
+                        error: None,
+                        details: Some(details),
+                    },
+                );
+                continue;
+            }
+            if binds_thinking
+                && validation_refusal
+                && crate::api::anthropic_thinking_binding::is_thinking_binding_control_refused_text(
+                    &message,
+                )
+            {
+                thinking_recovery.refuse_binding();
+                continue;
+            }
             if !disable_preferred_strict_tools
                 && sent_preferred_strict_tools
                 && status == 400

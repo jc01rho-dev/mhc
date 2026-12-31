@@ -275,6 +275,7 @@ pub fn stream_anthropic_subscription(
                 None
             }
         };
+        let weekly_reset_tie_break = crate::settings::weekly_reset_tie_break(&deps.settings);
         // The effective `env` of the settings files this stream's queries load (senpi#2988 item 4): a lifetime set
         // there is what Claude Code will actually use, so the pin must see it. Resolved once per stream.
         let settings_env = crate::claude_settings_env::resolve_query_settings_env(
@@ -403,6 +404,7 @@ pub fn stream_anthropic_subscription(
                 preferred_account: preferred_account.as_deref(),
                 account_order: pool.account_order.as_deref(),
                 account_strategy,
+                weekly_reset_tie_break: Some(weekly_reset_tie_break),
                 model: Some(&model.id),
                 ..Default::default()
             });
@@ -580,7 +582,7 @@ pub fn stream_anthropic_subscription(
             }
             query = Some(handle);
             let messages = context_json["messages"].as_array().ok_or_else(|| anyhow::anyhow!("Context messages are not an array"))?;
-            let blocks = crate::prompt_bridge::build_prompt_blocks_with(messages, &resolved.to_sdk, tool_note.as_deref(), one_shot_cache_ttl);
+            let blocks = crate::prompt_bridge::build_prompt_blocks_with(messages, &resolved.to_sdk, tool_note.as_deref(), one_shot_cache_ttl, Some(&model));
             let blocks = crate::prompt_directive_dedupe::dedupe_registered_directive_blocks(&blocks).blocks;
             let handle = query.as_mut().expect("query started");
             handle.send(crate::prompt_bridge::prompt_message(blocks)).await?;
