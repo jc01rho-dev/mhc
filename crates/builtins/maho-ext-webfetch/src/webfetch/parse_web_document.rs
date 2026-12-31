@@ -665,8 +665,10 @@ impl TokenSink for DepthSink {
         let name = tag.name.as_ref();
         let mut state = self.stack.borrow_mut();
         if tag.kind == TagKind::StartTag {
-            auto_close_for_start(name, &mut state);
             let foreign = starts_foreign_content(&state.stack, name);
+            if !foreign {
+                auto_close_for_start(name, &mut state);
+            }
             let void = is_void(name) && !foreign;
             let self_closed = foreign && tag.self_closing;
             let counted = counts_toward_depth(name);
