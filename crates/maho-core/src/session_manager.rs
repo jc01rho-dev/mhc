@@ -1462,10 +1462,12 @@ impl SessionManager {
         let release_blobs = self.blob_cleanup();
         move || {
             crate::session_write_reservation::unregister_session_writer(&owner);
-            ownership
+            let mut ownership = ownership
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .hold = None;
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            ownership.hold = None;
+            ownership.retention_lock = None;
+            drop(ownership);
             release_blobs();
         }
     }
