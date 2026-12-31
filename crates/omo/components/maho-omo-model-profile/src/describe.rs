@@ -121,7 +121,7 @@ fn rungs_of(profile: &str, config: &JsonValue) -> Vec<(String, ModelProfileRungS
     if profile.contains('/') {
         return vec![(profile.to_owned(), ModelProfileRungSource::Pin)];
     }
-    let merged = merge_model_profiles(user_profiles(config));
+    let merged = merge_model_profiles(user_profiles(config), &indexmap::IndexSet::new());
     let Some(definition) = merged.get(profile) else {
         return Vec::new();
     };

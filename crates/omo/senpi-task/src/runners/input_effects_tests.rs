@@ -59,6 +59,8 @@ fn steer(message: &str, id: Option<&str>) -> InputCommand {
         message: message.to_string(),
         streaming_behavior: None,
         client_message_id: id.map(str::to_string),
+        expand_prompt_templates: None,
+        unknown_command_as_text: false,
     }
 }
 
@@ -126,6 +128,8 @@ fn ids_are_persisted_before_writes_and_never_reused() {
         message: "initial".into(),
         streaming_behavior: None,
         client_message_id: None,
+        expand_prompt_templates: None,
+        unknown_command_as_text: false,
     })
     .expect("send");
     let reloaded = reload(&fx.store);
@@ -304,6 +308,8 @@ fn an_earlier_run_input_is_not_delivered_into_a_later_run() {
         message: "old run".into(),
         streaming_behavior: None,
         client_message_id: None,
+        expand_prompt_templates: None,
+        unknown_command_as_text: false,
     };
     assert!(first.send(prompt).expect_err("uncertain").is_uncertain());
     bump_run_epoch(&fx.store);

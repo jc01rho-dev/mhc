@@ -78,6 +78,21 @@ pub fn read_resolved_reasoning(model: &ResolvedModelRecord) -> Option<&str> {
         .or(model.variant.as_deref())
 }
 
+/// `next` at its own level, else at the one of `current`: a hop keeps the level, whether the engine or omo makes it.
+pub fn inherit_reasoning(
+    next: ResolvedModelRecord,
+    current: Option<&ResolvedModelRecord>,
+) -> ResolvedModelRecord {
+    let level = current.and_then(read_resolved_reasoning);
+    if level.is_none() || read_resolved_reasoning(&next).is_some() {
+        return next;
+    }
+    ResolvedModelRecord {
+        reasoning: level.map(str::to_owned),
+        ..next
+    }
+}
+
 /// `{ reasoning, variant }` both carrying the effective reasoning, or neither.
 pub fn resolved_reasoning_fields(model: &ResolvedModelRecord) -> (Option<String>, Option<String>) {
     let reasoning = read_resolved_reasoning(model).map(str::to_string);

@@ -42,6 +42,14 @@ pub struct InputCommand {
     pub streaming_behavior: Option<String>,
     /// The caller's own durable id for this input (a queued steer's entry id); omitted, one is minted.
     pub client_message_id: Option<String>,
+    /// senpi `expandPromptTemplates`; unset means the prompt path's default (expand).
+    pub expand_prompt_templates: Option<bool>,
+    /// senpi `unknownCommandAsText`: send command-shaped text as an ordinary message.
+    pub unknown_command_as_text: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// The wire input; an uncertain one is stored with the run it was sent in (`run_epoch`).
@@ -54,6 +62,13 @@ pub struct IdentifiedInput {
     pub streaming_behavior: Option<String>,
     #[serde(rename = "clientMessageId")]
     pub client_message_id: String,
+    #[serde(
+        rename = "expandPromptTemplates",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub expand_prompt_templates: Option<bool>,
+    #[serde(rename = "unknownCommandAsText", skip_serializing_if = "is_false")]
+    pub unknown_command_as_text: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_epoch: Option<i64>,
 }
@@ -71,6 +86,12 @@ impl IdentifiedInput {
             "clientMessageId".into(),
             self.client_message_id.clone().into(),
         );
+        if let Some(expand) = self.expand_prompt_templates {
+            wire.insert("expandPromptTemplates".into(), expand.into());
+        }
+        if self.unknown_command_as_text {
+            wire.insert("unknownCommandAsText".into(), true.into());
+        }
         Value::Object(wire)
     }
 }
@@ -496,6 +517,8 @@ impl InputEffects {
             message: command.message,
             streaming_behavior: command.streaming_behavior,
             client_message_id: id.clone(),
+            expand_prompt_templates: command.expand_prompt_templates,
+            unknown_command_as_text: command.unknown_command_as_text,
             run_epoch: None,
         };
         let error = match write(&identified) {

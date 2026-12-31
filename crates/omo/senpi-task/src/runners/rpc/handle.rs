@@ -21,6 +21,7 @@ use crate::runners::input_effects::{
     IdentifiedInput, InputCommand, InputCommandType, InputEffectError, InputEffects,
     InputEffectsOptions, InputWriteError, create_input_effects,
 };
+use crate::runners::message_text::slash_text_options;
 use crate::runners::remote_cloud::CloudChildHandle;
 use crate::runners::rpc::errors::RpcCommandError;
 use crate::runners::rpc::exit_mapping::classify_child_exit;
@@ -417,6 +418,21 @@ impl RpcChildHandle {
         streaming_behavior: Option<&str>,
         client_message_id: Option<&str>,
     ) -> Result<(), RpcClientError> {
+        // A parent's message is text for the child: a leading `/` never runs a command of the child's own
+        // session. A steer cannot be told to read `/text` as text; a prompt that steers can, and it starts or
+        // joins a run the same way.
+        let as_text = match kind {
+            InputCommandType::Steer | InputCommandType::FollowUp => slash_text_options(text),
+            InputCommandType::Prompt if streaming_behavior == Some("followUp") => {
+                slash_text_options(text)
+            }
+            InputCommandType::Prompt => None,
+        };
+        let (kind, streaming_behavior) = match (kind, as_text.as_ref()) {
+            (InputCommandType::Steer, Some(_)) => (InputCommandType::Prompt, Some("steer")),
+            _ => (kind, streaming_behavior),
+        };
+        let text_options = as_text.unwrap_or_default();
         // The refused response keeps its typed fields (a credential refusal drives the start chain).
         let refused = Mutex::new(None);
         let command = InputCommand {
@@ -424,6 +440,8 @@ impl RpcChildHandle {
             message: text.to_string(),
             streaming_behavior: streaming_behavior.map(str::to_string),
             client_message_id: client_message_id.map(str::to_string),
+            expand_prompt_templates: text_options.expand_prompt_templates,
+            unknown_command_as_text: text_options.unknown_command_as_text,
         };
         self.input_effects
             .send_with(command, |identified| {

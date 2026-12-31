@@ -688,6 +688,107 @@ impl ChildSession for NativeChild {
                 .map_err(|message| HostError { message })
         }
     }
+    /// A parent's message is text for the child: a leading `/` never runs a command of the child's own
+    /// session (omo 98849868d2).
+    fn prompt_with_text_options(
+        &self,
+        text: &str,
+        _identity: Option<&senpi_task::manager::child_handle::InputIdentity>,
+        options: &senpi_task::runners::message_text::MessageTextOptions,
+    ) -> Result<(), HostError> {
+        let session = self.ensure_session()?;
+        session.switch_extension_mode_on_next_run(maho_ext_api::ExtensionMode::Rpc);
+        let prompt_options = maho_core::agent_session::PromptOptions {
+            expand_prompt_templates: options.expand_prompt_templates,
+            unknown_command_as_text: options.unknown_command_as_text,
+            ..Default::default()
+        };
+        let result = self
+            .executor
+            .block_on(async {
+                session.prompt(text, prompt_options).await?;
+                session.wait_for_idle().await;
+                Ok::<(), String>(())
+            })
+            .map_err(|message| HostError { message });
+        if let Some(last) = session.get_last_assistant_text() {
+            self.state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .last_assistant_text = Some(last);
+        }
+        result
+    }
+    fn steer_with_text_options(
+        &self,
+        text: &str,
+        _identity: Option<&senpi_task::manager::child_handle::InputIdentity>,
+        options: &senpi_task::runners::message_text::MessageTextOptions,
+    ) -> Result<(), HostError> {
+        let session = self.ensure_session()?;
+        let queued = maho_core::agent_session::QueuedInputOptions {
+            expand_prompt_templates: options.expand_prompt_templates,
+            unknown_command_as_text: options.unknown_command_as_text,
+            ..Default::default()
+        };
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let text = text.to_owned();
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|error| HostError {
+                        message: error.to_string(),
+                    })?;
+                runtime
+                    .block_on(session.steer(&text, None, queued))
+                    .map_err(|message| HostError { message })
+            })
+            .join()
+            .map_err(|_| HostError {
+                message: "steer thread panicked".to_owned(),
+            })?
+        } else {
+            self.executor
+                .block_on(session.steer(text, None, queued))
+                .map_err(|message| HostError { message })
+        }
+    }
+    fn follow_up_with_text_options(
+        &self,
+        text: &str,
+        _identity: Option<&senpi_task::manager::child_handle::InputIdentity>,
+        options: &senpi_task::runners::message_text::MessageTextOptions,
+    ) -> Result<(), HostError> {
+        let session = self.ensure_session()?;
+        let queued = maho_core::agent_session::QueuedInputOptions {
+            expand_prompt_templates: options.expand_prompt_templates,
+            unknown_command_as_text: options.unknown_command_as_text,
+            ..Default::default()
+        };
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let text = text.to_owned();
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|error| HostError {
+                        message: error.to_string(),
+                    })?;
+                runtime
+                    .block_on(session.follow_up(&text, None, queued))
+                    .map_err(|message| HostError { message })
+            })
+            .join()
+            .map_err(|_| HostError {
+                message: "follow_up thread panicked".to_owned(),
+            })?
+        } else {
+            self.executor
+                .block_on(session.follow_up(text, None, queued))
+                .map_err(|message| HostError { message })
+        }
+    }
     fn abort(&self) -> Result<(), HostError> {
         let session = self
             .state
