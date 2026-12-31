@@ -26423,6 +26423,7 @@ impl AgentSession {
         }
         self.agent
             .set_abort_server_side_fallback(Some(self.abort_server_side_fallback_enabled()));
+        self.state().required_compaction_admission_error = None;
         self.flush_model_switch_markers();
         // The agent's run starts without another wait, so from here an abort reaches it.
         drop(scheduled);
@@ -26442,10 +26443,17 @@ impl AgentSession {
         }
         drop(_work);
         drop(_admission);
+        // Read, not taken: the settle below decides this end's continuation from it, and clears it.
+        let required_compaction_error = self.state().required_compaction_admission_error.clone();
         if finish_error.is_none() || self.agent.signal().is_none() {
             self.emit_agent_settled().await;
         }
         if let Some(error) = finish_error {
+            return Err(ContinueSessionError::Failed(error));
+        }
+        // A continuation has no `prompt()` caller to reject: a notice stranded behind its failed
+        // compaction must surface here, and the stored rejection must not outlive the turn.
+        if let Some(error) = required_compaction_error {
             return Err(ContinueSessionError::Failed(error));
         }
         Ok(())
@@ -29113,6 +29121,7 @@ impl AgentSession {
         self.hydrate_runtime_messages_for_run_offloaded().await;
         self.agent
             .set_abort_server_side_fallback(Some(self.abort_server_side_fallback_enabled()));
+        self.state().required_compaction_admission_error = None;
         // senpi `_promptAgent` (senpi#6524): a switch noted while idle is written before the request
         // an extension message starts.
         if !self.is_streaming() {
@@ -29140,10 +29149,17 @@ impl AgentSession {
         }
         drop(_work);
         drop(_admission);
+        // Read, not taken: the settle below decides this end's continuation from it, and clears it.
+        let required_compaction_error = self.state().required_compaction_admission_error.clone();
         if finish_error.is_none() || self.agent.signal().is_none() {
             self.emit_agent_settled().await;
         }
         if let Some(error) = finish_error {
+            return Err(error);
+        }
+        // A wake turn has no `prompt()` caller to reject: a notice stranded behind its failed
+        // compaction must surface as the turn's error, and the stored rejection must not outlive it.
+        if let Some(error) = required_compaction_error {
             return Err(error);
         }
         Ok(true)
