@@ -527,7 +527,7 @@ fn is_bash_like(path: &str) -> bool {
 // SystemRoot. The Store puts a second one on PATH.
 fn is_wsl_launcher(path: &str, system_root: Option<&str>) -> bool {
     let file = comparable(path);
-    if file.ends_with(comparable(r"\Microsoft\WindowsApps\bash.exe")) {
+    if file.ends_with(&comparable(r"\Microsoft\WindowsApps\bash.exe")) {
         return true;
     }
     let mut roots: Vec<&str> = vec![r"C:\Windows"];
