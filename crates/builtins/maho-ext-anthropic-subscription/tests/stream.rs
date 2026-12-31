@@ -1006,6 +1006,108 @@ async fn a_managed_one_shot_prompt_marks_its_history_for_the_one_hour_cache() {
     );
 }
 
+/// senpi#2988: Claude Code's own login is a subscription or an API key, so a one-shot prompt on the ambient lane asks
+/// the login's account before its first request and marks its history for that account's cache lifetime.
+#[tokio::test]
+async fn an_ambient_one_shot_prompt_marks_its_history_for_the_login_kind_cache() {
+    let directory = tempfile::tempdir().expect("directory");
+    let executable = directory.path().join("claude");
+    let prompts = directory.path().join("prompts");
+    let spawns = directory.path().join("spawns");
+    let script = format!(
+        "#!/usr/bin/python3\nimport json,sys,os\nf=json.loads(sys.stdin.readline())\nassert f['request']['subtype']=='initialize'\nwith open({},'a') as log: log.write(os.environ.get('CLAUDE_CODE_PROMPT_CACHE_TTL','')+'\\n')\nprint(json.dumps({{'type':'control_response','response':{{'subtype':'success','request_id':f['request_id'],'response':{{'account':{{'subscriptionType':'Claude Max','apiProvider':'firstParty'}}}}}}}}),flush=True)\nline=sys.stdin.readline()\nif not line: sys.exit(0)\nf=json.loads(line)\nwith open({},'a') as log: log.write(json.dumps(f['message']['content'])+'\\n')\nprint(json.dumps({{'type':'result','subtype':'success','result':'ok','usage':{{}},'stop_reason':'end_turn'}}),flush=True)\nfor line in sys.stdin: pass\n",
+        serde_json::to_string(spawns.to_str().expect("path")).expect("literal"),
+        serde_json::to_string(prompts.to_str().expect("path")).expect("literal"),
+    );
+    std::fs::write(&executable, script).expect("script");
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))
+        .expect("permissions");
+    let settings = Arc::new(|| {
+        maho_ext_anthropic_subscription::settings::load(
+            &serde_json::json!({}),
+            &serde_json::Value::Null,
+            &Default::default(),
+        )
+    });
+    let oauth = Arc::new(AnthropicSubscriptionOAuth::native(
+        Arc::new(maho_ai::auth::credential_store::InMemoryCredentialStore::new()),
+        settings,
+        executable.clone(),
+    ));
+    let extension = AnthropicSubscriptionExtension::native(
+        oauth,
+        executable,
+        None,
+        directory.path().into(),
+        directory.path().join("agent"),
+        BTreeMap::new(),
+    );
+    let model = maho_ai::models_generated::MODELS["anthropic"]
+        .values()
+        .next()
+        .expect("model")
+        .clone();
+    let mut answer =
+        maho_ai::providers::faux::faux_assistant_message("earlier answer", Default::default());
+    answer.api = "anthropic-messages".into();
+    answer.provider = "anthropic".into();
+    answer.model = "claude-test".into();
+    let context = Context {
+        messages: vec![
+            Message::User(UserMessage {
+                content: UserContent::Text("earlier".into()),
+                timestamp: 1,
+                client_message_id: None,
+                client_turn_id: None,
+                details: None,
+                prompt_cache_breakpoint: None,
+            }),
+            Message::Assistant(std::sync::Arc::new(answer)),
+            Message::User(UserMessage {
+                content: UserContent::Text("hello".into()),
+                timestamp: 2,
+                client_message_id: None,
+                client_turn_id: None,
+                details: None,
+                prompt_cache_breakpoint: None,
+            }),
+        ],
+        ..Default::default()
+    };
+    let stream = (extension.stream)(&model, &context, None);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(10), stream.result())
+        .await
+        .expect("bounded turn")
+        .expect("output");
+    assert_eq!(
+        output.stop_reason,
+        StopReason::Stop,
+        "{:?}",
+        output.error_message
+    );
+    let spawned: Vec<String> = std::fs::read_to_string(&spawns)
+        .expect("spawns")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        spawned,
+        ["", "1h"],
+        "the login is asked, then the request pinned"
+    );
+    let prompts = std::fs::read_to_string(&prompts).expect("prompts");
+    let blocks: Vec<serde_json::Value> =
+        serde_json::from_str(prompts.lines().next().expect("prompt")).expect("blocks");
+    let marked: Vec<_> = blocks
+        .iter()
+        .filter_map(|block| block.get("cache_control"))
+        .collect();
+    assert_eq!(
+        marked,
+        [&serde_json::json!({"type":"ephemeral","ttl":"1h"})]
+    );
+}
+
 /// senpi#5580: settings are read per turn, so the first turn admitted after `resumeMode` is turned off closes the
 /// resident process the lane left, instead of leaving it to the idle reaper.
 #[tokio::test]

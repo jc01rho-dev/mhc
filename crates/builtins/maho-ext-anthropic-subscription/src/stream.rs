@@ -559,13 +559,28 @@ pub fn stream_anthropic_subscription(
                 return Ok(());
             }
             // The one-shot prompt is built after this, for the lane this attempt resolved (senpi#2982).
-            let one_shot_cache_ttl = {
-                let mut host = deps.environment.clone();
-                if let Some(request) = request { host.extend(request.iter().map(|(key, value)| (key.clone(), value.clone()))); }
-                // Only the settings files this attempt loads can set its lifetime: managed lanes load none (senpi#2988).
-                let loads_settings = configuration["settingSources"].as_array().is_some_and(|sources| !sources.is_empty());
-                crate::prompt_cache_ttl::pin_one_shot_prompt_cache_ttl(configuration.as_object_mut().expect("query options"), lane, &host, settings_env.as_ref().filter(|_| loads_settings))
-            };
+            let mut host = deps.environment.clone();
+            if let Some(request) = request { host.extend(request.iter().map(|(key, value)| (key.clone(), value.clone()))); }
+            // Only the settings files this attempt loads can set its lifetime: managed lanes load none (senpi#2988).
+            let loads_settings = configuration["settingSources"].as_array().is_some_and(|sources| !sources.is_empty());
+            // Claude Code's own login is a subscription or an API key, and its account says which: ask it, unless a
+            // lifetime is set by hand or a first message has no history to mark (senpi#2988).
+            let ambient_ttl = if lane == crate::auth_lane::TokenInjection::Ambient
+                && crate::new_turn::history_length(
+                    context_json["messages"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|message| message["role"].as_str().unwrap_or_default()),
+                ) > 0
+            {
+                let mut probe = serde_json::Map::new();
+                probe.insert("env".into(), configuration["env"].clone());
+                if crate::prompt_cache_ttl::pin_one_shot_prompt_cache_ttl(&mut probe, lane, &host, settings_env.as_ref().filter(|_| loads_settings), None).is_none() {
+                    Some(crate::ambient_login::ambient_cache_ttl(&deps.executable, &environment, &deps.cwd, signal.as_ref()).await)
+                } else { None }
+            } else { None };
+            let one_shot_cache_ttl = crate::prompt_cache_ttl::pin_one_shot_prompt_cache_ttl(configuration.as_object_mut().expect("query options"), lane, &host, settings_env.as_ref().filter(|_| loads_settings), ambient_ttl);
             let spawn = crate::sdk_boundary::SdkQueryHandle::spawn(&deps.executable, &configuration, &environment);
             let handle = match &signal {
                 Some(signal) => maho_ai::utils::abort::race_with_abort_signal(spawn, signal).await??,

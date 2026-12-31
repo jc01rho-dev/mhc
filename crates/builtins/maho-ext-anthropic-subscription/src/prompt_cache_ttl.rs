@@ -57,7 +57,7 @@ fn option_env<'a>(options: &'a Map<String, Value>, key: &str) -> Option<&'a str>
 /// breakpoint uses the same lifetime (senpi#2982). `FORCE_PROMPT_CACHING_5M` wins; then a lifetime
 /// from a loaded settings file, then an explicit `CLAUDE_CODE_PROMPT_CACHE_TTL` from the query env,
 /// then from the process environment. Managed subscription lanes pin 1 hour; the ambient lane pins
-/// nothing unless a lifetime is set explicitly, and the caller adds no breakpoint then.
+/// `ambient_ttl`, the lifetime Claude Code's own login reported (senpi#2988), and nothing without it.
 ///
 /// `settings_env` is the effective `env` of the settings files this attempt loads (senpi#2988):
 /// Claude Code writes each settings source's env over the process env, and launch-env keys are only
@@ -68,6 +68,7 @@ pub fn pin_one_shot_prompt_cache_ttl(
     auth_lane: TokenInjection,
     environment: &BTreeMap<String, String>,
     settings_env: Option<&BTreeMap<String, String>>,
+    ambient_ttl: Option<PromptCacheTtl>,
 ) -> Option<PromptCacheTtl> {
     let setting = |name: &str| {
         settings_env
@@ -90,7 +91,7 @@ pub fn pin_one_shot_prompt_cache_ttl(
     .or_else(|| parse_prompt_cache_ttl(option_env(options, PROMPT_CACHE_TTL_ENV)))
     .or_else(|| parse_prompt_cache_ttl(environment.get(PROMPT_CACHE_TTL_ENV).map(String::as_str)))
     .or(if auth_lane == TokenInjection::Ambient {
-        None
+        ambient_ttl
     } else {
         Some(PromptCacheTtl::OneHour)
     })?;
@@ -158,7 +159,7 @@ mod tests {
                 .as_object()
                 .unwrap()
                 .clone();
-            let ttl = pin_one_shot_prompt_cache_ttl(&mut options, lane, &environment, None);
+            let ttl = pin_one_shot_prompt_cache_ttl(&mut options, lane, &environment, None, None);
             assert_eq!(ttl.map(PromptCacheTtl::as_str), Some(expected));
             assert_eq!(
                 options["env"],
@@ -174,6 +175,7 @@ mod tests {
             &mut options,
             TokenInjection::Ambient,
             &env(&[(PROMPT_CACHE_TTL_ENV, "10m")]),
+            None,
             None,
         );
         assert_eq!(ttl, None);
@@ -191,6 +193,7 @@ mod tests {
             &mut options,
             TokenInjection::OAuthSlots,
             &env(&[]),
+            None,
             None,
         );
         assert_eq!(ttl, Some(PromptCacheTtl::FiveMinutes));
@@ -220,6 +223,7 @@ mod tests {
             lane,
             &env(process_env),
             Some(&env(settings_env)),
+            None,
         );
         assert_eq!(ttl.map(PromptCacheTtl::as_str), expected);
         match expected {
@@ -254,5 +258,30 @@ mod tests {
             Some("1h"),
         );
         pin_case(ambient, &[], &[], &[], None);
+    }
+
+    #[test]
+    fn the_ambient_lane_pins_the_lifetime_its_login_reported() {
+        let mut options = Map::new();
+        let ttl = pin_one_shot_prompt_cache_ttl(
+            &mut options,
+            TokenInjection::Ambient,
+            &env(&[]),
+            None,
+            Some(PromptCacheTtl::OneHour),
+        );
+        assert_eq!(ttl, Some(PromptCacheTtl::OneHour));
+        assert_eq!(options["env"][PROMPT_CACHE_TTL_ENV], "1h");
+        let mut managed = Map::new();
+        assert_eq!(
+            pin_one_shot_prompt_cache_ttl(
+                &mut managed,
+                TokenInjection::OAuthSlots,
+                &env(&[]),
+                None,
+                Some(PromptCacheTtl::FiveMinutes),
+            ),
+            Some(PromptCacheTtl::OneHour)
+        );
     }
 }

@@ -6,6 +6,7 @@ pub mod account_list;
 pub mod account_management;
 pub mod accounts;
 pub mod affinity;
+pub mod ambient_login;
 pub mod api_id;
 pub mod auth_attempt;
 pub mod auth_block_recovery;
