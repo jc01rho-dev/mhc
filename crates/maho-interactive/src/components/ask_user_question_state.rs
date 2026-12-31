@@ -261,12 +261,24 @@ impl AskUserQuestionState {
         }
         self.notice = None;
     }
+    /// Record typed text for the question; empty text is a no-op so existing option selections
+    /// survive. On a single-select question the text replaces the picked option (it is the "other"
+    /// answer); on a multi-select question it is a note beside the ticked options, which stay
+    /// selected (senpi#8211).
     pub fn set_own_answer(&mut self, id: &str, text: &str) {
         let text = text.trim();
         if text.is_empty() {
             return;
         }
-        self.selected.remove(id);
+        let multi_select = self
+            .request
+            .questions
+            .iter()
+            .find(|question| question.id == id)
+            .is_some_and(|question| question.multi_select);
+        if !multi_select {
+            self.selected.remove(id);
+        }
         self.texts.insert(id.into(), text.into());
         self.notice = None;
     }
@@ -374,6 +386,48 @@ mod parity_tests {
         let state = AskUserQuestionState::new(request);
         assert_eq!(state.active_question().id, "");
         assert_eq!(state.own_answer_row_index(), 0);
+    }
+
+    /// senpi#8211: a note typed on a multi-select question keeps its ticked options; on a
+    /// single-select question the text replaces the picked option.
+    #[test]
+    fn multi_select_typed_note_keeps_ticked_options_and_single_select_replaces_pick() {
+        let option = |label: &str| QuestionOption {
+            label: label.into(),
+            description: None,
+        };
+        let request = QuestionRequest {
+            request_id: "r".into(),
+            questions: vec![
+                Question {
+                    id: "q1".into(),
+                    header: "Features".into(),
+                    question: "Which features?".into(),
+                    options: vec![option("OAuth"), option("API keys")],
+                    multi_select: true,
+                },
+                Question {
+                    id: "q2".into(),
+                    header: "Auth".into(),
+                    question: "Which auth flow?".into(),
+                    options: vec![option("OAuth")],
+                    multi_select: false,
+                },
+            ],
+            wait_for_answer: false,
+            timeout_ms: 0,
+            required: false,
+        };
+        let mut state = AskUserQuestionState::new(request);
+        state.activate_option("q1", "OAuth");
+        state.activate_option("q1", "API keys");
+        state.set_own_answer("q1", "SSO later");
+        assert_eq!(state.selected_for("q1").join(", "), "OAuth, API keys");
+        assert_eq!(state.text_for("q1"), Some("SSO later"));
+        state.activate_option("q2", "OAuth");
+        state.set_own_answer("q2", "stale draft");
+        assert!(state.selected_for("q2").is_empty());
+        assert_eq!(state.text_for("q2"), Some("stale draft"));
     }
 
     #[test]

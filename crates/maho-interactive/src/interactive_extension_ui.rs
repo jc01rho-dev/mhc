@@ -423,6 +423,10 @@ impl ExtensionUi for InteractiveExtensionUi {
     fn supports_secret_input(&self) -> bool {
         true
     }
+    /// The terminal shows one dialog; a second one replaces the first, which settles unanswered (senpi#9963).
+    fn single_dialog(&self) -> bool {
+        true
+    }
     fn input_secret<'a>(
         &'a self,
         title: &'a str,

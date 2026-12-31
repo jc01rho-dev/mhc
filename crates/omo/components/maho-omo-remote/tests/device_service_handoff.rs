@@ -14,8 +14,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use device_service_core::hand_device_keys::device_service_endpoint_path;
 use device_service_core::local_api::LocalApiError;
 use maho_omo_remote::account_store::{BoxFuture, Credentials};
+use maho_omo_remote::context::LineSink;
 use maho_omo_remote::device_service_handoff::{
     CliDeviceServiceHandoff, DeviceServiceHandoff, HandoffClient, HeldDeviceCredential,
+    forget_device_service,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -223,4 +225,81 @@ async fn running_service_adopt_reports_no_failure() {
         "a successful adopt logs no failure line"
     );
     assert_eq!(lock(&adopted).len(), 1);
+}
+
+/// omo#17814: logout with no device service running clears the local identity file OmO Desktop reads,
+/// so the signed-out device is not shown as still held by the service.
+#[tokio::test]
+async fn logout_without_a_running_service_clears_the_local_device_identity() {
+    let (_tmp, state_dir) = endpoint_dir();
+    let endpoint = device_service_endpoint_path(&state_dir);
+    std::fs::remove_file(&endpoint).expect("remove endpoint");
+    let identity = state_dir.join("device-identity.json");
+    std::fs::write(&identity, b"{}").expect("identity file");
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let logs_ref = Arc::clone(&logs);
+    let log: LineSink = Arc::new(move |line: &str| lock(&logs_ref).push(line.to_owned()));
+
+    forget_device_service::<FakeHandoffClient, _, _>(
+        &state_dir,
+        || {
+            Box::pin(async {
+                Err::<FakeHandoffClient, _>(LocalApiError::new("failed", "connect must not run"))
+            })
+        },
+        Some(&log),
+    )
+    .await
+    .expect("forget succeeds without a running service");
+
+    assert!(
+        !identity.exists(),
+        "the stale local device identity is gone"
+    );
+    assert_eq!(
+        lock(&logs).clone(),
+        vec![
+            "OmO device service: it was not running during logout; cleared the local device identity"
+                .to_owned()
+        ]
+    );
+}
+
+/// omo#17814: the endpoint file is there but nothing answers on it (a stopped service): the identity
+/// file is cleared as well, without the no-endpoint announcement.
+#[tokio::test]
+async fn logout_with_a_stopped_service_clears_the_local_device_identity() {
+    let (_tmp, state_dir) = endpoint_dir();
+    let identity = state_dir.join("device-identity.json");
+    std::fs::write(&identity, b"{}").expect("identity file");
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let logs_ref = Arc::clone(&logs);
+    let log: LineSink = Arc::new(move |line: &str| lock(&logs_ref).push(line.to_owned()));
+
+    forget_device_service::<FakeHandoffClient, _, _>(
+        &state_dir,
+        || {
+            Box::pin(async {
+                Err::<FakeHandoffClient, _>(LocalApiError::new(
+                    "service_not_running",
+                    "dead endpoint",
+                ))
+            })
+        },
+        Some(&log),
+    )
+    .await
+    .expect("forget succeeds with a stopped service");
+
+    assert!(
+        !identity.exists(),
+        "the stale local device identity is gone"
+    );
+    assert!(
+        lock(&logs)
+            .iter()
+            .all(|line| !line.contains("cleared the local device identity")),
+        "the stopped-service clearing is silent: {:?}",
+        lock(&logs)
+    );
 }

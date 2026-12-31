@@ -231,6 +231,27 @@ where
     result
 }
 
+/// omo#17814: the local identity file OmO Desktop reads to tell whether the device service holds
+/// this device.
+const DEVICE_IDENTITY_FILE: &str = "device-identity.json";
+
+/// omo#17814: a device service that did not run during logout would name the signed-out device again
+/// at its next start, so the identity it left is cleared. A filesystem error never fails a logout;
+/// `log` announces the clearing where upstream does (no endpoint file at all).
+fn clear_device_identity(state_dir: &Path, log: Option<&LineSink>) {
+    let identity = state_dir.join(DEVICE_IDENTITY_FILE);
+    if !identity.exists() {
+        return;
+    }
+    if std::fs::remove_file(&identity).is_ok()
+        && let Some(log) = log
+    {
+        log(
+            "OmO device service: it was not running during logout; cleared the local device identity",
+        );
+    }
+}
+
 pub async fn forget_device_service<C, F, Fut>(
     state_dir: &Path,
     connect: F,
@@ -242,9 +263,11 @@ where
     Fut: Future<Output = Result<C, LocalApiError>>,
 {
     if !device_service_endpoint_path(state_dir).exists() {
+        clear_device_identity(state_dir, log);
         return Ok(());
     }
     let Some(service) = connect_or_not_running(connect, log, None).await else {
+        clear_device_identity(state_dir, None);
         return Ok(());
     };
     let result = service.forget().await;
