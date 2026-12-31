@@ -1009,7 +1009,7 @@ async fn a_session_answer_carries_over_a_reload_of_the_same_session_only() {
     let allowed = tool_call(&api, &ctx, "bash", json!({"command": "git commit"})).await;
     assert_eq!(block_reason(allowed), None);
     assert_eq!(ui.prompts(), 1);
-    let start = api.registered.handlers[&EventKind::SessionStart][0];
+    let start = api.registered.handlers[&EventKind::SessionStart][0].clone();
     let reload = || {
         ExtensionEvent::SessionStart(maho_ext_api::SessionStartEvent {
             sizes_only: false,
