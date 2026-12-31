@@ -750,7 +750,7 @@ fn with_provider_thought_signatures(
         .thought_signature
         .as_deref()
         .filter(|signature| !signature.is_empty())
-        .filter(|signature| parse_legacy_encrypted_reasoning_detail(Some(signature)).is_none());
+        .filter(|signature| parse_legacy_encrypted_reasoning_detail(Some(*signature)).is_none());
     let native = tool_call
         .open_ai_completions_google_thought_signature
         .as_deref()
