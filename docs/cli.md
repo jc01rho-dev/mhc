@@ -82,8 +82,17 @@ Extensions can register more flags; they are listed at the end of `mhc --help`.
 ### Permission flags
 
 Every `--permission` on the command line counts, in order, as if the rules stood in one value; the
-last matching rule wins. A later flag that would lift a deny rule of an earlier one altogether, or two
-different `--permission-preset` modes, is reported and mhc exits with code 2.
+last matching rule wins. A later flag can add rules, also an exception to an earlier one
+(`--permission bash=deny --permission "bash:git status=allow"`), but it never lifts an earlier deny:
+
+- When it contradicts the deny (`--permission bash=deny --permission bash=allow`), or when
+  `--permission-preset` names two different modes, mhc says so and stops with exit code 2.
+- When it is not certain to be an exception, the deny stays. That is so for every deny of a path, as one
+  file has many spellings: after `--permission read:secret=deny`, `--permission read:./secret=allow` does
+  not open the file.
+
+A preset does not lift a `--permission` rule, wherever it stands. To make an exception to the deny of a
+path, write both rules in one value, separated by a comma.
 
 ## Session MCP servers
 
