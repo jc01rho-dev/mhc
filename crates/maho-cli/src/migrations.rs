@@ -152,7 +152,8 @@ fn write_json(path: &Path, value: &Value, newline: bool) -> std::io::Result<()> 
     if newline {
         text.push('\n');
     }
-    fs::write(path, text)
+    // Replaced atomically: an interrupted write would leave the user without their key bindings.
+    maho_support::replace_file(path, text.as_bytes(), None)
 }
 fn invalid(path: &Path, error: impl std::fmt::Display) -> std::io::Error {
     std::io::Error::new(
