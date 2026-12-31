@@ -84,7 +84,7 @@ impl Registration {
     }
 
     /// The thread's answer; `true` only when the caller still waits for it and `kept` is true.
-    fn answer(&self, kept: bool) -> bool {
+    pub(crate) fn answer(&self, kept: bool) -> bool {
         let mut state = self.state();
         if *state != State::Pending {
             return false;
@@ -146,6 +146,11 @@ impl<T> Kept<T> {
         let replaced = self.by_pid.insert(pid, (start, made));
         let (_, made) = self.by_pid.get(&pid)?;
         Some((made, replaced.map(|(_, old)| old)))
+    }
+
+    /// Drops the observer kept for `pid`, if any.
+    pub fn remove(&mut self, pid: u32) -> Option<T> {
+        self.by_pid.remove(&pid).map(|(_, kept)| kept)
     }
 
     #[must_use]

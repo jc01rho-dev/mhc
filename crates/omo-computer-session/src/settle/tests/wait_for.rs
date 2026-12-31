@@ -382,6 +382,78 @@ fn an_element_with_a_new_label_is_not_gone() {
     }
 }
 
+/// A lookalike that took the element's number is not the element the wait follows.
+#[test]
+fn a_wait_never_moves_to_a_lookalike() {
+    let button = |title: &str, object: Option<u64>, native_id: Option<&str>| {
+        let mut node = json!({"role": "button", "native_role": "AXButton", "title": title});
+        if let Some(object) = object {
+            node["object"] = json!(object);
+        }
+        if let Some(id) = native_id {
+            node["native_id"] = json!(id);
+        }
+        node
+    };
+    let window = |children: Vec<serde_json::Value>| json!({"role": "window", "title": "Untitled - Notes", "children": children});
+    let cases = [
+        (
+            "a twin",
+            window(vec![button("Loading 3%", None, Some("progress"))]),
+            window(vec![
+                button("Loading 4%", None, Some("progress")),
+                button("Loading 5%", None, Some("progress")),
+            ]),
+            WaitOutcome::Matched,
+        ),
+        (
+            "another native object",
+            window(vec![button("Loading 3%", Some(10), Some("progress"))]),
+            window(vec![button("Loading 4%", Some(11), Some("progress"))]),
+            WaitOutcome::Matched,
+        ),
+        (
+            "an unidentified lookalike",
+            window(vec![button("Delete", None, None)]),
+            window(vec![button("Delete", None, None)]),
+            WaitOutcome::Matched,
+        ),
+        (
+            "the same native object with a new label",
+            window(vec![button("Loading 3%", Some(10), Some("progress"))]),
+            window(vec![button("Loading 4%", Some(10), Some("progress"))]),
+            WaitOutcome::Timeout,
+        ),
+    ];
+    for (why, first, next, outcome) in cases {
+        let mut rig = Rig::new(json!({
+            "ax": {"101": first, "102": window(Vec::new())},
+            "ax_versions": {"101": [next]},
+        }));
+        let tree = rig
+            .session
+            .observe(params(json!({"target": "101"})))
+            .expect("observe")
+            .tree
+            .expect("tree");
+        let reference = tree
+            .lines()
+            .find(|line| line.contains("Loading") || line.contains("Delete"))
+            .and_then(|line| line.split("[ref=").nth(1))
+            .and_then(|rest| rest.split(']').next())
+            .expect("ref");
+        let result = rig
+            .session
+            .wait_for(params(json!({
+                "target": "101",
+                "predicate": {"ref": reference, "state": "gone"},
+                "timeout": 1000
+            })))
+            .expect("waitFor");
+        assert_eq!(result.outcome, outcome, "{why}");
+    }
+}
+
 /// The wait ends at its deadline while observer events keep coming.
 #[test]
 fn a_wait_ends_at_its_deadline_while_events_keep_coming() {

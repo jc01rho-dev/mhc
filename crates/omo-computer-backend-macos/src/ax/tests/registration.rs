@@ -97,6 +97,28 @@ fn another_process_under_a_kept_pid_replaces_the_observer() {
 }
 
 #[test]
+fn a_removed_pid_hands_its_observer_back() {
+    let mut kept = Kept::default();
+    let registration = Registration::new(Instant::now() + FAR);
+    assert!(kept
+        .register((7, 1_000), &registration, |_| Some("observer"))
+        .is_some());
+    assert_eq!(kept.remove(7), Some("observer"));
+    assert!(!kept.contains(7));
+    assert_eq!(kept.remove(7), None);
+}
+
+#[test]
+fn a_refused_registration_answers_the_caller_false_at_once() {
+    let registration = Registration::new(Instant::now() + FAR);
+    assert!(!registration.answer(false));
+    assert!(
+        !registration.wait(),
+        "the caller wakes on the thread's refusal"
+    );
+}
+
+#[test]
 fn refused_registration_answers_false_and_a_retry_can_keep() {
     let mut kept = Kept::default();
     let refused = Registration::new(Instant::now() + FAR);

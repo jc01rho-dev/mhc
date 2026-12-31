@@ -49,14 +49,26 @@ impl<S: AxServer> MacAx<S> {
     }
 
     /// Registers the app's one observer (the eleven notifications) until a registration holds.
-    /// Another process under the same pid, as `start` shows, needs its own.
+    /// Another process under the same pid, as `start` shows, needs its own; without a start the
+    /// cache cannot tell two processes under one pid apart, so the server's kept set dedups by
+    /// `(pid, start)` and the observer is asked again.
     pub(crate) fn ensure_observed(&mut self, pid: u32, start: Option<u64>) {
-        let is_observed = self
-            .observed
-            .get(&pid)
-            .is_some_and(|seen| start.is_none() || *seen == start);
+        let is_observed = match start {
+            Some(start) => self
+                .observed
+                .get(&pid)
+                .is_some_and(|seen| *seen == Some(start)),
+            None => false,
+        };
         if !is_observed && self.server.observe(pid) {
-            self.observed.insert(pid, start);
+            match start {
+                Some(start) => {
+                    self.observed.insert(pid, Some(start));
+                }
+                None => {
+                    self.observed.entry(pid).or_insert(None);
+                }
+            }
         }
     }
 

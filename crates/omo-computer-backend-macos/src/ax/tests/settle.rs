@@ -168,6 +168,23 @@ fn macos_notification_banner_fingerprint_and_unavailable_when_absent() {
     assert_eq!(banner.arrived_at_ms, 40, "the AXWindowCreated time");
 }
 
+/// Without the process start, a pid says nothing about the process: every notification read asks
+/// the server's kept set again instead of trusting the cache, so a restarted surface that reuses
+/// a pid still gets its own observer.
+#[test]
+fn the_notification_surface_rechecks_its_observer_on_every_read() {
+    let mut fake = FakeAx::default();
+    fake.bundles
+        .insert("com.apple.notificationcenterui".into(), 900);
+    fake.apps.insert(900, 9_000);
+    fake.add(9_000, node("AXApplication"), vec![9_001]);
+    fake.add(9_001, node("AXWindow"), Vec::new());
+    let mut ax = MacAx::new(fake);
+    ax.notifications().expect("surface");
+    ax.notifications().expect("surface");
+    assert_eq!(ax.server().observed, vec![900, 900]);
+}
+
 #[test]
 fn failed_observer_registration_is_retried() {
     let mut fake = window_with(node("AXTextField"));

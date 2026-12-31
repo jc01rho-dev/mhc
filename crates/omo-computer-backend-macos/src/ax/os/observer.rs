@@ -111,8 +111,21 @@ pub(super) fn run_slice() -> i32 {
 }
 
 fn register(kept: &mut Kept<Observer>, (pid, registration): Request, sink: &SyncSender<Raw>) {
-    // A process that is gone has no start, and nothing to observe; the caller's wait ends by itself.
+    // A process that is gone has no start and nothing to observe: answer the caller at once and
+    // drop the observer an earlier process under this pid left.
     let Some(start) = process::start(pid) else {
+        if let Some((old, _, _)) = kept.remove(pid) {
+            // SAFETY: this thread's run loop and the old observer's source.
+            unsafe {
+                let source = ffi::AXObserverGetRunLoopSource(old.get());
+                ffi::CFRunLoopRemoveSource(
+                    ffi::CFRunLoopGetCurrent(),
+                    source,
+                    ffi::kCFRunLoopDefaultMode,
+                );
+            }
+        }
+        let _ = registration.answer(false);
         return;
     };
     let kept = kept.register((pid, start), &registration, |r| add(pid, r, sink));

@@ -124,12 +124,33 @@ impl RefRegistry {
     }
 
     /// The token of the element `token` names in the window's newest full observation, by its
-    /// number alone: a new label does not make it another element.
+    /// number alone: a new label does not make it another element. It moves only when the entry
+    /// the token names is certainly the same element: the same native object, or no native
+    /// object on either side and a label both reads knew, on a number that was unique at capture.
     #[must_use]
     pub fn newest_by_number(&self, token: &str) -> Option<String> {
-        let n = RefToken::parse(token)?.n();
-        let latest = self.latest(self.owner.get(&n)?)?;
-        latest.position(n).map(|index| latest.token(index))
+        let parsed = RefToken::parse(token)?;
+        let n = parsed.n();
+        let window = self.owner.get(&n)?;
+        let latest = self.latest(window)?;
+        let index = latest.position(n)?;
+        let certain = match parsed {
+            RefToken::Bare { .. } => true,
+            RefToken::Qualified { generation, .. } if generation == latest.number => true,
+            RefToken::Qualified { generation, .. } => {
+                let at = self.generation(window, generation)?.position(n)?;
+                let old = &self.generation(window, generation)?.entries[at];
+                let entry = &latest.entries[index];
+                let same_object = old.object.is_some() && old.object == entry.object;
+                let no_objects = old.object.is_none() && entry.object.is_none();
+                same_object
+                    || (no_objects
+                        && old.identity.unique_at_capture
+                        && !old.identity.stable_text_unknown
+                        && !entry.identity.stable_text_unknown)
+            }
+        };
+        certain.then(|| latest.token(index))
     }
 
     /// The generation and entry `token` names, before any re-identification. On an
