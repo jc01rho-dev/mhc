@@ -3,7 +3,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::config_lock::{
-    is_git_lock_error_str, with_git_lock_retry, with_serialized_git_config_mutation,
+    is_git_lock_error, is_git_lock_error_str, is_git_object_dir_race_error, with_git_lock_retry,
+    with_git_transient_retry, with_serialized_git_config_mutation,
 };
 use super::errors::GitError;
 use super::exec::{GitExec, GitExecOptions, GitExecResult, system_git_exec};
@@ -155,6 +156,65 @@ fn given_transient_index_lock_failures_when_operation_runs_then_it_retries() {
 
     assert_eq!(result.expect("committed"), "committed");
     assert_eq!(attempts.load(Ordering::SeqCst), 3);
+}
+
+const PRUNE_RACE: &str = "error: unable to create temporary file: No such file or directory\nfatal: failed to write commit object";
+
+#[test]
+fn given_pruned_object_directory_when_writing_then_retries_without_classifying_as_lock_contention()
+{
+    // Given the two-line Git error from a write racing prune.
+    let error = || GitError::Command {
+        argv: vec!["commit-tree".to_owned()],
+        code: 128,
+        stdout: String::new(),
+        stderr: PRUNE_RACE.to_owned(),
+        termination: None,
+    };
+    assert!(is_git_object_dir_race_error(&error()));
+    assert!(!is_git_lock_error(&error()));
+
+    // When two writes fail before Git can re-create the fanout directory.
+    let mut attempts = 0;
+    let result = with_git_lock_retry(|| {
+        attempts += 1;
+        if attempts < 3 {
+            Err(error())
+        } else {
+            Ok("committed")
+        }
+    });
+
+    // Then the third write succeeds.
+    assert_eq!(result.unwrap(), "committed");
+    assert_eq!(attempts, 3);
+}
+
+#[test]
+fn given_non_git_error_type_when_retrying_then_only_the_transient_message_is_retried() {
+    // Given an adapter that returns a string instead of GitError.
+    let mut attempts = 0;
+    // When the first write hits the object-directory race.
+    let result = with_git_transient_retry(|| {
+        attempts += 1;
+        if attempts == 1 {
+            Err(PRUNE_RACE.to_owned())
+        } else {
+            Ok("tree")
+        }
+    });
+    assert_eq!(result.unwrap(), "tree");
+    assert_eq!(attempts, 2);
+
+    // Then a different ENOENT is returned immediately and unchanged.
+    let mut attempts = 0;
+    let missing = "fatal: cannot open repository: No such file or directory";
+    let result = with_git_transient_retry(|| {
+        attempts += 1;
+        Err::<(), String>(missing.to_owned())
+    });
+    assert_eq!(result.unwrap_err(), missing);
+    assert_eq!(attempts, 1);
 }
 
 #[test]

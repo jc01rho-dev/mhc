@@ -12,6 +12,7 @@ use std::sync::Arc;
 use super::super::error::EngineResult;
 use super::super::ports::SyncRepo;
 use crate::fs::resilient;
+use crate::git::config_lock::with_git_transient_retry;
 use crate::git::exec::{GitExec, GitExecOptions, system_git_exec};
 use crate::support::random::random_id;
 
@@ -131,14 +132,15 @@ impl GitSyncRepo {
             if !present.is_empty() {
                 let mut argv = args(&["add", "-A", "--"]);
                 argv.extend(present.into_iter().cloned());
-                self.run(&argv, env.clone(), None)?;
+                with_git_transient_retry(|| self.run(&argv, env.clone(), None))?;
             }
             if !missing.is_empty() {
                 let mut argv = args(&["rm", "--cached", "-q", "--ignore-unmatch", "--"]);
                 argv.extend(missing.into_iter().cloned());
                 self.run(&argv, env.clone(), None)?;
             }
-            self.run(&args(&["write-tree"]), env.clone(), None)
+            let argv = args(&["write-tree"]);
+            with_git_transient_retry(|| self.run(&argv, env.clone(), None))
         })();
         let _ = resilient::remove_file(&index);
         built
@@ -190,7 +192,8 @@ impl SyncRepo for GitSyncRepo {
                 argv.extend(args(&["-p", p]));
             }
             argv.extend(args(&["-F", "-"]));
-            let commit = self.run(&argv, author.clone(), Some(message))?;
+            let commit =
+                with_git_transient_retry(|| self.run(&argv, author.clone(), Some(message)))?;
             let old = parent.unwrap_or_else(|| "0".repeat(40));
             let moved = self.exec.run(
                 &args(&["update-ref", "-m", "omo-sync", "HEAD", &commit, &old]),

@@ -56,6 +56,17 @@ pub fn is_git_lock_error(err: &GitError) -> bool {
     is_git_lock_error_str(&err.to_string())
 }
 
+/// A concurrent prune can remove an empty object fanout directory just before Git writes into it.
+pub fn is_git_object_dir_race_error_str(text: &str) -> bool {
+    text.to_ascii_lowercase()
+        .contains("unable to create temporary file: no such file or directory")
+}
+
+/// Object-directory maintenance failures are retryable, but are not stranded lock files.
+pub fn is_git_object_dir_race_error(err: &GitError) -> bool {
+    is_git_object_dir_race_error_str(&err.to_string())
+}
+
 /// Executes a config mutation serialized per repository directory with retries.
 pub fn with_serialized_git_config_mutation<T, F>(dir: &Path, mutate: F) -> Result<T, GitError>
 where
@@ -66,45 +77,42 @@ where
     retry_config_mutation(mutate)
 }
 
-fn retry_config_mutation<T, F>(mut mutate: F) -> Result<T, GitError>
+fn retry_config_mutation<T, F>(mutate: F) -> Result<T, GitError>
 where
     F: FnMut() -> Result<T, GitError>,
 {
-    for attempt in 1..=ATTEMPTS {
-        match mutate() {
-            Ok(val) => return Ok(val),
-            Err(err) => {
-                if !is_git_config_lock_error(&err) || attempt == ATTEMPTS {
-                    return Err(err);
-                }
-                let backoff = BASE_DELAY_MS * (1 << (attempt - 1));
-                sleep(Duration::from_millis(backoff));
-            }
-        }
-    }
-    Err(GitError::LockExhausted(
-        "unreachable: git lock retry exhausted without result".to_string(),
-    ))
+    retry_while(mutate, is_git_config_lock_error)
 }
 
-/// Retries an operation on transient index, ref, or config locks with exponential backoff.
-pub fn with_git_lock_retry<T, F>(mut operation: F) -> Result<T, GitError>
+/// Retries transient Git lock contention and the object-directory maintenance race.
+pub fn with_git_lock_retry<T, F>(operation: F) -> Result<T, GitError>
 where
     F: FnMut() -> Result<T, GitError>,
 {
-    for attempt in 1..=ATTEMPTS {
+    with_git_transient_retry(operation)
+}
+
+/// The same retry policy for sync-engine adapters that preserve a different error type.
+pub fn with_git_transient_retry<T, E, F>(operation: F) -> Result<T, E>
+where
+    E: std::fmt::Display,
+    F: FnMut() -> Result<T, E>,
+{
+    retry_while(operation, |err| {
+        let text = err.to_string();
+        is_git_lock_error_str(&text) || is_git_object_dir_race_error_str(&text)
+    })
+}
+
+fn retry_while<T, E>(
+    mut operation: impl FnMut() -> Result<T, E>,
+    retryable: impl Fn(&E) -> bool,
+) -> Result<T, E> {
+    for retry in 0..ATTEMPTS - 1 {
         match operation() {
-            Ok(val) => return Ok(val),
-            Err(err) => {
-                if !is_git_lock_error(&err) || attempt == ATTEMPTS {
-                    return Err(err);
-                }
-                let backoff = BASE_DELAY_MS * (1 << (attempt - 1));
-                sleep(Duration::from_millis(backoff));
-            }
+            Err(err) if retryable(&err) => sleep(Duration::from_millis(BASE_DELAY_MS << retry)),
+            outcome => return outcome,
         }
     }
-    Err(GitError::LockExhausted(
-        "unreachable: git lock retry exhausted without result".to_string(),
-    ))
+    operation()
 }
