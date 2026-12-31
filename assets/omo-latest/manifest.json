@@ -4676,8 +4676,8 @@
     "ultrawork": [
       {
         "path": "SKILL.md",
-        "bytes": 16618,
-        "sha256": "1d3febe41637a7041bdc64d552fe40c1d55b8ae6e52b51009c3fadd56ee47f6a",
+        "bytes": 17026,
+        "sha256": "8ed82e88a4c37b40d9475bd49514eb3db9684c7b9861aa4611205b8535b63546",
         "source": "lazycodex@75b01747:plugins/omo/skills/ultrawork/SKILL.md (MIT)"
       },
       {
@@ -4688,8 +4688,8 @@
       },
       {
         "path": "references/delegation-and-teams.md",
-        "bytes": 3915,
-        "sha256": "44f139f7482cb6ffd236785038938f1dc666cda0114015952bcf10fab0e34b19",
+        "bytes": 3799,
+        "sha256": "46106e8544d8faeba32dc1624d51ea6e985bd7d79ea8828d6ac4e6419b745dae",
         "source": "packages/shared-skills/skills/ultrawork/references/delegation-and-teams.md"
       },
       {
