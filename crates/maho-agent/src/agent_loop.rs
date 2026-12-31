@@ -24,7 +24,6 @@ use maho_ai::utils::assistant_capture::{
 };
 use maho_ai::utils::event_stream::{EventStream, StreamError};
 use maho_ai::utils::validation::validate_tool_arguments;
-use tokio::sync::oneshot;
 
 use crate::assistant_terminal_state::{
     AgentStreamError, PROVIDER_RETRY_WATCHDOG_ABORT_ERROR_NAME, StreamRuleAbortError,
@@ -2744,6 +2743,11 @@ async fn prepare_resolved_tool_call(
     }
 }
 
+/// How long an aborted tool keeps running, after its call has settled, to see the abort and end the
+/// processes it started: longer than the interrupt grace of an eval kernel. Upstream's
+/// `Promise.race` lets the losing tool run without a limit.
+const ABORT_CLEANUP: Duration = Duration::from_secs(10);
+
 /// Resolves as soon as `signal` aborts, so a tool that never settles and never
 /// observes its signal cannot pin the run forever. Without this the abort has no
 /// wakeup once `execute()` is entered: no `agent_end`, the session never goes
@@ -2827,30 +2831,19 @@ async fn execute_prepared_tool_call_with_update(
         })
     };
 
-    let execution = invoke_with_input(input.clone(), || {
+    let mut execution = Box::pin(invoke_with_input(input.clone(), || {
         (tool.execute)(
             tool_call.id.clone(),
             args.clone(),
             signal.clone(),
             Some(on_update.clone()),
         )
-    });
-    // The execution is detached so a losing abort race leaves it running, as the TS
-    // `Promise.race` does (the abandoned promise keeps executing there).
-    let (sender, receiver) = oneshot::channel();
-    tokio::spawn(async move {
-        let result = execution.await;
-        let _ = sender.send(result);
-    });
+    }));
 
-    let settled = if signal.is_some() {
-        let abort_release = abort_release_promise(signal.clone());
-        tokio::select! {
-            result = receiver => Some(result),
-            _ = abort_release => None,
-        }
-    } else {
-        Some(receiver.await)
+    let abort_release = abort_release_promise(signal.clone());
+    let settled = tokio::select! {
+        result = &mut execution => Some(result),
+        _ = abort_release => None,
     };
 
     update_sender
@@ -2859,10 +2852,17 @@ async fn execute_prepared_tool_call_with_update(
         .take();
     let _ = update_drainer.await;
     match settled {
-        None => ExecutedToolCallOutcome {
-            result: create_error_tool_result("Tool execution aborted"),
-            is_error: true,
-        },
+        None => {
+            // Dropped here, a tool that waits for its signal would never see the abort and its
+            // children would run on. The call settles now; the tool cleans up behind it.
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(ABORT_CLEANUP, execution).await;
+            });
+            ExecutedToolCallOutcome {
+                result: create_error_tool_result("Tool execution aborted"),
+                is_error: true,
+            }
+        }
         Some(Ok(result)) => ExecutedToolCallOutcome {
             is_error: result.is_error == Some(true),
             result,

@@ -40396,3 +40396,165 @@ async fn a_wake_sent_during_a_retry_backoff_rides_the_retry_request() {
         .expect("retried answer");
     assert!(wake < recovered, "the retry request carries the wake");
 }
+
+/// Starts an extension's compaction, which waits for the admission, and returns its outcome channel.
+async fn waiting_extension_compaction(
+    session: &AgentSession,
+) -> tokio::sync::mpsc::UnboundedReceiver<Result<(), maho_ext_api::ExtensionFailure>> {
+    let (sender, outcome) = tokio::sync::mpsc::unbounded_channel();
+    let failed = sender.clone();
+    session
+        .extension_context_actions()
+        .compact(maho_ext_api::CompactOptions {
+            custom_instructions: None,
+            continues_run: false,
+            on_complete: Some(Arc::new(move |_| {
+                let _ = sender.send(Ok(()));
+            })),
+            on_error: Some(Arc::new(move |failure| {
+                let _ = failed.send(Err(failure));
+            })),
+        });
+    // This runtime has one thread: the spawned compaction runs up to the admission it waits for.
+    tokio::task::yield_now().await;
+    assert!(session.state().pending_compaction_admission.is_some());
+    outcome
+}
+
+/// STALL regression: the compaction extension aborts a turn that starts while its compaction is
+/// pending. That abort cancelled the compaction itself, and nothing resumed the paused task.
+#[tokio::test]
+async fn a_system_abort_does_not_cancel_the_compaction_that_paused_the_turn() {
+    let (session, _provider) = faux_compaction_session().await;
+    let admission = session.prompt_admission.lock().await;
+    let mut outcome = waiting_extension_compaction(&session).await;
+    session
+        .extension_context_actions()
+        .abort(Some(maho_ext_api::AbortSource::System));
+    drop(admission);
+    tokio::time::timeout(std::time::Duration::from_secs(10), outcome.recv())
+        .await
+        .expect("the compaction ends in time")
+        .expect("outcome")
+        .expect("the compaction is applied");
+}
+
+/// An extension resumes the task after a failed compaction, but not after one the user cancelled.
+#[tokio::test]
+async fn a_compaction_the_user_cancelled_says_so() {
+    let (session, _provider) = faux_compaction_session().await;
+    for by_user in [true, false] {
+        let admission = session.prompt_admission.lock().await;
+        let mut outcome = waiting_extension_compaction(&session).await;
+        if by_user {
+            session.abort_compaction();
+        } else {
+            session.cancel_compaction();
+        }
+        let failure = tokio::time::timeout(std::time::Duration::from_secs(10), outcome.recv())
+            .await
+            .expect("the compaction ends in time")
+            .expect("outcome")
+            .expect_err("cancelled");
+        drop(admission);
+        let code = by_user.then_some(maho_ext_api::COMPACTION_USER_ABORT_CODE);
+        assert_eq!(failure.code.as_deref(), code);
+    }
+}
+
+#[tokio::test]
+async fn a_custom_message_turn_applies_its_own_before_agent_start_compaction() {
+    // Given a before_agent_start handler that compacts, as the compaction extension does over its threshold
+    let session = retry_session(
+        vec![maho_ai::providers::faux::faux_assistant_message(
+            "done",
+            Default::default(),
+        )],
+        0,
+    );
+    let retained = session.with_session_manager_mut(|manager| {
+        manager.append_message(serde_json::json!({"role":"user","content":"recent","timestamp":0}))
+    });
+    session.rebuild_session_context().expect("history");
+    let first_kept_entry_id = retained["id"].as_str().expect("retained").to_owned();
+    let results = Arc::new(Mutex::new(Vec::new()));
+    let captured = results.clone();
+    let inner = Arc::downgrade(&session.inner);
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:wake-compaction>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::BeforeAgentStart,
+        vec![Arc::new(move |_, _| {
+            let actions = SessionExtensionActions(inner.clone());
+            let captured = captured.clone();
+            let first_kept_entry_id = first_kept_entry_id.clone();
+            Box::pin(async move {
+                let applied = maho_ext_api::ExtensionContextActions::apply_compaction(
+                    &actions,
+                    maho_ext_api::CompactionResult {
+                        summary: "digest".to_owned(),
+                        first_kept_entry_id,
+                        tokens_before: 100,
+                        details: None,
+                    },
+                    maho_ext_api::ApplyCompactionOptions {
+                        reason: maho_ext_api::CompactionReason::Extension,
+                        expected_revision: None,
+                        expected_warm_anchor: None,
+                        signal: None,
+                    },
+                )
+                .await?;
+                lock(&captured).push(applied);
+                Ok(maho_ext_api::EventResult::None)
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+
+    // When an extension message wakes the session into a turn
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        session.trigger_custom_message_turn(
+            maho_agent::harness::messages::CustomMessage {
+                role: "custom".into(),
+                custom_type: "monitor".into(),
+                content: maho_agent::harness::messages::CustomMessageContent::Text("wake".into()),
+                display: true,
+                details: None,
+                timestamp: 0,
+            },
+            None,
+            session.user_abort_generation.load(Ordering::SeqCst),
+            None,
+        ),
+    )
+    .await
+    .expect("the turn does not wait for the admission it holds")
+    .expect("custom turn");
+
+    // Then the compaction applied and the turn ran after it
+    assert_eq!(
+        *lock(&results),
+        [maho_ext_api::ApplyCompactionResult::Applied]
+    );
+    let kinds: Vec<_> = session
+        .with_session_manager(|manager| manager.entries())
+        .iter()
+        .filter_map(|entry| match entry["type"].as_str() {
+            Some("compaction") => Some("compaction"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(kinds, ["compaction"]);
+}
