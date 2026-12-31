@@ -2863,13 +2863,9 @@ async fn execute_prepared_tool_call_with_update(
                 is_error: true,
             }
         }
-        Some(Ok(result)) => ExecutedToolCallOutcome {
+        Some(result) => ExecutedToolCallOutcome {
             is_error: result.is_error == Some(true),
             result,
-        },
-        Some(Err(_)) => ExecutedToolCallOutcome {
-            result: create_error_tool_result("Tool execution was cancelled"),
-            is_error: true,
         },
     }
 }
