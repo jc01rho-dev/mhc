@@ -132,6 +132,10 @@ impl AxServer for FakeAx {
         AxStatus::Done
     }
 
+    fn is_in_page(&mut self, _element: Element, _slice_ms: u64) -> Option<bool> {
+        Some(self.in_page)
+    }
+
     fn process_of_bundle(&mut self, bundle: &str) -> Option<u32> {
         self.bundles.get(bundle).copied()
     }

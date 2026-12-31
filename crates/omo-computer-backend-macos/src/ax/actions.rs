@@ -12,6 +12,9 @@ use super::seam::{AxServer, AxStatus, AxValue, Element};
 
 const ONE: Delivered = Delivered { count: 1, of: 1 };
 
+/// The controls whose value is a text the user could type.
+const TEXT_ROLES: &[&str] = &["AXTextField", "AXTextArea", "AXComboBox"];
+
 fn ladder(semantic: &str) -> Option<&'static [&'static str]> {
     Some(match semantic {
         "press" => &["AXPress", "AXConfirm", "AXPick"],
@@ -78,9 +81,28 @@ impl<S: AxServer> MacAx<S> {
     /// `setValue`: writes `AXValue` and confirms it by reading it back.
     ///
     /// # Errors
-    /// As [`Self::perform`]; `AxUnconfirmed` when the read-back differs.
+    /// As [`Self::perform`]; `AxUnconfirmed` when the read-back differs. For a text field of a
+    /// web page `AxUnsupported`, with nothing written, while it has no focus.
     pub fn set_value(&mut self, handle: AxHandle, text: &str) -> BackendResult<Delivered> {
         let element = self.acting(handle)?;
+        let is_unfocused = match self.server.read(element, SLICE_MS) {
+            Slice::Read(Some(read)) => {
+                TEXT_ROLES.contains(&read.role.as_str()) && read.focused != Some(true)
+            }
+            Slice::Read(None) => return Err(Refusal::bare(EngineCode::StaleRef)),
+            Slice::Hung => return Err(Refusal::bare(EngineCode::AxFailed)),
+        };
+        // A web page puts a value into the field that has the focus, whichever field it was sent
+        // to, and answers that all went well. Giving this one the focus here would bring the
+        // browser to the front; a click in the background does not.
+        if is_unfocused
+            && self
+                .server
+                .is_in_page(element, SLICE_MS)
+                .ok_or(Refusal::bare(EngineCode::AxFailed))?
+        {
+            return Err(unsupported());
+        }
         status(
             self.server
                 .set(element, "AXValue", AxValue::Text(text.to_owned())),
