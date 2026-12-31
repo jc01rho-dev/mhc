@@ -272,8 +272,10 @@ mod tests {
         let inlined = twice.matches('\u{e9}').count() * 2;
         assert!(inlined <= INLINE_BYTES, "{inlined}");
         assert!(inlined > INLINE_BYTES * 9 / 10, "{inlined}");
-        let (first, second) = task(&twice).split_once(' ').expect("two excerpts");
-        assert_eq!(first, second);
+        let body = task(&twice);
+        let mid = body.len() / 2;
+        assert_eq!(body.as_bytes()[mid], b' ');
+        assert_eq!(&body[..mid], &body[mid + 1..]);
     }
 
     #[test]
