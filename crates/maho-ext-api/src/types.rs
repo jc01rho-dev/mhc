@@ -8369,6 +8369,8 @@ pub struct ExtensionError {
 /// Additional session-owned events from agent-session.ts:312-494. Agent lifecycle events
 /// retain the real agent union; open records stay data, with no dependency on maho-core.
 #[derive(Clone, Debug)]
+// `Agent(AgentEvent)` is the largest variant; boxing it would touch every event matcher.
+#[allow(clippy::large_enum_variant)]
 pub enum AgentSessionEvent {
     Agent(AgentEvent),
     AgentEnd {
