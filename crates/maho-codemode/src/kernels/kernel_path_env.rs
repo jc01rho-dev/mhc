@@ -528,9 +528,12 @@ fn is_bash_like(path: &str) -> bool {
 
 // The WSL launcher is <SystemRoot>\System32\bash.exe (or Sysnative for a 32-bit process),
 // whatever the Windows directory is called; C:\Windows covers an environment without
-// SystemRoot.
+// SystemRoot. The Store puts a second one on PATH.
 fn is_wsl_launcher(path: &str, system_root: Option<&str>) -> bool {
     let file = comparable(path);
+    if file.ends_with(&comparable(r"\Microsoft\WindowsApps\bash.exe")) {
+        return true;
+    }
     let mut roots: Vec<&str> = vec![r"C:\Windows"];
     if let Some(root) = system_root.filter(|root| !root.is_empty()) {
         roots.push(root);
