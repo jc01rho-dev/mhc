@@ -3454,8 +3454,8 @@
     "hyperplan": [
       {
         "path": "SKILL.md",
-        "bytes": 27825,
-        "sha256": "c92097790b543ebceac048bb72db9a96d647c67bc1a28f7a4ea426e43d9e7bfe",
+        "bytes": 27915,
+        "sha256": "bcfa1d145f19108207910c3a7962f4cb4ef34646df1f0bd48ee96dea231b5bf1",
         "source": "packages/omo-senpi/skills/hyperplan/SKILL.md"
       }
     ],
