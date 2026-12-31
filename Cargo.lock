@@ -5821,6 +5821,7 @@ dependencies = [
  "maho-omo-computer-backend-fake",
  "maho-omo-computer-core",
  "maho-omo-computer-safety",
+ "schemars",
  "serde",
  "serde_json",
  "sha2",

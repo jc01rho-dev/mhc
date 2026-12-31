@@ -326,6 +326,21 @@ fn concrete_host_lookup_stamps_durable_identity_not_predecessor_route() {
         ..Default::default()
     });
     let task = started(harness.manager.start(&base_spec()));
+    // The lookup thread spawned at subscribe stamps the durable id once. Listen before the record
+    // gains a host session: if that thread runs after the mutation it can stamp first, and the
+    // event below then has nothing left to write.
+    let (identity_sent, identity_received) = std::sync::mpsc::channel();
+    let identity_store = harness.store.clone();
+    let identity_task = task.task_id.clone();
+    harness.store.set_mutation_listener(Some(Arc::new(move || {
+        if identity_store
+            .load(&identity_task)
+            .unwrap()
+            .is_some_and(|record| record.child_session_id.as_deref() == Some("durable-id"))
+        {
+            let _ = identity_sent.send(());
+        }
+    })));
     harness
         .store
         .mutate(&task.task_id, |fresh: &crate::state::TaskRecord| {
@@ -344,18 +359,6 @@ fn concrete_host_lookup_stamps_durable_identity_not_predecessor_route() {
             }
         })
         .unwrap();
-    let (identity_sent, identity_received) = std::sync::mpsc::channel();
-    let identity_store = harness.store.clone();
-    let identity_task = task.task_id.clone();
-    harness.store.set_mutation_listener(Some(Arc::new(move || {
-        if identity_store
-            .load(&identity_task)
-            .unwrap()
-            .is_some_and(|record| record.child_session_id.as_deref() == Some("durable-id"))
-        {
-            let _ = identity_sent.send(());
-        }
-    })));
     let fake = harness.in_process.wait_handle(&task.task_id);
     fake.emit(&ManagedChildEvent::of("session_info_changed"));
     identity_received.recv_timeout(super::fakes::WAIT).unwrap();

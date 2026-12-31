@@ -10,7 +10,7 @@ use maho_ext_api::{
     EventKind, EventResult, ExtensionApi, ExtensionEvent, FlagValue, SessionCompactEvent,
 };
 use senpi_task::{
-    completion::{CompletionRequest, ReconcileUnnotifiedNotificationsInput, TransitionReason},
+    completion::{CompletionRequest, ReconcileUnnotifiedNotificationsInput},
     manager::{AbortSignal, types::ListScope},
 };
 use std::{
@@ -607,6 +607,7 @@ impl TaskComponent {
         for kind in [
             EventKind::SessionStart,
             EventKind::SessionBeforeSwitch,
+            EventKind::SessionSwitchFailed,
             EventKind::SessionBeforeCompact,
             EventKind::SessionCompact,
             EventKind::SessionCompactFailed,
@@ -635,7 +636,7 @@ impl TaskComponent {
                                     .transitions
                                     .lock()
                                     .unwrap_or_else(PoisonError::into_inner)
-                                    .resolve(Some(session))
+                                    .on_session_start(Some(session))
                                     .map_err(|error| {
                                         maho_ext_api::ExtensionFailure::new(error.to_string())
                                     })?;
@@ -682,7 +683,8 @@ impl TaskComponent {
                                 }
                             }
                             ExtensionEvent::SessionBeforeSwitch { .. } => {
-                                component.bridge.abort();
+                                // The switch can still be refused or fail, so only what session_switch_failed
+                                // takes back happens here; session_shutdown ends the session's recovery.
                                 if let Some(rpc) =
                                     &*component.rpc.lock().unwrap_or_else(PoisonError::into_inner)
                                 {
@@ -692,7 +694,7 @@ impl TaskComponent {
                                     .transitions
                                     .lock()
                                     .unwrap_or_else(PoisonError::into_inner)
-                                    .mark(TransitionReason::SessionSwitching, Some(session));
+                                    .on_before_switch(Some(session));
                                 component
                                     .engine
                                     .runtime
@@ -700,13 +702,38 @@ impl TaskComponent {
                                     .unwrap_or_else(PoisonError::into_inner)
                                     .clear_ui();
                             }
-                            ExtensionEvent::SessionBeforeCompact(_) => component
-                                .transitions
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .mark(TransitionReason::Compacting, Some(session)),
-                            // SAFETY-DIVERGENCE(senpi session-transition-bridge.ts): upstream subscribes only to
-                            // session_before_compact/session_compact; resolve failed compactions so transitions clear and flush.
+                            ExtensionEvent::SessionSwitchFailed { .. } => {
+                                // The session stays open only when this failure closed the last pending
+                                // switch: the RPC and status return to it then, and a store error must
+                                // not leave the switch half undone.
+                                let failure = component
+                                    .transitions
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .on_switch_failed(Some(session));
+                                if failure.restored {
+                                    component.status.schedule_sync();
+                                    if let Some(rpc) =
+                                        &*component.rpc.lock().unwrap_or_else(PoisonError::into_inner)
+                                    {
+                                        rpc.attach();
+                                    }
+                                }
+                                if let Err(error) = failure.flush {
+                                    return Err(maho_ext_api::ExtensionFailure::new(
+                                        error.to_string(),
+                                    ));
+                                }
+                            }
+                            ExtensionEvent::SessionBeforeCompact(_) => {
+                                component
+                                    .transitions
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .on_before_compact(Some(session));
+                            }
+                            // A compaction ended: applied, refused, stopped or failed. Only the compaction
+                            // fact it belongs to is released; a switch or shutdown announced during it stays.
                             ExtensionEvent::SessionCompact(_)
                             | ExtensionEvent::SessionCompactFailed { .. } => {
                                 // Accepted compaction invalidates the task_output progress cache: the first
@@ -721,7 +748,7 @@ impl TaskComponent {
                                     .transitions
                                     .lock()
                                     .unwrap_or_else(PoisonError::into_inner)
-                                    .resolve(Some(session))
+                                    .on_compact(Some(session))
                                     .map_err(|error| {
                                         maho_ext_api::ExtensionFailure::new(error.to_string())
                                     })?;
@@ -763,7 +790,7 @@ impl TaskComponent {
                                     .transitions
                                     .lock()
                                     .unwrap_or_else(PoisonError::into_inner)
-                                    .mark(TransitionReason::SessionShutdown, Some(session));
+                                    .on_shutdown(Some(session));
                                 // Upstream order (DAG pauseForShutdown ran first via before_suspend): taskRpc.dispose,
                                 // clearUi, statusUi.dispose, leadPollers.shutdown, awaited emitShutdown, then suspend.
                                 // `dispose()` runs rpc/status/pollers in that order, then joins the resumption worker,

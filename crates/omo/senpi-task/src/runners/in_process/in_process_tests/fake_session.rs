@@ -29,6 +29,8 @@ struct FakeState {
     workpool_identity: Option<WorkpoolChildIdentity>,
     /// `kind:clientMessageId` for each identified input.
     identities: Vec<String>,
+    /// `kind:expand:asText:clientMessageId` for each input that carried text options.
+    text_options: Vec<String>,
     pending_work: Option<PendingAsyncWork>,
     idle: Option<bool>,
     hold_timing: Option<HoldTiming>,
@@ -161,6 +163,10 @@ impl FakeSession {
 
     pub(super) fn identities(&self) -> Vec<String> {
         self.lock().identities.clone()
+    }
+
+    pub(super) fn text_options(&self) -> Vec<String> {
+        self.lock().text_options.clone()
     }
 
     pub(super) fn cleared_queues(&self) -> usize {
@@ -336,6 +342,60 @@ impl ChildSession for FakeSession {
             .identities
             .push(format!("followUp:{}", identity.client_message_id));
         self.follow_up(text)
+    }
+
+    fn prompt_with_text_options(
+        &self,
+        text: &str,
+        identity: Option<&InputIdentity>,
+        options: &crate::runners::message_text::MessageTextOptions,
+    ) -> Result<(), HostError> {
+        self.lock().text_options.push(format!(
+            "prompt:{:?}:{}:{}",
+            options.expand_prompt_templates,
+            options.unknown_command_as_text,
+            identity.map_or("none", |identity| identity.client_message_id.as_str())
+        ));
+        match identity {
+            Some(identity) => self.prompt_with_identity(text, identity),
+            None => self.prompt(text),
+        }
+    }
+
+    fn steer_with_text_options(
+        &self,
+        text: &str,
+        identity: Option<&InputIdentity>,
+        options: &crate::runners::message_text::MessageTextOptions,
+    ) -> Result<(), HostError> {
+        self.lock().text_options.push(format!(
+            "steer:{:?}:{}:{}",
+            options.expand_prompt_templates,
+            options.unknown_command_as_text,
+            identity.map_or("none", |identity| identity.client_message_id.as_str())
+        ));
+        match identity {
+            Some(identity) => self.steer_with_identity(text, identity),
+            None => self.steer(text),
+        }
+    }
+
+    fn follow_up_with_text_options(
+        &self,
+        text: &str,
+        identity: Option<&InputIdentity>,
+        options: &crate::runners::message_text::MessageTextOptions,
+    ) -> Result<(), HostError> {
+        self.lock().text_options.push(format!(
+            "followUp:{:?}:{}:{}",
+            options.expand_prompt_templates,
+            options.unknown_command_as_text,
+            identity.map_or("none", |identity| identity.client_message_id.as_str())
+        ));
+        match identity {
+            Some(identity) => self.follow_up_with_identity(text, identity),
+            None => self.follow_up(text),
+        }
     }
 
     fn rebind_workpool_identity(

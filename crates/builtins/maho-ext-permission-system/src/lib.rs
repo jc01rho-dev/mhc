@@ -147,6 +147,7 @@ impl Drop for PendingRequest<'_> {
 async fn authorize_tool_call(
     state: &PolicyState,
     counter: &AtomicU64,
+    prompt_turn: &tokio::sync::Mutex<()>,
     event: &ToolCallEvent,
     ctx: &ExtensionContext,
     opener_refuses_approvals: bool,
@@ -264,51 +265,87 @@ async fn authorize_tool_call(
             // senpi#7572: a run whose designated answerer is not connected has nobody to ask, now or when a raised
             // prompt is settled because that answerer left.
             let no_answerer = ctx.ui.answerer() == Some("absent");
+            // senpi#9963: a UI that shows one dialog asks for several calls one after another. A second
+            // prompt would dismiss the first, which then reads as a "Deny" for both. The turn is held
+            // until this prompt's reply is applied.
+            let serialized =
+                ctx.has_ui && !no_answerer && !opener_refuses_approvals && ctx.ui.single_dialog();
+            let _turn = if serialized {
+                Some(prompt_turn.lock().await)
+            } else {
+                None
+            };
             // Row 267 / senpi `opener-approvals.ts`: `open_session.context.approvals="refuse"` declares that
             // nobody answers this session's prompts, so an Ask is refused (never prompted) even when a UI is bound.
             let reply = if ctx.has_ui && !no_answerer && !opener_refuses_approvals {
-                // A "Deny" refuses every other pending request of the session too (`PermissionService::reply`).
-                let other_pending = lock_state(state).as_ref().map_or(0, |policy| {
+                // Another call's "Deny" or "Allow always" answered this one while it waited for its turn.
+                // A state that is gone (retired or never attached) is not a settled request: prompt
+                // as before; the pending request's own outcome still decides the call.
+                let still_pending = lock_state(state).as_ref().is_none_or(|policy| {
                     policy
                         .service
                         .list()
                         .iter()
-                        .filter(|pending| {
-                            pending.session_id == request.session_id && pending.id != request.id
-                        })
-                        .count()
+                        .any(|pending| pending.id == request.id)
                 });
-                let shown =
-                    prompt::show_permission_prompt_with_pending(ctx, &request, other_pending).await;
-                if shown.reply == crate::types::Reply::Reject
-                    && shown.message.is_none()
-                    && ctx.ui.answerer() == Some("absent")
-                {
+                if !still_pending {
+                    // The request was settled while it waited: its recorded outcome (a Deny, or an
+                    // "Allow always" that covers it) arrives through `future` below, never as an
+                    // allow because no reply of this call's own is applied here.
+                    None
+                } else {
+                    // A "Deny" refuses every other pending request of the session too (`PermissionService::reply`).
+                    let other_pending = lock_state(state).as_ref().map_or(0, |policy| {
+                        policy
+                            .service
+                            .list()
+                            .iter()
+                            .filter(|pending| {
+                                pending.session_id == request.session_id && pending.id != request.id
+                            })
+                            .count()
+                    });
+                    let shown =
+                        prompt::show_permission_prompt_with_pending(ctx, &request, other_pending)
+                            .await;
+                    Some(
+                        if shown.reply == crate::types::Reply::Reject
+                            && shown.message.is_none()
+                            && ctx.ui.answerer() == Some("absent")
+                        {
+                            non_interactive::handle_no_ui_with(
+                                &request,
+                                preset_bound,
+                                &events::PermissionEventEmitter::default(),
+                                true,
+                            )
+                            .map_err(|error| ExtensionFailure::new(error.to_string()))?
+                        } else {
+                            shown
+                        },
+                    )
+                }
+            } else {
+                // The service already emitted asked; a private bus keeps it from being emitted twice.
+                Some(
                     non_interactive::handle_no_ui_with(
                         &request,
                         preset_bound,
                         &events::PermissionEventEmitter::default(),
-                        true,
+                        no_answerer,
                     )
-                    .map_err(|error| ExtensionFailure::new(error.to_string()))?
-                } else {
-                    shown
-                }
-            } else {
-                // The service already emitted asked; a private bus keeps it from being emitted twice.
-                non_interactive::handle_no_ui_with(
-                    &request,
-                    preset_bound,
-                    &events::PermissionEventEmitter::default(),
-                    no_answerer,
+                    .map_err(|error| ExtensionFailure::new(error.to_string()))?,
                 )
-                .map_err(|error| ExtensionFailure::new(error.to_string()))?
             };
             unanswered.id = None;
-            if let Some(policy) = lock_state(state).as_mut() {
+            if let Some(reply) = reply
+                && let Some(policy) = lock_state(state).as_mut()
+            {
                 policy.service.reply(reply);
             }
         }
+        // The request's recorded decision, including one another call settled while this call waited
+        // for its turn: an allowed request resolves `Ok`, a denied one errors and blocks the call.
         if let Err(error) = future.await {
             return Ok(Some(ToolCallEventResult {
                 block: Some(true),
@@ -362,6 +399,8 @@ impl Extension for PermissionSystem {
         let opener_refuses_approvals = context_refuses_approvals(&api.profile);
         let state: PolicyState = Arc::new(Mutex::new(None));
         let counter = Arc::new(AtomicU64::new(0));
+        // senpi#9963: serializes the prompts of a UI that shows one dialog at a time.
+        let prompt_turn: Arc<tokio::sync::Mutex<()>> = Arc::new(tokio::sync::Mutex::new(()));
         // senpi#7687: deny rules reach every entry grep, find, glob and ls walk; before session_start
         // attaches the service, every walked entry is left out.
         let walk_state = Arc::clone(&state);
@@ -381,6 +420,7 @@ impl Extension for PermissionSystem {
         let policy_state = Arc::clone(&state);
         let ask_state = Arc::clone(&state);
         let ask_counter = Arc::clone(&counter);
+        let ask_prompt_turn = Arc::clone(&prompt_turn);
         let dispatch_authorizer = dispatch_policy::create_dispatch_authorizer(
             Arc::new(move |request, ctx| {
                 // Read under the lock and let it go before parsing: the parser may re-enter this policy.
@@ -420,10 +460,21 @@ impl Extension for PermissionSystem {
                 ))
             }),
             Arc::new(move |event, ctx| {
-                let (state, counter) = (Arc::clone(&ask_state), Arc::clone(&ask_counter));
+                let (state, counter, prompt_turn) = (
+                    Arc::clone(&ask_state),
+                    Arc::clone(&ask_counter),
+                    Arc::clone(&ask_prompt_turn),
+                );
                 Box::pin(async move {
-                    authorize_tool_call(&state, &counter, &event, ctx, opener_refuses_approvals)
-                        .await
+                    authorize_tool_call(
+                        &state,
+                        &counter,
+                        &prompt_turn,
+                        &event,
+                        ctx,
+                        opener_refuses_approvals,
+                    )
+                    .await
                 })
             }),
         );
@@ -524,12 +575,14 @@ impl Extension for PermissionSystem {
         }));
         let call_state = Arc::clone(&state);
         let call_counter = Arc::clone(&counter);
+        let call_prompt_turn = Arc::clone(&prompt_turn);
         let call_runtime = api.runtime.clone();
         api.on(
             EventKind::ToolCall,
             Arc::new(move |event, ctx| {
                 let state = Arc::clone(&call_state);
                 let counter = Arc::clone(&call_counter);
+                let prompt_turn = Arc::clone(&call_prompt_turn);
                 let runtime = call_runtime.clone();
                 let authorizer = Arc::clone(&dispatch_authorizer);
                 Box::pin(async move {
@@ -556,9 +609,15 @@ impl Extension for PermissionSystem {
                         authorizer.as_ref(),
                     )
                     .map_err(|error| ExtensionFailure::new(error.to_string()))?;
-                    if let Some(blocked) =
-                        authorize_tool_call(&state, &counter, event, ctx, opener_refuses_approvals)
-                            .await?
+                    if let Some(blocked) = authorize_tool_call(
+                        &state,
+                        &counter,
+                        &prompt_turn,
+                        event,
+                        ctx,
+                        opener_refuses_approvals,
+                    )
+                    .await?
                     {
                         return Ok(EventResult::ToolCall(blocked));
                     }
@@ -818,6 +877,80 @@ mod tests {
             maho_ext_api::Theme::default()
         }
     }
+    /// A terminal-like UI that shows one dialog (senpi#9963): the first prompt stays open until the
+    /// test releases it, and every later prompt answers at once. A second prompt opened while the
+    /// first is shown would replace it in the real terminal.
+    struct SingleDialogUi {
+        prompts: Arc<std::sync::atomic::AtomicUsize>,
+        hold: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+        first_answer: &'static str,
+    }
+    impl ExtensionUi for SingleDialogUi {
+        fn single_dialog(&self) -> bool {
+            true
+        }
+        fn select<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a [String],
+            _: ExtensionUiDialogOptions,
+        ) -> UiFuture<'a, Option<String>> {
+            let prompt = self.prompts.fetch_add(1, Ordering::Relaxed) + 1;
+            if prompt == 1 {
+                let hold = self
+                    .hold
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                let answer = self.first_answer;
+                Box::pin(async move {
+                    if let Some(hold) = hold {
+                        let _ = hold.await;
+                    }
+                    Some(answer.to_owned())
+                })
+            } else {
+                Box::pin(async { Some("Allow once".to_owned()) })
+            }
+        }
+        fn confirm<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: ExtensionUiDialogOptions,
+        ) -> UiFuture<'a, bool> {
+            Box::pin(async { false })
+        }
+        fn input<'a>(
+            &'a self,
+            _: &'a str,
+            _: Option<&'a str>,
+            _: ExtensionUiDialogOptions,
+        ) -> UiFuture<'a, Option<String>> {
+            Box::pin(async { None })
+        }
+        fn notify(&self, _: &str, _: NotificationType) {}
+        fn set_status(&self, _: &str, _: Option<&str>) {}
+        fn set_widget(&self, _: &str, _: Option<WidgetContent>, _: ExtensionWidgetOptions) {}
+        fn set_header(&self, _: Option<ComponentFactory>) {}
+        fn set_footer(&self, _: Option<ComponentFactory>) {}
+        fn set_title(&self, _: &str) {}
+        fn paste_to_editor(&self, _: &str) {}
+        fn set_editor_text(&self, _: &str) {}
+        fn get_editor_text(&self) -> String {
+            String::new()
+        }
+        fn custom(
+            &self,
+            _: ComponentFactory,
+            _: CustomUiOptions,
+        ) -> maho_ext_api::ExtensionFuture<'_, maho_ext_api::JsonValue> {
+            Box::pin(async { Err(maho_ext_api::ExtensionFailure::new("no ui")) })
+        }
+        fn theme(&self) -> maho_ext_api::Theme {
+            maho_ext_api::Theme::default()
+        }
+    }
     struct NoModels;
     impl ModelRegistry for NoModels {
         fn get_all(&self) -> Vec<maho_ext_api::Model> {
@@ -926,6 +1059,192 @@ mod tests {
         }
     }
 
+    /// senpi#9963: a UI that shows one dialog asks for two calls one after another. The second call
+    /// waits for its turn instead of opening a prompt that would dismiss the first.
+    #[tokio::test]
+    async fn a_single_dialog_ui_asks_for_two_calls_one_after_another() {
+        use std::future::Future;
+        let agent_dir = tempfile::tempdir().expect("agent tempdir");
+        let project_dir = tempfile::tempdir().expect("project tempdir");
+        let state = setup_policy_with_ask_rule(agent_dir.path(), project_dir.path());
+        let counter = AtomicU64::new(0);
+        let prompt_turn = tokio::sync::Mutex::new(());
+        let prompts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (release_first, hold_first) = tokio::sync::oneshot::channel::<()>();
+        let ctx = base_context_with_ui(Arc::new(SingleDialogUi {
+            prompts: Arc::clone(&prompts),
+            hold: Mutex::new(Some(hold_first)),
+            first_answer: "Allow once",
+        }));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let first_event = bash_event();
+        let mut first = Box::pin(authorize_tool_call(
+            &state,
+            &counter,
+            &prompt_turn,
+            &first_event,
+            &ctx,
+            false,
+        ));
+        assert!(
+            first.as_mut().poll(&mut cx).is_pending(),
+            "the first prompt stays open"
+        );
+        assert_eq!(prompts.load(Ordering::Relaxed), 1);
+        let mut second_event = bash_event();
+        second_event.tool_call_id = "call-2".into();
+        let mut second = Box::pin(authorize_tool_call(
+            &state,
+            &counter,
+            &prompt_turn,
+            &second_event,
+            &ctx,
+            false,
+        ));
+        assert!(
+            second.as_mut().poll(&mut cx).is_pending(),
+            "the second call waits for its turn while the first prompt is open"
+        );
+        assert_eq!(
+            prompts.load(Ordering::Relaxed),
+            1,
+            "the second prompt must not open while the first is shown"
+        );
+        let _ = release_first.send(());
+        let first_result = first.await.expect("first call runs");
+        let second_result = second.await.expect("second call runs");
+        assert!(first_result.is_none_or(|result| result.block != Some(true)));
+        assert!(second_result.is_none_or(|result| result.block != Some(true)));
+        assert_eq!(prompts.load(Ordering::Relaxed), 2);
+    }
+
+    /// senpi#9963: a "Deny" answered for the first call refuses the second call that waited for its
+    /// turn. Its recorded reject arrives through the pending request's own channel, never as an
+    /// allow because this call has no reply of its own to apply.
+    #[tokio::test]
+    async fn a_deny_answered_while_a_call_waits_for_its_turn_blocks_it() {
+        use std::future::Future;
+        let agent_dir = tempfile::tempdir().expect("agent tempdir");
+        let project_dir = tempfile::tempdir().expect("project tempdir");
+        let state = setup_policy_with_ask_rule(agent_dir.path(), project_dir.path());
+        let counter = AtomicU64::new(0);
+        let prompt_turn = tokio::sync::Mutex::new(());
+        let prompts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (release_first, hold_first) = tokio::sync::oneshot::channel::<()>();
+        let ctx = base_context_with_ui(Arc::new(SingleDialogUi {
+            prompts: Arc::clone(&prompts),
+            hold: Mutex::new(Some(hold_first)),
+            first_answer: "Deny",
+        }));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let first_event = bash_event();
+        let mut first = Box::pin(authorize_tool_call(
+            &state,
+            &counter,
+            &prompt_turn,
+            &first_event,
+            &ctx,
+            false,
+        ));
+        assert!(
+            first.as_mut().poll(&mut cx).is_pending(),
+            "the first prompt stays open"
+        );
+        let mut second_event = bash_event();
+        second_event.tool_call_id = "call-2".into();
+        let mut second = Box::pin(authorize_tool_call(
+            &state,
+            &counter,
+            &prompt_turn,
+            &second_event,
+            &ctx,
+            false,
+        ));
+        assert!(
+            second.as_mut().poll(&mut cx).is_pending(),
+            "the second call waits for its turn while the first prompt is open"
+        );
+        let _ = release_first.send(());
+        let first_result = first
+            .await
+            .expect("no extension failure")
+            .expect("the denied call is blocked");
+        assert_eq!(first_result.block, Some(true));
+        let second_result = second
+            .await
+            .expect("no extension failure")
+            .expect("the deny recorded while it waited blocks the second call too");
+        assert_eq!(second_result.block, Some(true));
+        assert_eq!(
+            prompts.load(Ordering::Relaxed),
+            1,
+            "the second call is refused by the recorded deny, not by a prompt of its own"
+        );
+    }
+
+    /// senpi#9963: an "Allow always" answered for the first call settles the second call that waited
+    /// for its turn as allowed: it passes without a prompt of its own.
+    #[tokio::test]
+    async fn an_allow_always_answered_while_a_call_waits_for_its_turn_allows_it() {
+        use std::future::Future;
+        let agent_dir = tempfile::tempdir().expect("agent tempdir");
+        let project_dir = tempfile::tempdir().expect("project tempdir");
+        let state = setup_policy_with_ask_rule(agent_dir.path(), project_dir.path());
+        let counter = AtomicU64::new(0);
+        let prompt_turn = tokio::sync::Mutex::new(());
+        let prompts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (release_first, hold_first) = tokio::sync::oneshot::channel::<()>();
+        let ctx = base_context_with_ui(Arc::new(SingleDialogUi {
+            prompts: Arc::clone(&prompts),
+            hold: Mutex::new(Some(hold_first)),
+            first_answer: "Allow always",
+        }));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let first_event = bash_event();
+        let mut first = Box::pin(authorize_tool_call(
+            &state,
+            &counter,
+            &prompt_turn,
+            &first_event,
+            &ctx,
+            false,
+        ));
+        assert!(
+            first.as_mut().poll(&mut cx).is_pending(),
+            "the first prompt stays open"
+        );
+        let mut second_event = bash_event();
+        second_event.tool_call_id = "call-2".into();
+        let mut second = Box::pin(authorize_tool_call(
+            &state,
+            &counter,
+            &prompt_turn,
+            &second_event,
+            &ctx,
+            false,
+        ));
+        assert!(
+            second.as_mut().poll(&mut cx).is_pending(),
+            "the second call waits for its turn while the first prompt is open"
+        );
+        let _ = release_first.send(());
+        let first_result = first.await.expect("no extension failure");
+        assert!(
+            first_result.is_none_or(|result| result.block != Some(true)),
+            "an always-allow runs the first call"
+        );
+        let second_result = second.await.expect("no extension failure");
+        assert!(
+            second_result.is_none_or(|result| result.block != Some(true)),
+            "the always-allow covers the waiting call"
+        );
+        assert_eq!(
+            prompts.load(Ordering::Relaxed),
+            1,
+            "the waiting call is allowed by the recorded always-allow, not a second prompt"
+        );
+    }
+
     /// Row 267 / senpi `opener-approvals.ts`: `open_session.context.approvals="refuse"` declares that
     /// nobody answers this session's prompts, so an Ask is refused (never prompted) even with a UI.
     /// The spy UI counts `select` calls: 0 prompts proves the refuse branch was taken (removing it
@@ -941,10 +1260,17 @@ mod tests {
             prompts: Arc::clone(&prompts),
         }));
         assert!(ctx.has_ui, "precondition: UI is bound");
-        let result = authorize_tool_call(&state, &counter, &bash_event(), &ctx, true)
-            .await
-            .expect("no extension failure")
-            .expect("ask must be blocked");
+        let result = authorize_tool_call(
+            &state,
+            &counter,
+            &tokio::sync::Mutex::new(()),
+            &bash_event(),
+            &ctx,
+            true,
+        )
+        .await
+        .expect("no extension failure")
+        .expect("ask must be blocked");
         assert_eq!(result.block, Some(true));
         let reason = result.reason.unwrap_or_default();
         let lower = reason.to_lowercase();
@@ -974,9 +1300,16 @@ mod tests {
             prompts: Arc::clone(&prompts),
         }));
         assert!(ctx.has_ui, "precondition: UI is bound");
-        let result = authorize_tool_call(&state, &counter, &bash_event(), &ctx, false)
-            .await
-            .expect("no extension failure");
+        let result = authorize_tool_call(
+            &state,
+            &counter,
+            &tokio::sync::Mutex::new(()),
+            &bash_event(),
+            &ctx,
+            false,
+        )
+        .await
+        .expect("no extension failure");
         assert_eq!(
             prompts.load(Ordering::Relaxed),
             1,
@@ -1008,15 +1341,16 @@ mod tests {
         };
         let stopped_event = event("echo stopped", "call-1");
         let kept_event = event("echo kept", "call-2");
+        let prompt_turn = tokio::sync::Mutex::new(());
         let stopped = async {
             tokio::select! {
                 biased;
                 _ = stop_rx => {}
-                _ = authorize_tool_call(&state, &counter, &stopped_event, &ctx, false) => {}
+                _ = authorize_tool_call(&state, &counter, &prompt_turn, &stopped_event, &ctx, false) => {}
             }
             let _ = stopped_tx.send(());
         };
-        let kept = authorize_tool_call(&state, &counter, &kept_event, &ctx, false);
+        let kept = authorize_tool_call(&state, &counter, &prompt_turn, &kept_event, &ctx, false);
         let driver = async {
             let mut kept_answer = None;
             // Keep the stopped call's answer sender alive: dropping it would dismiss that prompt
@@ -1058,10 +1392,17 @@ mod tests {
         let ctx = base_context_with_ui(Arc::new(SpyUi {
             prompts: Arc::clone(&prompts),
         }));
-        let result = authorize_tool_call(&state, &counter, &bash_event(), &ctx, true)
-            .await
-            .expect("no extension failure")
-            .expect("deny rule must block");
+        let result = authorize_tool_call(
+            &state,
+            &counter,
+            &tokio::sync::Mutex::new(()),
+            &bash_event(),
+            &ctx,
+            true,
+        )
+        .await
+        .expect("no extension failure")
+        .expect("deny rule must block");
         assert_eq!(result.block, Some(true));
         assert_eq!(
             prompts.load(Ordering::Relaxed),
@@ -1079,9 +1420,16 @@ mod tests {
             setup_policy_with_rule(types::Action::Allow, agent_dir.path(), project_dir.path());
         let counter = AtomicU64::new(0);
         let ctx = base_context();
-        let result = authorize_tool_call(&state, &counter, &bash_event(), &ctx, true)
-            .await
-            .expect("no extension failure");
+        let result = authorize_tool_call(
+            &state,
+            &counter,
+            &tokio::sync::Mutex::new(()),
+            &bash_event(),
+            &ctx,
+            true,
+        )
+        .await
+        .expect("no extension failure");
         assert!(
             result.is_none(),
             "an explicitly allowed action must pass even when approvals are refused"

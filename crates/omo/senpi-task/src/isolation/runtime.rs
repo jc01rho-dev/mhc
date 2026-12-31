@@ -57,6 +57,14 @@ pub trait IsolationRuntime: Send + Sync {
     fn resolve_repo_root(&self, cwd: &Path) -> Option<PathBuf>;
     fn capture_baseline(&self, repo_root: &Path) -> Result<WorktreeBaseline, IsolationError>;
     fn ensure(&self, input: &EnsureInput) -> Result<IsolationHandle, IsolationError>;
+    /// Drop ignored nested repositories the clone never received; run before the child starts.
+    fn drop_uncloned_ignored_repos(
+        &self,
+        _isolation_dir: &Path,
+        baseline: WorktreeBaseline,
+    ) -> Result<WorktreeBaseline, IsolationError> {
+        Ok(baseline)
+    }
     fn capture_delta(
         &self,
         merged_dir: &Path,
@@ -134,6 +142,13 @@ impl CoreIsolationRuntime {
 }
 
 impl IsolationRuntime for CoreIsolationRuntime {
+    fn drop_uncloned_ignored_repos(
+        &self,
+        isolation_dir: &Path,
+        baseline: WorktreeBaseline,
+    ) -> Result<WorktreeBaseline, IsolationError> {
+        isolation_core::drop_uncloned_ignored_repos(isolation_dir, baseline)
+    }
     fn resolve_repo_root(&self, cwd: &Path) -> Option<PathBuf> {
         // git rev-parse --show-toplevel; any failure is not-a-git-checkout.
         let output = isolation_core::run_git(
