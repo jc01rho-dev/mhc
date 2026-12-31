@@ -238,26 +238,12 @@ async fn adopt(deps: &AccountCommandDependencies, replace: bool) -> Result<i32, 
     }
     // The marker is gone, so the keys go to the device service. The reply waits for it: a renewal can
     // end the sign-in.
-    if let Some(ds) = &deps.device_service {
-        match hand_over_sign_in(deps, ds.as_ref(), &adopted).await {
-            Ok(()) => {}
-            Err(HandOverFailure::Ended(code)) => {
-                return Ok(deps.reply(&json!({ "ended": { "code": code } }), AccountExit::Ended));
-            }
-            Err(HandOverFailure::Other(message)) => {
-                return session_failure(deps, &message).await;
-            }
-        }
+    if let Some(ds) = &deps.device_service
+        && let Err(code) = hand_over_sign_in(deps, ds.as_ref(), &adopted).await
+    {
+        return Ok(deps.reply(&json!({ "ended": { "code": code } }), AccountExit::Ended));
     }
     Ok(deps.reply(&reply, AccountExit::Ok))
-}
-
-/// Why handing the sign-in to the device service failed.
-enum HandOverFailure {
-    /// The renewal found the session ended: only a new sign-in helps.
-    Ended(String),
-    /// The hand-over could not finish for another reason.
-    Other(String),
 }
 
 /// The renewal of a stored sign-in for the hand-off: only a sign-in that names no account needs its
@@ -297,12 +283,12 @@ fn renew_for_hand_over<'a>(
 
 /// Hands a stored sign-in to the device service, which renews it only when it needs its token. A
 /// renewal that finds the session ended has discarded the stored sign-in, so that is returned as an
-/// error: the caller must not report success.
+/// error with its code: the caller must not report success.
 async fn hand_over_sign_in(
     deps: &AccountCommandDependencies,
     device_service: &dyn DeviceServiceHandoff,
     credentials: &Credentials,
-) -> Result<(), HandOverFailure> {
+) -> Result<(), String> {
     let ended = Arc::new(Mutex::new(None));
     device_service
         .adopt(
@@ -315,7 +301,7 @@ async fn hand_over_sign_in(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take();
     match code {
-        Some(code) => Err(HandOverFailure::Ended(code)),
+        Some(code) => Err(code),
         None => Ok(()),
     }
 }
