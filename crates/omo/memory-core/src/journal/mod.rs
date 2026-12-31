@@ -3,6 +3,7 @@
 pub mod cursor;
 pub mod entries;
 pub mod lock;
+pub(crate) mod lock_file;
 pub mod store;
 pub mod sweep;
 
