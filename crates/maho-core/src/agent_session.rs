@@ -29814,6 +29814,7 @@ impl AgentSession {
         lock(&self.mcp_wire_status_retention).take();
         lock(&self.extension_rpc_event_forwarding).take();
         lock(&self.extension_rpc_event_listeners).clear();
+        *lock(&self.control_endpoint_host) = None;
         {
             // senpi#7785 (PR #7801, ledger row 150): a bare dispose() delivers `session_shutdown` before retiring the
             // generation, so a built-in timer (the handoff hint's prompt-cache ping) stops with the session instead
@@ -29840,6 +29841,7 @@ impl AgentSession {
                 runner.invalidate(
                     "This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx after ctx.newSession(), ctx.fork(), ctx.switchSession(), or ctx.reload(). For newSession, fork, and switchSession, move post-replacement work into withSession and use the ctx passed to withSession. For reload, do not use the old ctx after await ctx.reload().",
                 );
+                let _ = runner.runtime.dispose_providers();
             }
         }
         // In-process offload jobs are closed with the child: replacement awaits both before the next session runs.
@@ -29878,6 +29880,11 @@ impl AgentSession {
             state.base_system_prompt = String::new();
             state.resolved_system_prompt = None;
             state.abort_provenance = Default::default();
+            state.extension_runner_snapshot = None;
+            state.extension_tool_context = None;
+            state.extension_command_catalog = None;
+            state.extension_bound_ui = None;
+            state.extension_commands.clear();
         }
         self.with_session_manager_mut(|manager| manager.dispose());
         maho_tool_child::allocator::reclaim_unused_heap();

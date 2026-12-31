@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use memory_core::sync::crypto::trust_pin::{PinLoad, forget_trust_anchor, load_trust_anchor};
 use serde_json::{Value, json};
@@ -16,7 +16,9 @@ use crate::account_store::{
     retire_sync_pin_on_discard, signed_out_marker_path, write_signed_out_marker,
 };
 use crate::context::{LineSink, RemoteContext};
-use crate::device_service_handoff::{CliDeviceServiceHandoff, DeviceServiceHandoff};
+use crate::device_service_handoff::{
+    CliDeviceServiceHandoff, DeviceServiceHandoff, HandOverRenew, HandOverRenewError,
+};
 use crate::sync_status::sync_marks_dir;
 
 pub const ACCOUNT_USAGE: &str = "usage: omo account show [--account <id>]|adopt [--replace]|token|export|forget [--device <id>]|devices [revoke <id>]|sign-in [--stdin|--check]|retire-sync --account <id>|store status|enable|disable [--discard]";
@@ -234,11 +236,88 @@ async fn adopt(deps: &AccountCommandDependencies, replace: bool) -> Result<i32, 
     if let Some(storage) = deps.store.storage() {
         reply["storage"] = Value::String(storage.into());
     }
-    let code = deps.reply(&reply, AccountExit::Ok);
+    // The marker is gone, so the keys go to the device service. The reply waits for it: a renewal can
+    // end the sign-in.
     if let Some(ds) = &deps.device_service {
-        ds.adopt(&adopted).await;
+        match hand_over_sign_in(deps, ds.as_ref(), &adopted).await {
+            Ok(()) => {}
+            Err(HandOverFailure::Ended(code)) => {
+                return Ok(deps.reply(&json!({ "ended": { "code": code } }), AccountExit::Ended));
+            }
+            Err(HandOverFailure::Other(message)) => {
+                return session_failure(deps, &message).await;
+            }
+        }
     }
-    Ok(code)
+    Ok(deps.reply(&reply, AccountExit::Ok))
+}
+
+/// Why handing the sign-in to the device service failed.
+enum HandOverFailure {
+    /// The renewal found the session ended: only a new sign-in helps.
+    Ended(String),
+    /// The hand-over could not finish for another reason.
+    Other(String),
+}
+
+/// The renewal of a stored sign-in for the hand-off: only a sign-in that names no account needs its
+/// token. `None` once signed out; a session the account service ended is recorded in `ended` and
+/// returned as [`HandOverRenewError::Ended`].
+fn renew_for_hand_over<'a>(
+    deps: &'a AccountCommandDependencies,
+    ended: Arc<Mutex<Option<String>>>,
+) -> HandOverRenew<'a> {
+    Box::new(
+        move || -> BoxFuture<'a, Result<Option<Credentials>, HandOverRenewError>> {
+            Box::pin(async move {
+                match access_token(deps).await {
+                    Ok(AccessToken::Token(current)) => Ok(Some(*current)),
+                    Ok(AccessToken::SignedOut) => Ok(None),
+                    Ok(AccessToken::Ended(code)) => {
+                        *ended
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            Some(code.clone());
+                        Err(HandOverRenewError::Ended(format!(
+                            "the account service ended this sign-in ({code})"
+                        )))
+                    }
+                    Ok(AccessToken::Uncertain(_) | AccessToken::Failure) => Err(
+                        HandOverRenewError::Other("the sign-in could not be renewed now".into()),
+                    ),
+                    Ok(AccessToken::TermsNotAccepted) => {
+                        Err(HandOverRenewError::Other(TERMS_NOT_ACCEPTED_MESSAGE.into()))
+                    }
+                    Err(error) => Err(HandOverRenewError::Other(error.message().to_owned())),
+                }
+            })
+        },
+    )
+}
+
+/// Hands a stored sign-in to the device service, which renews it only when it needs its token. A
+/// renewal that finds the session ended has discarded the stored sign-in, so that is returned as an
+/// error: the caller must not report success.
+async fn hand_over_sign_in(
+    deps: &AccountCommandDependencies,
+    device_service: &dyn DeviceServiceHandoff,
+    credentials: &Credentials,
+) -> Result<(), HandOverFailure> {
+    let ended = Arc::new(Mutex::new(None));
+    device_service
+        .adopt(
+            credentials,
+            Some(renew_for_hand_over(deps, Arc::clone(&ended))),
+        )
+        .await;
+    let code = ended
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    match code {
+        Some(code) => Err(HandOverFailure::Ended(code)),
+        None => Ok(()),
+    }
 }
 
 const REVOKING_CODES: [&str; 5] = [
