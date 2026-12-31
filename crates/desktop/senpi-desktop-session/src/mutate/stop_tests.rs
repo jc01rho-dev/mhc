@@ -304,8 +304,9 @@ fn consent_that_outlives_the_request_sends_no_input() {
 
 #[test]
 fn requests_without_input_and_refused_requests_never_ask_for_consent() {
-    // Given
+    // Given: raising a window needs this session's foreground control grant
     let mut harness = harness(&json!({}));
+    harness.process(grant_control("one")).expect("grants");
     let reference = harness.focused_ref();
     let without_input = [
         Op::AxPerform(AxPerformParams {
