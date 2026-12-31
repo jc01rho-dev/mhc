@@ -28,8 +28,9 @@ thread_local! {
 
 tokio::task_local! {
     static EXTENSION_EVENT_SIGNAL: maho_ext_api::AbortSignal;
-    /// Set while a turn that holds `prompt_admission` runs its own before_agent_start handlers.
-    static PROMPT_PREPARATION: ();
+    /// The session (`Arc::as_ptr`) whose turn holds `prompt_admission` while its own
+    /// before_agent_start handlers run.
+    static PROMPT_PREPARATION: usize;
     static EXTENSION_COMPACTION_PREPARATION: maho_ext_api::CompactionPreparationDetails;
     static NESTED_TOOL_SCOPE: (String, Arc<Mutex<crate::session_record::NestedCallRecorder>>, Arc<AtomicU64>);
     static NESTED_TOOL_QUEUE_HELD: bool;
@@ -4148,15 +4149,19 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
                     return Ok(maho_ext_api::ApplyCompactionResult::Stale);
                 }
             }
+            let preparing_session = Arc::as_ptr(&session.inner) as usize;
             let _admission = match session.prompt_admission.try_lock() {
                 Ok(admission) if !session.is_streaming() => Some(admission),
                 // before_agent_start: the turn being prepared holds admission and no run is active yet.
-                _ if PROMPT_PREPARATION.try_with(|_| ()).is_ok() && !session.is_streaming() => None,
+                _ if PROMPT_PREPARATION
+                    .try_with(|id| *id == preparing_session)
+                    .unwrap_or(false)
+                    && !session.is_streaming() =>
+                {
+                    None
+                }
                 _ => return reject_before_execution("Compaction did not apply: session busy"),
             };
-            if session.is_streaming() {
-                return reject_before_execution("Compaction did not apply: session busy");
-            }
             // senpi#5510: the revision was checked before the admission lock, so another caller on
             // another thread may have appended a compaction before this apply took the lock. Re-check it.
             if options
@@ -11898,23 +11903,24 @@ impl AgentSession {
             guard.at("before_agent_start");
         }
         // A before_agent_start compaction applies under the admission this prompt holds.
-        let before_agent_start = PROMPT_PREPARATION.scope((), async {
-            let mut runner = self.extension_runner.lock().await.clone();
-            match runner.as_mut() {
-                Some(runner) => runner
-                    .emit_before_agent_start(maho_ext_api::BeforeAgentStartEvent {
-                        prompt: text.clone(),
-                        images: images.clone(),
-                        system_prompt: base_system_prompt,
-                        trigger: "prompt".into(),
-                        preview: false,
-                        system_prompt_options: self.extension_system_prompt_options(),
-                    })
-                    .await
-                    .map_err(|error| error.to_string()),
-                None => Ok(None),
-            }
-        });
+        let before_agent_start =
+            PROMPT_PREPARATION.scope(Arc::as_ptr(&self.inner) as usize, async {
+                let mut runner = self.extension_runner.lock().await.clone();
+                match runner.as_mut() {
+                    Some(runner) => runner
+                        .emit_before_agent_start(maho_ext_api::BeforeAgentStartEvent {
+                            prompt: text.clone(),
+                            images: images.clone(),
+                            system_prompt: base_system_prompt,
+                            trigger: "prompt".into(),
+                            preview: false,
+                            system_prompt_options: self.extension_system_prompt_options(),
+                        })
+                        .await
+                        .map_err(|error| error.to_string()),
+                    None => Ok(None),
+                }
+            });
         let Some(before) = race_prep_abort(&prep_signal, before_agent_start).await else {
             self.state()
                 .pending_next_turn_messages
@@ -29043,23 +29049,26 @@ impl AgentSession {
             let base_system_prompt = self.state().base_system_prompt.clone();
             self.prompt_cache_prefix_builds.cancel_all();
             // A before_agent_start compaction applies under the admission this turn holds.
-            let before_agent_start = Box::pin(PROMPT_PREPARATION.scope((), async {
-                let mut runner = self.extension_runner.lock().await.clone();
-                match runner.as_mut() {
-                    Some(runner) => runner
-                        .emit_before_agent_start(maho_ext_api::BeforeAgentStartEvent {
-                            prompt,
-                            images: None,
-                            system_prompt: base_system_prompt,
-                            trigger: if delivery { "delivery" } else { "extension" }.into(),
-                            preview: false,
-                            system_prompt_options: self.extension_system_prompt_options(),
-                        })
-                        .await
-                        .map_err(|error| error.to_string()),
-                    None => Ok(None),
-                }
-            }));
+            let before_agent_start = Box::pin(PROMPT_PREPARATION.scope(
+                Arc::as_ptr(&self.inner) as usize,
+                async {
+                    let mut runner = self.extension_runner.lock().await.clone();
+                    match runner.as_mut() {
+                        Some(runner) => runner
+                            .emit_before_agent_start(maho_ext_api::BeforeAgentStartEvent {
+                                prompt,
+                                images: None,
+                                system_prompt: base_system_prompt,
+                                trigger: if delivery { "delivery" } else { "extension" }.into(),
+                                preview: false,
+                                system_prompt_options: self.extension_system_prompt_options(),
+                            })
+                            .await
+                            .map_err(|error| error.to_string()),
+                        None => Ok(None),
+                    }
+                },
+            ));
             let before =
                 delivery_gate(delivery, DeliveryGate::BeforeAgentStart, before_agent_start).await?;
             if user_abort_generation != self.user_abort_generation.load(Ordering::SeqCst) {

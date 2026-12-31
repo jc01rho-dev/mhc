@@ -53,9 +53,9 @@ pub fn apply_attach_args(args: &mut Args) {
             "--attach uses the endpoint's session configuration; omit model, prompt configuration and export options",
         );
     }
-    if args.no_memory || args.no_memory_lanes || args.no_mcp {
+    if args.no_memory || args.no_mcp {
         errors.push(
-            "--attach uses the extensions the endpoint's session runs with; omit --no-memory, --no-memory-lanes and --no-mcp",
+            "--attach uses the extensions the endpoint's session runs with; omit --no-memory and --no-mcp",
         );
     }
     for message in errors {
@@ -152,7 +152,7 @@ mod tests {
             argv.extend_from_slice(extra);
             errors(&parse(&argv)).join("|")
         };
-        for flag in ["--no-memory", "--no-memory-lanes", "--no-mcp"] {
+        for flag in ["--no-memory", "--no-mcp"] {
             assert!(diagnostics(&[flag]).contains(flag), "{flag}");
         }
     }

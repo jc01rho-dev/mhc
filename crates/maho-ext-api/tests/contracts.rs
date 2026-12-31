@@ -160,7 +160,6 @@ fn child_permissions_read_the_session_flags_and_fail_on_a_retired_runtime() {
     assert_eq!(read.rules, None);
     assert_eq!(read.args(), ["--permission-preset", "read-only"]);
     runtime.set_flag(NO_MEMORY_FLAG, FlagValue::Boolean(true));
-    runtime.set_flag(NO_MEMORY_LANES_FLAG, FlagValue::Boolean(true));
     runtime.set_flag(NO_MCP_FLAG, FlagValue::Boolean(true));
     assert_eq!(
         ChildPermissions::read(&runtime).expect("live").args(),
@@ -168,7 +167,6 @@ fn child_permissions_read_the_session_flags_and_fail_on_a_retired_runtime() {
             "--permission-preset",
             "read-only",
             "--no-memory",
-            "--no-memory-lanes",
             "--no-mcp"
         ]
     );
@@ -188,6 +186,8 @@ fn child_permissions_serialize_under_the_scheduled_job_field_names() {
         preset: Some("read-only".into()),
         rules: Some("bash=deny".into()),
         exclude_tools: vec!["computer".into()],
+        no_memory: true,
+        no_mcp: true,
         ..ChildPermissions::default()
     };
     assert_eq!(
@@ -196,6 +196,8 @@ fn child_permissions_serialize_under_the_scheduled_job_field_names() {
             "permissionPreset": "read-only",
             "permission": "bash=deny",
             "excludeTools": ["computer"],
+            "noMemory": true,
+            "noMcp": true,
         })
     );
     assert_eq!(
@@ -206,7 +208,9 @@ fn child_permissions_serialize_under_the_scheduled_job_field_names() {
             "--permission-preset",
             "read-only",
             "--permission",
-            "bash=deny"
+            "bash=deny",
+            "--no-memory",
+            "--no-mcp"
         ]
     );
     assert_eq!(

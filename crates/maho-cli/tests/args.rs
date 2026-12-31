@@ -95,7 +95,6 @@ fn parses_the_memory_and_mcp_switches_apart_from_no_extensions() {
             ..Default::default()
         };
     assert_eq!(switches(&["--no-memory"]), only(false, true, false));
-    assert!(switches(&["--no-memory-lanes"]).no_memory_lanes);
     assert_eq!(switches(&["--no-mcp"]), only(false, false, true));
     assert_eq!(switches(&["--no-extensions"]), only(true, false, false));
     let value = parse(&["--no-memory", "--no-mcp", "hello"]);

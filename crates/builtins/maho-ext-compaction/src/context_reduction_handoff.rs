@@ -4,7 +4,7 @@ use maho_ext_api::{
     ExtensionApi, ExtensionContext, ExtensionFailure, NotificationType, SendMessageOptions,
     ToolContent,
 };
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -20,6 +20,10 @@ const RETRY_DELAYS: [Duration; 3] = [
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ActiveHandoff {
+    /// The request generation; a late callback or retry of an earlier one is ignored.
+    id: usize,
+    /// The activity generation when the request started; another turn or compaction cancels a retry.
+    activity: usize,
     session_id: String,
     leaf: Option<String>,
 }
@@ -34,6 +38,10 @@ pub struct ReductionHandoff {
     failures: Arc<AtomicUsize>,
     /// Counts requests, so a retry knows a later one took over.
     requests: Arc<AtomicUsize>,
+    /// Counts turns and compactions other than our own resume, so a retry waits for none.
+    activity: Arc<AtomicUsize>,
+    /// A retry timer is waiting to resume the paused task.
+    retry_scheduled: Arc<AtomicBool>,
 }
 
 pub fn create_reduction_handoff(
@@ -46,6 +54,8 @@ pub fn create_reduction_handoff(
         active: Arc::default(),
         failures: Arc::default(),
         requests: Arc::default(),
+        activity: Arc::default(),
+        retry_scheduled: Arc::default(),
     }
 }
 
@@ -58,9 +68,20 @@ impl ReductionHandoff {
     }
 
     pub fn reset(&self) {
+        let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
         self.requests.fetch_add(1, Ordering::SeqCst);
         self.failures.store(0, Ordering::SeqCst);
-        *self.active.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        self.retry_scheduled.store(false, Ordering::SeqCst);
+        *active = None;
+    }
+
+    /// A turn or compaction ran while a failed handoff waited to retry: the task is no longer
+    /// stopped where the handoff left it, so the pending retry is cancelled.
+    pub fn note_turn_activity(&self) {
+        self.activity.fetch_add(1, Ordering::SeqCst);
+        if self.retry_scheduled.swap(false, Ordering::SeqCst) {
+            self.failures.store(0, Ordering::SeqCst);
+        }
     }
 
     /// The compaction that paused the task failed: resumes the task after a wait, unless the user
@@ -71,31 +92,60 @@ impl ReductionHandoff {
         request: &ActiveHandoff,
         failure: &ExtensionFailure,
     ) {
-        if failure.code.as_deref() == Some(COMPACTION_USER_ABORT_CODE) {
-            self.failures.store(0, Ordering::SeqCst);
-            return;
+        enum Next {
+            Done,
+            Stop,
+            Wait(Duration),
         }
-        let failed = self.failures.fetch_add(1, Ordering::SeqCst);
-        let Some(delay) = RETRY_DELAYS.get(failed).copied() else {
-            self.failures.store(0, Ordering::SeqCst);
-            context.ui.notify(
+        // Decided under the active latch so a reset cannot land between the checks and the count.
+        let next = {
+            let _active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.requests.load(Ordering::SeqCst) != request.id {
+                Next::Done
+            } else if self.activity.load(Ordering::SeqCst) != request.activity {
+                self.failures.store(0, Ordering::SeqCst);
+                Next::Done
+            } else if failure.code.as_deref() == Some(COMPACTION_USER_ABORT_CODE) {
+                self.failures.store(0, Ordering::SeqCst);
+                Next::Done
+            } else {
+                let failed = self.failures.fetch_add(1, Ordering::SeqCst);
+                match RETRY_DELAYS.get(failed).copied() {
+                    Some(delay) => {
+                        self.retry_scheduled.store(true, Ordering::SeqCst);
+                        Next::Wait(delay)
+                    }
+                    None => {
+                        self.failures.store(0, Ordering::SeqCst);
+                        Next::Stop
+                    }
+                }
+            }
+        };
+        match next {
+            Next::Done => {}
+            Next::Stop => context.ui.notify(
                 &format!(
                     "The task is stopped: its context could not be compacted ({}). Run /compact, then send a message to go on.",
                     failure.message
                 ),
                 NotificationType::Error,
-            );
-            return;
-        };
-        let (handoff, context, request) = (self.clone(), context.clone(), request.clone());
-        let current = self.requests.load(Ordering::SeqCst);
-        tokio::spawn(async move {
-            tokio::time::sleep(delay).await;
-            // A turn that runs, or ran into another handoff, already went on with the task.
-            if handoff.requests.load(Ordering::SeqCst) == current && (context.is_idle_fn)() {
-                resume(&handoff.api, &context, &request);
+            ),
+            Next::Wait(delay) => {
+                let (handoff, context, request) = (self.clone(), context.clone(), request.clone());
+                tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    // A turn that runs, or ran into another handoff or compaction, already went on with the task.
+                    if handoff.requests.load(Ordering::SeqCst) == request.id
+                        && handoff.activity.load(Ordering::SeqCst) == request.activity
+                        && handoff.retry_scheduled.swap(false, Ordering::SeqCst)
+                        && (context.is_idle_fn)()
+                    {
+                        resume(&handoff.api, &context, &request);
+                    }
+                });
             }
-        });
+        }
     }
 
     pub fn request(&self, context: &ExtensionContext) -> Result<(), ExtensionFailure> {
@@ -106,11 +156,12 @@ impl ReductionHandoff {
                 return context.abort(Some(AbortSource::System));
             }
             let request = ActiveHandoff {
+                id: self.requests.fetch_add(1, Ordering::SeqCst) + 1,
+                activity: self.activity.load(Ordering::SeqCst),
                 session_id: context.session_manager.session_id().to_owned(),
                 leaf: context.session_manager.get_leaf_id(),
             };
             *active = Some(request.clone());
-            self.requests.fetch_add(1, Ordering::SeqCst);
             request
         };
         let on_error = {

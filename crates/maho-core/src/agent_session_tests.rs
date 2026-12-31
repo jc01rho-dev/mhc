@@ -40558,3 +40558,86 @@ async fn a_custom_message_turn_applies_its_own_before_agent_start_compaction() {
         .collect();
     assert_eq!(kinds, ["compaction"]);
 }
+
+/// A before_agent_start compaction aimed at another session runs only under that session's own
+/// admission: preparing this session must not let it bypass the admission the other holds.
+#[tokio::test]
+async fn another_sessions_prompt_preparation_does_not_bypass_this_sessions_admission() {
+    let (session_b, _provider) = faux_compaction_session().await;
+    let first_kept_entry_id = session_b
+        .with_session_manager(|manager| manager.entries())
+        .iter()
+        .find_map(|entry| entry["id"].as_str().map(str::to_owned))
+        .expect("entry");
+    let admission_b = session_b.prompt_admission.lock().await;
+    let actions_b = session_b.extension_context_actions();
+    let results = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&results);
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:cross-session-compaction>",
+        session_b.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::BeforeAgentStart,
+        vec![Arc::new(move |_, _| {
+            let actions = Arc::clone(&actions_b);
+            let captured = Arc::clone(&captured);
+            let first_kept_entry_id = first_kept_entry_id.clone();
+            Box::pin(async move {
+                use maho_ext_api::ExtensionContextActions;
+                let applied = actions
+                    .apply_compaction(
+                        maho_ext_api::CompactionResult {
+                            summary: "digest".to_owned(),
+                            first_kept_entry_id,
+                            tokens_before: 100,
+                            details: None,
+                        },
+                        maho_ext_api::ApplyCompactionOptions {
+                            reason: maho_ext_api::CompactionReason::Extension,
+                            expected_revision: None,
+                            expected_warm_anchor: None,
+                            signal: None,
+                        },
+                    )
+                    .await?;
+                lock(&captured).push(applied);
+                Ok(maho_ext_api::EventResult::None)
+            })
+        })],
+    );
+    let session_a = retry_session(
+        vec![maho_ai::providers::faux::faux_assistant_message(
+            "done",
+            Default::default(),
+        )],
+        0,
+    );
+    session_a
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session_a),
+        ))
+        .await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        session_a.prompt("go", Default::default()),
+    )
+    .await
+    .expect("bounded prompt")
+    .expect("prompt");
+    assert_eq!(
+        *lock(&results),
+        [maho_ext_api::ApplyCompactionResult::Rejected]
+    );
+    drop(admission_b);
+    assert!(
+        session_b
+            .with_session_manager(|manager| manager.entries())
+            .iter()
+            .all(|entry| entry["type"] != "compaction")
+    );
+}

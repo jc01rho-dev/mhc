@@ -55,7 +55,6 @@ pub struct Args {
     pub extensions: Vec<String>,
     pub no_extensions: bool,
     pub no_memory: bool,
-    pub no_memory_lanes: bool,
     pub no_mcp: bool,
     pub print: bool,
     pub export: Option<String>,
@@ -147,7 +146,6 @@ impl Args {
         super::default_extensions::ExtensionSwitches {
             no_extensions: self.no_extensions,
             no_memory: self.no_memory,
-            no_memory_lanes: self.no_memory_lanes,
             no_mcp: self.no_mcp,
         }
     }
@@ -274,7 +272,6 @@ fn recognized_option(arg: &str, options: ParseArgsOptions<'_>) -> bool {
                 | "--no-extensions"
                 | "-ne"
                 | "--no-memory"
-                | "--no-memory-lanes"
                 | "--no-mcp"
                 | "--no-skills"
                 | "-ns"
@@ -349,7 +346,6 @@ pub fn parse_args_with_options(
             "--no-builtin-tools" | "-nbt" => result.no_builtin_tools = true,
             "--no-extensions" | "-ne" => result.no_extensions = true,
             "--no-memory" => result.no_memory = true,
-            "--no-memory-lanes" => result.no_memory_lanes = true,
             "--no-mcp" => result.no_mcp = true,
             "--no-skills" | "-ns" => result.no_skills = true,
             "--no-prompt-templates" | "-np" => result.no_prompt_templates = true,

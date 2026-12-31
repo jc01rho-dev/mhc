@@ -1052,3 +1052,59 @@ async fn a_failed_handoff_resumes_the_task_and_finally_says_it_stopped() {
     wait(60).await;
     assert!(sent().is_empty(), "the session moved on");
 }
+
+/// A turn or compaction that runs while a retry waits cancels the retry and resets the failure
+/// streak, and a late callback from a replaced request no longer owns the active handoff.
+#[tokio::test(start_paused = true)]
+async fn a_turn_during_a_retry_wait_cancels_it_and_a_stale_callback_is_ignored() {
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let actions = Arc::new(Actions::new(default_settings(), 1, 2, Arc::clone(&order)));
+    let session = Arc::new(Session {
+        actions: Arc::clone(&actions),
+        branch: Vec::new(),
+    });
+    let ctx = context(session, Arc::new(Registry::new(order, Vec::new())), None);
+    let handoff = maho_ext_compaction::context_reduction_handoff::create_reduction_handoff(
+        Arc::new(register(no_tools())),
+        "",
+    );
+    let sent = || SENT.with_borrow_mut(std::mem::take);
+    let wait =
+        |seconds: u64| tokio::time::sleep(std::time::Duration::from_millis(seconds * 1000 + 1));
+
+    // A failed handoff waits 2s; another turn starts during that wait.
+    handoff.request(&ctx).expect("request");
+    let failed = lock(&actions.requested).pop().expect("compaction");
+    failed.on_error.expect("error callback")(ExtensionFailure::new("503"));
+    assert!(!handoff.is_pending());
+    handoff.note_turn_activity();
+    wait(60).await;
+    assert!(sent().is_empty(), "another turn already went on");
+
+    // The failure streak was reset, so the next failure waits 2s again.
+    handoff.request(&ctx).expect("request");
+    let failed = lock(&actions.requested).pop().expect("compaction");
+    failed.on_error.expect("error callback")(ExtensionFailure::new("503"));
+    wait(1).await;
+    assert!(sent().is_empty());
+    wait(1).await;
+    assert_eq!(sent(), ["senpi.context-reduction.resume"]);
+
+    // A late callback from the replaced request must not clear the newer request.
+    handoff.request(&ctx).expect("request");
+    let first = lock(&actions.requested).pop().expect("first compaction");
+    handoff.reset();
+    handoff.request(&ctx).expect("second request");
+    let second = lock(&actions.requested).pop().expect("second compaction");
+    first.on_error.expect("first error callback")(ExtensionFailure::new("late"));
+    assert!(
+        handoff.is_pending(),
+        "the late callback released the newer request"
+    );
+    assert!(sent().is_empty());
+    second.on_error.expect("second error callback")(ExtensionFailure::new("503"));
+    assert!(!handoff.is_pending());
+    handoff.reset();
+    wait(60).await;
+    assert!(sent().is_empty());
+}

@@ -30,7 +30,6 @@ const UNAPPLIED_FLAGS: &[UnappliedFlag] = &[
     }),
     ("--no-extensions", |parsed| parsed.no_extensions),
     ("--no-memory", |parsed| parsed.no_memory),
-    ("--no-memory-lanes", |parsed| parsed.no_memory_lanes),
     ("--no-mcp", |parsed| parsed.no_mcp),
     ("--skill", |parsed| !parsed.skills.is_empty()),
     ("--no-skills", |parsed| parsed.no_skills),
@@ -435,7 +434,6 @@ mod tests {
     async fn refuses_the_memory_and_mcp_switches_for_a_held_session() {
         let args = Args {
             no_memory: true,
-            no_memory_lanes: true,
             no_mcp: true,
             ..Default::default()
         };
@@ -443,8 +441,6 @@ mod tests {
             .await
             .expect("refused");
         assert!(matches!(refused, HeldSessionAttachPlan::Refusal(ref msg)
-                if msg.contains("--no-memory")
-                    && msg.contains("--no-memory-lanes")
-                    && msg.contains("--no-mcp")));
+                if msg.contains("--no-memory") && msg.contains("--no-mcp")));
     }
 }
