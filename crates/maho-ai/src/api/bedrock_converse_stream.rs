@@ -742,6 +742,7 @@ fn is_gov_cloud_bedrock_target(model: &Model, options: &StreamOptions) -> bool {
     model_id.starts_with("us-gov.") || model_id.starts_with("arn:aws-us-gov:")
 }
 
+#[cfg(test)]
 fn build_additional_model_request_fields(model: &Model, options: &StreamOptions) -> Option<Value> {
     build_additional_model_request_fields_with(model, options, false, false)
 }
