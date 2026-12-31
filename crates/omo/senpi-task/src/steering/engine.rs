@@ -1243,7 +1243,7 @@ fn one_shot_policy_denial(record: &TaskRecord) -> Option<SendOutcome> {
 
 /// An isolated child's checkout is captured, merged and removed when its run ends. A child that worked on after that
 /// would write where nobody looks, under a record that says its changes were applied (#17825).
-fn closed_isolation_denial(record: &TaskRecord, settling: bool) -> Option<SendOutcome> {
+pub(crate) fn closed_isolation_denial(record: &TaskRecord, settling: bool) -> Option<SendOutcome> {
     let isolation = record.isolation.as_ref()?;
     let open = matches!(
         record.status,

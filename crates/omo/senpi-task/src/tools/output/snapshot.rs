@@ -164,8 +164,9 @@ pub fn active_parent_model_fallback(
 mod parity_tests {
     use super::*;
     use crate::state::{
-        EffectiveModelRecord, EffectiveModelSource, ParentModelFallback, ParentModelFallbackReason,
-        TaskRecordInput, create_task_record,
+        AwaitingInputReason, EffectiveModelRecord, EffectiveModelSource, ParentModelFallback,
+        ParentModelFallbackReason, TaskAwaitingInput, TaskRecordInput, TaskStatus,
+        create_task_record,
     };
     #[test]
     fn snapshot_exposes_only_current_parent_fallback() {
@@ -192,5 +193,32 @@ mod parity_tests {
                 .parent_model_fallback
                 .is_none()
         );
+    }
+
+    #[test]
+    fn awaiting_input_details_names_an_unfinished_turn_and_hides_a_terminal_record() {
+        let mut record = create_task_record(TaskRecordInput::default(), Some(1)).expect("record");
+        record.status = TaskStatus::Running;
+        record.awaiting_input = Some(TaskAwaitingInput {
+            reason: AwaitingInputReason::ResumedTurnUnfinished,
+            since: "now".into(),
+        });
+        let details = awaiting_input_details(&record).expect("awaiting input");
+        assert_eq!(details.reason, AwaitingInputReason::ResumedTurnUnfinished);
+        assert!(
+            details
+                .explanation
+                .contains("resumed, waiting for input: its resumed session's last turn stopped before finishing"),
+            "{}",
+            details.explanation
+        );
+        for terminal in [
+            TaskStatus::Completed,
+            TaskStatus::Error,
+            TaskStatus::Cancelled,
+        ] {
+            record.status = terminal;
+            assert_eq!(awaiting_input_details(&record), None, "{terminal:?}");
+        }
     }
 }

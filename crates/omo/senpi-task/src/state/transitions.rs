@@ -95,6 +95,7 @@ pub fn inherit_reasoning(
     }
     let mut inherited = next.clone();
     inherited.reasoning = level.map(str::to_string);
+    inherited.reasoning_effort = level.map(str::to_string);
     inherited
 }
 

@@ -338,6 +338,29 @@ impl TaskRecordStore {
         *guard > since
     }
 
+    /// Wakes every parked `wait_task_change` waiter, e.g. a retry pause a manager shutdown ends.
+    pub(crate) fn wake_all_task_changes(&self) {
+        let signals = self
+            .task_changes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for signal in signals.values() {
+            *signal
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+            signal.1.notify_all();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_task_change_waiter(&self, task_id: &str) -> bool {
+        self.task_changes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(task_id)
+    }
+
     fn notify_task_change(&self, task_id: &str) {
         // Only tasks with a parked waiter own a signal; an ordinary write must not grow the map.
         let signal = self

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::json;
 
 use super::fakes::{
-    FakeHandle, FakeRunner, HarnessOptions, WAIT, base_spec, category_planner, config,
+    FakeHandle, FakeRunner, Harness, HarnessOptions, WAIT, base_spec, category_planner, config,
     default_manager, lock, make_lifecycle_manager, make_manager, named, notify, started, status_of,
     wait_terminal, wait_until,
 };
@@ -1040,11 +1040,24 @@ fn given_an_ended_isolated_task_when_its_child_starts_a_run_by_itself_then_the_r
 
     handle.publish_self_resumed();
 
+    let after = wait_self_resume_refusal(&harness, &task.task_id);
+    assert_eq!(after.status, ended.status);
+    assert_eq!(after.notification.run_epoch, ended.notification.run_epoch);
+}
+
+fn pending_isolation_record() -> crate::state::IsolationRecord {
+    crate::state::IsolationRecord {
+        merge_result: None,
+        ..applied_isolation_record()
+    }
+}
+
+fn wait_self_resume_refusal(harness: &Harness, task_id: &str) -> crate::state::TaskRecord {
     let log_path = harness
         .store
         .state_dir()
         .join("logs")
-        .join(format!("{}.jsonl", task.task_id));
+        .join(format!("{task_id}.jsonl"));
     wait_until("refusal event", || {
         std::fs::read_to_string(&log_path).is_ok_and(|log| log.contains("task_self_resume_refused"))
     });
@@ -1053,11 +1066,97 @@ fn given_an_ended_isolated_task_when_its_child_starts_a_run_by_itself_then_the_r
         event_log.contains(r#""reason":"isolated_not_revivable""#),
         "{event_log}"
     );
-    let after = harness
+    harness.store.load(task_id).expect("load").expect("record")
+}
+
+fn mark_pending_isolation(harness: &Harness, task_id: &str) {
+    harness
+        .store
+        .mutate(task_id, |fresh: &crate::state::TaskRecord| {
+            crate::state::TaskRecord {
+                isolation: Some(pending_isolation_record()),
+                ..fresh.clone()
+            }
+        })
+        .expect("isolation");
+}
+
+#[test]
+fn given_a_failed_isolated_task_without_a_merge_result_when_its_child_starts_a_run_by_itself_then_the_run_is_refused()
+ {
+    let harness = default_manager();
+    let task = started(harness.manager.start(&base_spec()));
+    let handle = harness.in_process.wait_handle(&task.task_id);
+    wait_until("subscribed", || handle.subscribe_count() > 0);
+    handle.fail(crate::runners::RunnerFailureKind::ChildTurnFailed, "boom");
+    let ended = wait_terminal(&harness.manager, &task.task_id);
+    assert_eq!(ended.status, TaskStatus::Error);
+    mark_pending_isolation(&harness, &task.task_id);
+    let before = harness
         .store
         .load(&task.task_id)
         .expect("load")
         .expect("record");
-    assert_eq!(after.status, ended.status);
-    assert_eq!(after.notification.run_epoch, ended.notification.run_epoch);
+
+    handle.publish_self_resumed();
+
+    let after = wait_self_resume_refusal(&harness, &task.task_id);
+    assert_eq!(after.status, before.status);
+    assert_eq!(after.notification.run_epoch, before.notification.run_epoch);
+}
+
+#[test]
+fn given_a_cancelled_isolated_task_without_a_merge_result_when_its_child_starts_a_run_by_itself_then_the_run_is_refused()
+ {
+    let harness = default_manager();
+    let task = started(harness.manager.start(&base_spec()));
+    let handle = harness.in_process.wait_handle(&task.task_id);
+    wait_until("subscribed", || handle.subscribe_count() > 0);
+    harness
+        .manager
+        .cancel_task(&task.task_id, Some("stop"), CancelOptions::default())
+        .expect("cancel");
+    let ended = wait_terminal(&harness.manager, &task.task_id);
+    assert_eq!(ended.status, TaskStatus::Cancelled);
+    mark_pending_isolation(&harness, &task.task_id);
+    let before = harness
+        .store
+        .load(&task.task_id)
+        .expect("load")
+        .expect("record");
+
+    handle.publish_self_resumed();
+
+    let after = wait_self_resume_refusal(&harness, &task.task_id);
+    assert_eq!(after.status, before.status);
+    assert_eq!(after.notification.run_epoch, before.notification.run_epoch);
+}
+
+#[test]
+fn given_a_settling_isolated_task_when_its_child_starts_a_run_by_itself_then_the_run_is_refused() {
+    let harness = default_manager();
+    let task = started(harness.manager.start(&base_spec()));
+    let handle = harness.in_process.wait_handle(&task.task_id);
+    wait_until("subscribed", || handle.subscribe_count() > 0);
+    handle.complete("done");
+    let ended = wait_terminal(&harness.manager, &task.task_id);
+    assert_eq!(ended.status, TaskStatus::Completed);
+    mark_pending_isolation(&harness, &task.task_id);
+    let before = harness
+        .store
+        .load(&task.task_id)
+        .expect("load")
+        .expect("record");
+    harness
+        .manager
+        .set_isolation_settling_for_test(&task.task_id, true);
+
+    handle.publish_self_resumed();
+
+    let after = wait_self_resume_refusal(&harness, &task.task_id);
+    assert_eq!(after.status, before.status);
+    assert_eq!(after.notification.run_epoch, before.notification.run_epoch);
+    harness
+        .manager
+        .set_isolation_settling_for_test(&task.task_id, false);
 }

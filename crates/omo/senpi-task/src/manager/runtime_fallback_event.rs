@@ -192,6 +192,7 @@ fn at_reported_level(model: &ResolvedModelRecord, record: &TaskRecord) -> Resolv
         {
             let mut reported = model.clone();
             reported.reasoning = running.reasoning.clone();
+            reported.reasoning_effort = running.reasoning.clone();
             reported
         }
         _ => model.clone(),
@@ -388,5 +389,33 @@ mod parity_tests {
             store.resolved(),
             ("mock-2".to_string(), Some("low".to_string()))
         );
+        let resolved = store.load().resolved_model.expect("resolved model");
+        assert_eq!(resolved.reasoning_effort.as_deref(), Some("low"));
+    }
+
+    // #given the original model's legacy effort field names a higher level #when the engine reports a lower one before a revert #then both fields carry the reported level
+    #[test]
+    fn revert_syncs_both_reasoning_fields_to_the_reported_level() {
+        let mut record = start_record(Some("high"));
+        let original = record.resolved_model.clone();
+        record.fallback_attempts = original.map(|model| vec![model]);
+        let store = MemStore::new(record);
+        apply_runtime_fallback_event(
+            &store,
+            "st_1",
+            &changed("fallback-revert", "mock-1", Some("medium")),
+        );
+        apply_runtime_fallback_event(
+            &store,
+            "st_1",
+            &ManagedChildEvent {
+                event_type: "retry_fallback_reverted".to_string(),
+                ..Default::default()
+            },
+        );
+        let record = store.load();
+        let resolved = record.resolved_model.expect("resolved model");
+        assert_eq!(resolved.reasoning.as_deref(), Some("medium"));
+        assert_eq!(resolved.reasoning_effort.as_deref(), Some("medium"));
     }
 }

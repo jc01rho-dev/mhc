@@ -132,10 +132,7 @@ impl ChannelReport {
 }
 
 /// The last moment the child did something: its transcript log's mtime, never before it started.
-fn last_activity_ms(state_dir: Option<&std::path::Path>, task_id: &str, started_at_ms: i64) -> i64 {
-    let Some(state_dir) = state_dir else {
-        return started_at_ms;
-    };
+fn last_activity_ms(state_dir: &std::path::Path, task_id: &str, started_at_ms: i64) -> i64 {
     senpi_task::dag::node_activity::read_dag_node_activity_at(state_dir, task_id)
         .and_then(|written| {
             chrono::DateTime::parse_from_rfc3339(&written)
@@ -163,6 +160,9 @@ fn channel_entries(
         let stalled = json!({"id":id,"description":description,"reason":awaiting.explanation});
         return (channel, Some(stalled), None);
     }
+    let Some(state_dir) = state_dir else {
+        return (channel, None, None);
+    };
     let since_ms = last_activity_ms(state_dir, &id, started_ms);
     let is_silent = now - since_ms >= CHILD_SILENCE_LIMIT_MS;
     let silent = if is_silent {
@@ -379,6 +379,10 @@ impl OwnedResumptionChannels {
             }
         }));
         Ok(Self { emitter, worker })
+    }
+    /// Moves the clock the silence check reads and schedules on (tests move it by hand).
+    pub fn set_clock(&self, clock: ResumptionChannelClock) {
+        self.emitter.set_clock(clock);
     }
     fn submit_job(
         worker_lock: &std::sync::Mutex<Option<EmissionWorker>>,

@@ -1,7 +1,8 @@
 use maho_ext_api::EventBus;
 use maho_omo_task::resumption_channel_emitter::{
-    QueuedResumptionChannelEmitter, RESUMPTION_CHANNEL_STATE_EVENT, ResumptionChannelClock,
-    ResumptionChannelEmitter, ResumptionChannelManager, SilenceCheckCancel, SilenceCheckRun,
+    OwnedResumptionChannels, QueuedResumptionChannelEmitter, RESUMPTION_CHANNEL_STATE_EVENT,
+    ResumptionChannelClock, ResumptionChannelEmitter, ResumptionChannelManager, SilenceCheckCancel,
+    SilenceCheckRun,
 };
 use senpi_task::state::{TaskRecord, TaskRecordInput, TaskStatus, create_task_record};
 use serde_json::json;
@@ -388,7 +389,7 @@ impl FakeClock {
 
 struct LivenessManager {
     records: Mutex<Vec<TaskRecord>>,
-    state_dir: std::path::PathBuf,
+    state_dir: Option<std::path::PathBuf>,
 }
 
 impl ResumptionChannelManager for LivenessManager {
@@ -402,7 +403,7 @@ impl ResumptionChannelManager for LivenessManager {
         false
     }
     fn state_dir(&self) -> Option<std::path::PathBuf> {
-        Some(self.state_dir.clone())
+        self.state_dir.clone()
     }
 }
 
@@ -441,9 +442,23 @@ struct LivenessHarness {
 
 fn liveness_harness(records: Vec<TaskRecord>) -> LivenessHarness {
     let dir = tempfile::tempdir().expect("state dir");
+    let state_dir = Some(dir.path().to_path_buf());
+    liveness_harness_with(records, state_dir, dir)
+}
+
+fn liveness_harness_without_state_dir(records: Vec<TaskRecord>) -> LivenessHarness {
+    let dir = tempfile::tempdir().expect("state dir");
+    liveness_harness_with(records, None, dir)
+}
+
+fn liveness_harness_with(
+    records: Vec<TaskRecord>,
+    state_dir: Option<std::path::PathBuf>,
+    dir: tempfile::TempDir,
+) -> LivenessHarness {
     let manager = Arc::new(LivenessManager {
         records: Mutex::new(records),
-        state_dir: dir.path().to_path_buf(),
+        state_dir,
     });
     let events = EventBus::default();
     let published = Arc::new(Mutex::new(Vec::new()));
@@ -552,6 +567,15 @@ async fn given_a_child_silent_for_two_hours_when_the_time_is_over_then_it_is_nam
         json!([{"id":"st_00000001","description":"Run the suite","sinceMs":LIVENESS_START_MS + 10 * LIVENESS_MINUTE}])
     );
     assert_eq!(last["stalled"], json!([]));
+
+    // Two more hours without new activity: the next check still names nothing new.
+    let published_count = published(&h).len();
+    h.clock.set_now(LIVENESS_START_MS + 250 * LIVENESS_MINUTE);
+    let run = h.clock.fire_due().expect("second due silence check");
+    run();
+    assert_eq!(h.due_calls.load(Ordering::SeqCst), 2);
+    h.emitter.emit_if_changed().await;
+    assert_eq!(published(&h).len(), published_count);
 }
 
 #[tokio::test]
@@ -574,4 +598,107 @@ async fn given_a_session_that_ends_when_time_passes_then_nothing_is_published_an
         .set_now(LIVENESS_START_MS + 24 * 60 * LIVENESS_MINUTE);
     assert!(h.clock.fire_due().is_none());
     assert_eq!(published(&h).len(), 2);
+}
+
+#[tokio::test]
+async fn given_no_state_dir_when_the_child_is_old_then_the_silence_check_is_disabled() {
+    let h = liveness_harness_without_state_dir(vec![liveness_child()]);
+    h.emitter.emit_session_start().await;
+    assert_eq!(h.clock.scheduled_at(), None);
+    assert_eq!(published(&h)[0]["silent"], json!([]));
+
+    h.clock
+        .set_now(LIVENESS_START_MS + 3 * 60 * LIVENESS_MINUTE);
+    h.emitter.emit_if_changed().await;
+    assert_eq!(published(&h).len(), 1);
+    assert_eq!(h.clock.scheduled_at(), None);
+
+    h.emitter.emit_session_start().await;
+    let events = published(&h);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1]["silent"], json!([]));
+    assert_eq!(events[1]["stalled"], json!([]));
+    assert_eq!(h.clock.scheduled_at(), None);
+}
+
+#[tokio::test]
+async fn owned_resumption_channels_publish_a_silent_child_once_through_the_silence_due_worker() {
+    let dir = tempfile::tempdir().expect("state dir");
+    let manager = Arc::new(LivenessManager {
+        records: Mutex::new(vec![liveness_child()]),
+        state_dir: Some(dir.path().to_path_buf()),
+    });
+    let events = EventBus::default();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let subscription = events.on(
+        RESUMPTION_CHANNEL_STATE_EVENT,
+        Arc::new(move |value| {
+            let _ = sender.send(value.clone());
+        }),
+    );
+    let owner =
+        OwnedResumptionChannels::new(events, manager, Arc::new(|| Some("parent-session".into())))
+            .expect("owner");
+    let clock = FakeClock::new(LIVENESS_START_MS);
+    owner.set_clock(clock.clock());
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        owner.emit_session_start(),
+    )
+    .await
+    .expect("start deadline")
+    .expect("start");
+    let first = receiver
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("start event");
+    assert_eq!(first["silent"], json!([]));
+    assert_eq!(
+        clock.scheduled_at(),
+        Some(LIVENESS_START_MS + 2 * 60 * LIVENESS_MINUTE)
+    );
+
+    // The silence check fires through OwnedResumptionChannels' silence_due -> submit_job wiring.
+    clock.set_now(LIVENESS_START_MS + 130 * LIVENESS_MINUTE);
+    let run = clock.fire_due().expect("due silence check");
+    run();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        owner.emit_session_start(),
+    )
+    .await
+    .expect("barrier deadline")
+    .expect("barrier");
+    let silent = receiver
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("silent event");
+    assert_eq!(
+        silent["silent"],
+        json!([{"id":"st_00000001","description":"Run the suite","sinceMs":LIVENESS_START_MS}])
+    );
+    let barrier = receiver
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("barrier event");
+    assert_eq!(barrier["silent"], silent["silent"]);
+
+    // Two more hours without activity: the next check publishes nothing new.
+    clock.set_now(LIVENESS_START_MS + 250 * LIVENESS_MINUTE);
+    let run = clock.fire_due().expect("second due silence check");
+    run();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        owner.emit_session_start(),
+    )
+    .await
+    .expect("second barrier deadline")
+    .expect("second barrier");
+    let second_barrier = receiver
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("second barrier event");
+    assert_eq!(second_barrier["silent"], silent["silent"]);
+    assert!(matches!(
+        receiver.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty)
+    ));
+    drop(subscription);
+    owner.dispose();
 }
