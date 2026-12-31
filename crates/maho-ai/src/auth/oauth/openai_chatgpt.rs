@@ -7,9 +7,8 @@ use super::openai_id_token::{DISCOVERY_URL, OpenAIIdTokenVerifier, https_endpoin
 use super::pkce::generate_pkce;
 use super::transport::{HttpRequest, HttpResponse, OAuthTransport};
 use crate::auth::types::{
-    AuthCheck, AuthContext, AuthEvent, AuthPrompt, AuthPromptKind, AuthType, LoginOptions,
-    LogoutOptions, ModelAuth, OAuthAuth, OAuthCredential, OAuthRevocationResult,
-    ProviderAuthInteraction,
+    AuthCheck, AuthContext, AuthEvent, AuthType, LoginOptions, LogoutOptions, ModelAuth, OAuthAuth,
+    OAuthCredential, OAuthRevocationResult, ProviderAuthInteraction,
 };
 use crate::utils::abort::{AbortController, AbortSignal, operation_signal, race_with_abort_signal};
 use crate::utils::oauth_refresh_error::{OAuthRefreshFailureClass, classify_oauth_refresh_failure};

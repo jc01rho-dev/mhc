@@ -538,10 +538,10 @@ pub fn convert_messages(
                     };
                     let error_marker = if result.is_error { " (error)" } else { "" };
                     let call_id_part = format!(" (id: {})", result.tool_call_id);
-                    let input = sanitize_surrogates(
-                        &serde_json::to_string(&Value::Object(text_tool_call.arguments.clone()))
-                            .unwrap_or_else(|_| "{}".to_owned()),
-                    );
+                    let arguments =
+                        serde_json::to_string(&Value::Object(text_tool_call.arguments.clone()))
+                            .unwrap_or_else(|_| "{}".to_owned());
+                    let input = sanitize_surrogates(&arguments);
                     let mut parts = vec![text_part(format!(
                         "[Tool Result: {}{call_id_part}]{error_marker}\nInput: {input}{body}",
                         sanitize_surrogates(&result.tool_name),
