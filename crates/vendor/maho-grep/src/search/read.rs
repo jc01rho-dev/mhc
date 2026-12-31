@@ -2,9 +2,10 @@ use super::sink::{build_searcher, search_reader};
 use crate::cancel::{CancelToken, Checkpoint};
 use crate::identity::Identities;
 use crate::walk::Candidate;
-use crate::{GrepMatch, GrepOptions, GrepWarning};
+use crate::{GrepMatch, GrepMode, GrepOptions, GrepWarning};
 use grep_regex::RegexMatcher;
 use grep_searcher::Searcher;
+use std::cell::RefCell;
 use std::fs::File;
 use std::io;
 use std::path::Path;
@@ -26,12 +27,57 @@ pub(super) struct WorkerState {
     nul_buf: Vec<u8>,
 }
 
+/// Searcher-shaping options: (context before, context after, multiline).
+type WorkerKey = (usize, usize, bool);
+
+fn worker_key(options: &GrepOptions) -> WorkerKey {
+    let content = options.mode() == GrepMode::Content;
+    (
+        if content {
+            options.context_before.unwrap_or(0) as usize
+        } else {
+            0
+        },
+        if content {
+            options.context_after.unwrap_or(0) as usize
+        } else {
+            0
+        },
+        options.multiline.unwrap_or(false),
+    )
+}
+
+thread_local! {
+    static WORKER: RefCell<Option<(WorkerKey, WorkerState)>> = const { RefCell::new(None) };
+}
+
 impl WorkerState {
     pub(super) fn new(options: &GrepOptions) -> Self {
         Self {
             searcher: build_searcher(options),
             nul_buf: Vec::new(),
         }
+    }
+
+    /// Runs `f` with this thread's reusable worker, rebuilding it only when the
+    /// searcher-shaping options changed, so each worker thread keeps one
+    /// `Searcher` across rayon splits and chunks.
+    pub(super) fn with<R>(options: &GrepOptions, f: impl FnOnce(&mut WorkerState) -> R) -> R {
+        let key = worker_key(options);
+        WORKER.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let stale = match slot.as_ref() {
+                Some((current, _)) => *current != key,
+                None => true,
+            };
+            if stale {
+                *slot = Some((key, Self::new(options)));
+            }
+            let Some((_, worker)) = slot.as_mut() else {
+                unreachable!("worker state initialized above")
+            };
+            f(worker)
+        })
     }
 }
 

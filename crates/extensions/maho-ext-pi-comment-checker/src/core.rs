@@ -427,7 +427,9 @@ mod tests {
             .iter()
             .filter_map(|block| match block {
                 ToolContent::Text { text, .. } => Some(text.as_str()),
-                ToolContent::Image { .. } => None,
+                ToolContent::Image { .. }
+                | ToolContent::Audio { .. }
+                | ToolContent::Video { .. } => None,
             })
             .collect::<Vec<_>>()
             .join("\n");

@@ -144,10 +144,11 @@ pub fn search_filtered(
         let units_before = committed_units(&result, options);
         let files: Vec<_> = chunk
             .par_iter()
-            .map_init(
-                || WorkerState::new(options),
-                |worker, candidate| search_one(candidate, options, &regex, cancel, &identities, worker),
-            )
+            .map(|candidate| {
+                WorkerState::with(options, |worker| {
+                    search_one(candidate, options, &regex, cancel, &identities, worker)
+                })
+            })
             .collect();
         let mut committed = 0u32;
         for (candidate, file) in chunk.iter().zip(files) {
