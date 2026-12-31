@@ -34,8 +34,8 @@ use maho_omo_memory::kibitzer_contract::{
     JudgeSettle, KibitzerChild, KibitzerChildSpawnInput, KibitzerChildSpawner,
 };
 use maho_omo_memory::kibitzer_sidecar_model::{
-    KibitzerSidecarModelResolution, KibitzerSidecarModelUnavailableCause, KibitzerSidecarStartCode,
-    KibitzerSidecarStartError,
+    KibitzerSessionModelNotice, KibitzerSidecarModelResolution,
+    KibitzerSidecarModelUnavailableCause, KibitzerSidecarStartCode, KibitzerSidecarStartError,
 };
 use maho_omo_memory::memory_child_model_chain::ChildModelChainSpec;
 use maho_omo_memory::worker::memory_model_attempts::ReflectionModelCandidate;
@@ -76,11 +76,23 @@ pub type SessionRecallDir = Arc<dyn Fn(&str) -> Option<std::path::PathBuf> + Sen
 /// which the child treats as untrusted.
 pub type SessionProjectTrusted = Arc<dyn Fn(&str) -> Option<bool> + Send + Sync>;
 
+/// The parent session's own model, captured at a hook; `None` before one was captured.
+pub type SessionModelFor = Arc<
+    dyn Fn(&str) -> Option<maho_omo_memory::worker::resolve_model::ReflectionSessionModel>
+        + Send
+        + Sync,
+>;
+
+/// Told once when a child runs on the session's own model because the recall category has none.
+pub type SessionModelNoticeSink = Arc<dyn Fn(&str, KibitzerSessionModelNotice) + Send + Sync>;
+
 /// What a child reads from its own parent session when it starts.
 pub type KibitzerSessionPorts = (
     SessionModelRegistry,
     SessionRecallDir,
     SessionProjectTrusted,
+    SessionModelFor,
+    SessionModelNoticeSink,
 );
 
 /// senpi `sidecar-sweep.ts` `sidecarSessionDir`: `<recall>/sidecars/<base64url(parentSessionId)>`.
@@ -105,6 +117,8 @@ pub struct CliKibitzerChildSpawner {
     resources: KibitzerChildResourcesFactory,
     recall_dir_for: SessionRecallDir,
     project_trusted_for: SessionProjectTrusted,
+    session_model_for: SessionModelFor,
+    session_model_notice_for: SessionModelNoticeSink,
     children: ChildRegistry,
     inflight: Mutex<BTreeSet<String>>,
 }
@@ -140,7 +154,13 @@ impl CliKibitzerChildSpawner {
         resources: KibitzerChildResourcesFactory,
     ) -> Arc<Self> {
         let (cwd, agent_dir) = paths;
-        let (registry_for, recall_dir_for, project_trusted_for) = per_session;
+        let (
+            registry_for,
+            recall_dir_for,
+            project_trusted_for,
+            session_model_for,
+            session_model_notice_for,
+        ) = per_session;
         Arc::new(Self {
             executor,
             factory,
@@ -152,6 +172,8 @@ impl CliKibitzerChildSpawner {
             resources,
             recall_dir_for,
             project_trusted_for,
+            session_model_for,
+            session_model_notice_for,
             children: Arc::new(Mutex::new(BTreeMap::new())),
             inflight: Mutex::new(BTreeSet::new()),
         })
@@ -261,6 +283,7 @@ impl CliKibitzerChildSpawner {
         let config = (self.config)().map_err(|message| {
             KibitzerSidecarStartError::new(KibitzerSidecarStartCode::RuntimeUnavailable, message)
         })?;
+        let session_model = (self.session_model_for)(&input.session_id);
         let resolution = maho_omo_memory::kibitzer_sidecar_model::resolve_kibitzer_sidecar_model(
             &maho_omo_memory::kibitzer_sidecar_model::KibitzerSidecarModelInput {
                 category: self.category.as_deref(),
@@ -268,6 +291,7 @@ impl CliKibitzerChildSpawner {
                 registry: registry
                     .as_ref()
                     .map(|registry| registry as &dyn senpi_task::host::SenpiModelRegistry),
+                session_model: session_model.as_ref(),
             },
         )
         .map_err(|error| {
@@ -276,14 +300,21 @@ impl CliKibitzerChildSpawner {
                 error.message,
             )
         })?;
-        let (model, thinking_selection, settings_manager) = match resolution {
+        let (model, thinking_selection, settings_manager, session_model_notice) = match resolution {
             KibitzerSidecarModelResolution::Resolved {
                 category,
                 model,
                 thinking,
                 fallbacks,
                 chain,
+                session_model_for,
             } => {
+                let session_model_notice =
+                    session_model_for.map(|reason| KibitzerSessionModelNotice {
+                        category: reason.category,
+                        missing_providers: reason.missing_providers,
+                        model: model.clone(),
+                    });
                 // The child's runtime reads models.json and auth.json only (no extensions), so a
                 // leading candidate on a provider only the parent's registry knows fails every wake
                 // at prompt admission ("Authentication failed for <provider>"). Lead with the first
@@ -343,7 +374,12 @@ impl CliKibitzerChildSpawner {
                         chain.selected_model.as_deref(), chain.fallback_models.as_deref(), chain.retry.as_ref()),
                     project_trusted,
                 );
-                (native_model, thinking_selection, Some(settings))
+                (
+                    native_model,
+                    thinking_selection,
+                    Some(settings),
+                    session_model_notice,
+                )
             }
             KibitzerSidecarModelResolution::Unavailable {
                 category,
@@ -399,6 +435,9 @@ impl CliKibitzerChildSpawner {
         created
             .session
             .set_system_prompt_sources(Some(resources.persona.clone()), Vec::new());
+        if let Some(notice) = session_model_notice {
+            (self.session_model_notice_for)(&input.session_id, notice);
+        }
         Ok(Arc::new(CliKibitzerChild::new(
             Arc::new(created.session),
             self.executor.clone(),
@@ -1447,22 +1486,35 @@ mod project_trust_tests {
         let recall = root.path().join("recall");
         let recall_dir_for: SessionRecallDir = Arc::new(move |_: &str| Some(recall.clone()));
         let project_trusted_for: SessionProjectTrusted = Arc::new(move |_: &str| decision);
-        let spawner = CliKibitzerChildSpawner::new(
-            tokio::runtime::Handle::current(),
-            maho_core::sdk::HostRuntimeFactory {
-                model_runtime,
-                model_registry,
-                extension_factories: Vec::new(),
-            },
-            (
-                root.path().to_string_lossy().into_owned(),
-                agent_dir.to_string_lossy().into_owned(),
-            ),
-            Arc::new(|| Ok(serde_json::json!({"categories":{"quick":{"model":"faux/faux-1"}}}))),
-            None,
-            (registry_for, recall_dir_for, project_trusted_for),
-            Arc::new(|_: &KibitzerChildSpawnInput| KibitzerChildResources::default()),
-        );
+        let spawner =
+            CliKibitzerChildSpawner::new(
+                tokio::runtime::Handle::current(),
+                maho_core::sdk::HostRuntimeFactory {
+                    model_runtime,
+                    model_registry,
+                    extension_factories: Vec::new(),
+                },
+                (
+                    root.path().to_string_lossy().into_owned(),
+                    agent_dir.to_string_lossy().into_owned(),
+                ),
+                Arc::new(|| {
+                    Ok(serde_json::json!({"categories":{"quick":{"model":"faux/faux-1"}}}))
+                }),
+                None,
+                (
+                    registry_for,
+                    recall_dir_for,
+                    project_trusted_for,
+                    Arc::new(
+                        |_: &str| -> Option<
+                            maho_omo_memory::worker::resolve_model::ReflectionSessionModel,
+                        > { None },
+                    ),
+                    Arc::new(|_: &str, _: KibitzerSessionModelNotice| {}),
+                ),
+                Arc::new(|_: &KibitzerChildSpawnInput| KibitzerChildResources::default()),
+            );
         spawner
             .spawn(KibitzerChildSpawnInput {
                 session_id: "parent".into(),

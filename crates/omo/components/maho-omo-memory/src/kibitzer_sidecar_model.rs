@@ -35,7 +35,9 @@ use crate::memory_child_model_chain::{
     ChildModelChainInput, ChildModelChainSpec, child_model_chain_spec,
 };
 use crate::worker::memory_model_attempts::ReflectionModelCandidate;
-use crate::worker::resolve_model::{ReflectionModelResolution, resolve_reflection_model};
+use crate::worker::resolve_model::{
+    ReflectionModelResolution, ReflectionSessionModel, resolve_reflection_model,
+};
 use senpi_task::runners::in_process::child_options::HostHandle;
 use senpi_task::runners::in_process::shared_tool_filter::ChildToolRef;
 use senpi_task::runners::in_process::{ChildCompletionPolicy, ChildPromptEnvelope, ChildSpec};
@@ -163,6 +165,8 @@ pub struct KibitzerSidecarModelInput<'a> {
     pub category: Option<&'a str>,
     pub config: &'a Value,
     pub registry: Option<&'a dyn SenpiModelRegistry>,
+    /// The model the user is working with, captured at the same hook.
+    pub session_model: Option<&'a ReflectionSessionModel>,
 }
 
 /// The resolver verdict (upstream `KibitzerSidecarModelResolution`).
@@ -179,6 +183,8 @@ pub enum KibitzerSidecarModelResolution {
         thinking: Option<String>,
         fallbacks: Vec<ReflectionModelCandidate>,
         chain: ChildModelChainSpec,
+        /// Present when the session's own model answers because the category has none.
+        session_model_for: Option<KibitzerSessionModelReason>,
     },
     /// The pinned category cannot serve a model; `missing_providers` names what a `/login` would fix.
     Unavailable {
@@ -188,11 +194,99 @@ pub enum KibitzerSidecarModelResolution {
     },
 }
 
+/// The recall category that had no model, and why (for the one notice the child start emits).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KibitzerSessionModelReason {
+    pub category: String,
+    pub missing_providers: Option<Vec<String>>,
+}
+
+/// The recall category that had no model, and the session's model that answers for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KibitzerSessionModelNotice {
+    pub category: String,
+    pub missing_providers: Option<Vec<String>>,
+    pub model: String,
+}
+
 /// `resolveKibitzerSidecarModel`: resolves the pinned category against the live registry snapshot,
 /// leads with the first CONNECTED candidate (#9216) and refuses a resolution from outside the
-/// category. A `HostError` from the registry or the category resolver propagates exactly where
-/// upstream would throw.
+/// category. When the default category has no connected model and the user configured none for it,
+/// the session's own model answers instead and says so once. A `HostError` from the registry or the
+/// category resolver propagates exactly where upstream would throw.
 pub fn resolve_kibitzer_sidecar_model(
+    input: &KibitzerSidecarModelInput<'_>,
+) -> Result<KibitzerSidecarModelResolution, HostError> {
+    let resolution = resolve_in_category(input)?;
+    if let KibitzerSidecarModelResolution::Unavailable {
+        category,
+        cause,
+        missing_providers,
+    } = &resolution
+    {
+        if *cause == KibitzerSidecarModelUnavailableCause::RegistrySnapshotUnavailable {
+            return Ok(resolution);
+        }
+        let Some(model) = session_model_for(category, input)? else {
+            return Ok(resolution);
+        };
+        let chain = child_model_chain_spec(ChildModelChainInput {
+            model: &model,
+            fallbacks: &[],
+        });
+        return Ok(KibitzerSidecarModelResolution::Resolved {
+            category: category.clone(),
+            model,
+            thinking: Some("low".to_owned()),
+            fallbacks: Vec::new(),
+            chain,
+            session_model_for: Some(KibitzerSessionModelReason {
+                category: category.clone(),
+                missing_providers: missing_providers.clone(),
+            }),
+        });
+    }
+    Ok(resolution)
+}
+
+/// The session's model, if it is connected and the user decided nothing about the default category.
+fn session_model_for(
+    category: &str,
+    input: &KibitzerSidecarModelInput<'_>,
+) -> Result<Option<String>, HostError> {
+    let Some(session_model) = input.session_model else {
+        return Ok(None);
+    };
+    if category != KIBITZER_SIDECAR_DEFAULT_CATEGORY {
+        return Ok(None);
+    }
+    let own = &input.config["categories"][category];
+    if own.get("model").is_some()
+        || own.get("models").is_some()
+        || own.get("disable").as_bool() == Some(true)
+    {
+        return Ok(None);
+    }
+    let model = format!("{}/{}", session_model.provider, session_model.id);
+    let patterns: Vec<String> = input.config["exclude_models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    if senpi_task::model_exclusion::is_excluded_model(&model, &patterns) {
+        return Ok(None);
+    }
+    let Some(registry) = input.registry else {
+        return Ok(None);
+    };
+    let available =
+        senpi_task::host::parse_available_models(&registry.get_available()?).unwrap_or_default();
+    Ok(available.contains(&model).then_some(model))
+}
+
+fn resolve_in_category(
     input: &KibitzerSidecarModelInput<'_>,
 ) -> Result<KibitzerSidecarModelResolution, HostError> {
     let category = input.category.unwrap_or(KIBITZER_SIDECAR_DEFAULT_CATEGORY);
@@ -266,6 +360,7 @@ pub fn resolve_kibitzer_sidecar_model(
         thinking,
         fallbacks,
         chain,
+        session_model_for: None,
     })
 }
 
@@ -427,6 +522,176 @@ mod tests {
         assert_eq!(
             configuration.missing_providers,
             Some(vec!["anthropic".to_string(), "openai".to_string()])
+        );
+    }
+
+    struct FakeRegistry {
+        available: Value,
+        catalog: Vec<Value>,
+    }
+
+    impl SenpiModelRegistry for FakeRegistry {
+        fn get_available(&self) -> Result<Value, HostError> {
+            Ok(self.available.clone())
+        }
+
+        fn find(&self, provider: &str, model_id: &str) -> Option<Value> {
+            self.catalog
+                .iter()
+                .find(|model| model["provider"] == provider && model["id"] == model_id)
+                .cloned()
+        }
+    }
+
+    fn own_model() -> ReflectionSessionModel {
+        ReflectionSessionModel {
+            provider: "my-endpoint".into(),
+            id: "house-model".into(),
+            thinking: None,
+        }
+    }
+
+    fn endpoint() -> FakeRegistry {
+        let other = serde_json::json!({"provider":"my-endpoint","id":"frontier-1"});
+        let own = serde_json::json!({"provider":"my-endpoint","id":"house-model"});
+        FakeRegistry {
+            available: serde_json::json!([other, own]),
+            catalog: vec![other, own],
+        }
+    }
+
+    #[test]
+    fn given_a_default_category_without_a_connected_model_when_resolved_then_the_session_model_answers()
+     {
+        let registry = endpoint();
+        let session = own_model();
+        let config = serde_json::json!({"categories": {}});
+        let resolution = resolve_kibitzer_sidecar_model(&KibitzerSidecarModelInput {
+            category: None,
+            config: &config,
+            registry: Some(&registry),
+            session_model: Some(&session),
+        })
+        .expect("resolve");
+        match resolution {
+            KibitzerSidecarModelResolution::Resolved {
+                category,
+                model,
+                thinking,
+                fallbacks,
+                session_model_for,
+                ..
+            } => {
+                assert_eq!(category, "quick");
+                assert_eq!(model, "my-endpoint/house-model");
+                assert_eq!(thinking.as_deref(), Some("low"));
+                assert!(fallbacks.is_empty());
+                let reason = session_model_for.expect("the session model answered");
+                assert_eq!(reason.category, "quick");
+            }
+            other => panic!("expected a resolution, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn given_a_category_that_has_a_model_when_resolved_then_the_session_model_is_not_used() {
+        let category_model = serde_json::json!({"provider":"omo-mock","id":"mock-1"});
+        let own = serde_json::json!({"provider":"my-endpoint","id":"house-model"});
+        let registry = FakeRegistry {
+            available: serde_json::json!([category_model, own]),
+            catalog: vec![category_model, own],
+        };
+        let session = own_model();
+        let config = serde_json::json!({"categories":{"quick":{"model":"omo-mock/mock-1"}}});
+        let resolution = resolve_kibitzer_sidecar_model(&KibitzerSidecarModelInput {
+            category: None,
+            config: &config,
+            registry: Some(&registry),
+            session_model: Some(&session),
+        })
+        .expect("resolve");
+        match resolution {
+            KibitzerSidecarModelResolution::Resolved {
+                model,
+                session_model_for,
+                ..
+            } => {
+                assert_eq!(model, "omo-mock/mock-1");
+                assert!(session_model_for.is_none());
+            }
+            other => panic!("expected a resolution, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn given_the_session_model_is_refused_when_resolved_then_recall_stays_off() {
+        let registry = endpoint();
+        let session = own_model();
+        let unavailable = |config: &Value,
+                           category: Option<&str>,
+                           session: Option<&ReflectionSessionModel>,
+                           registry: &FakeRegistry| {
+            let resolution = resolve_kibitzer_sidecar_model(&KibitzerSidecarModelInput {
+                category,
+                config,
+                registry: Some(registry),
+                session_model: session,
+            })
+            .expect("resolve");
+            assert!(
+                matches!(
+                    resolution,
+                    KibitzerSidecarModelResolution::Unavailable { .. }
+                ),
+                "expected unavailable, got {resolution:?}"
+            );
+        };
+        // The user pinned a model for it.
+        unavailable(
+            &serde_json::json!({"categories":{"quick":{"model":"openai/gone"}}}),
+            None,
+            Some(&session),
+            &registry,
+        );
+        // The user turned it off.
+        unavailable(
+            &serde_json::json!({"categories":{"quick":{"disable": true}}}),
+            None,
+            Some(&session),
+            &registry,
+        );
+        // The user chose another recall category.
+        unavailable(
+            &serde_json::json!({"categories": {}}),
+            Some("personal-recall"),
+            Some(&session),
+            &registry,
+        );
+        // The session's model is excluded.
+        unavailable(
+            &serde_json::json!({"categories": {},"exclude_models":["my-endpoint/house-model"]}),
+            None,
+            Some(&session),
+            &registry,
+        );
+        // The session's model is not connected.
+        let absent = ReflectionSessionModel {
+            provider: "gone".into(),
+            id: "x".into(),
+            thinking: None,
+        };
+        unavailable(
+            &serde_json::json!({"categories": {}}),
+            None,
+            Some(&absent),
+            &registry,
+        );
+        // The session's model is unknown.
+        unavailable(
+            &serde_json::json!({"categories": {}}),
+            None,
+            None,
+            &registry,
         );
     }
 }

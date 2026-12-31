@@ -142,6 +142,10 @@ pub struct CliRecallWiringPorts {
     pub registry_for: super::kibitzer_child::SessionModelRegistry,
     /// The per-session project-trust decision the resident child inherits at child start.
     pub project_trusted_for: super::kibitzer_child::SessionProjectTrusted,
+    /// The per-session own model: the resolver's fallback when the recall category has none.
+    pub session_model_for: super::kibitzer_child::SessionModelFor,
+    /// Told once when a child runs on the session's own model because the recall category has none.
+    pub session_model_notice_for: super::kibitzer_child::SessionModelNoticeSink,
     /// The per-session resources factory: called once per child, so each session binds its own
     /// workspace/session-entries/budget rather than sharing the mount's tool set.
     pub resources: KibitzerChildResourcesFactory,
@@ -178,6 +182,8 @@ pub fn create_memory_recall_wiring(
         category,
         registry_for,
         project_trusted_for,
+        session_model_for,
+        session_model_notice_for,
         resources,
         session_resources_for,
         actions,
@@ -232,7 +238,13 @@ pub fn create_memory_recall_wiring(
             agent_dir,
             config,
             category,
-            (registry_for, recall_dir_for, project_trusted_for),
+            (
+                registry_for,
+                recall_dir_for,
+                project_trusted_for,
+                session_model_for,
+                session_model_notice_for,
+            ),
             resources,
         )?
     };
