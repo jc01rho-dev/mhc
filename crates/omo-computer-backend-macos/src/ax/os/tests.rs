@@ -76,7 +76,7 @@ struct RecordingSeam {
 }
 
 impl AxSeam for RecordingSeam {
-    type Observer = u32;
+    type KeptObserver = u32;
 
     fn process_start(&mut self, pid: u32) -> Option<u64> {
         self.starts.get(&pid).and_then(|start| *start)

@@ -113,11 +113,15 @@ pub(super) fn run_slice() -> i32 {
 /// The run-loop source and observer calls of the AX thread, behind a seam so the replacement
 /// order on a reused pid is testable without a live AX observer.
 pub(super) trait AxSeam {
-    type Observer;
+    type KeptObserver;
     fn process_start(&mut self, pid: u32) -> Option<u64>;
-    fn make_observer(&mut self, pid: u32, registration: &Registration) -> Option<Self::Observer>;
-    fn remove_source(&mut self, observer: &Self::Observer);
-    fn add_source(&mut self, observer: &Self::Observer);
+    fn make_observer(
+        &mut self,
+        pid: u32,
+        registration: &Registration,
+    ) -> Option<Self::KeptObserver>;
+    fn remove_source(&mut self, observer: &Self::KeptObserver);
+    fn add_source(&mut self, observer: &Self::KeptObserver);
 }
 
 /// The live seam: the process table, `AXObserverCreate`, and the AX thread's run loop.
@@ -126,7 +130,7 @@ struct LiveSeam<'a> {
 }
 
 impl AxSeam for LiveSeam<'_> {
-    type Observer = Observer;
+    type KeptObserver = Observer;
 
     fn process_start(&mut self, pid: u32) -> Option<u64> {
         process::start(pid)
@@ -172,7 +176,7 @@ fn register(kept: &mut Kept<Observer>, request: Request, sink: &SyncSender<Raw>)
 /// Registers `pid`'s observer: a process that is gone has no start and nothing to observe, so
 /// the observer an earlier process under this pid left is dropped and the caller is answered at
 /// once; a replaced process's old run-loop source is removed before the new one is added.
-pub(super) fn settle_registration<T, S: AxSeam<Observer = T>>(
+pub(super) fn settle_registration<T, S: AxSeam<KeptObserver = T>>(
     kept: &mut Kept<T>,
     (pid, registration): Request,
     seam: &mut S,
