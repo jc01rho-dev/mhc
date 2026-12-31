@@ -324,6 +324,26 @@ fn puts_senpi_git_bash_paths_git_bin_first_over_the_default_install() {
 }
 
 #[test]
+fn shell_path_system_uses_the_machines_own_git_bash() {
+    let is_file = windows_disk(&[GIT_BASH, SH_EXE]);
+    let probe: &(dyn Fn(&str) -> bool + Send + Sync) = &is_file;
+    let read = || Some("system".to_owned());
+    let entry = entry_for(
+        &windows_env(&[("ProgramFiles", r"C:\Program Files")]),
+        Some(&read),
+        probe,
+    );
+    assert_eq!(
+        entry.get("Path").map(String::as_str),
+        Some(format!("{GIT_BIN};{SYSTEM32};{GIT_CMD}").as_str())
+    );
+    assert_eq!(
+        entry.get(KERNEL_BASH_ENV).map(String::as_str),
+        Some(GIT_BASH)
+    );
+}
+
+#[test]
 fn names_nothing_when_the_configured_shell_path_is_missing() {
     let is_file = windows_disk(&[GIT_BASH, SH_EXE]);
     let probe: &(dyn Fn(&str) -> bool + Send + Sync) = &is_file;
