@@ -4,6 +4,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::journal::lock_file::{
+    publish_journal_lock, read_raw_if_present, remove_journal_lock_if_matches,
+};
 use crate::journal::store::JournalError;
 
 /// Maximum duration in milliseconds to retry acquiring a lock before timing out.
@@ -89,9 +92,8 @@ fn is_owner_dead(owner: &OwnerPayload) -> bool {
 
 /// Attempt to reclaim a stale lock file left by a dead process or abandoned mid-acquisition.
 pub fn try_reclaim_stale_lock(lock_path: &Path) {
-    let snapshot = match std::fs::read_to_string(lock_path) {
-        Ok(s) => s,
-        Err(_) => return,
+    let Ok(Some(snapshot)) = read_raw_if_present(lock_path) else {
+        return;
     };
     let owner = parse_owner(&snapshot);
     if let Some(owner) = owner {
@@ -115,14 +117,7 @@ pub fn try_reclaim_stale_lock(lock_path: &Path) {
             _ => {}
         }
     }
-    let current = match std::fs::read_to_string(lock_path) {
-        Ok(s) => s,
-        Err(_) => return,
-    };
-    if current != snapshot {
-        return;
-    }
-    let _ = std::fs::remove_file(lock_path);
+    let _ = remove_journal_lock_if_matches(lock_path, &snapshot);
 }
 
 fn local_path_mutex(path: &Path) -> Arc<Mutex<()>> {
@@ -135,15 +130,15 @@ fn local_path_mutex(path: &Path) -> Arc<Mutex<()>> {
         .clone()
 }
 
-struct LockFileGuard<'a> {
-    file: Option<std::fs::File>,
+// Keep success, error, cancellation and unwinding on the same owner-checked release path.
+struct AcquiredOwner<'a> {
     path: &'a Path,
+    payload: &'a str,
 }
 
-impl<'a> Drop for LockFileGuard<'a> {
+impl Drop for AcquiredOwner<'_> {
     fn drop(&mut self) {
-        self.file.take();
-        let _ = std::fs::remove_file(self.path);
+        let _ = remove_journal_lock_if_matches(self.path, self.payload);
     }
 }
 
@@ -154,73 +149,44 @@ fn acquire_and_run<T>(
     wait_ms: u64,
 ) -> Result<T, JournalError> {
     let deadline = crate::support::time::now_millis() as u64 + wait_ms;
-    let file = loop {
-        if let Some(c) = cancel
-            && c()
-        {
-            return Err(JournalError::Aborted);
-        }
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        match options.open(lock_path) {
-            Ok(f) => break f,
-            Err(err) => {
-                let is_exist = err.kind() == std::io::ErrorKind::AlreadyExists;
-                let is_past_deadline =
-                    wait_ms > 0 && (crate::support::time::now_millis() as u64) >= deadline;
-                if !is_exist {
-                    return Err(JournalError::Io(err));
-                }
-                if wait_ms == 0 {
-                    try_reclaim_stale_lock(lock_path);
-                    match options.open(lock_path) {
-                        Ok(f) => break f,
-                        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                            return Err(JournalError::LockTimeout(JournalLockTimeoutError::new(
-                                lock_path,
-                            )));
-                        }
-                        Err(err) => return Err(JournalError::Io(err)),
-                    }
-                }
-                if is_past_deadline {
-                    return Err(JournalError::LockTimeout(JournalLockTimeoutError::new(
-                        lock_path,
-                    )));
-                }
-                if let Some(c) = cancel
-                    && c()
-                {
-                    return Err(JournalError::Aborted);
-                }
-                try_reclaim_stale_lock(lock_path);
-                if let Some(c) = cancel
-                    && c()
-                {
-                    return Err(JournalError::Aborted);
-                }
-                std::thread::sleep(std::time::Duration::from_millis(RETRY_DELAY_MS));
-            }
-        }
-    };
-
-    let mut guard = LockFileGuard {
-        file: Some(file),
-        path: lock_path,
-    };
     let pid = std::process::id();
     let start_identity = get_process_start_identity(pid).unwrap_or_default();
-    let payload = format!("{pid}\n{start_identity}\n");
-    if let Some(ref mut f) = guard.file {
-        use std::io::Write;
-        f.write_all(payload.as_bytes()).map_err(JournalError::Io)?;
-        f.flush().map_err(JournalError::Io)?;
+    let nonce = crate::support::random::random_id();
+    let payload = format!("{pid}\n{start_identity}\n{nonce}\n");
+    loop {
+        if cancel.is_some_and(|c| c()) {
+            return Err(JournalError::Aborted);
+        }
+        if publish_journal_lock(lock_path, &payload).map_err(JournalError::Io)? {
+            break;
+        }
+        if wait_ms == 0 {
+            try_reclaim_stale_lock(lock_path);
+            if publish_journal_lock(lock_path, &payload).map_err(JournalError::Io)? {
+                break;
+            }
+            return Err(JournalError::LockTimeout(JournalLockTimeoutError::new(
+                lock_path,
+            )));
+        }
+        if crate::support::time::now_millis() as u64 >= deadline {
+            return Err(JournalError::LockTimeout(JournalLockTimeoutError::new(
+                lock_path,
+            )));
+        }
+        if cancel.is_some_and(|c| c()) {
+            return Err(JournalError::Aborted);
+        }
+        try_reclaim_stale_lock(lock_path);
+        if cancel.is_some_and(|c| c()) {
+            return Err(JournalError::Aborted);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(RETRY_DELAY_MS));
     }
+    let _owner = AcquiredOwner {
+        path: lock_path,
+        payload: &payload,
+    };
     if let Some(c) = cancel
         && c()
     {

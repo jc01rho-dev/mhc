@@ -332,6 +332,76 @@ fn test_lock_file_is_released_anyway_when_abort_raised_while_task_holds_lock() {
 }
 
 #[test]
+fn acquired_journal_lock_contains_the_complete_owner_payload() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.lock");
+    with_local_journal_lock(
+        &path,
+        || {
+            let raw = std::fs::read_to_string(&path).unwrap();
+            let lines: Vec<_> = raw.lines().collect();
+            assert_eq!(lines.len(), 3);
+            assert_eq!(lines[0], std::process::id().to_string());
+            assert!(!lines[2].is_empty());
+            Ok(())
+        },
+        None,
+    )
+    .unwrap();
+    assert!(!path.exists());
+}
+
+#[test]
+fn stale_snapshot_does_not_remove_a_replacement_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.lock");
+    let fresh = format!("{}\nfresh-start\nfresh-nonce\n", std::process::id());
+    std::fs::write(&path, &fresh).unwrap();
+    assert!(
+        !crate::journal::lock_file::remove_journal_lock_if_matches(&path, "999999\nstale-start\n")
+            .unwrap()
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), fresh);
+}
+
+#[test]
+fn reclaiming_an_old_empty_lock_publishes_a_new_owner_before_running_the_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.lock");
+    std::fs::write(&path, "").unwrap();
+    filetime::set_file_mtime(&path, filetime::FileTime::from_unix_time(1_577_836_800, 0)).unwrap();
+    let runs = with_local_journal_lock(
+        &path,
+        || {
+            let owner = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(owner.lines().count(), 3);
+            Ok(1)
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(runs, 1);
+    assert!(!path.exists());
+}
+
+#[test]
+fn journal_lock_release_preserves_a_replacement_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.lock");
+    const OTHER: &str = "999998\nother-start\nother-nonce\n";
+    with_local_journal_lock(
+        &path,
+        || {
+            std::fs::write(&path, OTHER).unwrap();
+            Ok(())
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), OTHER);
+}
+
+#[test]
 fn test_stale_lock_is_reclaimed_and_task_runs_when_lock_file_left_by_dead_process() {
     // given
     let temp_dir = tempfile::tempdir().unwrap();
