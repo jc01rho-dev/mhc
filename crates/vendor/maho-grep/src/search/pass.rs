@@ -1,4 +1,4 @@
-use super::read::{search_one, FileResult};
+use super::read::{search_one, FileResult, WorkerState};
 use super::sink::in_context;
 use crate::cancel::CancelToken;
 use crate::identity::Identities;
@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 const SEARCH_CHUNK: usize = 256;
+const MAX_SEARCH_CHUNK: usize = 16_384;
 
 fn committed_units(result: &GrepResult, options: &GrepOptions) -> u32 {
     if options.mode() == GrepMode::Content {
@@ -22,7 +23,7 @@ fn committed_units(result: &GrepResult, options: &GrepOptions) -> u32 {
 fn commit_file(result: &mut GrepResult, mut file: FileResult, candidate: &Candidate, options: &GrepOptions) {
     result.skipped_binary += u32::from(file.binary);
     if let Some(warning) = file.warning {
-        result.warnings.push(warning);
+        result.warnings.push(*warning);
     }
     result.per_file_limit_reached |= file.per_file_limit;
     if file.matching == 0 {
@@ -126,16 +127,28 @@ pub fn search_filtered(
             .partition_point(|file| file.display.as_bytes() <= cursor.as_bytes())
     });
     let remaining = &candidates.files[skipped..];
-    let chunk_size = match options.max_count {
+    let min_chunk = match options.max_count {
         Some(cap) => (cap as usize).saturating_add(1).clamp(1, SEARCH_CHUNK),
-        None => SEARCH_CHUNK,
+        None => MAX_SEARCH_CHUNK,
     };
+    let mut chunk_size = min_chunk;
+    let mut offset = 0usize;
     let mut cap_prefix = None;
     let mut complete_chunk_files = 0u32;
-    'chunks: for chunk in remaining.chunks(chunk_size) {
+    'chunks: while offset < remaining.len() {
+        let end = offset.saturating_add(chunk_size).min(remaining.len());
+        let chunk = &remaining[offset..end];
+        offset = end;
+        #[cfg(test)]
+        crate::test_stats::CHUNK_BARRIERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let units_before = committed_units(&result, options);
         let files: Vec<_> = chunk
             .par_iter()
-            .map(|candidate| search_one(candidate, options, &regex, cancel, &identities))
+            .map(|candidate| {
+                WorkerState::with(options, |worker| {
+                    search_one(candidate, options, &regex, cancel, &identities, worker)
+                })
+            })
             .collect();
         let mut committed = 0u32;
         for (candidate, file) in chunk.iter().zip(files) {
@@ -165,6 +178,17 @@ pub fn search_filtered(
             }
         }
         complete_chunk_files += committed;
+        if let Some(cap) = options.max_count {
+            let units_after = committed_units(&result, options);
+            let chunk_units = units_after.saturating_sub(units_before) as usize;
+            if chunk_units == 0 {
+                chunk_size = chunk_size.saturating_mul(4).clamp(min_chunk, MAX_SEARCH_CHUNK);
+            } else {
+                let remaining_units = (cap.saturating_sub(units_after) as usize).saturating_add(1);
+                let estimated = chunk.len().saturating_mul(remaining_units).div_ceil(chunk_units);
+                chunk_size = estimated.clamp(min_chunk, MAX_SEARCH_CHUNK);
+            }
+        }
     }
     let searched = if result.timed_out {
         complete_chunk_files

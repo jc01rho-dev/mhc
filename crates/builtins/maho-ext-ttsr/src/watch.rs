@@ -7,11 +7,11 @@ use crate::{
             create_control_leak_detector, evidence_at,
         },
     },
-    manager::{TtsrManager, TtsrMatchContext},
+    manager::{SourceMap, TtsrManager},
     prompts::{COLLAPSE_RULE_NAME, CONTROL_LEAK_RULE_NAME},
     types::*,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 struct StreamTrack {
     collapse: CollapseState,
     leak: ControlLeakState,
@@ -24,7 +24,8 @@ pub struct StreamWatcher {
     pub manager: TtsrManager,
     leak_detector: ControlLeakDetector,
     disabled_builtin: BTreeSet<String>,
-    tracks: BTreeMap<String, StreamTrack>,
+    tracks: SourceMap<StreamTrack>,
+    utf16_scratch: Vec<u16>,
 }
 impl StreamWatcher {
     pub fn new(manager: TtsrManager, disabled_builtin_rules: &[String]) -> Self {
@@ -32,7 +33,8 @@ impl StreamWatcher {
             manager,
             leak_detector: create_control_leak_detector(),
             disabled_builtin: disabled_builtin_rules.iter().cloned().collect(),
-            tracks: BTreeMap::new(),
+            tracks: SourceMap::default(),
+            utf16_scratch: Vec::new(),
         }
     }
     pub fn reset(&mut self) {
@@ -47,65 +49,86 @@ impl StreamWatcher {
         generation: u64,
         tool_name: Option<&str>,
     ) -> WatchOutcome {
-        let label = match source {
-            TtsrStreamSource::Text => "text",
-            TtsrStreamSource::Thinking => "thinking",
-            TtsrStreamSource::Tool => "tool",
-        };
-        let track = self
-            .tracks
-            .entry(format!("{label}:{stream_key}"))
-            .or_insert_with(|| StreamTrack {
-                collapse: create_collapse_state(),
-                leak: self.leak_detector.create_state(),
-            });
-        let context = DetectorContext {
-            source,
-            stream_key: stream_key.into(),
-            generation,
-        };
-        let units = delta.encode_utf16().collect::<Vec<_>>();
-        let leak_latch = if self.disabled_builtin.contains(CONTROL_LEAK_RULE_NAME) {
-            None
-        } else {
-            self.leak_detector
-                .check_delta(&mut track.leak, &units, &context)
-        };
-        let collapse_latch = if self.disabled_builtin.contains(COLLAPSE_RULE_NAME) {
-            None
-        } else {
-            COLLAPSE_DETECTOR.check_delta(&mut track.collapse, &units, &context)
-        };
-        // Both detectors scan the whole delta, but the stream would have stopped at whichever event came first, so a
-        // later one in the same delta is dropped; same-offset events stay together, as they do fed one char at a time
-        // (senpi#3883).
-        let event_offset = track.collapse.latched_at;
-        let both_latched = leak_latch.is_some() && collapse_latch.is_some();
-        let leak = if both_latched && track.leak.latched_at > event_offset {
-            None
-        } else {
-            leak_latch
-        };
-        let collapse = if both_latched && event_offset > track.leak.latched_at {
-            None
-        } else {
-            collapse_latch
-        };
-        // Judge the evidence the stream held at the collapse event, not whatever the rest of this delta left (senpi#3883).
-        let corroborated = collapse.as_ref().filter(|matched| {
-            evidence_at(&track.leak, event_offset).is_some_and(|evidence| {
-                corroborates_control_leak(evidence, matched.anomaly_start_offset, event_offset)
-            })
-        });
-        let resolution = resolve_detection(leak.as_ref(), collapse.as_ref(), corroborated);
-        let rule_matches = self.manager.check_delta(
-            delta,
-            &TtsrMatchContext {
+        let run_leak = !self.disabled_builtin.contains(CONTROL_LEAK_RULE_NAME);
+        let run_collapse = !self.disabled_builtin.contains(COLLAPSE_RULE_NAME);
+        if run_leak || run_collapse {
+            self.utf16_scratch.clear();
+            if delta.is_ascii() {
+                self.utf16_scratch.extend(delta.bytes().map(u16::from));
+            } else {
+                self.utf16_scratch.extend(delta.encode_utf16());
+            }
+        }
+        let resolution = {
+            if !self.tracks.contains_key(source, stream_key) {
+                self.tracks.insert(
+                    source,
+                    stream_key.to_owned(),
+                    StreamTrack {
+                        collapse: create_collapse_state(),
+                        leak: self.leak_detector.create_state(),
+                    },
+                );
+            }
+            let context = DetectorContext {
                 source,
                 stream_key: stream_key.into(),
-                tool_name: tool_name.map(str::to_owned),
-                file_paths: None,
-            },
+                generation,
+            };
+            if let Some(track) = self.tracks.get_mut(source, stream_key) {
+                let leak_latch = if run_leak {
+                    self.leak_detector
+                        .check_delta(&mut track.leak, &self.utf16_scratch, &context)
+                } else {
+                    None
+                };
+                let collapse_latch = if run_collapse {
+                    COLLAPSE_DETECTOR.check_delta(
+                        &mut track.collapse,
+                        &self.utf16_scratch,
+                        &context,
+                    )
+                } else {
+                    None
+                };
+                // Both detectors scan the whole delta, but the stream would have stopped at whichever event came first, so a
+                // later one in the same delta is dropped; same-offset events stay together, as they do fed one char at a time
+                // (senpi#3883).
+                let event_offset = track.collapse.latched_at;
+                let both_latched = leak_latch.is_some() && collapse_latch.is_some();
+                let leak = if both_latched && track.leak.latched_at > event_offset {
+                    None
+                } else {
+                    leak_latch
+                };
+                let collapse = if both_latched && event_offset > track.leak.latched_at {
+                    None
+                } else {
+                    collapse_latch
+                };
+                // Judge the evidence the stream held at the collapse event, not whatever the rest of this delta left (senpi#3883).
+                let corroborated = collapse.as_ref().filter(|matched| {
+                    evidence_at(&track.leak, event_offset).is_some_and(|evidence| {
+                        corroborates_control_leak(
+                            evidence,
+                            matched.anomaly_start_offset,
+                            event_offset,
+                        )
+                    })
+                });
+                resolve_detection(leak.as_ref(), collapse.as_ref(), corroborated)
+            } else {
+                None
+            }
+        };
+        let delta_utf16 = (run_leak || run_collapse).then_some(self.utf16_scratch.as_slice());
+        let rule_matches = self.manager.check_delta_with_units(
+            delta,
+            delta_utf16,
+            source,
+            stream_key,
+            tool_name,
+            None,
         );
         WatchOutcome {
             resolution,
