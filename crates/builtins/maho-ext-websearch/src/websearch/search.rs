@@ -533,25 +533,24 @@ async fn provider_search(
             }
             collected.push(item);
         }
-        let next =
-            (paginates && !overflowed && !limit.is_some_and(|limit| collected.len() >= limit))
-                .then(|| {
-                    super::providers::next_page_request(
-                        &config.config,
-                        request,
-                        &filters,
-                        &outcome.payload,
-                        page_index,
-                    )
-                })
-                .flatten()
-                .map(|mut page| {
-                    super::providers::shared::with_auth_headers(
-                        config.config.headers.as_ref(),
-                        &mut page.headers,
-                    );
-                    page
-                });
+        let next = (paginates && !overflowed && limit.is_none_or(|limit| collected.len() < limit))
+            .then(|| {
+                super::providers::next_page_request(
+                    &config.config,
+                    request,
+                    &filters,
+                    &outcome.payload,
+                    page_index,
+                )
+            })
+            .flatten()
+            .map(|mut page| {
+                super::providers::shared::with_auth_headers(
+                    config.config.headers.as_ref(),
+                    &mut page.headers,
+                );
+                page
+            });
         let Some(next) = next else {
             break payload_error(&outcome.payload);
         };

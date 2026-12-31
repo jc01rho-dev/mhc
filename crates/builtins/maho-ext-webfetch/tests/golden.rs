@@ -48,9 +48,9 @@ fn normalize(value: &str) -> String {
 
 fn convert(format: &str, html: &str) -> String {
     if format == "md" {
-        html_to_markdown(html, FINAL_URL).unwrap()
+        html_to_markdown(html, FINAL_URL).expect("markdown conversion succeeds")
     } else {
-        html_to_text(html, FINAL_URL).unwrap()
+        html_to_text(html, FINAL_URL).expect("text conversion succeeds")
     }
 }
 
