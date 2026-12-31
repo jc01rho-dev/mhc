@@ -2,6 +2,8 @@
 //! `CaptureUnavailable` with nothing sent; the backend never connects to a display other
 //! than the one `DISPLAY` names.
 
+use std::io::Write as _;
+
 use omo_computer_core::backend::{
     refusing_capabilities, Backend, BackendResult, CaptureOptions, FrameBytes, Refusal, Target,
     WindowFilter, WindowList,
@@ -37,7 +39,10 @@ impl X11Backend<X11Connection> {
         let capture = display.and_then(|display| match X11Connection::connect(display) {
             Ok(connection) => Some(X11Capture::new(connection, gdk_scale.map(str::to_owned))),
             Err(error) => {
-                eprintln!("omo-computer-backend-x11: display {display} unreachable: {error}");
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "omo-computer-backend-x11: display {display} unreachable: {error}"
+                );
                 None
             }
         });
