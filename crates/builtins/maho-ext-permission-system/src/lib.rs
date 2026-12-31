@@ -752,11 +752,9 @@ mod tests {
     }
     /// Holds every prompt open until the test answers it, so a call can be stopped while its prompt
     /// waits and the test can see which calls asked.
+    type HeldPrompt = (String, tokio::sync::oneshot::Sender<Option<String>>);
     struct HoldUi {
-        prompts: tokio::sync::mpsc::UnboundedSender<(
-            String,
-            tokio::sync::oneshot::Sender<Option<String>>,
-        )>,
+        prompts: tokio::sync::mpsc::UnboundedSender<HeldPrompt>,
     }
     impl ExtensionUi for HoldUi {
         fn select<'a>(
