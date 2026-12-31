@@ -41,6 +41,9 @@ const SIGNED_OUT_INTERVALS: i64 = 5;
 pub const SIGN_IN_NEEDED: &str = "auth stale - run /login";
 /// A refused env token: only a different `CLAUDE_CODE_OAUTH_TOKEN` can change the answer, not `/login`.
 pub const ENV_TOKEN_REFUSED: &str = "limits unavailable for this token";
+/// The endpoint doesn't serve this kind of sign-in (Sign in with ChatGPT): a new one gets the same
+/// answer (senpi#7117).
+pub const SIGN_IN_WITHOUT_LIMITS: &str = "limits can't be read for this kind of sign-in";
 
 /// Flips to `true` on shutdown.
 pub type AbortSignal = tokio::sync::watch::Receiver<bool>;
@@ -353,6 +356,10 @@ pub struct Failure {
 pub fn describe_failure(error: &UsageError, interval: i64, from_env: bool) -> Failure {
     match error {
         UsageError::Http(http) => match http.status {
+            401 if http.code.as_deref() == Some("no_matching_rule") => Failure {
+                error: SIGN_IN_WITHOUT_LIMITS.into(),
+                wait_ms: MAX_BACKOFF_MS,
+            },
             401 | 403 => Failure {
                 error: if from_env {
                     ENV_TOKEN_REFUSED
@@ -512,8 +519,38 @@ mod tests {
         UsageHttpError {
             status,
             retry_after_ms,
+            code: None,
         }
         .into()
+    }
+
+    /// senpi#7117: the usage endpoint refuses Sign in with ChatGPT tokens with 401 `no_matching_rule`,
+    /// although the same token serves turns. That is no stale login, and it is asked again hourly.
+    #[test]
+    fn a_sign_in_without_readable_limits_is_no_stale_login() {
+        let refused = UsageError::Http(UsageHttpError {
+            status: 401,
+            retry_after_ms: None,
+            code: Some("no_matching_rule".into()),
+        });
+        assert_eq!(
+            describe_failure(&refused, INTERVAL, false),
+            Failure {
+                error: SIGN_IN_WITHOUT_LIMITS.into(),
+                wait_ms: MAX_BACKOFF_MS,
+            }
+        );
+        for code in [None, Some("token_expired".to_owned())] {
+            let other = UsageError::Http(UsageHttpError {
+                status: 401,
+                retry_after_ms: None,
+                code,
+            });
+            assert_eq!(
+                describe_failure(&other, INTERVAL, false).error,
+                SIGN_IN_NEEDED
+            );
+        }
     }
 
     #[test]
@@ -824,6 +861,7 @@ mod tests {
                             crate::subscription_limits::usage_endpoints::UsageHttpError {
                                 status: 429,
                                 retry_after_ms: Some(60_000),
+                                code: None,
                             },
                         ));
                     }
