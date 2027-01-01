@@ -22,6 +22,8 @@ const WRITE_PARTIAL_FULL_HIGHLIGHT_LINES: usize = 50;
 pub struct WriteHighlightCache {
     raw_path: Option<String>,
     lang: &'static str,
+    /// The theme every highlighted line was styled with; another active theme rebuilds the cache.
+    theme_identity: usize,
     raw_content: String,
     normalized_lines: Vec<String>,
     highlighted_lines: Vec<String>,
@@ -64,6 +66,7 @@ fn rebuild_write_highlight_cache_full(
     Some(WriteHighlightCache {
         raw_path: raw_path.map(str::to_owned),
         lang,
+        theme_identity: theme.identity(),
         raw_content: file_content.to_owned(),
         normalized_lines: normalized.split('\n').map(str::to_owned).collect(),
         highlighted_lines: crate::theme::highlight_code(theme, &normalized, Some(lang)),
@@ -80,7 +83,10 @@ fn update_write_highlight_cache_incremental(
     let Some(mut cache) = cache else {
         return rebuild_write_highlight_cache_full(raw_path, file_content, theme);
     };
-    if cache.lang != lang || cache.raw_path.as_deref() != raw_path {
+    if cache.lang != lang
+        || cache.raw_path.as_deref() != raw_path
+        || cache.theme_identity != theme.identity()
+    {
         return rebuild_write_highlight_cache_full(raw_path, file_content, theme);
     }
     if !file_content.starts_with(&cache.raw_content) {
@@ -252,21 +258,16 @@ impl ToolRenderers for WriteRenderers {
             .and_then(Value::as_str)
             .map(str::to_owned);
         let file_content = str_value(context.args.get("content")).flatten();
-        match &file_content {
-            Some(content) => {
-                self.cache = if context.args_complete {
-                    rebuild_write_highlight_cache_full(raw_path.as_deref(), content, theme)
-                } else {
-                    update_write_highlight_cache_incremental(
-                        self.cache.take(),
-                        raw_path.as_deref(),
-                        content,
-                        theme,
-                    )
-                };
-            }
-            None => self.cache = None,
-        }
+        // Complete arguments render through the diff view, which reads no streaming highlight cache.
+        self.cache = match &file_content {
+            Some(content) if !context.args_complete => update_write_highlight_cache_incremental(
+                self.cache.take(),
+                raw_path.as_deref(),
+                content,
+                theme,
+            ),
+            _ => None,
+        };
         let text = format_write_call(
             Some(context.args),
             ToolRenderResultOptions {
