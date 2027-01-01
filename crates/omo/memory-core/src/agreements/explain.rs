@@ -90,7 +90,7 @@ mod tests {
                 },
             ],
             &crate::agreements::AgreementsPolicy {
-                needs_human_threshold: 2,
+                needs_human_threshold: 1,
                 ..DEFAULT_AGREEMENTS_POLICY
             },
         );
@@ -105,7 +105,7 @@ mod tests {
         assert_eq!(item.scope, AgreementScope::Project);
         assert_eq!(item.by, AgreementAuthor::Agent);
         assert_eq!(item.status, AgreementStatus::NeedsHuman);
-        assert_eq!(item.n, 2);
+        assert_eq!(item.n, 1);
         assert_eq!(item.since.as_deref(), Some("2026-01-02"));
         assert_eq!(item.last.as_deref(), Some("2026-01-03"));
         assert_eq!(matched.source_match, Some(true));
