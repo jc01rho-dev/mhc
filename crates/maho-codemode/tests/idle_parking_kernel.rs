@@ -174,8 +174,8 @@ impl EvalKernel for FakeKernel {
 }
 
 /// Restarts hand out the given kernels in order (an `Err` entry fails that restart), counting calls.
-fn restarts(
-    kernels: Vec<Result<Arc<FakeKernel>, String>>,
+fn restarts<K: EvalKernel + 'static>(
+    kernels: Vec<Result<Arc<K>, String>>,
 ) -> (RestartParkedKernel, Arc<AtomicUsize>) {
     let calls = Arc::new(AtomicUsize::new(0));
     let queue = Arc::new(Mutex::new(kernels.into_iter()));
