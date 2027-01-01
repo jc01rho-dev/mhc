@@ -1311,6 +1311,9 @@ pub struct InteractiveMode {
         tokio::sync::oneshot::Sender<Result<serde_json::Value, maho_ext_api::ExtensionFailure>>,
     >,
     mounted_renderer: Option<std::rc::Weak<RefCell<crate::tui_renderer::InteractiveTui>>>,
+    /// The mounted renderer's last reported mode: it borrows itself for the frame it renders, so
+    /// `is_regular_tui` cannot ask it while a frame is being laid out.
+    mounted_regular: std::cell::Cell<bool>,
     side_column: Option<maho_ext_api::ExtensionSideColumn>,
     detach_mcp_grant_presentation: Option<Box<dyn FnOnce() + Send + 'static>>,
     /// senpi `mcpMrtrPresentationLifetime`: one per extension binding, aborted on rebind and at dispose.
@@ -1826,6 +1829,17 @@ impl InteractiveMode {
     pub fn set_terminal_dimensions(&self, columns: u16, rows: u16) {
         self.terminal_dimensions.set((columns, rows));
     }
+    /// senpi `ui.mode === "regular"`: the mounted renderer's mode, falling back to the mode it
+    /// last reported while it is borrowed for the frame it is rendering. No renderer is regular.
+    fn is_regular_tui(&self) -> bool {
+        self.mounted_renderer
+            .as_ref()
+            .and_then(std::rc::Weak::upgrade)
+            .is_none_or(|renderer| match renderer.try_borrow() {
+                Ok(renderer) => renderer.is_regular(),
+                Err(_) => self.mounted_regular.get(),
+            })
+    }
     /// The columns a mounted, visible side column leaves for the transcript and the dock. Callers
     /// pass the terminal width; the fullscreen layout hands its chat viewport the pane width itself
     /// and renders `render_document`/`render_dock` directly, so the subtraction happens once here.
@@ -1884,6 +1898,9 @@ impl InteractiveMode {
             mounted.dispose(&mut previous.borrow_mut());
         }
         self.mounted_renderer = Some(Rc::downgrade(&renderer));
+        if let Ok(renderer) = renderer.try_borrow() {
+            self.mounted_regular.set(renderer.is_regular());
+        }
         self.apply_smooth_streaming_render_fps();
         if let Some(column) = self.side_column.clone() {
             self.handle_ui_request(crate::interactive_extension_ui::UiRequest::SideColumn(
@@ -3752,6 +3769,7 @@ impl InteractiveMode {
             ))),
             dialog_rows_below: Rc::new(std::cell::Cell::new(0)),
             mounted_renderer: None,
+            mounted_regular: std::cell::Cell::new(true),
             custom_overlay: None,
             debug_log_path: None,
             changelog_markdown: None,
@@ -17673,11 +17691,22 @@ impl InteractiveMode {
         // carries the working tip instead of a second spinner line. `appendTipLine` adds a sibling
         // spacer and a `Text(line, 1, 0)`, which wraps and pads the tip's own lines.
         if working_indicator_visible && let Some(tip) = self.resolve_turn_working_tip() {
-            lines.push(String::new());
             let text =
                 crate::theme::Theme::fg(&self.theme, crate::theme::ThemeColor::Dim, &tip.line);
             let mut component = maho_tui::components::text::Text::with_padding(text, 1, 0);
-            lines.extend(component.render(width));
+            let mut tip_lines = vec![String::new()];
+            tip_lines.extend(component.render(width));
+            // senpi#10036: a working tip can push a header into immutable pane history before
+            // its delimiter arrives. Only the optional tip yields space in a short regular pane;
+            // the spinner stays embedded in the editor and rows already on screen stay there.
+            if !self.is_regular_tui()
+                || crate::tips::tip_line::working_tip_fits(
+                    tip_lines.len(),
+                    usize::from(self.terminal_dimensions.get().1),
+                )
+            {
+                lines.extend(tip_lines);
+            }
         }
         lines.push(String::new());
         for component in &self.pending_bash_components {

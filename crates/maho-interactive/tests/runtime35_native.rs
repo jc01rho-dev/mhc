@@ -2406,6 +2406,39 @@ async fn a_deadline_stop_replaces_the_working_status_until_the_next_run() {
     assert!(strip_terminal_sequences(&mode.render(160).join("\n")).contains("Working ("));
 }
 
+/// senpi#10036: a working tip yields its rows when it would take the last two reply rows above the
+/// default dock in a regular pane, and returns when the pane is tall enough again.
+#[tokio::test]
+async fn a_working_tip_yields_the_last_reply_rows_in_a_short_pane() {
+    use maho_tui::{tui::Component, utils::strip_terminal_sequences};
+    let (mut mode, _directory) = native_mode();
+    mode.handle_event(&maho_agent::types::AgentEvent::AgentStart);
+    mode.set_terminal_dimensions(120, 40);
+    let tall = strip_terminal_sequences(&mode.render(120).join("\n"));
+    assert!(
+        tall.contains("Tip: "),
+        "a tall pane shows the working tip: {tall}"
+    );
+
+    mode.set_terminal_dimensions(120, 8);
+    let short = strip_terminal_sequences(&mode.render(120).join("\n"));
+    assert!(
+        !short.contains("Tip: "),
+        "the short pane yields the tip: {short}"
+    );
+    assert!(
+        short.contains("Working ("),
+        "the spinner stays in the editor border: {short}"
+    );
+
+    mode.set_terminal_dimensions(120, 40);
+    let tall_again = strip_terminal_sequences(&mode.render(120).join("\n"));
+    assert!(
+        tall_again.contains("Tip: "),
+        "the tip returns when the pane grows: {tall_again}"
+    );
+}
+
 fn oauth_refresh_failure_message(with_diagnostic: bool) -> maho_agent::types::AgentMessage {
     use maho_ai::providers::faux::{FauxAssistantMessageOptions, faux_assistant_message};
     use maho_ai::types::{AssistantMessageDiagnostic, ContentBlock, Message, StopReason};

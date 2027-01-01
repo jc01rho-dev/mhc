@@ -4488,6 +4488,7 @@ impl TuiBase {
                     height,
                     None,
                     RepaintHome::Absolute,
+                    None,
                 ) {
                     self.full_render(
                         terminal,
@@ -4527,6 +4528,17 @@ impl TuiBase {
                 height,
             );
             if preserve_scrollback_on_resize {
+                let viewport_top = new_lines.len().saturating_sub(height);
+                // A smaller terminal cuts the rows under the cursor first and scrolls only as far as
+                // the cursor needs, so the repaint starts at the row the terminal's own top is now:
+                // the rows above it are written on their way up (senpi#9898).
+                let first_row = if (height as i64) < previous_height {
+                    viewport_top.min(
+                        previous_viewport_top.max((hardware_cursor_row + 1).saturating_sub(height)),
+                    )
+                } else {
+                    viewport_top
+                };
                 if let Err((new_lines, raw_lines)) = self.render_mux_viewport_repaint(
                     terminal,
                     new_lines,
@@ -4534,8 +4546,9 @@ impl TuiBase {
                     cursor_pos,
                     width,
                     height,
-                    None,
+                    Some(viewport_top),
                     RepaintHome::Relative,
+                    Some(first_row),
                 ) {
                     self.full_render(
                         terminal, new_lines, raw_lines, cursor_pos, width, height, true, false,
@@ -4752,6 +4765,7 @@ impl TuiBase {
                             height,
                             Some(viewport_top),
                             RepaintHome::Relative,
+                            None,
                         ) {
                             self.full_render(
                                 terminal, new_lines, raw_lines, cursor_pos, width, height, true,
@@ -4824,6 +4838,7 @@ impl TuiBase {
                             height,
                             Some(viewport_top),
                             RepaintHome::Relative,
+                            None,
                         ) {
                             self.full_render(
                                 terminal, new_lines, raw_lines, cursor_pos, width, height, true,
@@ -5351,6 +5366,8 @@ impl TuiBase {
         height: usize,
         viewport_top: Option<usize>,
         home: RepaintHome,
+        // First row to write. Rows above `viewport_top` scroll into the pane's history on their way up.
+        first_row: Option<usize>,
     ) -> Result<(), (Vec<String>, Vec<String>)> {
         let viewport_top = viewport_top.unwrap_or_else(|| new_lines.len().saturating_sub(height));
         let (previous_viewport_top, hardware_cursor_row) = {
@@ -5408,7 +5425,7 @@ impl TuiBase {
             }
         }
         let live_from = start.unwrap_or(self.mux_live_start);
-        let first = start.unwrap_or(viewport_top).min(viewport_top);
+        let first = first_row.unwrap_or_else(|| start.unwrap_or(viewport_top).min(viewport_top));
         for index in first..(viewport_top + height) {
             if index > first {
                 buffer += "\r\n";

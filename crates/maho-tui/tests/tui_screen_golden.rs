@@ -1733,6 +1733,35 @@ mod tui_render_and_overlays {
         });
     }
 
+    /// senpi#9898: rows that arrive in the same frame as a smaller window are written on their
+    /// way up, so the pane's scrollback keeps them.
+    #[test]
+    fn keeps_the_rows_that_arrive_in_the_same_frame_as_a_smaller_window() {
+        with_overrides(&[("TERMUX_VERSION", None)], || {
+            let (mut tui, lines) = with_lines(40, 10, &[]);
+            *lines.borrow_mut() = numbered("row", 20);
+            tui.base().set_mux_detector(Box::new(|| true));
+            tui.start();
+            tui.terminal.writes.clear();
+
+            *lines.borrow_mut() = numbered("row", 22);
+            tui.resize(40, 7);
+
+            assert_eq!(tui.full_redraws(), 1);
+            assert_eq!(tui.base().mux_viewport_repaints(), 1);
+            let writes = &tui.terminal.writes;
+            assert!(
+                writes.contains("row 13") && writes.contains("row 14"),
+                "the rows above the new viewport top are written on their way up: {writes:?}"
+            );
+            assert_eq!(
+                trimmed_viewport(&tui).last().map(String::as_str),
+                Some("row 21")
+            );
+            tui.stop();
+        });
+    }
+
     /// A forced render drops every cached frame. That is not a width change to re-wrap.
     #[test]
     fn keeps_a_forced_render_inside_a_multiplexer_a_full_render() {
