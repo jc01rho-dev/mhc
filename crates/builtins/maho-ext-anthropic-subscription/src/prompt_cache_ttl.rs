@@ -283,5 +283,39 @@ mod tests {
             ),
             Some(PromptCacheTtl::OneHour)
         );
+        // A lifetime set by hand or by a loaded settings file still wins over the login's own answer.
+        let mut forced = Map::new();
+        assert_eq!(
+            pin_one_shot_prompt_cache_ttl(
+                &mut forced,
+                TokenInjection::Ambient,
+                &env(&[(FORCE_PROMPT_CACHING_5M_ENV, "1")]),
+                None,
+                Some(PromptCacheTtl::OneHour),
+            ),
+            Some(PromptCacheTtl::FiveMinutes)
+        );
+        let mut explicit = Map::new();
+        assert_eq!(
+            pin_one_shot_prompt_cache_ttl(
+                &mut explicit,
+                TokenInjection::Ambient,
+                &env(&[(PROMPT_CACHE_TTL_ENV, "5m")]),
+                None,
+                Some(PromptCacheTtl::OneHour),
+            ),
+            Some(PromptCacheTtl::FiveMinutes)
+        );
+        let mut from_settings = Map::new();
+        assert_eq!(
+            pin_one_shot_prompt_cache_ttl(
+                &mut from_settings,
+                TokenInjection::Ambient,
+                &env(&[]),
+                Some(&env(&[(PROMPT_CACHE_TTL_ENV, "5m")])),
+                Some(PromptCacheTtl::OneHour),
+            ),
+            Some(PromptCacheTtl::FiveMinutes)
+        );
     }
 }
