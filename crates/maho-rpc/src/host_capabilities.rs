@@ -35,6 +35,8 @@ pub const SUBSCRIPTION_LIMITS_CAPABILITY: &str = "subscription_limits";
 pub const RESOLVE_PATH_CAPABILITY: &str = "resolve_path";
 /// `find_session`: which session file of this host carries a durable id, read-only (senpi#6429).
 pub const FIND_SESSION_CAPABILITY: &str = "find_session";
+/// `list_remembered_permissions` and `remove_remembered_permission` (senpi#8870).
+pub const REMEMBERED_PERMISSIONS_CAPABILITY: &str = "remembered_permissions";
 /// `retire_session`: retires a session this host holds only as a file, by its durable id (oh-my-openagent#15268).
 pub const RETIRE_SESSION_CAPABILITY: &str = "retire_session";
 /// `retire_session`'s marker store, and every row a retirement is read off (`list_sessions`' `retirement`).
@@ -165,8 +167,10 @@ pub fn multi_session_host_capabilities(
         RESOLVE_PATH_CAPABILITY,
         // Every multi-session host keeps the agent directory whose session files this looks in, and forks from.
         FIND_SESSION_CAPABILITY,
+        REMEMBERED_PERMISSIONS_CAPABILITY,
         OPEN_SESSION_FORK_CAPABILITY,
         crate::rpc_types::STEER_WHEN_IDLE_CAPABILITY,
+        crate::rpc_types::STEER_AS_TEXT_CAPABILITY,
         "continue_from_leaf",
         ABORT_KEEP_QUEUED_CAPABILITY,
         "eval_cells",

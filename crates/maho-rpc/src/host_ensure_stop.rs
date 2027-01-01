@@ -226,24 +226,30 @@ pub enum PidFileOwnership {
 
 /// One probe per call: the teardown loops are themselves the retry. A probe that fails against a LIVE pid is
 /// `Unknown` - it proves nothing about ownership, so signalling on it would be unsafe and treating it as gone
-/// would abandon a host that may still be running. A failed probe against a dead pid is `Gone`.
+/// would abandon a host that may still be running. A failed probe against a dead pid is `Gone`, also while nobody
+/// has collected the dead process (a zombie, senpi#10111): a container without an init that lasts left the next
+/// start waiting for a host that had ended.
 pub fn resolve_pid_file_ownership(
     pid_file: &DaemonPidFile,
     read_start_time: impl Fn(u32) -> Option<String>,
 ) -> PidFileOwnership {
-    let live = crate::host_reservations::process_is_live(pid_file.pid);
+    let running = crate::host_reservations::process_is_running(pid_file.pid);
     let Some(recorded) = pid_file.process_start_time.as_deref() else {
-        return if live {
+        return if running {
             PidFileOwnership::Unknown
         } else {
             PidFileOwnership::Gone
         };
     };
+    // An exited, unreaped process still answers a start-time probe with its old identity, so it is gone before the
+    // comparison: it runs nothing and makes no more writes.
+    if !running {
+        return PidFileOwnership::Gone;
+    }
     match read_start_time(pid_file.pid) {
         Some(current) if current == recorded => PidFileOwnership::Owns,
         Some(_) => PidFileOwnership::Gone,
-        None if live => PidFileOwnership::Unknown,
-        None => PidFileOwnership::Gone,
+        None => PidFileOwnership::Unknown,
     }
 }
 
@@ -417,6 +423,34 @@ mod tests {
         };
         assert_eq!(
             resolve_pid_file_ownership(&dead, |_| None),
+            PidFileOwnership::Gone
+        );
+    }
+
+    // senpi#10111: a host that ended but nobody has collected (a zombie) is gone, not unknown or still owned.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_uncollected_host_is_gone_though_its_pid_still_answers() {
+        let zombie = crate::host_reservations::ZombieChild::spawn();
+        let pid = zombie.id();
+        assert!(crate::host_reservations::process_is_live(pid));
+        assert!(!crate::host_reservations::process_is_running(pid));
+        let unguarded = DaemonPidFile {
+            pid,
+            process_start_time: None,
+        };
+        assert_eq!(
+            resolve_pid_file_ownership(&unguarded, |_| None),
+            PidFileOwnership::Gone
+        );
+        let start = crate::host_reservations::read_process_start_time(pid)
+            .expect("zombie still reports start time");
+        let guarded = DaemonPidFile {
+            pid,
+            process_start_time: Some(start.clone()),
+        };
+        assert_eq!(
+            resolve_pid_file_ownership(&guarded, |_| Some(start.clone())),
             PidFileOwnership::Gone
         );
     }

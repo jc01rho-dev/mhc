@@ -12575,7 +12575,10 @@ impl AgentSession {
         if origin == InputOrigin::Person && !options.from_prompt {
             self.begin_person_input();
         }
-        if let Some(command_text) = text.strip_prefix('/') {
+        // senpi#9594: `expandPromptTemplates: false` sends the message as it is, so a registered command is queued
+        // as text too; the default keeps refusing it.
+        let expands = options.expand_prompt_templates.unwrap_or(true);
+        if expands && let Some(command_text) = text.strip_prefix('/') {
             let name = command_text
                 .split_once(' ')
                 .map_or(command_text, |(name, _)| name);
@@ -12601,8 +12604,12 @@ impl AgentSession {
             return Ok(PromptDisposition::Handled);
         };
         let submitted_text = options.submitted_text.as_deref().unwrap_or(&text);
-        let expand = options.expand_prompt_templates.unwrap_or(true);
-        let expanded = self.expand_input(&text, expand)?;
+        let expand = expands;
+        let expanded = if expand {
+            self.expand_input(&text, true)?
+        } else {
+            text.clone()
+        };
         // senpi `_rejectUnknownCommand` runs before the streaming queue, so a refused `/name` never
         // becomes a queued message that later reaches the model. Only a prompt qualifies: a direct
         // `steer()` caller sends text, not input the session can refuse. The handler above may have

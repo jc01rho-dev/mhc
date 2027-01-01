@@ -109,7 +109,7 @@ pub fn interactive_auth_notices(
 pub fn start_usage_polling(agent_dir: &str, report: Arc<dyn Fn(String) + Send + Sync>) {
     use maho_core::subscription_limits::{
         limit_store::subscription_limits,
-        usage_accounts::{AccountSources, list_poll_accounts},
+        usage_accounts::{AccountSources, list_poll_accounts, list_unaskable_accounts},
         usage_poller::{UsagePollingOptions, start_subscription_usage_polling},
     };
     let store = super::credentials::AuthStorageCredentialStore::create(
@@ -136,6 +136,7 @@ pub fn start_usage_polling(agent_dir: &str, report: Arc<dyn Fn(String) + Send + 
             })
         })),
     };
+    let unaskable_sources = sources.clone();
     let _ = start_subscription_usage_polling(UsagePollingOptions {
         agent_dir: std::path::PathBuf::from(agent_dir),
         report,
@@ -146,6 +147,10 @@ pub fn start_usage_polling(agent_dir: &str, report: Arc<dyn Fn(String) + Send + 
             let sources = sources.clone();
             Box::pin(async move { list_poll_accounts(&sources).await })
         }),
+        list_unaskable: Some(Arc::new(move || {
+            let sources = unaskable_sources.clone();
+            Box::pin(async move { list_unaskable_accounts(&sources).await })
+        })),
     });
 }
 

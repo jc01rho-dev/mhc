@@ -142,6 +142,9 @@ pub const RPC_ERROR_INVALID_SESSION_ENV: &str = "invalid_session_env";
 
 /// Capability: `steer_when_idle` (rpc-types.ts `STEER_WHEN_IDLE_CAPABILITY`).
 pub const STEER_WHEN_IDLE_CAPABILITY: &str = "steer_when_idle";
+/// Capability: `steer`/`follow_up` honour `expandPromptTemplates` and `unknownCommandAsText` (senpi#9594); a host
+/// without it ignores them.
+pub const STEER_AS_TEXT_CAPABILITY: &str = "steer_as_text";
 /// Capability: queued messages carry a revision (senpi custom-capability.ts).
 pub const QUEUED_MESSAGE_REVISION_CAPABILITY: &str = "queued_message_revision";
 /// Capability: `record_user_activity` reports composer draft activity (senpi#3859).
@@ -230,6 +233,18 @@ pub enum RpcCommandBody {
         client_turn_id: Option<String>,
         #[serde(rename = "whenIdle", skip_serializing_if = "Option::is_none")]
         when_idle: Option<String>,
+        /// senpi#9594: `false` sends the message as it is: no command, skill or template is looked up.
+        #[serde(
+            rename = "expandPromptTemplates",
+            skip_serializing_if = "Option::is_none"
+        )]
+        expand_prompt_templates: Option<bool>,
+        /// Templates still expand; a name that no command handles is sent as text instead of being refused.
+        #[serde(
+            rename = "unknownCommandAsText",
+            skip_serializing_if = "Option::is_none"
+        )]
+        unknown_command_as_text: Option<bool>,
     },
     FollowUp {
         message: String,
@@ -243,6 +258,18 @@ pub enum RpcCommandBody {
         client_turn_id: Option<String>,
         #[serde(rename = "whenIdle", skip_serializing_if = "Option::is_none")]
         when_idle: Option<String>,
+        /// senpi#9594: `false` sends the message as it is: no command, skill or template is looked up.
+        #[serde(
+            rename = "expandPromptTemplates",
+            skip_serializing_if = "Option::is_none"
+        )]
+        expand_prompt_templates: Option<bool>,
+        /// Templates still expand; a name that no command handles is sent as text instead of being refused.
+        #[serde(
+            rename = "unknownCommandAsText",
+            skip_serializing_if = "Option::is_none"
+        )]
+        unknown_command_as_text: Option<bool>,
     },
     HoldInput {
         input_id: String,
