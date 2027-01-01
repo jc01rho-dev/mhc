@@ -776,6 +776,32 @@ mod tests {
         assert_eq!(result.kept[0].reason, "parked_work");
         assert!(paths.dir.exists());
     }
+    // A park the next host would not reopen does not keep its dead endpoint.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dead_endpoint_whose_park_has_no_work_is_removed() {
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("gone.sock").to_string_lossy().into_owned();
+        let paths = endpoint(temp.path(), &socket);
+        let session = temp.path().join("s.jsonl");
+        std::fs::write(&session, "").unwrap();
+        let parked = crate::host_handover_parked::handover_parked_dir(&paths.dir);
+        std::fs::create_dir_all(&parked).unwrap();
+        std::fs::write(
+            parked.join("a.json"),
+            serde_json::json!({
+                "sessionPath": session.to_string_lossy(),
+                "retainOnDisconnect": false,
+                "live": false,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let result = gc_host_endpoints(temp.path(), &HostGcOptions::default()).await;
+        assert!(result.kept.is_empty());
+        assert_eq!(result.removed[0].reason, "socket_absent");
+        assert!(!paths.dir.exists());
+    }
     #[cfg(unix)]
     #[tokio::test]
     async fn a_listening_socket_keeps_its_endpoint_as_reachable() {

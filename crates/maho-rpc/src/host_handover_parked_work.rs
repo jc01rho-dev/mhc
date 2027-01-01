@@ -59,11 +59,15 @@ fn is_missing(error: &std::io::Error) -> bool {
 /// The file's modification time in milliseconds, or `None` when there is no such file.
 fn changed_at(path: &Path) -> std::io::Result<Option<i64>> {
     match std::fs::metadata(path) {
-        Ok(metadata) => Ok(metadata
-            .modified()
-            .ok()
-            .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))),
+        Ok(metadata) => {
+            let modified = metadata.modified()?;
+            Ok(Some(
+                modified
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
+                    .unwrap_or(0),
+            ))
+        }
         Err(error) if is_missing(&error) => Ok(None),
         Err(error) => Err(error),
     }
@@ -78,20 +82,32 @@ fn parse(text: &str) -> Option<HandoverParkedEntry> {
 /// Whether a park of `daemon_dir` has work a next host would resume. What cannot be read counts as work.
 pub async fn holds_parked_work(daemon_dir: &Path, now_ms: i64) -> bool {
     let dir = handover_parked_dir(daemon_dir);
-    let files: Vec<std::path::PathBuf> = match std::fs::read_dir(&dir) {
-        Ok(listing) => listing
-            .filter_map(Result::ok)
-            .map(|item| item.path())
-            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
-            .collect(),
+    let listing = match std::fs::read_dir(&dir) {
+        Ok(listing) => listing,
         Err(error) => return !is_missing(&error),
     };
+    let mut files = Vec::new();
+    for entry in listing {
+        match entry {
+            Ok(item) => {
+                let path = item.path();
+                if path.extension().and_then(|ext| ext.to_str()) == Some("json") {
+                    files.push(path);
+                }
+            }
+            Err(error) => {
+                if !is_missing(&error) {
+                    return true;
+                }
+            }
+        }
+    }
     // `<agentDir>/rpc-host-daemon/<endpoint>`
     let agent_dir = daemon_dir
         .parent()
         .and_then(Path::parent)
-        .unwrap_or(Path::new(""));
-    let mut classify = ParkClassifier::new(Some(agent_dir));
+        .filter(|path| !path.as_os_str().is_empty());
+    let mut classify = ParkClassifier::new(agent_dir);
     for file in &files {
         if is_work(file, agent_dir, &mut classify, now_ms) {
             return true;
@@ -100,13 +116,18 @@ pub async fn holds_parked_work(daemon_dir: &Path, now_ms: i64) -> bool {
     false
 }
 
-fn is_work(file: &Path, agent_dir: &Path, classify: &mut ParkClassifier, now_ms: i64) -> bool {
+fn is_work(
+    file: &Path,
+    agent_dir: Option<&Path>,
+    classify: &mut ParkClassifier,
+    now_ms: i64,
+) -> bool {
     is_work_result(file, agent_dir, classify, now_ms).unwrap_or(true)
 }
 
 fn is_work_result(
     file: &Path,
-    agent_dir: &Path,
+    agent_dir: Option<&Path>,
     classify: &mut ParkClassifier,
     now_ms: i64,
 ) -> std::io::Result<bool> {
@@ -114,7 +135,12 @@ fn is_work_result(
         return Ok(false);
     };
     let oldest = now_ms - PARKED_WORK_HORIZON_MS;
-    let entry = parse(&std::fs::read_to_string(file)?);
+    let bytes = match std::fs::read(file) {
+        Ok(bytes) => bytes,
+        Err(error) if is_missing(&error) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let entry = parse(&String::from_utf8_lossy(&bytes));
     let Some(entry) = entry else {
         return Ok(recorded_at >= oldest);
     };
@@ -133,7 +159,7 @@ fn is_work_result(
     }
     let id = maho_core::session_retirement::session_id_from_file(&entry.session_path)
         .or_else(|| entry.durable_session_id.clone());
-    if let Some(id) = &id {
+    if let (Some(agent_dir), Some(id)) = (agent_dir, &id) {
         match maho_core::session_retirement::read_session_retirement(agent_dir, id) {
             Ok(Some(_)) => return Ok(false),
             Ok(None) => {}
@@ -170,6 +196,52 @@ mod tests {
             "durableSessionId": "d1",
             "live": true,
         })
+    }
+
+    fn age(path: &Path, age_ms: i64) {
+        let when = std::time::SystemTime::now() - std::time::Duration::from_millis(age_ms as u64);
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_live_park_is_kept_while_its_record_or_transcript_is_within_the_horizon() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = endpoint_dir(temp.path());
+        let session = temp.path().join("s.jsonl");
+        std::fs::write(&session, "").unwrap();
+        let park = write_park(&dir, "a", &live_park(&session.to_string_lossy()));
+        let now = chrono::Utc::now().timestamp_millis();
+        // The park record is past the horizon but its transcript changed a minute ago: still work.
+        age(&park, PARKED_WORK_HORIZON_MS + 60_000);
+        assert!(holds_parked_work(&dir, now).await);
+        // Both past the horizon: the transcript stays, the automatic pick-up ends.
+        age(&session, PARKED_WORK_HORIZON_MS + 60_000);
+        assert!(!holds_parked_work(&dir, now).await);
+    }
+
+    #[tokio::test]
+    async fn a_retired_session_is_not_work() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = endpoint_dir(temp.path());
+        let session = temp.path().join("s.jsonl");
+        std::fs::write(&session, "{\"type\":\"session\",\"id\":\"d1\"}\n").unwrap();
+        let session_path = session.to_string_lossy().into_owned();
+        write_park(&dir, "a", &live_park(&session_path));
+        let now = chrono::Utc::now().timestamp_millis();
+        assert!(holds_parked_work(&dir, now).await);
+        maho_core::session_retirement::record_retirement(
+            temp.path(),
+            Some(session_path.as_str()),
+            maho_core::session_retirement::RetirementReason::Requested,
+        )
+        .await
+        .unwrap();
+        assert!(!holds_parked_work(&dir, now).await);
     }
 
     #[tokio::test]

@@ -86,7 +86,6 @@ pub fn superseded_update(value: &Value) -> Option<Value> {
                     .and_then(|partial| partial.get("content"))
                     .and_then(Value::as_array)
                     .and_then(|content| content.get(index))
-                    .cloned()
             })
     } else {
         None
@@ -105,19 +104,30 @@ pub fn superseded_update(value: &Value) -> Option<Value> {
         })
         .collect::<serde_json::Map<_, _>>();
     superseded_event.entry("partial").or_insert(Value::Null);
-    if let Some(call) = call.as_ref().and_then(Value::as_object) {
+    if let Some(call) = call.and_then(Value::as_object) {
         for (key, name) in [("id", "id"), ("name", "toolName")] {
             if let Some(value) = call.get(key) {
                 superseded_event.insert(name.into(), value.clone());
             }
         }
     }
-    let mut superseded = value.as_object()?.clone();
-    superseded.insert("message".into(), Value::Null);
-    superseded.insert(
-        "assistantMessageEvent".into(),
-        Value::Object(superseded_event),
-    );
+    let mut superseded = serde_json::Map::new();
+    for (key, entry) in value.as_object()? {
+        match key.as_str() {
+            "message" => {
+                superseded.insert(key.clone(), Value::Null);
+            }
+            "assistantMessageEvent" => {
+                superseded.insert(
+                    key.clone(),
+                    Value::Object(std::mem::take(&mut superseded_event)),
+                );
+            }
+            _ => {
+                superseded.insert(key.clone(), entry.clone());
+            }
+        }
+    }
     Some(Value::Object(superseded))
 }
 use crate::session_record_accounting::{QueueNode, SessionRecordAccounting};

@@ -768,12 +768,7 @@ impl SessionEventFanout {
                     }
                     std::borrow::Cow::Borrowed(_) => line.clone(),
                 };
-                // senpi `supersededUpdate`: an update is keyed by its message, and its superseded form (no cumulative
-                // copies) replaces it once a newer update of the same message arrives (oh-my-openagent#18035).
-                let demoted_line = crate::session_event_writer::superseded_update(&selected)
-                    .map(|superseded| crate::jsonl::serialize_json_line(&superseded))
-                    .transpose()
-                    .map_err(|error| error.to_string())?;
+                let (line, demoted_line) = destination_line(line, &selected)?;
                 *slot = Some((line, demoted_line));
             }
             let (line, demoted_line) = slot.clone().unwrap_or_default();
@@ -1033,6 +1028,16 @@ fn superseded_record(superseded_line: String) -> SnapshotRecord {
         rendered: false,
         superseded_line: None,
     }
+}
+/// The line and the superseded form of one destination's record (senpi `supersededUpdate`): an update is keyed by
+/// its message, and the superseded form (no cumulative copies) replaces it once a newer update of the same message
+/// arrives (oh-my-openagent#18035).
+fn destination_line(line: String, selected: &Value) -> Result<(String, Option<String>), String> {
+    let demoted_line = crate::session_event_writer::superseded_update(selected)
+        .map(|superseded| crate::jsonl::serialize_json_line(&superseded))
+        .transpose()
+        .map_err(|error| error.to_string())?;
+    Ok((line, demoted_line))
 }
 /// senpi `snapshotPlaceholderLine`: the placeholder variant of a remembered record, derived and memoized on first use.
 fn snapshot_placeholder_line(record: &mut SnapshotRecord) -> Result<String, serde_json::Error> {
@@ -1318,6 +1323,30 @@ mod tests {
             ]
         );
         assert_ne!(redacted[0], line);
+    }
+    #[test]
+    fn a_live_update_is_keyed_by_its_superseded_form_and_keeps_a_toolcall_name() {
+        let toolcall = json!({"type":"message_update","message":{"content":[{"type":"toolCall","id":"call1","name":"bash"}]},"assistantMessageEvent":{"type":"toolcall_start","contentIndex":0,"partial":{"content":[{"type":"toolCall","id":"call1","name":"bash"}]}},"sessionId":"s"});
+        let line = crate::jsonl::serialize_json_line(&toolcall).unwrap();
+        let (_, demoted) = destination_line(line, &toolcall).unwrap();
+        let superseded: Value = serde_json::from_str(&demoted.unwrap()).unwrap();
+        assert!(superseded["message"].is_null());
+        assert!(superseded["assistantMessageEvent"]["partial"].is_null());
+        assert_eq!(superseded["assistantMessageEvent"]["id"], "call1");
+        assert_eq!(superseded["assistantMessageEvent"]["toolName"], "bash");
+        // A delta update and a non-delta update are both keyed; an update without contentIndex is not.
+        for event in [
+            json!({"type":"text_delta","contentIndex":0,"delta":"a"}),
+            json!({"type":"text_end","contentIndex":0,"content":"a"}),
+            json!({"type":"toolcall_end","contentIndex":1,"content":"a"}),
+        ] {
+            let record = json!({"type":"message_update","message":{"content":[]},"assistantMessageEvent":event});
+            let line = crate::jsonl::serialize_json_line(&record).unwrap();
+            assert!(destination_line(line, &record).unwrap().1.is_some());
+        }
+        let incomplete = json!({"type":"message_update","message":{"content":[]},"assistantMessageEvent":{"type":"text_delta","delta":"a"}});
+        let line = crate::jsonl::serialize_json_line(&incomplete).unwrap();
+        assert!(destination_line(line, &incomplete).unwrap().1.is_none());
     }
     #[test]
     fn a_newer_whole_message_keeps_the_older_update_as_its_superseded_form() {
