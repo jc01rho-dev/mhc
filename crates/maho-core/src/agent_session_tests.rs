@@ -11119,47 +11119,62 @@ async fn a_reload_queued_behind_another_skips_the_rebuild_of_a_disposed_session(
 async fn a_session_closed_mid_reload_reports_its_extensions_removed() {
     let session = test_session();
     let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
-    let release = Arc::new(tokio::sync::Notify::new());
-    let blocked = release.clone();
+    let gate = Arc::new(tokio::sync::Notify::new());
     let removed = Arc::new(Mutex::new(Vec::new()));
-    let seen = removed.clone();
-    let factory = maho_ext_host::loader::NativeAsyncExtensionFactory {
-        path: "<inline:reload-closed-midway>".into(),
-        source_info: Default::default(),
-        factory: Arc::new(move |api| {
-            let started = started.clone();
-            let blocked = blocked.clone();
-            let seen = seen.clone();
-            api.on(
-                maho_ext_api::EventKind::SessionShutdown,
-                Arc::new(move |_, _| {
-                    let started = started.clone();
-                    let blocked = blocked.clone();
-                    Box::pin(async move {
-                        started.send(()).expect("shutdown observer");
-                        blocked.notified().await;
-                        Ok(maho_ext_api::EventResult::None)
-                    })
-                }),
-            );
-            api.on(
-                maho_ext_api::EventKind::SessionExtensionsRemoved,
-                Arc::new(move |event, _| {
-                    if let maho_ext_api::ExtensionEvent::SessionExtensionsRemoved {
-                        reason,
-                        removed,
-                    } = event
-                    {
-                        lock(&seen).push((*reason, removed.len()));
-                    }
-                    Box::pin(async { Ok(maho_ext_api::EventResult::None) })
-                }),
-            );
-            Box::pin(async { Ok(()) })
-        }),
-    };
+    let factories = [
+        "<inline:reload-closed-midway-a>",
+        "<inline:reload-closed-midway-b>",
+    ]
+    .into_iter()
+    .map(|path| {
+        let started = started.clone();
+        let gate = gate.clone();
+        let seen = removed.clone();
+        maho_ext_host::loader::NativeAsyncExtensionFactory {
+            path: path.to_owned(),
+            source_info: Default::default(),
+            factory: Arc::new(move |api| {
+                let started = started.clone();
+                let gate = gate.clone();
+                let seen = seen.clone();
+                api.on(
+                    maho_ext_api::EventKind::SessionShutdown,
+                    Arc::new(move |_, _| {
+                        let started = started.clone();
+                        let gate = gate.clone();
+                        Box::pin(async move {
+                            started.send(()).expect("shutdown observer");
+                            gate.notified().await;
+                            Ok(maho_ext_api::EventResult::None)
+                        })
+                    }),
+                );
+                api.on(
+                    maho_ext_api::EventKind::SessionExtensionsRemoved,
+                    Arc::new(move |event, _| {
+                        if let maho_ext_api::ExtensionEvent::SessionExtensionsRemoved {
+                            reason,
+                            removed,
+                        } = event
+                        {
+                            lock(&seen).push((
+                                *reason,
+                                removed
+                                    .iter()
+                                    .map(|identity| identity.path.clone())
+                                    .collect::<Vec<_>>(),
+                            ));
+                        }
+                        Box::pin(async { Ok(maho_ext_api::EventResult::None) })
+                    }),
+                );
+                Box::pin(async { Ok(()) })
+            }),
+        }
+    })
+    .collect::<Vec<_>>();
     let runner = maho_ext_host::ExtensionRunner::from_async_factories(
-        vec![factory],
+        factories,
         test_extension_context(&session),
         Default::default(),
     )
@@ -11171,10 +11186,18 @@ async fn a_session_closed_mid_reload_reports_its_extensions_removed() {
     tokio::time::timeout(std::time::Duration::from_secs(5), starts.recv())
         .await
         .expect("shutdown starts")
-        .expect("shutdown event");
+        .expect("shutdown observer");
     // The session closes while its extensions are shut down for the reload.
-    session.dispose().await;
-    release.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(5), session.dispose())
+        .await
+        .expect("bounded dispose");
+    // Both running extensions finish their reload shutdown, one after another.
+    gate.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(5), starts.recv())
+        .await
+        .expect("the next shutdown starts")
+        .expect("shutdown observer");
+    gate.notify_one();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         assert!(
             !reload
@@ -11188,7 +11211,100 @@ async fn a_session_closed_mid_reload_reports_its_extensions_removed() {
     .expect("bounded reload");
     assert_eq!(
         lock(&removed).clone(),
-        [(maho_ext_api::SessionReason::Reload, 1)]
+        [(
+            maho_ext_api::SessionReason::Reload,
+            vec![
+                "<inline:reload-closed-midway-a>".to_owned(),
+                "<inline:reload-closed-midway-b>".to_owned(),
+            ],
+        )]
+    );
+}
+
+/// senpi#9582: a session closed before its reload shut the running extensions down reports nothing removed: they were
+/// never retired for that reload, so they are owed no removal notice.
+#[tokio::test]
+async fn a_session_closed_before_its_extensions_are_retired_reports_nothing_removed() {
+    let session = test_session();
+    let (recreating, mut recreations) = tokio::sync::mpsc::unbounded_channel();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let removed = Arc::new(Mutex::new(Vec::new()));
+    let recreating_in_factory = recreating.clone();
+    let gate_in_factory = gate.clone();
+    let calls_in_factory = calls.clone();
+    let seen = removed.clone();
+    let factory = maho_ext_host::loader::NativeAsyncExtensionFactory {
+        path: "<inline:reload-closed-before-retire>".into(),
+        source_info: Default::default(),
+        factory: Arc::new(move |api| {
+            let call = calls_in_factory.fetch_add(1, Ordering::SeqCst);
+            let recreating = recreating_in_factory.clone();
+            let gate = gate_in_factory.clone();
+            let seen = seen.clone();
+            api.on(
+                maho_ext_api::EventKind::SessionExtensionsRemoved,
+                Arc::new(move |event, _| {
+                    if let maho_ext_api::ExtensionEvent::SessionExtensionsRemoved {
+                        reason,
+                        removed,
+                    } = event
+                    {
+                        lock(&seen).push((
+                            *reason,
+                            removed
+                                .iter()
+                                .map(|identity| identity.path.clone())
+                                .collect::<Vec<_>>(),
+                        ));
+                    }
+                    Box::pin(async { Ok(maho_ext_api::EventResult::None) })
+                }),
+            );
+            Box::pin(async move {
+                // The reload builds its next runner before the running extensions shut down; hold that build.
+                if call > 0 {
+                    recreating.send(()).expect("recreate observer");
+                    gate.notified().await;
+                }
+                Ok::<(), maho_ext_api::ExtensionFailure>(())
+            })
+        }),
+    };
+    let runner = maho_ext_host::ExtensionRunner::from_async_factories(
+        vec![factory],
+        test_extension_context(&session),
+        Default::default(),
+    )
+    .await
+    .expect("factory");
+    session.set_extension_runner(runner).await;
+    let reloading = session.clone();
+    let reload = tokio::spawn(async move { reloading.reload().await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), recreations.recv())
+        .await
+        .expect("the reload rebuilt its next runner")
+        .expect("recreate observer");
+    // The session closes before the reload shuts the running extensions down for it.
+    tokio::time::timeout(std::time::Duration::from_secs(5), session.dispose())
+        .await
+        .expect("bounded dispose");
+    gate.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        assert!(
+            !reload
+                .await
+                .expect("reload task")
+                .expect("reload")
+                .cancelled
+        );
+    })
+    .await
+    .expect("bounded reload");
+    assert!(
+        lock(&removed).is_empty(),
+        "no removal notice before the extensions were retired: {:?}",
+        lock(&removed)
     );
 }
 
@@ -39616,6 +39732,240 @@ async fn a_continuing_compaction_invalidated_again_reports_the_open_question() {
     )
     .await
     .expect("bounded settle");
+    session.dispose().await;
+}
+
+/// senpi#9649: a model change cancels a continuing compaction and the rerun runs on the new model, so the paused run
+/// still gets its answer and hears no continuation error.
+#[tokio::test]
+async fn a_model_change_reruns_a_continuing_compaction_on_the_new_model() {
+    let (session, provider) = faux_compaction_session().await;
+    session
+        .process_agent_event(
+            maho_agent::types::AgentEvent::AgentStart,
+            maho_ai::utils::abort::AbortController::new().signal(),
+        )
+        .await;
+    let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let models = Arc::new(Mutex::new(Vec::new()));
+    let started_in_hook = started.clone();
+    let gate_in_hook = gate.clone();
+    let models_in_hook = models.clone();
+    let weak = session.weak_accessor();
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:model-change-continuing-compaction>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::SessionBeforeCompact,
+        vec![Arc::new(move |event, _| {
+            let maho_ext_api::ExtensionEvent::SessionBeforeCompact(event) = event else {
+                panic!("preparation");
+            };
+            lock(&models_in_hook).push(weak().expect("live session").model().id);
+            let result = maho_ext_api::CompactionResult {
+                summary: "digest".to_owned(),
+                first_kept_entry_id: event.preparation.first_kept_entry_id.clone(),
+                tokens_before: event.preparation.tokens_before,
+                details: None,
+            };
+            let started = started_in_hook.clone();
+            let gate = gate_in_hook.clone();
+            Box::pin(async move {
+                started.send(()).expect("hook observer");
+                gate.notified().await;
+                Ok(maho_ext_api::EventResult::SessionBefore(
+                    maho_ext_api::SessionBeforeEventResult {
+                        compaction: Some(result),
+                        ..Default::default()
+                    },
+                ))
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let seen = errors.clone();
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if let AgentSessionEvent::ContinuationError { error_message } = event {
+            lock(&seen).push(error_message.clone());
+        }
+    }));
+    let compacting = session.clone();
+    let compaction = tokio::spawn(async move {
+        compacting
+            .compact_from_extension_continuing(None)
+            .await
+            .map(|_| ())
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), starts.recv())
+        .await
+        .expect("the first attempt reached its hook")
+        .expect("hook observer");
+    let next_model = provider.get_model(Some("summary")).expect("model");
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.set_model(next_model),
+    )
+    .await
+    .expect("bounded model switch")
+    .expect("model switch");
+    assert_eq!(session.model().id, "summary");
+    assert!(session.pending_model_switch().is_none());
+    gate.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(5), starts.recv())
+        .await
+        .expect("the rerun reached its hook")
+        .expect("hook observer");
+    gate.notify_one();
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), compaction)
+        .await
+        .expect("bounded compaction")
+        .expect("compaction task");
+    assert_eq!(outcome, Ok(()));
+    assert_eq!(lock(&models).clone(), ["faux-1", "summary"]);
+    assert_eq!(
+        session
+            .compaction_state()
+            .operation()
+            .and_then(|operation| operation.model.clone()),
+        Some(crate::compaction::lifecycle::CompactionModelRef {
+            provider: "faux".to_owned(),
+            id: "summary".to_owned(),
+        })
+    );
+    assert!(lock(&errors).is_empty(), "{:?}", lock(&errors));
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.settle_compacted_run(),
+    )
+    .await
+    .expect("bounded settle");
+    session.dispose().await;
+}
+
+/// senpi#9649: a run a person already ended neither reruns a continuing compaction nor hears a continuation error.
+#[tokio::test]
+async fn an_ended_run_does_not_rerun_a_continuing_compaction_or_report_it() {
+    let (session, _provider) = faux_compaction_session().await;
+    session
+        .process_agent_event(
+            maho_agent::types::AgentEvent::AgentStart,
+            maho_ai::utils::abort::AbortController::new().signal(),
+        )
+        .await;
+    for name in ["kept", "late"] {
+        session.register_tool_definition(
+            test_definition(name),
+            empty_source_info(),
+            test_tool(name),
+        );
+    }
+    session.set_active_tools_by_name(vec!["kept".into(), "late".into()]);
+    let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let started_in_hook = started.clone();
+    let gate_in_hook = gate.clone();
+    let attempts_in_hook = attempts.clone();
+    let weak = session.weak_accessor();
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:ended-run-continuing-compaction>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::SessionBeforeCompact,
+        vec![Arc::new(move |event, _| {
+            let maho_ext_api::ExtensionEvent::SessionBeforeCompact(event) = event else {
+                panic!("preparation");
+            };
+            attempts_in_hook.fetch_add(1, Ordering::SeqCst);
+            let live = weak().expect("live session");
+            // A state change cancels the attempt on its way out, as a model switch would.
+            let next = if live.get_active_tool_names().len() > 1 {
+                vec!["kept".into()]
+            } else {
+                vec!["kept".into(), "late".into()]
+            };
+            live.set_active_tools_by_name(next);
+            let result = maho_ext_api::CompactionResult {
+                summary: "digest".to_owned(),
+                first_kept_entry_id: event.preparation.first_kept_entry_id.clone(),
+                tokens_before: event.preparation.tokens_before,
+                details: None,
+            };
+            let started = started_in_hook.clone();
+            let gate = gate_in_hook.clone();
+            Box::pin(async move {
+                started.send(()).expect("hook observer");
+                gate.notified().await;
+                Ok(maho_ext_api::EventResult::SessionBefore(
+                    maho_ext_api::SessionBeforeEventResult {
+                        compaction: Some(result),
+                        ..Default::default()
+                    },
+                ))
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let seen = errors.clone();
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if let AgentSessionEvent::ContinuationError { error_message } = event {
+            lock(&seen).push(error_message.clone());
+        }
+    }));
+    let compacting = session.clone();
+    let compaction = tokio::spawn(async move {
+        compacting
+            .compact_from_extension_continuing(None)
+            .await
+            .map(|_| ())
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), starts.recv())
+        .await
+        .expect("the compaction reached its hook")
+        .expect("hook observer");
+    session.end_run_by_person();
+    gate.notify_one();
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), compaction)
+        .await
+        .expect("bounded compaction")
+        .expect("compaction task");
+    assert!(
+        outcome.is_err(),
+        "an ended run keeps no compaction: {outcome:?}"
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    assert!(lock(&errors).is_empty(), "{:?}", lock(&errors));
+    assert!(!session.is_compacting());
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.settle_compacted_run(),
+    )
+    .await
+    .expect("bounded settle");
+    let ended = last_lifecycle_record(&session);
+    assert_eq!(ended["runActive"], false);
+    assert!(ended.get("compacting").is_none());
     session.dispose().await;
 }
 

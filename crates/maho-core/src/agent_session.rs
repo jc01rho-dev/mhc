@@ -14121,31 +14121,43 @@ impl AgentSession {
                 )
             })
             .await;
-            let invalidated = std::mem::take(&mut self.state().compaction_invalidated);
+            let (invalidated, user_aborted, compaction_explicitly_aborted) = {
+                let mut state = self.state();
+                (
+                    std::mem::take(&mut state.compaction_invalidated),
+                    state.user_aborted,
+                    state.compaction_explicitly_aborted,
+                )
+            };
             let required = !matches!(reason, "manual" | "extension");
             let ended_by_person = self.lifecycle_ended_by_person();
             let reruns = (required || continuing)
                 && result.is_err()
                 && invalidated
-                && !self.state().user_aborted
-                && !self.state().compaction_explicitly_aborted
+                && !user_aborted
+                && !compaction_explicitly_aborted
                 && invalidated_reruns < MAX_INVALIDATED_COMPACTION_RERUNS
                 && !(continuing && ended_by_person);
             if !reruns {
                 // senpi#9649: a continuing compaction a model change cancelled, and that cannot run again, leaves the
-                // paused run with no answer at all unless it says so.
-                if continuing
+                // paused run with no answer at all unless it says so. Only a rerun the bound refused gets the notice:
+                // a stop someone asked for, or a run already ended, keeps its silence.
+                let report_open_question = continuing
                     && result.is_err()
                     && invalidated
-                    && !self.state().user_aborted
-                    && !self.state().compaction_explicitly_aborted
-                    && !ended_by_person
-                {
+                    && !user_aborted
+                    && !compaction_explicitly_aborted
+                    && invalidated_reruns >= MAX_INVALIDATED_COMPACTION_RERUNS
+                    && !ended_by_person;
+                failed_release.armed = result.is_err();
+                // The failed compaction's cached branch is released before the run is told, so a subscriber sees the
+                // settled state rather than the cache of an attempt that is over.
+                drop(failed_release);
+                if report_open_question {
                     self.emit(AgentSessionEvent::ContinuationError {
                         error_message: "The model changed again while the conversation was being summarized, so your last message was not answered. Send it again.".to_owned(),
                     });
                 }
-                failed_release.armed = result.is_err();
                 return result;
             }
             let mut data = Map::new();
