@@ -827,3 +827,127 @@ out = {
         })
     );
 }
+
+#[test]
+fn py_bare_stopping_reports_stop_and_ordinary_reports_pass_through() {
+    let res = run_python_driver(
+        V3_PYTHON_DRIVER,
+        ComputerV3PreludeAssets::python(),
+        r#"
+class ReportBridge:
+    def __init__(self, receipt):
+        self.receipt = receipt
+
+    def computer_actions(self, data):
+        return self.receipt
+
+    def computer(self, data):
+        return self.receipt
+
+def capture(effect, delivery):
+    report = {
+        "effect": effect,
+        "disposition": {"delivery": delivery, "retry": "unsafe"},
+        "observation": {"untrustedText": True},
+    }
+    base = {
+        "report": report,
+        "observation": {"generation": 7, "selectedText": "private selection"},
+        "toolCallId": "report-only",
+        "auditIds": ["a", "b"],
+    }
+    cases = [
+        (base, 1),
+        ({**base, "stop": None, "reports": [{"effect": "unverifiable"}, report]}, 2),
+    ]
+    results = []
+    for receipt, expected_step in cases:
+        for method in ("call", "batch"):
+            bridge = Computer(ReportBridge(receipt))
+            try:
+                if method == "call":
+                    bridge.type("next")
+                else:
+                    bridge.batch([{"action": "type", "text": "next"}])
+            except ComputerCellStopped as error:
+                results.append({
+                    "effect": effect,
+                    "delivery": delivery,
+                    "method": method,
+                    "expected_step": expected_step,
+                    "step": error.step,
+                    "stop": error.stop,
+                    "report": error.report,
+                    "observation": error.observation,
+                    "toolCallId": error.toolCallId,
+                    "auditIds": error.auditIds,
+                })
+            else:
+                results.append({"effect": effect, "delivery": delivery, "method": method, "returned": True})
+    return results
+
+out = []
+for effect, delivery in [
+    ("partial", "delivered_unverified"),
+    ("suspected_noop", "delivered_unverified"),
+    ("refused", "not_delivered"),
+    ("unverifiable", "delivery_uncertain"),
+]:
+    out.extend(capture(effect, delivery))
+
+ordinary = {
+    "stop": None,
+    "report": {
+        "effect": "unverifiable",
+        "disposition": {"delivery": "delivered_unverified", "retry": "unsafe"},
+    },
+    "observation": {"generation": 7},
+}
+out = {
+    "results": out,
+    "ordinary_type": Computer(ReportBridge(ordinary)).type("ok"),
+    "ordinary_batch": Computer(ReportBridge(ordinary)).batch([{"action": "screenshot"}]),
+}
+"#,
+        None,
+    );
+    assert!(res["error"].is_null(), "v3 prelude error: {}", res["error"]);
+    let results = res["out"]["results"].as_array().expect("results");
+    assert_eq!(results.len(), 16);
+    let cases = [
+        ("partial", "delivered_unverified"),
+        ("suspected_noop", "delivered_unverified"),
+        ("refused", "not_delivered"),
+        ("unverifiable", "delivery_uncertain"),
+    ];
+    for (index, (effect, delivery)) in cases.iter().enumerate() {
+        for offset in 0..4 {
+            let entry = &results[index * 4 + offset];
+            let expected_step = if offset < 2 { 1 } else { 2 };
+            let method = if offset % 2 == 0 { "call" } else { "batch" };
+            assert_eq!(entry["effect"], *effect);
+            assert_eq!(entry["delivery"], *delivery);
+            assert_eq!(entry["method"], method);
+            assert_eq!(entry["expected_step"], json!(expected_step));
+            assert_eq!(entry["step"], json!(expected_step));
+            assert_eq!(
+                entry["stop"],
+                json!({ "step": expected_step, "effect": *effect })
+            );
+            assert_eq!(entry["report"]["effect"], *effect);
+            assert_eq!(entry["observation"], json!({ "generation": 7 }));
+            assert_eq!(entry["toolCallId"], "report-only");
+            assert_eq!(entry["auditIds"], json!(["a", "b"]));
+        }
+    }
+    let ordinary = json!({
+        "stop": null,
+        "report": {
+            "effect": "unverifiable",
+            "disposition": { "delivery": "delivered_unverified", "retry": "unsafe" },
+        },
+        "observation": { "generation": 7 },
+    });
+    assert_eq!(res["out"]["ordinary_type"], ordinary);
+    assert_eq!(res["out"]["ordinary_batch"], ordinary);
+}
