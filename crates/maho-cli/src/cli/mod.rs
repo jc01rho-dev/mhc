@@ -94,6 +94,7 @@ pub mod print_prompt_sizes;
 pub mod project_context;
 pub mod project_trust;
 pub mod prompt_size_inventory;
+pub mod quit_signals;
 pub mod reasoning_host;
 #[cfg(feature = "omo")]
 pub mod recall_wiring;

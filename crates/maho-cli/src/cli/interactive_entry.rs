@@ -1,3 +1,4 @@
+use super::quit_signals::{Quit, QuitSignal, QuitSignals};
 use maho_tui::{
     components::editor::EditorTuiHost,
     terminal::Terminal,
@@ -87,7 +88,6 @@ fn input_has_content(chunks: &[String]) -> bool {
 /// input wait. A closed channel parks forever instead of resolving at once: the loop's own
 /// `try_recv` drain keeps whatever was queued before the close, and an always-ready arm would
 /// spin the loop.
-#[cfg(unix)]
 async fn recv_widget_request(
     requests: &mut tokio::sync::mpsc::UnboundedReceiver<
         maho_interactive::interactive_extension_ui::UiRequest,
@@ -154,6 +154,75 @@ impl InputWait {
     }
 }
 
+/// The same wait for a Windows console, which no reactor can watch: a thread waits on the input
+/// handle and ends the await.
+#[cfg(windows)]
+struct InputWait {
+    watch: maho_tui::terminal::ConsoleInputWatch,
+    arrived: Arc<tokio::sync::Notify>,
+}
+#[cfg(windows)]
+impl InputWait {
+    /// `None` when the input handle cannot be waited on; the loop then blocks in `pump`.
+    fn new() -> Option<Self> {
+        use std::os::windows::io::AsHandle;
+        // A redirected stdin, a pipe or NUL is no console input handle, and WaitForMultipleObjects
+        // reports it as signalled at once, which would turn every wait into a busy frame.
+        if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+            return None;
+        }
+        Self::on(std::io::stdin().as_handle().try_clone_to_owned().ok()?)
+    }
+
+    fn on(input: std::os::windows::io::OwnedHandle) -> Option<Self> {
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let wake = arrived.clone();
+        let watch =
+            maho_tui::terminal::ConsoleInputWatch::start(input, move || wake.notify_one()).ok()?;
+        Some(Self { watch, arrived })
+    }
+
+    /// Waits up to `wait_ms` for a console record. Input that arrived while nobody waited may have
+    /// left a notification behind; it ends one later wait early, which costs one frame.
+    async fn wait(&self, wait_ms: u64) {
+        if wait_ms == 0 || self.watch.has_input() {
+            return;
+        }
+        // If the watch cannot be armed, the time limit alone ends the wait.
+        let _ = self.watch.arm();
+        tokio::select! {
+            () = self.arrived.notified() => {}
+            () = tokio::time::sleep(std::time::Duration::from_millis(wait_ms)) => {}
+        }
+    }
+}
+
+/// What ended the frame loop's wait.
+enum Wake {
+    /// Input arrived, the time is up, or the turn or a parked action made progress.
+    Ready,
+    Widget(Box<maho_interactive::interactive_extension_ui::UiRequest>),
+    Quit(QuitSignal),
+}
+
+/// The frame loop's wait: `input` bounds it, and everything else that needs the loop ends it.
+async fn next_wake(
+    parked: &ParkedWake,
+    widget_requests: &mut tokio::sync::mpsc::UnboundedReceiver<
+        maho_interactive::interactive_extension_ui::UiRequest,
+    >,
+    quit: impl Future<Output = QuitSignal>,
+    input: impl Future<Output = ()>,
+) -> Wake {
+    tokio::select! {
+        biased;
+        () = parked.notify.notified() => Wake::Ready,
+        request = recv_widget_request(widget_requests) => Wake::Widget(Box::new(request)),
+        signal = quit => Wake::Quit(signal),
+        () = input => Wake::Ready,
+    }
+}
+
 /// Poll both native-renderer snapshot futures once. `None` when either is not ready: the runner
 /// lock is not free, so the frame keeps the installed snapshot instead of awaiting it.
 fn native_snapshots_if_lock_free<T, U>(
@@ -214,6 +283,7 @@ fn clear_resume_record_on_exit(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// `quit` receives the quit that a signal asked for, also when the result is an error.
 pub async fn run(
     session: Arc<maho_core::agent_session::AgentSession>,
     parsed: &super::args::Args,
@@ -228,6 +298,7 @@ pub async fn run(
     // senpi#7494: read and removed from the process environment on the single-threaded entry thread in
     // `main::run`, before the runtime and any child exist. `None` when the terminal exported no usable token.
     resume_token: Option<String>,
+    quit: &mut Option<Quit>,
 ) -> Result<i32, String> {
     use maho_interactive::{
         interactive_mode::{InteractiveMode, InteractiveModeOptions},
@@ -240,11 +311,19 @@ pub async fn run(
     let auto_update = session
         .with_settings_manager(|settings| settings.get_bool("autoUpdate"))
         .unwrap_or(true);
-    tokio::spawn(watch_releases(
-        version_sender,
-        crate::native_update::release::available_cached,
-        move |release| startup_update(release, auto_update),
-    ));
+    tokio::spawn(async move {
+        if auto_update && let Err(error) = crate::native_update::auto_refresh_launcher().await {
+            let _ = version_sender.send(StartupNotice::Warning(format!(
+                "Could not update the mhc launcher: {error}"
+            )));
+        }
+        watch_releases(
+            version_sender,
+            crate::native_update::release::available_cached,
+            move |release| startup_update(release, auto_update),
+        )
+        .await;
+    });
     let theme_setting = parsed
         .use_theme
         .clone()
@@ -396,18 +475,9 @@ pub async fn run(
     maho_tui::tui::Component::focusable_set(&mut mode, true);
     let input = Rc::new(RefCell::new(Vec::<String>::new()));
     let captured = input.clone();
-    // senpi `registerSignalHandlers`: SIGINT/SIGTERM/SIGHUP shut down gracefully (terminal restore,
+    // senpi `registerSignalHandlers`: SIGTERM/SIGHUP shut down gracefully (terminal restore,
     // then the caller's `session_shutdown`). SIGINT exits with the shell convention 130.
-    #[cfg(unix)]
-    let mut signals = {
-        use tokio::signal::unix::{SignalKind, signal};
-        let install = |kind: SignalKind| signal(kind).map_err(|error| error.to_string());
-        (
-            install(SignalKind::terminate())?,
-            install(SignalKind::hangup())?,
-            install(SignalKind::interrupt())?,
-        )
-    };
+    let mut signals = QuitSignals::listen()?;
     // senpi `run()`: the version check and tmux probe start asynchronously; their notices land in
     // the transcript when they resolve.
     tokio::spawn(async move {
@@ -468,7 +538,6 @@ pub async fn run(
     // An input or terminal error here is deferred to the main loop's result, so the terminal is
     // still restored on the way out (a hangup shuts down like the main loop does).
     let mut binding_error: Option<String> = None;
-    #[cfg(unix)]
     let mut input_wait = InputWait::new();
     {
         let binding = mode.start_extension_binding();
@@ -514,7 +583,6 @@ pub async fn run(
                 screen.borrow_mut().do_render(&mut terminal);
             }
             // The binding's session_start handlers progress during the input wait and end it.
-            #[cfg(unix)]
             let pumped = match &mut input_wait {
                 Some(input) => {
                     let wait_ms =
@@ -528,12 +596,9 @@ pub async fn run(
                 }
                 None => terminal.pump(screen.borrow().base().min_render_interval_ms()),
             };
-            #[cfg(not(unix))]
-            let pumped = terminal.pump(screen.borrow().base().min_render_interval_ms());
             match pumped {
                 Ok(()) => {}
                 Err(error) if error.is_hangup() => {
-                    #[cfg(unix)]
                     crate::utils::shell::kill_tracked_detached_children();
                     mode.shutdown_requested = true;
                 }
@@ -612,14 +677,11 @@ pub async fn run(
         };
     let mut progress_active = false;
     let stdout_is_tty = std::io::IsTerminal::is_terminal(&std::io::stdout());
-    #[cfg(unix)]
     let mut signal_exit = false;
-    #[cfg(not(unix))]
-    let signal_exit = false;
-    #[cfg(unix)]
     let mut exit_code = 0_i32;
     // Shared with the stop path below, which stamps the last deferred frame with the same clock.
     let clock = std::time::Instant::now();
+    let mut quit_signal = None;
     let result = async {
         if let Some(error) = binding_error { return Err(error); }
         // senpi main.ts:1355-1370 `PI_STARTUP_BENCHMARK`: once the TUI is initialized, give stdin a
@@ -645,23 +707,14 @@ pub async fn run(
         let mut last_rebuild_ms = 0_u64;
         let mut right_click_target: Option<Rc<RefCell<dyn Component>>> = None;
         while !mode.shutdown_requested {
-            #[cfg(unix)]
-            {
-                let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-                let (terminate, hangup, interrupt) = &mut signals;
-                if interrupt.poll_recv(&mut context).is_ready() {
-                    crate::utils::shell::kill_tracked_detached_children();
-                    signal_exit = true;
+            if let Some(signal) = poll_now(signals.recv()) {
+                quit_signal = Some(signal);
+                signal_exit = true;
+                if signal == QuitSignal::Interrupt {
                     exit_code = 130;
-                    mode.shutdown_requested = true;
-                    break;
                 }
-                if terminate.poll_recv(&mut context).is_ready() || hangup.poll_recv(&mut context).is_ready() {
-                    crate::utils::shell::kill_tracked_detached_children();
-                    signal_exit = true;
-                    mode.shutdown_requested = true;
-                    break;
-                }
+                mode.shutdown_requested = true;
+                break;
             }
             while let Ok(notice) = notices.try_recv() {
                 match notice {
@@ -789,11 +842,7 @@ pub async fn run(
                         suspend_process()?;
                     }
                 }
-                #[cfg(unix)]
-                {
-                    let (_, _, interrupt) = &mut signals;
-                    drain_interrupt_signals(interrupt).await;
-                }
+                signals.discard_interrupts().await;
                 maho_interactive::interactive_stderr_guard::take_over_interactive_stderr();
                 screen.borrow_mut().base_mut().reset_for_stop();
                 screen.borrow_mut().base_mut().prepare_start();
@@ -1038,60 +1087,35 @@ pub async fn run(
             };
             // A widget request raised off the render loop ends the wait like the parked waker:
             // the channel's other senders (a reloaded runtime's extension UI) carry no wake hook.
-            #[cfg(unix)]
             let mut widget_request = None;
-            #[cfg(unix)]
             let pumped = match &mut input_wait {
                 Some(input) => {
-                    let (terminate, hangup, interrupt) = &mut signals;
-                    let signalled = tokio::select! {
-                        biased;
-                        signalled = std::future::poll_fn(|context| {
-                            if interrupt.poll_recv(context).is_ready() {
-                                std::task::Poll::Ready(true)
-                            } else if terminate.poll_recv(context).is_ready() || hangup.poll_recv(context).is_ready() {
-                                std::task::Poll::Ready(false)
-                            } else {
-                                std::task::Poll::Pending
+                    let waited = input.wait(terminal.input_wait_ms(wait_ms));
+                    match next_wake(&parked_wake, &mut widget_requests, signals.recv(), waited).await {
+                        Wake::Ready => {}
+                        Wake::Widget(request) => widget_request = Some(request),
+                        Wake::Quit(signal) => {
+                            quit_signal = Some(signal);
+                            signal_exit = true;
+                            if signal == QuitSignal::Interrupt {
+                                exit_code = 130;
                             }
-                        }) => Some(signalled),
-                        () = parked_wake.notify.notified() => None,
-                        request = recv_widget_request(&mut widget_requests) => {
-                            widget_request = Some(request);
-                            None
+                            mode.shutdown_requested = true;
+                            break;
                         }
-                        () = input.wait(terminal.input_wait_ms(wait_ms)) => None,
-                    };
-                    if let Some(interrupted) = signalled {
-                        crate::utils::shell::kill_tracked_detached_children();
-                        signal_exit = true;
-                        mode.shutdown_requested = true;
-                        if interrupted {
-                            exit_code = 130;
-                        }
-                        break;
                     }
                     terminal.pump(0)
                 }
                 None => terminal.pump(wait_ms),
             };
-            // Non-unix hosts have no stdin reactor to select on: this blocking wait cannot be
-            // cut short by the parked waker or a widget request. While something animates, parks
-            // work, or has a pending autocomplete the wait is one frame, so the wake lands on the
-            // next frame; an idle session waits the idle interval, so an off-loop wake can trail
-            // by up to that interval.
-            #[cfg(not(unix))]
-            let pumped = terminal.pump(wait_ms);
-            #[cfg(unix)]
             if let Some(request) = widget_request {
-                mode.handle_ui_request(request);
+                mode.handle_ui_request(*request);
             }
             match pumped {
                 Ok(()) => {}
                 // The terminal closed without a SIGHUP reaching this process (the PTY master went
                 // away): shut down like the hangup signal instead of polling a dead stdin forever.
                 Err(error) if error.is_hangup() => {
-                    #[cfg(unix)]
                     crate::utils::shell::kill_tracked_detached_children();
                     mode.shutdown_requested = true;
                     break;
@@ -1102,13 +1126,22 @@ pub async fn run(
         }
         Ok(0)
     }.await;
+    if let Some(signal) = quit_signal {
+        let signalled = Quit::new(signal);
+        signalled.end_tracked_children().await;
+        *quit = Some(signalled);
+    }
     // senpi `shutdown`: `sessionControlHost.disposeActive()` before the runtime is disposed, so the
     // endpoint's header-only rule and unregistration run while the session is still live.
     // Clear the terminal resume command only on an explicit user exit, where the turn ended and the user chose to
     // stop. A signal exit (hangup/SIGTERM) keeps it, because the record is what a restart resumes; an error exit
     // keeps it too, so a crashed or failed session can still be reopened rather than losing its resume target.
     clear_resume_record_on_exit(signal_exit || result.is_err(), &mut resume_reporter);
-    mode.dispose_session_control().await;
+    let disposal = mode.dispose_session_control();
+    match quit.as_ref() {
+        Some(quit) => quit.step("releasing the session endpoint", disposal).await,
+        None => disposal.await,
+    }
     // A copy made just before the exit still has to reach the terminal.
     mode.flush_terminal_writes(&mut terminal);
     // senpi `shutdown`: drain in-flight Kitty key release events before stopping, so escape
@@ -1188,14 +1221,7 @@ pub async fn run(
     result.and(stopped)?;
     // The caller exits with this code after its `session_shutdown` and dispose. SIGINT keeps the
     // shell convention 130; every other exit here is 0.
-    #[cfg(unix)]
-    {
-        Ok(exit_code)
-    }
-    #[cfg(not(unix))]
-    {
-        Ok(0)
-    }
+    Ok(exit_code)
 }
 
 /// How long a coalesced frame waits for a backpressured terminal to drain before checking again.
@@ -1604,20 +1630,6 @@ fn owns_foreground_terminal() -> bool {
     same_process_group(groups[0], groups[1]).unwrap_or(true)
 }
 
-/// Discards SIGINT delivered while the terminal was handed to an external editor or a suspended
-/// shell: that Ctrl+C belonged to the other program, not to this session. Yielding first lets
-/// tokio's signal driver move a pending signal from the handler pipe into the stream.
-#[cfg(unix)]
-async fn drain_interrupt_signals(interrupt: &mut tokio::signal::unix::Signal) {
-    loop {
-        tokio::task::yield_now().await;
-        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-        if interrupt.poll_recv(&mut context).is_pending() {
-            return;
-        }
-    }
-}
-
 /// senpi `handleCtrlZ`: stop the whole process group with `SIGTSTP`. The kernel stops this process
 /// before `kill` returns, so returning here means `SIGCONT` (`fg`) resumed it.
 #[cfg(unix)]
@@ -1769,11 +1781,10 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn drain_interrupt_signals_discards_a_sigint_delivered_while_the_terminal_was_handed_over()
-     {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut interrupt = signal(SignalKind::interrupt()).expect("interrupt stream");
-        let mut probe = signal(SignalKind::interrupt()).expect("probe stream");
+    async fn discard_interrupts_discards_a_sigint_delivered_while_the_terminal_was_handed_over() {
+        let mut signals = QuitSignals::listen().expect("quit signals");
+        let mut probe = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+            .expect("probe stream");
         nix::sys::signal::kill(
             nix::unistd::Pid::from_raw(i32::try_from(std::process::id()).expect("pid fits i32")),
             nix::sys::signal::Signal::SIGINT,
@@ -1783,12 +1794,66 @@ mod tests {
             .await
             .expect("signal delivered")
             .expect("signal stream open");
-        drain_interrupt_signals(&mut interrupt).await;
-        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        signals.discard_interrupts().await;
         assert!(
-            interrupt.poll_recv(&mut context).is_pending(),
+            poll_now(signals.recv()).is_none(),
             "the handed-over program's Ctrl+C must not end the session"
         );
+    }
+
+    async fn bounded<T>(work: impl Future<Output = T>) -> T {
+        tokio::time::timeout(std::time::Duration::from_secs(10), work)
+            .await
+            .expect("the wait ended without input")
+    }
+
+    #[tokio::test]
+    async fn a_quit_signal_and_finished_work_end_the_wait_without_input() {
+        use std::future::pending;
+        let parked = Arc::new(ParkedWake::default());
+        let (_sender, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let quit = std::future::ready(QuitSignal::Terminate);
+        assert!(matches!(
+            bounded(next_wake(&parked, &mut requests, quit, pending())).await,
+            Wake::Quit(QuitSignal::Terminate)
+        ));
+
+        // The task runs only while the loop waits.
+        let waker = std::task::Waker::from(parked.clone());
+        tokio::spawn(async move { waker.wake() });
+        assert!(matches!(
+            bounded(next_wake(&parked, &mut requests, pending(), pending())).await,
+            Wake::Ready
+        ));
+    }
+
+    /// The handle of a thread stands in for the console: it is signalled once the thread ends.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_console_wait_leaves_the_runtime_free_and_ends_with_input() {
+        use std::os::windows::io::OwnedHandle;
+        const IDLE_MS: u64 = 3_600_000;
+        let (key, pressed) = std::sync::mpsc::channel::<()>();
+        let console = std::thread::spawn(move || {
+            // Ends when `key` is dropped.
+            let _ = pressed.recv();
+        });
+        let input = InputWait::on(OwnedHandle::from(console)).expect("watch");
+
+        let parked = Arc::new(ParkedWake::default());
+        let (_sender, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let waker = std::task::Waker::from(parked.clone());
+        tokio::spawn(async move { waker.wake() });
+        let quit = std::future::pending();
+        assert!(matches!(
+            bounded(next_wake(&parked, &mut requests, quit, input.wait(IDLE_MS))).await,
+            Wake::Ready
+        ));
+
+        // The task runs only while the wait below is pending.
+        tokio::spawn(async move { drop(key) });
+        bounded(input.wait(IDLE_MS)).await;
+        assert!(input.watch.has_input());
     }
 
     #[test]
@@ -2000,6 +2065,7 @@ mod tests {
                 crate::native_update::install::Installed {
                     version: release.version,
                     warnings: Vec::new(),
+                    changed: true,
                 },
             ))
         })
@@ -2018,6 +2084,7 @@ mod tests {
         let installed = crate::native_update::install::Installed {
             version: "2099.1.1".into(),
             warnings: vec!["w".into()],
+            changed: true,
         };
         match super::update_notice(
             test_release(),
@@ -2116,6 +2183,7 @@ mod tests {
                             crate::native_update::install::Installed {
                                 version: release.version,
                                 warnings: Vec::new(),
+                                changed: true,
                             },
                         ))
                     }
