@@ -134,3 +134,22 @@ fn unterminated_bodies_keep_character_update_behavior() -> Result<(), ItemError>
     }
     Ok(())
 }
+
+#[test]
+fn pure_insert_and_delete_use_the_linear_fast_path_within_the_edit_bound() {
+    let empty: Vec<&str> = Vec::new();
+    let inserted: Vec<String> = (0..1500).map(|index| format!("line {index}\n")).collect();
+    let after: Vec<&str> = inserted.iter().map(String::as_str).collect();
+    let hunks = super::line_hunks(&empty, &after).expect("pure insert");
+    assert_eq!(hunks.len(), 1);
+    assert_eq!((hunks[0].from, hunks[0].to), (0, 0));
+    assert_eq!(hunks[0].lines.len(), 1500);
+    let removed = super::line_hunks(&after, &empty).expect("pure delete");
+    assert_eq!(removed.len(), 1);
+    assert_eq!((removed[0].from, removed[0].to), (0, 1500));
+    assert!(removed[0].lines.is_empty());
+    let too_many: Vec<String> = (0..2001).map(|index| format!("line {index}\n")).collect();
+    let too_many_refs: Vec<&str> = too_many.iter().map(String::as_str).collect();
+    assert!(super::line_hunks(&empty, &too_many_refs).is_none());
+    assert!(super::line_hunks(&too_many_refs, &empty).is_none());
+}

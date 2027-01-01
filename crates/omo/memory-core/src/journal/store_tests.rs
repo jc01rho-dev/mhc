@@ -340,9 +340,8 @@ fn acquired_journal_lock_contains_the_complete_owner_payload() {
         || {
             let raw = std::fs::read_to_string(&path).unwrap();
             let lines: Vec<_> = raw.lines().collect();
-            assert_eq!(lines.len(), 3);
+            assert_eq!(lines.len(), 2);
             assert_eq!(lines[0], std::process::id().to_string());
-            assert!(!lines[2].is_empty());
             Ok(())
         },
         None,
@@ -352,15 +351,21 @@ fn acquired_journal_lock_contains_the_complete_owner_payload() {
 }
 
 #[test]
-fn stale_snapshot_does_not_remove_a_replacement_owner() {
+fn release_keeps_a_replacement_owner_that_took_the_lock_path() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state.lock");
-    let fresh = format!("{}\nfresh-start\nfresh-nonce\n", std::process::id());
-    std::fs::write(&path, &fresh).unwrap();
-    assert!(
-        !crate::journal::lock_file::remove_journal_lock_if_matches(&path, "999999\nstale-start\n")
-            .unwrap()
-    );
+    let fresh = format!("{}\nfresh-start\n", std::process::id());
+    let replacement = fresh.clone();
+    with_local_journal_lock(
+        &path,
+        || {
+            std::fs::remove_file(&path).unwrap();
+            std::fs::write(&path, &replacement).unwrap();
+            Ok(())
+        },
+        None,
+    )
+    .unwrap();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), fresh);
 }
 
@@ -374,7 +379,7 @@ fn reclaiming_an_old_empty_lock_publishes_a_new_owner_before_running_the_task() 
         &path,
         || {
             let owner = std::fs::read_to_string(&path).unwrap();
-            assert_eq!(owner.lines().count(), 3);
+            assert_eq!(owner.lines().count(), 2);
             Ok(1)
         },
         None,
@@ -388,10 +393,11 @@ fn reclaiming_an_old_empty_lock_publishes_a_new_owner_before_running_the_task() 
 fn journal_lock_release_preserves_a_replacement_owner() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state.lock");
-    const OTHER: &str = "999998\nother-start\nother-nonce\n";
+    const OTHER: &str = "999998\nother-start\n";
     with_local_journal_lock(
         &path,
         || {
+            std::fs::remove_file(&path).unwrap();
             std::fs::write(&path, OTHER).unwrap();
             Ok(())
         },

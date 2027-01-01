@@ -88,6 +88,7 @@ pub struct FactsRecordRunState {
 pub struct FactsRecordToolResult {
     pub text: String,
     pub is_error: bool,
+    pub terminate: bool,
 }
 
 /// Input configuration for creating a `record_fact` tool instance.
@@ -163,6 +164,7 @@ impl FactsRecordTool {
             return FactsRecordToolResult {
                 text: "Fact rejected: the facts run has ended; stop calling record_fact".into(),
                 is_error: true,
+                terminate: false,
             };
         }
         // Source and quote are model input; the saved receipt is always computed locally.
@@ -280,6 +282,7 @@ impl FactsRecordTool {
         FactsRecordToolResult {
             text: format!("Fact recorded ({record_number})."),
             is_error: false,
+            terminate: false,
         }
     }
 
@@ -368,7 +371,7 @@ pub fn payload_exchanges(
 }
 
 /// A call's arguments with every object's keys sorted, so a resend that only reorders keys is the same call (#10929).
-fn canonical_call(value: &serde_json::Value) -> String {
+pub fn canonical_call(value: &serde_json::Value) -> String {
     sorted_value(value).to_string()
 }
 
@@ -397,6 +400,7 @@ fn error_result(reason: &str) -> FactsRecordToolResult {
     FactsRecordToolResult {
         text: format!("Fact rejected: {reason}"),
         is_error: true,
+        terminate: false,
     }
 }
 

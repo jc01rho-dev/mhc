@@ -17,7 +17,11 @@ use maho_tools::filesystem_policy::FilesystemOperation;
 struct Roots {
     root: PathBuf,
     commit_message: Option<PathBuf>,
+    dream: bool,
 }
+
+const FACTS_DIR: &str = "notes/facts/";
+const NEVER_DELETED: [&str; 2] = ["system/agreements.md", "system/boundaries.md"];
 
 impl Roots {
     fn allows(&self, target: &Path) -> bool {
@@ -32,6 +36,71 @@ impl Roots {
             .next()
             .is_some_and(|first| !first.as_os_str().eq_ignore_ascii_case(".git"))
     }
+
+    fn repository_path(&self, target: &Path) -> String {
+        target
+            .strip_prefix(&self.root)
+            .map(|relative| {
+                relative
+                    .components()
+                    .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/")
+            })
+            .unwrap_or_default()
+    }
+
+    /// Why this run may not do that to a file it can reach, or None (#16207).
+    fn protection(&self, action: &str, target: &Path) -> Option<String> {
+        if self.commit_message.as_deref() == Some(target) {
+            return (action == "delete").then(|| {
+                "The commit message file cannot be deleted or moved; overwrite it with `write`."
+                    .to_string()
+            });
+        }
+        let path = self.repository_path(target);
+        let lowered = path.to_lowercase();
+        if !self.dream && lowered.starts_with(FACTS_DIR) {
+            return Some(format!(
+                "{path}: only the facts writer and dreams change {FACTS_DIR}. Put what you learned into another note."
+            ));
+        }
+        if !target.exists() {
+            return None;
+        }
+        if action == "create" {
+            return Some(format!(
+                "{path} already exists, and `write` only creates new files. Change it with `edit` or remove it with `apply_patch`."
+            ));
+        }
+        if action == "delete" && NEVER_DELETED.contains(&lowered.as_str()) {
+            return Some(format!("{path} may not be deleted or moved."));
+        }
+        if std::fs::metadata(target).is_ok_and(|metadata| metadata.is_file())
+            && std::fs::read_to_string(target).is_ok_and(|content| is_read_only_note(&content))
+        {
+            return Some(format!(
+                "{path} is marked read_only: true and stays as it is."
+            ));
+        }
+        None
+    }
+}
+
+fn is_read_only_note(content: &str) -> bool {
+    let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
+    let Some((header, _)) = memory_core::memfs::split_frontmatter(&normalized) else {
+        return false;
+    };
+    header.lines().any(|line| {
+        let Some(rest) = line.strip_prefix("read_only:") else {
+            return false;
+        };
+        matches!(
+            rest.trim_matches([' ', '\t']),
+            "true" | "\"true\"" | "'true'"
+        )
+    })
 }
 
 fn canonical_file(path: &Path) -> Option<PathBuf> {
@@ -56,15 +125,24 @@ fn child_write_policy(read: impl Fn(&str) -> Option<String>) -> Option<Filesyste
         root,
         commit_message: read("COMMIT_MESSAGE_PATH")
             .and_then(|path| canonical_file(Path::new(&path))),
+        dream: read("OMO_MEMORY_RUN_KIND").as_deref() == Some("dream"),
     });
     Some(FilesystemPolicy {
         check: Arc::new(move |request| {
-            let allowed = request.operation != FilesystemOperation::Write
-                || roots
-                    .as_ref()
-                    .is_some_and(|roots| roots.allows(&request.canonical_path));
-            let decision = if allowed {
+            let decision = if request.operation != FilesystemOperation::Write {
                 FilesystemPolicyDecision::Allow
+            } else if let Some(roots) = roots.as_ref()
+                && roots.allows(&request.canonical_path)
+            {
+                let action = if request.tool_name == "write" {
+                    "create"
+                } else {
+                    "change"
+                };
+                match roots.protection(action, &request.canonical_path) {
+                    None => FilesystemPolicyDecision::Allow,
+                    Some(reason) => FilesystemPolicyDecision::Deny { reason },
+                }
             } else {
                 FilesystemPolicyDecision::Deny {
                     reason: format!(
@@ -183,6 +261,94 @@ mod tests {
         let policy = policy_for(&missing, &root.path().join("commit-message.txt"));
 
         assert!(refused(&policy, &missing.join("note.md")).await);
+    }
+
+    fn policy_for_kind(memory_dir: &Path, commit_message: &Path, kind: &str) -> FilesystemPolicy {
+        let values = [
+            ("SENPI_MEMORY_REFLECTION", "1".to_owned()),
+            ("OMO_MEMORY_RUN_KIND", kind.to_owned()),
+            ("MEMORY_DIR", memory_dir.to_string_lossy().into_owned()),
+            (
+                "COMMIT_MESSAGE_PATH",
+                commit_message.to_string_lossy().into_owned(),
+            ),
+        ];
+        child_write_policy(|name| {
+            values
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.clone())
+        })
+        .expect("reflection child policy")
+    }
+
+    #[tokio::test]
+    async fn a_reflection_child_keeps_existing_notes_read_only_notes_and_facts() {
+        let root = tempfile::tempdir().unwrap();
+        let worktree = root.path().join("worktree");
+        std::fs::create_dir_all(worktree.join("notes/facts")).unwrap();
+        std::fs::write(worktree.join("notes/topic.md"), "existing\n").unwrap();
+        std::fs::write(
+            worktree.join("notes/locked.md"),
+            "---\ndescription: Locked\nread_only: true\n---\n\nbody\n",
+        )
+        .unwrap();
+        std::fs::write(worktree.join("notes/facts/2026-12.md"), "fact\n").unwrap();
+        let commit_message = root.path().join("commit-message.txt");
+        let policy = policy_for_kind(&worktree, &commit_message, "reflection");
+
+        let decision = check_filesystem_policy(
+            Some(&policy.check),
+            &canonicalize_filesystem_path(&worktree.join("notes/topic.md"))
+                .await
+                .unwrap(),
+            FilesystemOperation::Write,
+            "write",
+        )
+        .await;
+        assert!(decision.is_err(), "write must not replace an existing note");
+        let decision = check_filesystem_policy(
+            Some(&policy.check),
+            &canonicalize_filesystem_path(&worktree.join("notes/locked.md"))
+                .await
+                .unwrap(),
+            FilesystemOperation::Write,
+            "edit",
+        )
+        .await;
+        assert!(decision.is_err(), "read_only note stays as it is");
+        let decision = check_filesystem_policy(
+            Some(&policy.check),
+            &canonicalize_filesystem_path(&worktree.join("notes/facts/2026-12.md"))
+                .await
+                .unwrap(),
+            FilesystemOperation::Write,
+            "edit",
+        )
+        .await;
+        assert!(decision.is_err(), "only a dream changes notes/facts/");
+        let allowed = check_filesystem_policy(
+            Some(&policy.check),
+            &canonicalize_filesystem_path(&worktree.join("notes/new.md"))
+                .await
+                .unwrap(),
+            FilesystemOperation::Write,
+            "write",
+        )
+        .await;
+        assert!(allowed.is_ok(), "a new note is allowed");
+
+        let dream = policy_for_kind(&worktree, &commit_message, "dream");
+        let dream_facts = check_filesystem_policy(
+            Some(&dream.check),
+            &canonicalize_filesystem_path(&worktree.join("notes/facts/2026-12.md"))
+                .await
+                .unwrap(),
+            FilesystemOperation::Write,
+            "edit",
+        )
+        .await;
+        assert!(dream_facts.is_ok(), "a dream may change notes/facts/");
     }
 
     #[test]

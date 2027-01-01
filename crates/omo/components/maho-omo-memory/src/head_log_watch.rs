@@ -10,6 +10,9 @@ use notify::{EventKind, RecursiveMode, Watcher};
 
 use crate::device_session::path_created_watch::{stop_on_drop, watch_path_created};
 
+// A HEAD that keeps vanishing and reappearing while its watch is armed must not recurse without bound.
+const MAX_REARMS_WITHOUT_EVENT: usize = 6;
+
 enum Signal {
     Direct(u64, notify::Result<notify::Event>),
     Created(u64),
@@ -24,6 +27,7 @@ struct HeadLogWatch {
     // Only one of the direct and creation watches is active at a time.
     close: Option<Box<dyn FnOnce() + Send>>,
     stopped: Arc<AtomicBool>,
+    rearms_without_event: usize,
     on_change: Arc<dyn Fn() + Send + Sync>,
     warn: Arc<dyn Fn(&str) + Send + Sync>,
 }
@@ -36,8 +40,24 @@ impl HeadLogWatch {
         }
     }
 
+    fn try_rearm(&mut self) -> bool {
+        self.rearms_without_event += 1;
+        if self.rearms_without_event <= MAX_REARMS_WITHOUT_EVENT {
+            return true;
+        }
+        (self.warn)(&format!(
+            "memory sync: cannot watch {} for local commits (the HEAD reflog kept changing while its watch was armed); local edits sync on the next stream event or restart",
+            self.log.display()
+        ));
+        self.stopped.store(true, Ordering::Release);
+        false
+    }
+
     fn arm_waiting_for_creation(&mut self, observed_missing: bool) -> bool {
         if !self.git_dir.exists() && !self.git_dir.parent().is_some_and(Path::exists) {
+            return false;
+        }
+        if !self.try_rearm() {
             return false;
         }
         self.reset();
@@ -55,6 +75,9 @@ impl HeadLogWatch {
     }
 
     fn arm_direct(&mut self) {
+        if !self.try_rearm() {
+            return;
+        }
         self.reset();
         let generation = self.generation;
         let events = self.events.clone();
@@ -107,6 +130,7 @@ impl HeadLogWatch {
             Signal::Direct(generation, event) if generation == self.generation => match event {
                 Ok(event) if matches!(event.kind, EventKind::Access(_)) => {}
                 Ok(event) => {
+                    self.rearms_without_event = 0;
                     // Some backends report atomic replacement as removal of the watched inode.
                     if matches!(
                         event.kind,
@@ -145,6 +169,7 @@ pub fn watch_head_log(
         events: events.clone(),
         close: None,
         stopped: stopped.clone(),
+        rearms_without_event: 0,
         on_change,
         warn,
     };

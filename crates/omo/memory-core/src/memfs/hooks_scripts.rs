@@ -268,6 +268,12 @@ check_keys() {
   done
 }
 
+check_read_only() {
+  if [ "$(fm_value "$(git show "HEAD:$1" 2>/dev/null)" read_only)" = "true" ]; then
+    printf '  %s: file is read_only and cannot be modified\n' "$1"
+  fi
+}
+
 check_file() {
   # $1 = file, $2 = key policy ("contract" or "skill")
   file="$1"
@@ -334,6 +340,12 @@ if [ -n "$staged_names" ]; then
       grep -E '^(memory/)?skills/.+/SKILL\.md$' |
       while IFS= read -r file; do
         check_file "$file" skill
+      done
+
+    printf '%s\n' "$staged_names" |
+      grep '\.md$' | grep -vE '^(memory/)?((system|reference|people)/|skills/.+/SKILL\.md$)' |
+      while IFS= read -r file; do
+        check_read_only "$file"
       done
   )
 fi

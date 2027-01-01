@@ -870,12 +870,16 @@ mod tests {
             .inject(Some(&input(&repo)))
             .unwrap()
             .unwrap();
+        let golden = include_str!("../tests/golden/projection.txt").replace(
+            "- AGENT_ID: prompt-agent\n</memory_metadata>",
+            &format!(
+                "- AGENT_ID: prompt-agent\n- MEMORY_DIR: {} (not set in the shell; use this path)\n</memory_metadata>",
+                repo.dir.display()
+            ),
+        );
         let expected = memory_core::compile::render::replace_memory_block(
             "BASE PROMPT",
-            &memory_core::compile::render::mark_memory_block(
-                "prompt-agent",
-                include_str!("../tests/golden/projection.txt"),
-            ),
+            &memory_core::compile::render::mark_memory_block("prompt-agent", &golden),
         )
         .unwrap();
         assert_eq!(result.system_prompt, expected);

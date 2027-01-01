@@ -1,13 +1,16 @@
 //! Inter-process and in-process lock primitives for transcript journal state.
 
 use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::journal::lock_file::{
-    publish_journal_lock, read_raw_if_present, remove_journal_lock_if_matches,
-};
 use crate::journal::store::JournalError;
+use crate::locks::os_file_lock::OsLockAttempt;
+#[cfg(unix)]
+use crate::locks::os_file_lock::try_lock_exclusive;
+use crate::locks::process_identity::start_identities_conflict;
 
 /// Maximum duration in milliseconds to retry acquiring a lock before timing out.
 pub const ACQUISITION_WAIT_MS: u64 = 5_000;
@@ -65,6 +68,29 @@ struct OwnerPayload {
     start_identity: String,
 }
 
+fn path_stat(lock_path: &Path) -> Option<fs::Metadata> {
+    match fs::metadata(lock_path) {
+        Ok(metadata) => Some(metadata),
+        Err(error) if error.kind() == ErrorKind::NotFound => None,
+        Err(_) => None,
+    }
+}
+
+fn read_raw_if_present(path: &Path) -> io::Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(raw) => Ok(Some(raw)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn unlink_if_present(lock_path: &Path) -> io::Result<()> {
+    match fs::remove_file(lock_path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
 fn parse_owner(raw: &str) -> Option<OwnerPayload> {
     let mut lines = raw.trim_end().split('\n');
     let pid_text = lines.next()?.trim();
@@ -80,19 +106,110 @@ fn parse_owner(raw: &str) -> Option<OwnerPayload> {
 }
 
 fn is_owner_dead(owner: &OwnerPayload) -> bool {
-    if get_pid_liveness(owner.pid) == ProcessLiveness::Dead {
-        return true;
+    match get_pid_liveness(owner.pid) {
+        ProcessLiveness::Dead => return true,
+        ProcessLiveness::Unknown => return false,
+        ProcessLiveness::Alive => {}
     }
-    if owner.start_identity.is_empty() {
+    if owner.start_identity.is_empty() || owner.start_identity == "unavailable" {
         return false;
     }
-    let actual = get_process_start_identity(owner.pid);
-    actual.is_some() && actual.as_ref() != Some(&owner.start_identity)
+    let Some(actual) = get_process_start_identity(owner.pid) else {
+        return false;
+    };
+    actual != "unavailable" && start_identities_conflict(&owner.start_identity, &actual)
+}
+
+enum DirectoryGuard {
+    Held(File),
+    Busy,
+    Unavailable,
+}
+
+fn try_lock_directory(lock_path: &Path) -> DirectoryGuard {
+    let Some(parent) = lock_path.parent() else {
+        return DirectoryGuard::Unavailable;
+    };
+    let directory = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let Ok(file) = File::open(directory) else {
+        return DirectoryGuard::Unavailable;
+    };
+    #[cfg(unix)]
+    let outcome = {
+        use std::os::fd::AsRawFd;
+        try_lock_exclusive(file.as_raw_fd())
+    };
+    #[cfg(not(unix))]
+    let outcome = {
+        let _ = &file;
+        OsLockAttempt::Unavailable { errno: None }
+    };
+    match outcome {
+        OsLockAttempt::Acquired => DirectoryGuard::Held(file),
+        OsLockAttempt::Busy => DirectoryGuard::Busy,
+        OsLockAttempt::Unavailable { .. } | OsLockAttempt::Failed { .. } => {
+            DirectoryGuard::Unavailable
+        }
+    }
+}
+
+fn link_count(file: &File) -> u64 {
+    let Ok(metadata) = file.metadata() else {
+        return 0;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        metadata.nlink()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.number_of_links().unwrap_or(1) as u64
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = metadata;
+        1
+    }
+}
+
+fn create_exclusive(lock_path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(lock_path)
+}
+
+fn write_owner(lock_path: &Path, file: &mut File, start_identity: &str) -> io::Result<()> {
+    let payload = format!("{}\n{start_identity}\n", std::process::id());
+    let written = file
+        .write_all(payload.as_bytes())
+        .and_then(|()| file.flush());
+    if let Err(error) = written {
+        let linked = link_count(file) > 0;
+        if linked {
+            let _ = unlink_if_present(lock_path);
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// Attempt to reclaim a stale lock file left by a dead process or abandoned mid-acquisition.
 pub fn try_reclaim_stale_lock(lock_path: &Path) {
     let Ok(Some(snapshot)) = read_raw_if_present(lock_path) else {
+        return;
+    };
+    let Some(current) = path_stat(lock_path) else {
         return;
     };
     let owner = parse_owner(&snapshot);
@@ -101,11 +218,7 @@ pub fn try_reclaim_stale_lock(lock_path: &Path) {
             return;
         }
     } else {
-        let metadata = match std::fs::metadata(lock_path) {
-            Ok(m) => m,
-            Err(_) => return,
-        };
-        let mtime_millis = metadata
+        let mtime_millis = current
             .modified()
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
@@ -117,7 +230,10 @@ pub fn try_reclaim_stale_lock(lock_path: &Path) {
             _ => {}
         }
     }
-    let _ = remove_journal_lock_if_matches(lock_path, &snapshot);
+    if read_raw_if_present(lock_path).ok().flatten().as_deref() != Some(snapshot.as_str()) {
+        return;
+    }
+    let _ = unlink_if_present(lock_path);
 }
 
 fn local_path_mutex(path: &Path) -> Arc<Mutex<()>> {
@@ -130,18 +246,6 @@ fn local_path_mutex(path: &Path) -> Arc<Mutex<()>> {
         .clone()
 }
 
-// Keep success, error, cancellation and unwinding on the same owner-checked release path.
-struct AcquiredOwner<'a> {
-    path: &'a Path,
-    payload: &'a str,
-}
-
-impl Drop for AcquiredOwner<'_> {
-    fn drop(&mut self) {
-        let _ = remove_journal_lock_if_matches(self.path, self.payload);
-    }
-}
-
 fn acquire_and_run<T>(
     lock_path: &Path,
     task: impl FnOnce() -> Result<T, JournalError>,
@@ -149,50 +253,87 @@ fn acquire_and_run<T>(
     wait_ms: u64,
 ) -> Result<T, JournalError> {
     let deadline = crate::support::time::now_millis() as u64 + wait_ms;
-    let pid = std::process::id();
-    let start_identity = get_process_start_identity(pid).unwrap_or_default();
-    let nonce = crate::support::random::random_id();
-    let payload = format!("{pid}\n{start_identity}\n{nonce}\n");
+    let start_identity = get_process_start_identity(std::process::id()).unwrap_or_default();
+    let mut reclaimed_once = false;
     loop {
         if cancel.is_some_and(|c| c()) {
             return Err(JournalError::Aborted);
         }
-        if publish_journal_lock(lock_path, &payload).map_err(JournalError::Io)? {
-            break;
-        }
-        if wait_ms == 0 {
-            try_reclaim_stale_lock(lock_path);
-            if publish_journal_lock(lock_path, &payload).map_err(JournalError::Io)? {
-                break;
+        let guard = try_lock_directory(lock_path);
+        if matches!(&guard, DirectoryGuard::Busy) {
+            if wait_ms == 0 || (crate::support::time::now_millis() as u64) >= deadline {
+                return Err(JournalError::LockTimeout(JournalLockTimeoutError::new(
+                    lock_path,
+                )));
             }
-            return Err(JournalError::LockTimeout(JournalLockTimeoutError::new(
-                lock_path,
-            )));
+            if cancel.is_some_and(|c| c()) {
+                return Err(JournalError::Aborted);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(RETRY_DELAY_MS));
+            continue;
         }
-        if crate::support::time::now_millis() as u64 >= deadline {
-            return Err(JournalError::LockTimeout(JournalLockTimeoutError::new(
-                lock_path,
-            )));
+        let mut file = match create_exclusive(lock_path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                let can_reclaim = (crate::support::time::now_millis() as u64) < deadline
+                    || (wait_ms == 0 && !reclaimed_once);
+                if !can_reclaim {
+                    return Err(JournalError::LockTimeout(JournalLockTimeoutError::new(
+                        lock_path,
+                    )));
+                }
+                if cancel.is_some_and(|c| c()) {
+                    return Err(JournalError::Aborted);
+                }
+                try_reclaim_stale_lock(lock_path);
+                if cancel.is_some_and(|c| c()) {
+                    return Err(JournalError::Aborted);
+                }
+                if (crate::support::time::now_millis() as u64) >= deadline {
+                    if wait_ms == 0 && !reclaimed_once {
+                        reclaimed_once = true;
+                        continue;
+                    }
+                    return Err(JournalError::LockTimeout(JournalLockTimeoutError::new(
+                        lock_path,
+                    )));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(RETRY_DELAY_MS));
+                continue;
+            }
+            Err(error) => return Err(JournalError::Io(error)),
+        };
+        if let Err(error) = write_owner(lock_path, &mut file, &start_identity) {
+            drop(guard);
+            return Err(JournalError::Io(error));
         }
-        if cancel.is_some_and(|c| c()) {
-            return Err(JournalError::Aborted);
+        if matches!(&guard, DirectoryGuard::Unavailable) && link_count(&file) == 0 {
+            drop(file);
+            drop(guard);
+            if wait_ms == 0 || (crate::support::time::now_millis() as u64) >= deadline {
+                return Err(JournalError::LockTimeout(JournalLockTimeoutError::new(
+                    lock_path,
+                )));
+            }
+            if cancel.is_some_and(|c| c()) {
+                return Err(JournalError::Aborted);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(RETRY_DELAY_MS));
+            continue;
         }
-        try_reclaim_stale_lock(lock_path);
-        if cancel.is_some_and(|c| c()) {
-            return Err(JournalError::Aborted);
+        let outcome = if cancel.is_some_and(|c| c()) {
+            Err(JournalError::Aborted)
+        } else {
+            task()
+        };
+        let still_linked = link_count(&file) > 0;
+        drop(file);
+        if still_linked {
+            let _ = unlink_if_present(lock_path);
         }
-        std::thread::sleep(std::time::Duration::from_millis(RETRY_DELAY_MS));
+        drop(guard);
+        return outcome;
     }
-    let _owner = AcquiredOwner {
-        path: lock_path,
-        payload: &payload,
-    };
-    if let Some(c) = cancel
-        && c()
-    {
-        return Err(JournalError::Aborted);
-    }
-    task()
 }
 
 /// Execute a task holding both an in-process lock and an on-disk lock file.

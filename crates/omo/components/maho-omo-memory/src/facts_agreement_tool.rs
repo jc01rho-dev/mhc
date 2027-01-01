@@ -1,6 +1,6 @@
 //! The `record_agreement` tool (pin `facts-agreement-tool.ts`): the facts extractor reports a new
 //! standing agreement, or a repeated correction an existing agreement already covers.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use maho_ext_api::{ToolDefinition, ToolError, ToolResult};
 use memory_core::agreements::{AgreementExtractionRecord, parse_agreement_record};
 
-use crate::facts_record_tool::{FactsFailureCallback, FactsRecordRunState, FactsRecordToolResult};
+use crate::facts_record_tool::{
+    FactsFailureCallback, FactsRecordRunState, FactsRecordToolResult, canonical_call,
+};
 
 pub const FACTS_AGREEMENT_TOOL_NAME: &str = "record_agreement";
 pub const FACTS_AGREEMENT_TOOL_LABEL: &str = "Record agreement";
@@ -46,6 +48,10 @@ pub struct FactsAgreementToolInput {
 struct Counters {
     count: usize,
     bytes: usize,
+    /// Successful records already appended, by exact line: a repeated identical call shares the first result.
+    written: BTreeMap<String, FactsRecordToolResult>,
+    /// Canonical arguments of every refused call, so an unchanged resend ends the run.
+    refused: BTreeSet<String>,
 }
 
 pub struct FactsAgreementTool {
@@ -71,7 +77,11 @@ pub fn create_facts_agreement_tool(input: FactsAgreementToolInput) -> FactsAgree
 }
 
 fn result(text: String, is_error: bool) -> FactsRecordToolResult {
-    FactsRecordToolResult { text, is_error }
+    FactsRecordToolResult {
+        text,
+        is_error,
+        terminate: false,
+    }
 }
 
 impl FactsAgreementTool {
@@ -84,6 +94,25 @@ impl FactsAgreementTool {
             on_failure(reason);
         }
         result(format!("Agreement rejected: {reason}"), true)
+    }
+
+    fn refuse(
+        &self,
+        counters: &mut Counters,
+        args: &serde_json::Value,
+        reason: &str,
+        clarify: bool,
+    ) -> FactsRecordToolResult {
+        let key = canonical_call(args);
+        let repeated = !counters.refused.insert(key);
+        if !clarify || repeated {
+            if let Some(on_failure) = &self.on_failure {
+                on_failure(reason);
+            }
+        }
+        let mut refused = result(format!("Agreement rejected: {reason}"), true);
+        refused.terminate = repeated;
+        refused
     }
 
     pub fn execute(
@@ -104,34 +133,96 @@ impl FactsAgreementTool {
         }
         // One lock covers check, reservation and append, so racing calls cannot overshoot a limit.
         let mut counters = self.counters.lock().unwrap_or_else(PoisonError::into_inner);
-        if counters.count >= AGREEMENT_RECORD_LIMIT {
-            return self.reject(&format!(
-                "the agreement limit ({AGREEMENT_RECORD_LIMIT}) has been reached"
-            ));
+        // An existing id makes the intended action unclear. Allow a corrected call even in a guarded run.
+        let mut args = params.clone();
+        let action = args
+            .get("action")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        if action.as_deref() == Some("new") {
+            let known_id = args
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .filter(|id| self.known_ids.contains(*id))
+                .map(str::to_owned);
+            if let Some(id) = known_id {
+                let known_text = self
+                    .payload
+                    .as_ref()
+                    .and_then(|payload| payload.get("agreements"))
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|items| {
+                        items
+                            .iter()
+                            .find(|item| {
+                                item.get("id").and_then(serde_json::Value::as_str)
+                                    == Some(id.as_str())
+                            })
+                            .and_then(|item| item.get("text"))
+                    })
+                    .map(|text| text.to_string())
+                    .unwrap_or_else(|| "undefined".to_string());
+                return self.refuse(
+                    &mut counters,
+                    &args,
+                    &format!(
+                        "Existing agreement {id} is {known_text}. If the person says you broke it, use reaffirm with that id. For a distinct rule, use new without an id. Skip a reminder."
+                    ),
+                    true,
+                );
+            }
+            if let Some(object) = args.as_object_mut() {
+                object.remove("id");
+            }
+        } else if action.as_deref() == Some("reaffirm")
+            && let Some(object) = args.as_object_mut()
+        {
+            object.remove("applies");
         }
-        let record = match parse_agreement_record(params, counters.count) {
+        let record = match parse_agreement_record(&args, counters.count) {
             Ok(record) => record,
-            Err(error) => return self.reject(&error.message),
+            Err(error) => {
+                return self.refuse(&mut counters, &args, &error.message, false);
+            }
         };
         if let Some(payload) = &self.payload {
-            if params.get("source").is_none() {
-                return self.reject("source user-message identity is required");
+            if args.get("source").is_none() {
+                return self.refuse(
+                    &mut counters,
+                    &args,
+                    "source user-message identity is required",
+                    false,
+                );
             }
             if let Err(error) =
                 memory_core::agreements::validate_agreement_source(&record, payload, counters.count)
             {
-                return self.reject(&error.to_string());
+                return self.refuse(&mut counters, &args, &error.message, false);
             }
         }
         if let AgreementExtractionRecord::Reaffirm { id, .. } = &record
             && !self.known_ids.contains(id)
         {
-            return self.reject(&format!("no agreement has id {id}; use one of the ids in the payload's agreements, or action \"new\""));
+            return self.refuse(
+                &mut counters,
+                &args,
+                &format!("no agreement has id {id}; use one of the ids in the payload's agreements, or action \"new\""),
+                false,
+            );
         }
         let line = match serde_json::to_string(&record) {
             Ok(json) => format!("{json}\n"),
             Err(error) => return self.reject(&error.to_string()),
         };
+        // The parser constructs the record and source in fixed key order, so the exact line is the call's identity.
+        if let Some(prior) = counters.written.get(&line) {
+            return prior.clone();
+        }
+        if counters.count >= AGREEMENT_RECORD_LIMIT {
+            return self.reject(&format!(
+                "the agreement limit ({AGREEMENT_RECORD_LIMIT}) has been reached"
+            ));
+        }
         if counters.bytes + line.len() > AGREEMENT_RECORD_BYTES {
             return self.reject(&format!(
                 "the agreement byte limit ({AGREEMENT_RECORD_BYTES}) has been reached"
@@ -148,7 +239,9 @@ impl FactsAgreementTool {
         if let Err(error) = appended {
             return self.reject(&error.to_string());
         }
-        result(format!("Agreement recorded ({number})."), false)
+        let recorded = result(format!("Agreement recorded ({number})."), false);
+        counters.written.insert(line, recorded.clone());
+        recorded
     }
 
     pub fn to_tool_definition(self: Arc<Self>) -> ToolDefinition {
@@ -163,7 +256,12 @@ impl FactsAgreementTool {
                 let call_id = call.id;
                 Box::pin(async move {
                     let outcome = tool.execute(call_id, &params);
-                    if outcome.is_error {
+                    if outcome.terminate {
+                        let mut result = ToolResult::text(outcome.text);
+                        result.is_error = Some(true);
+                        result.details = Some(serde_json::json!({"terminate":true}));
+                        Ok(result)
+                    } else if outcome.is_error {
                         Err(ToolError::Message(outcome.text))
                     } else {
                         Ok(ToolResult::text(outcome.text))

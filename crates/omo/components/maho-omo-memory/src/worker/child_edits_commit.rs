@@ -2,8 +2,9 @@
 //!
 //! A reflection or dream child runs with file tools only (omo #16172): no shell, so no git. The
 //! parent stages and commits what it left in its worktree before the completion gate validates
-//! the run. An emptied file is the child's deletion, since no file tool can remove one. The
-//! message is the child's; the Agent-ID trailer is the parent's to state. A clean worktree, or one
+//! the run. An emptied file is never a deletion (#16207): an existing one gets its text back, a
+//! new one is left out. The message is the child's; the Agent-ID trailer is the parent's to state.
+//! A clean worktree, or one
 //! whose git administration files the child changed, is left untouched so the completion gate
 //! decides it: no git command runs against a tampered worktree.
 
@@ -53,8 +54,19 @@ pub fn commit_reflection_child_edits(
     if paths.is_empty() {
         return Ok(ChildEditsCommit::Untouched);
     }
-    for path in &paths {
-        remove_if_emptied(&worktree.dir.join(path))?;
+    let mut emptied: Vec<&str> = Vec::new();
+    for entry in &paths {
+        if settle_edit(&worktree.dir.join(&entry.path), entry.is_new)? == EditSettlement::Emptied {
+            emptied.push(entry.path.as_str());
+        }
+    }
+    if !emptied.is_empty() {
+        let mut argv: Vec<&str> = vec!["--literal-pathspecs", "checkout", "-q", "HEAD", "--"];
+        argv.extend(emptied);
+        let restored = git(worktree, &argv, None)?;
+        if restored.code != 0 {
+            return Ok(failed("git checkout", &restored.stderr));
+        }
     }
     let added = git(worktree, &["add", "-A", "--", "."], None)?;
     if added.code != 0 {
@@ -131,16 +143,31 @@ fn holds(path: &Path, expected: Option<&str>) -> bool {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PorcelainPath {
+    path: String,
+    is_new: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditSettlement {
+    Kept,
+    Emptied,
+}
+
 /// The paths a porcelain v1 `-z` status reports; a rename or copy entry carries its source path as
 /// the next field, which is skipped.
-fn porcelain_paths(stdout: &str) -> Vec<String> {
+fn porcelain_paths(stdout: &str) -> Vec<PorcelainPath> {
     let fields: Vec<&str> = stdout.split('\0').collect();
     let mut paths = Vec::new();
     let mut index = 0usize;
     while index < fields.len() {
         let field = fields[index];
         if field.len() >= 4 {
-            paths.push(field[3..].to_owned());
+            paths.push(PorcelainPath {
+                path: field[3..].to_owned(),
+                is_new: field.starts_with("??"),
+            });
             if field.starts_with('R') || field.starts_with('C') {
                 index += 1;
             }
@@ -150,13 +177,19 @@ fn porcelain_paths(stdout: &str) -> Vec<String> {
     paths
 }
 
-fn remove_if_emptied(path: &Path) -> Result<(), String> {
+/// A new empty file is left out; an existing file the child emptied is reported back so the caller
+/// restores it from HEAD.
+fn settle_edit(path: &Path, is_new: bool) -> Result<EditSettlement, String> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() && metadata.len() == 0 => {
-            std::fs::remove_file(path).map_err(|error| format!("{}: {error}", path.display()))
+            if !is_new {
+                return Ok(EditSettlement::Emptied);
+            }
+            std::fs::remove_file(path).map_err(|error| format!("{}: {error}", path.display()))?;
+            Ok(EditSettlement::Kept)
         }
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Ok(EditSettlement::Kept),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(EditSettlement::Kept),
         Err(error) => Err(format!("{}: {error}", path.display())),
     }
 }
@@ -207,9 +240,18 @@ mod tests {
         assert_eq!(
             porcelain_paths(stdout),
             vec![
-                "system/a.md".to_owned(),
-                "notes/new.md".to_owned(),
-                "system/b.md".to_owned(),
+                PorcelainPath {
+                    path: "system/a.md".to_owned(),
+                    is_new: false
+                },
+                PorcelainPath {
+                    path: "notes/new.md".to_owned(),
+                    is_new: false
+                },
+                PorcelainPath {
+                    path: "system/b.md".to_owned(),
+                    is_new: true
+                },
             ]
         );
     }
@@ -320,10 +362,10 @@ mod tests {
         .expect("write commit message");
         let edited = worktree.dir.join("system/fact.md");
         std::fs::write(&edited, "fact\n").expect("write fact");
-        // Emptying a tracked file deletes it and commits the deletion.
+        // Emptying a tracked file restores its text from HEAD instead of deleting it (#16207).
         let tracked = worktree.dir.join("system/base.md");
         std::fs::write(&tracked, "").expect("empty tracked");
-        // A symlink to an empty file is never unlinked by `remove_if_emptied`.
+        // A symlink to an empty file is never unlinked by `settle_edit`.
         let empty_target = root.path().join("outside-empty.md");
         std::fs::write(&empty_target, "").expect("write empty target");
         let symlink_path = worktree.dir.join("link-empty.md");
@@ -334,10 +376,14 @@ mod tests {
                 .expect("commit");
         assert_eq!(result, ChildEditsCommit::Committed);
         assert!(edited.exists());
-        assert!(!tracked.exists(), "emptied tracked file must be removed");
+        assert_eq!(
+            std::fs::read_to_string(&tracked).expect("tracked restored"),
+            "base\n",
+            "an emptied existing file gets its text back"
+        );
         assert!(
             std::fs::symlink_metadata(&symlink_path).is_ok(),
-            "symlink must not be removed by remove_if_emptied"
+            "symlink must not be removed by settle_edit"
         );
         assert!(empty_target.exists());
         let log = Command::new("git")

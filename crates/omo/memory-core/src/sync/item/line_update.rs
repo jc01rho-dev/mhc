@@ -79,6 +79,25 @@ fn line_hunks<'a>(before: &[&str], after: &[&'a str]) -> Option<Vec<Hunk<'a>>> {
     if n == 0 && m == 0 {
         return Some(Vec::new());
     }
+    // #16138: fast path for pure insert/delete avoids O(M^2) Myers allocation while keeping the #12526 MAX_EDITS bound.
+    if n == 0 {
+        return (m <= MAX_EDITS).then(|| {
+            vec![Hunk {
+                from: head,
+                to: head,
+                lines: after[head..head + m].to_vec(),
+            }]
+        });
+    }
+    if m == 0 {
+        return (n <= MAX_EDITS).then(|| {
+            vec![Hunk {
+                from: head,
+                to: head + n,
+                lines: Vec::new(),
+            }]
+        });
+    }
     let script = myers_script(&before[head..head + n], &after[head..head + m])?;
     let mut hunks = Vec::new();
     let mut open: Option<Hunk<'a>> = None;

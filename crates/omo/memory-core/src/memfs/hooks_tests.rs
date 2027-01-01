@@ -586,6 +586,35 @@ mod hook_behaviour {
     }
 
     #[test]
+    fn given_a_committed_read_only_note_outside_the_checked_folders_when_edited_then_hook_rejects_it()
+     {
+        let (_tmp, dir) = create_repo();
+        seed_server_file(&dir, "notes/facts/2026-12.md", LOCKED);
+
+        let refused = commit(
+            &dir,
+            &[(
+                "notes/facts/2026-12.md",
+                "---\ndescription: Locked\nread_only: true\n---\n\n- one line\n",
+            )],
+            "tamper",
+            &[],
+        );
+        assert_ne!(refused.code, 0);
+        assert!(
+            refused
+                .output()
+                .contains("notes/facts/2026-12.md: file is read_only and cannot be modified"),
+            "{}",
+            refused.output()
+        );
+
+        let _ = run(&["git", "reset", "-q", "--hard"], &dir, &[]);
+        let added = commit(&dir, &[("notes/topic.md", "no header\n")], "add", &[]);
+        assert_eq!(added.code, 0, "{}", added.output());
+    }
+
+    #[test]
     fn given_secret_reference_values_when_committed_then_allowed_and_credentials_rejected() {
         let (_tmp, dir) = create_repo();
         let references = [

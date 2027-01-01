@@ -16,7 +16,7 @@ use memory_core::{
         ReflectionIntegrationMode, ReflectionIntegrationProbe, ValidatedReflectionTip,
         cleanup_reflection_worktree, describe_dropped_entries, integrate_validated_reflection,
         paths_outside_target, preflight_reflection_descriptions, probe_legacy_auto_run_receipt,
-        probe_reflection_integration, read_dropped_trailers, validate_completion,
+        probe_reflection_integration, read_dropped_trailers,
     },
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -673,7 +673,12 @@ fn finalize(
         }
         // A run that only overran the description cap is repaired here, before the pure gate runs.
         preflight_descriptions(&worktree, base_sha, warn);
-        match validate_completion(&worktree, base_sha, worktree.exec.as_ref()) {
+        match memory_core::reflection::validate_completion_with_kind(
+            &worktree,
+            base_sha,
+            worktree.exec.as_ref(),
+            kind == "dream",
+        ) {
             CompletionValidation::Valid {
                 tip_sha,
                 changed_paths,

@@ -128,13 +128,26 @@ pub fn redact_secret_like_material(value: &str) -> String {
     mask_spans(value, spans, mask_span)
 }
 
+enum ShadowIndex {
+    /// The shadow is the text itself: shadow unit i is original unit i.
+    Identity,
+    Mapped(Vec<usize>),
+}
+
 struct SecretShadow {
     units: Vec<u16>,
-    map: Vec<usize>,
+    index: ShadowIndex,
     seams: Vec<usize>,
 }
 
 impl SecretShadow {
+    fn original_index(&self, unit: usize) -> Option<usize> {
+        match &self.index {
+            ShadowIndex::Identity => Some(unit),
+            ShadowIndex::Mapped(map) => map.get(unit).copied(),
+        }
+    }
+
     fn original_match(
         &self,
         class: SecretPatternClass,
@@ -143,13 +156,30 @@ impl SecretShadow {
     ) -> Option<SecretMatch> {
         Some(SecretMatch {
             class,
-            start: *self.map.get(start)?,
-            end: self.map.get(end.checked_sub(1)?)? + 1,
+            start: self.original_index(start)?,
+            end: self.original_index(end.checked_sub(1)?)? + 1,
         })
     }
 }
 
+/// The characters a scan shadow does not copy as they are: C0 controls other than LF/TAB, NBSP, and
+/// Unicode format characters. The fast-path check and the walk read the same predicate.
+fn is_normalized_character(character: char) -> bool {
+    let code = u32::from(character);
+    (code < 0x20 && character != '\n' && character != '\t')
+        || code == 0x00A0
+        || is_format_character(character)
+}
+
 fn normalize_secret_shadow(value: &str, drop_format: bool) -> SecretShadow {
+    // Most text holds no such character and is its own shadow, saving a walk over every character.
+    if !value.chars().any(is_normalized_character) {
+        return SecretShadow {
+            units: value.encode_utf16().collect(),
+            index: ShadowIndex::Identity,
+            seams: Vec::new(),
+        };
+    }
     let mut units = Vec::new();
     let mut map = Vec::new();
     let mut seams = Vec::new();
@@ -176,7 +206,11 @@ fn normalize_secret_shadow(value: &str, drop_format: bool) -> SecretShadow {
         }
         index += character.len_utf16();
     }
-    SecretShadow { units, map, seams }
+    SecretShadow {
+        units,
+        index: ShadowIndex::Mapped(map),
+        seams,
+    }
 }
 
 fn is_format_character(character: char) -> bool {

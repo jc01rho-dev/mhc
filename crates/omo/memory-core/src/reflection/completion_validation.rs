@@ -11,6 +11,7 @@ use crate::memfs::{describe_frontmatter_violation, is_memory_content_path, split
 use crate::sync::redact::redact_secret_like_material;
 
 use super::completion_links::{apply_link_repair, recognize_link_repair};
+use super::completion_protected::find_protected_notes;
 use super::completion_repair::{
     DroppedEntry, commit_count, read_dropped_trailers as read_trailers_at, squash_without_paths,
 };
@@ -141,7 +142,18 @@ pub fn validate_completion(
     recorded_base: &str,
     exec: &dyn GitExec,
 ) -> CompletionValidation {
-    match validate_completion_inner(worktree, recorded_base, exec) {
+    validate_completion_with_kind(worktree, recorded_base, exec, false)
+}
+
+/// Validates a run's worktree; a dream may condense notes and archive facts, a reflection may not
+/// change notes/facts/ and keeps every existing note's protected shape (#16207).
+pub fn validate_completion_with_kind(
+    worktree: &ReflectionWorktree,
+    recorded_base: &str,
+    exec: &dyn GitExec,
+    dream: bool,
+) -> CompletionValidation {
+    match validate_completion_inner(worktree, recorded_base, exec, dream) {
         Ok(validation) => validation,
         Err(detail) => CompletionValidation::Failed { detail },
     }
@@ -151,6 +163,7 @@ fn validate_completion_inner(
     worktree: &ReflectionWorktree,
     recorded_base: &str,
     exec: &dyn GitExec,
+    dream: bool,
 ) -> Result<CompletionValidation, String> {
     let git_file = std::fs::read_to_string(&worktree.git_file_path)
         .map_err(|err| format!("Failed to read git administrative file: {err}"))?;
@@ -212,7 +225,7 @@ fn validate_completion_inner(
         .as_ref()
         .map_or(tip_sha.as_str(), |prior| prior.run_tip.as_str());
     let (screened_tip, changed_paths, dropped) =
-        match screen_entries(exec, worktree, recorded_base, screened_base)? {
+        match screen_entries(exec, worktree, recorded_base, screened_base, dream)? {
             CompletionValidation::Valid {
                 tip_sha: screened_tip,
                 changed_paths,
@@ -263,6 +276,7 @@ fn screen_entries(
     worktree: &ReflectionWorktree,
     recorded_base: &str,
     start_tip: &str,
+    dream: bool,
 ) -> Result<CompletionValidation, String> {
     let dir = &worktree.dir;
     let mut dropped: Vec<DroppedEntry> = Vec::new();
@@ -310,8 +324,15 @@ fn screen_entries(
             });
         }
         let secrets = find_secret_like_failures(exec, dir, recorded_base, &tip_sha)?;
-        let frontmatter =
+        let mut frontmatter =
             find_frontmatter_failures(exec, dir, recorded_base, &tip_sha, &changed_paths)?;
+        let protected = find_protected_notes(exec, dir, recorded_base, &tip_sha, dream)?;
+        for (path, reason) in protected {
+            match frontmatter.iter_mut().find(|(seen, _)| seen == &path) {
+                Some(entry) => entry.1 = reason,
+                None => frontmatter.push((path, reason)),
+            }
+        }
         if secrets.is_empty() && frontmatter.is_empty() && changed_paths.is_empty() {
             return Ok(CompletionValidation::Failed {
                 detail: "Reflection commits contain no changed paths".to_string(),

@@ -51,6 +51,9 @@ pub type SyncStatusReader = Arc<
 pub struct SyncStatusNotifier {
     read: SyncStatusReader,
     announced: Mutex<BTreeMap<PathBuf, String>>,
+    // One transition at a time per repo: the read and the notice both await, and two transitions in
+    // flight could pass the announced check together or finish out of order and keep an older state.
+    queues: Mutex<BTreeMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl SyncStatusNotifier {
@@ -58,10 +61,27 @@ impl SyncStatusNotifier {
         Self {
             read,
             announced: Mutex::new(BTreeMap::new()),
+            queues: Mutex::new(BTreeMap::new()),
         }
     }
 
+    async fn serialize(&self, repo: &Path) -> tokio::sync::OwnedMutexGuard<()> {
+        let queue = {
+            let mut queues = self
+                .queues
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Arc::clone(
+                queues
+                    .entry(repo.to_path_buf())
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+            )
+        };
+        queue.lock_owned().await
+    }
+
     pub async fn changed(&self, repo: &Path, ui: Option<&dyn SyncNoticeUi>) {
+        let _serialized = self.serialize(repo).await;
         let status = (self.read)(repo).await;
         let failure = match status {
             Some(SyncSurfaceStatus::Failing(f)) => Some(f),
@@ -261,5 +281,150 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn given_two_concurrent_changes_reading_the_same_failing_status_then_person_is_told_once()
+    {
+        let (first_started_tx, first_started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (first_release_tx, first_release_rx) = tokio::sync::oneshot::channel::<()>();
+        let reads = Arc::new(Mutex::new(0usize));
+        let started = Arc::new(Mutex::new(Some(first_started_tx)));
+        let release = Arc::new(tokio::sync::Mutex::new(Some(first_release_rx)));
+        let reads_ref = reads.clone();
+        let started_ref = started.clone();
+        let reader: SyncStatusReader = Arc::new(move |_repo| {
+            let reads_ref = reads_ref.clone();
+            let started_ref = started_ref.clone();
+            let release = release.clone();
+            Box::pin(async move {
+                let call = {
+                    let mut reads = reads_ref.lock().unwrap();
+                    *reads += 1;
+                    *reads
+                };
+                if call == 1 {
+                    if let Some(tx) = started_ref.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release.lock().await.take() {
+                        let _ = rx.await;
+                    }
+                }
+                Some(failing(
+                    "offline",
+                    "Cannot reach the service.",
+                    "Check your connection.",
+                ))
+            })
+        });
+        let notifier = Arc::new(SyncStatusNotifier::new(reader));
+        let ui = Arc::new(TestUi::new());
+        let first = {
+            let notifier = notifier.clone();
+            let ui = ui.clone();
+            tokio::spawn(async move {
+                notifier
+                    .changed(Path::new("/repo"), Some(ui.as_ref()))
+                    .await;
+            })
+        };
+        first_started_rx.await.unwrap();
+        let second = {
+            let notifier = notifier.clone();
+            let ui = ui.clone();
+            tokio::spawn(async move {
+                notifier
+                    .changed(Path::new("/repo"), Some(ui.as_ref()))
+                    .await;
+            })
+        };
+        tokio::task::yield_now().await;
+        assert_eq!(
+            *reads.lock().unwrap(),
+            1,
+            "second transition must wait for the first"
+        );
+        first_release_tx.send(()).unwrap();
+        first.await.unwrap();
+        second.await.unwrap();
+        assert_eq!(*reads.lock().unwrap(), 2);
+        let notices = ui.notices.lock().unwrap().clone();
+        assert_eq!(
+            notices,
+            vec![(
+                "Memory sync is blocked. Cannot reach the service. Check your connection."
+                    .to_string(),
+                SyncNoticeLevel::Warning
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn given_an_older_change_finishing_after_a_newer_one_then_newer_failure_stays_announced()
+    {
+        let (older_started_tx, older_started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (older_release_tx, older_release_rx) = tokio::sync::oneshot::channel::<()>();
+        let reads = Arc::new(Mutex::new(0usize));
+        let started = Arc::new(Mutex::new(Some(older_started_tx)));
+        let release = Arc::new(tokio::sync::Mutex::new(Some(older_release_rx)));
+        let reads_ref = reads.clone();
+        let started_ref = started.clone();
+        let reader: SyncStatusReader = Arc::new(move |_repo| {
+            let reads_ref = reads_ref.clone();
+            let started_ref = started_ref.clone();
+            let release = release.clone();
+            Box::pin(async move {
+                let call = {
+                    let mut reads = reads_ref.lock().unwrap();
+                    *reads += 1;
+                    *reads
+                };
+                match call {
+                    1 => {
+                        if let Some(tx) = started_ref.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        if let Some(rx) = release.lock().await.take() {
+                            let _ = rx.await;
+                        }
+                        Some(failing("offline", "older reason", "older action"))
+                    }
+                    2 => Some(failing("offline", "newer reason", "newer action")),
+                    _ => Some(failing("offline", "newer reason", "newer action")),
+                }
+            })
+        });
+        let notifier = Arc::new(SyncStatusNotifier::new(reader));
+        let ui = Arc::new(TestUi::new());
+        let first = {
+            let notifier = notifier.clone();
+            let ui = ui.clone();
+            tokio::spawn(async move {
+                notifier
+                    .changed(Path::new("/repo"), Some(ui.as_ref()))
+                    .await;
+            })
+        };
+        older_started_rx.await.unwrap();
+        let second = {
+            let notifier = notifier.clone();
+            let ui = ui.clone();
+            tokio::spawn(async move {
+                notifier
+                    .changed(Path::new("/repo"), Some(ui.as_ref()))
+                    .await;
+            })
+        };
+        older_release_tx.send(()).unwrap();
+        first.await.unwrap();
+        second.await.unwrap();
+        notifier
+            .changed(Path::new("/repo"), Some(ui.as_ref()))
+            .await;
+        let notices = ui.notices.lock().unwrap().clone();
+        assert_eq!(notices.len(), 2);
+        assert!(notices[0].0.contains("older reason"));
+        assert!(notices[1].0.contains("newer reason"));
     }
 }

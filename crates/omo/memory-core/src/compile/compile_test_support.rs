@@ -72,7 +72,17 @@ pub fn parse_compiled_block(block: &str) -> Result<CompiledBlockStructure, Strin
         .lines()
         .find_map(|line| line.strip_prefix("- AGENT_ID: "))
         .ok_or_else(|| "missing compiled field: AGENT_ID".to_string())?;
-    let metadata = BTreeMap::from([("agentId".to_string(), agent_id.to_string())]);
+    let memory_dir = metadata_content
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("- MEMORY_DIR: ")
+                .and_then(|rest| rest.strip_suffix(" (not set in the shell; use this path)"))
+        })
+        .ok_or_else(|| "missing compiled field: MEMORY_DIR".to_string())?;
+    let metadata = BTreeMap::from([
+        ("agentId".to_string(), agent_id.to_string()),
+        ("memoryDir".to_string(), memory_dir.to_string()),
+    ]);
 
     Ok(CompiledBlockStructure {
         sections,

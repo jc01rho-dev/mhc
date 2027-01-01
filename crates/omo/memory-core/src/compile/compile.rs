@@ -192,7 +192,7 @@ pub fn compile_memory_block_with_reads(
         &external_paths,
         &external,
     );
-    let metadata = render_metadata(options);
+    let metadata = render_metadata(&repo.dir, options);
 
     let parts: Vec<&str> = [projection.as_str(), metadata.as_str()]
         .into_iter()
@@ -306,10 +306,11 @@ fn is_external_path(path: &str) -> bool {
     !path.starts_with("system/") && !path.starts_with("skills/")
 }
 
-fn render_metadata(options: &CompileMemoryBlockOptions) -> String {
+fn render_metadata(memory_dir: &std::path::Path, options: &CompileMemoryBlockOptions) -> String {
     format!(
-        "<memory_metadata>\n- AGENT_ID: {}\n</memory_metadata>",
-        options.agent_id
+        "<memory_metadata>\n- AGENT_ID: {}\n- MEMORY_DIR: {} (not set in the shell; use this path)\n</memory_metadata>",
+        options.agent_id,
+        memory_dir.display()
     )
 }
 
