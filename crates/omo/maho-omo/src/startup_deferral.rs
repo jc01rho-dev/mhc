@@ -206,6 +206,12 @@ mod tests {
         })
     }
 
+    /// Moves the paused clock forward by `duration` and lets the tasks the timers woke run.
+    async fn tick(duration: Duration) {
+        tokio::time::sleep(duration).await;
+        tokio::task::yield_now().await;
+    }
+
     #[test]
     fn without_a_runtime_unopened_work_waits_for_the_backstop_or_the_open() {
         // An hour-long backstop the test never reaches: only open() can deliver the work.
@@ -266,25 +272,25 @@ mod tests {
         gate.schedule(Box::new(work));
 
         // The quiet backstop has not elapsed, so the gate is still shut.
-        tokio::time::advance(Duration::from_millis(700)).await;
+        tick(Duration::from_millis(700)).await;
         assert_eq!(count.load(Ordering::SeqCst), 0);
 
         // A submitted prompt restarts the quiet wait: the work still waits for that turn's request.
         gate.arm_quiet_wait();
-        tokio::time::advance(Duration::from_millis(700)).await;
+        tick(Duration::from_millis(700)).await;
         assert_eq!(count.load(Ordering::SeqCst), 0);
 
         // When the provider request has left, the gate opens one macrotask later.
         gate.request_left();
         assert_eq!(count.load(Ordering::SeqCst), 0);
-        tokio::time::advance(Duration::from_millis(1)).await;
+        tick(Duration::from_millis(1)).await;
         assert_eq!(count.load(Ordering::SeqCst), 1);
 
         // Later work takes the open path.
         let (later, more) = counting();
         gate.schedule(Box::new(more));
         assert_eq!(later.load(Ordering::SeqCst), 0);
-        tokio::time::advance(Duration::from_millis(1)).await;
+        tick(Duration::from_millis(1)).await;
         assert_eq!(later.load(Ordering::SeqCst), 1);
     }
 
@@ -294,13 +300,13 @@ mod tests {
         let (count, work) = counting();
         gate.schedule(Box::new(work));
 
-        tokio::time::advance(BACKSTOP + Duration::from_millis(1)).await;
+        tick(BACKSTOP + Duration::from_millis(1)).await;
         assert_eq!(count.load(Ordering::SeqCst), 1);
 
         // A late edge after the gate opened adds nothing.
         gate.request_left();
         gate.arm_quiet_wait();
-        tokio::time::advance(Duration::from_millis(1)).await;
+        tick(Duration::from_millis(1)).await;
         assert_eq!(count.load(Ordering::SeqCst), 1);
     }
 
@@ -313,15 +319,15 @@ mod tests {
         // An input every 400 ms keeps the 750 ms quiet wait from elapsing.
         for _ in 0..12 {
             gate.arm_quiet_wait();
-            tokio::time::advance(Duration::from_millis(400)).await;
+            tick(Duration::from_millis(400)).await;
             assert_eq!(count.load(Ordering::SeqCst), 0);
         }
         // The hard ceiling was armed once from the first queued work and opens the gate once.
-        tokio::time::advance(Duration::from_millis(400)).await;
+        tick(Duration::from_millis(400)).await;
         assert_eq!(count.load(Ordering::SeqCst), 1);
         gate.open();
         gate.arm_quiet_wait();
-        tokio::time::advance(MAX_WAIT).await;
+        tick(MAX_WAIT).await;
         assert_eq!(count.load(Ordering::SeqCst), 1);
     }
 
@@ -333,7 +339,7 @@ mod tests {
         gate.arm_quiet_wait();
         gate.request_left();
         gate.request_left();
-        tokio::time::advance(Duration::from_millis(1)).await;
+        tick(Duration::from_millis(1)).await;
         assert_eq!(count.load(Ordering::SeqCst), 1);
     }
 }
