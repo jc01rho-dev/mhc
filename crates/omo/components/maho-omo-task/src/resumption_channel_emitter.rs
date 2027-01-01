@@ -65,32 +65,39 @@ fn system_after(delay_ms: i64, run: SilenceCheckRun) -> Arc<dyn SilenceCheckCanc
     });
     let thread_timer = Arc::clone(&timer);
     let delay = u64::try_from(delay_ms.max(0)).unwrap_or(u64::MAX);
-    std::thread::spawn(move || {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(delay);
-        let mut cancelled = thread_timer
-            .cancelled
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        loop {
+    let spawned = std::thread::Builder::new()
+        .name("resumption-silence-check".into())
+        .spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(delay);
+            let mut cancelled = thread_timer
+                .cancelled
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            loop {
+                if *cancelled {
+                    return;
+                }
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let (guard, _) = thread_timer
+                    .wake
+                    .wait_timeout(cancelled, deadline - now)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                cancelled = guard;
+            }
             if *cancelled {
                 return;
             }
-            let now = std::time::Instant::now();
-            if now >= deadline {
-                break;
-            }
-            let (guard, _) = thread_timer
-                .wake
-                .wait_timeout(cancelled, deadline - now)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            cancelled = guard;
-        }
-        if *cancelled {
-            return;
-        }
-        drop(cancelled);
-        run();
-    });
+            drop(cancelled);
+            run();
+        });
+    if let Err(error) = spawned {
+        maho_ext_api::diagnostic(&format!(
+            "task resumption silence timer could not start: {error}"
+        ));
+    }
     timer
 }
 
@@ -500,12 +507,12 @@ impl QueuedResumptionChannelEmitter {
         (clock.now)()
     }
     fn cancel_silence_check(&self) {
-        if let Some(cancel) = self
+        let cancel = self
             .silence_timer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
+            .take();
+        if let Some(cancel) = cancel {
             cancel.cancel();
         }
     }
@@ -514,22 +521,21 @@ impl QueuedResumptionChannelEmitter {
         let Some(delay_ms) = next_check_ms else {
             return;
         };
+        let Some(due) = self
+            .silence_due
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        else {
+            return;
+        };
         let after = self
             .clock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .after
             .clone();
-        let due = self
-            .silence_due
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let run: SilenceCheckRun = Arc::new(move || {
-            if let Some(due) = &due {
-                due();
-            }
-        });
+        let run: SilenceCheckRun = Arc::new(move || due());
         let cancel = after(delay_ms.max(0), run);
         *self
             .silence_timer

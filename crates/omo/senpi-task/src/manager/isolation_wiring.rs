@@ -300,16 +300,6 @@ impl IsolationWiring {
             .contains(task_id)
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_settling_for_test(&self, task_id: &str, settling: bool) {
-        let mut active = self.settling.lock().unwrap_or_else(PoisonError::into_inner);
-        if settling {
-            active.insert(task_id.to_string());
-        } else {
-            active.remove(task_id);
-        }
-    }
-
     /// The merge/terminal path finished (or failed); a later cancellation walks the ordinary path.
     pub fn release_apply(&self, task_id: &str) {
         self.applying

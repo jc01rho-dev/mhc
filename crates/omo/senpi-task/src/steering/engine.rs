@@ -231,6 +231,19 @@ impl SteeringEngine {
             .is_settling_isolation
             .as_ref()
             .is_some_and(|settling| settling(&record.task_id));
+        // Read `settling` before judging the record: a settle that starts and finishes between
+        // two reads would otherwise look like an open checkout with no merge_result. When the
+        // first read saw no merge_result and settling is already clear, reload the latest record.
+        let record = if !settling
+            && record
+                .isolation
+                .as_ref()
+                .is_some_and(|isolation| isolation.merge_result.is_none())
+        {
+            self.try_load(&record.task_id).unwrap_or(record)
+        } else {
+            record
+        };
         if let Some(closed) = closed_isolation_denial(&record, settling) {
             return Ok(closed);
         }

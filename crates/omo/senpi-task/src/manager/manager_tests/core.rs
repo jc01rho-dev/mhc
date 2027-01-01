@@ -1133,7 +1133,8 @@ fn given_a_cancelled_isolated_task_without_a_merge_result_when_its_child_starts_
 }
 
 #[test]
-fn given_a_settling_isolated_task_when_its_child_starts_a_run_by_itself_then_the_run_is_refused() {
+fn given_a_completed_isolated_task_without_a_merge_result_when_its_child_starts_a_run_by_itself_then_the_run_is_refused()
+ {
     let harness = default_manager();
     let task = started(harness.manager.start(&base_spec()));
     let handle = harness.in_process.wait_handle(&task.task_id);
@@ -1147,16 +1148,10 @@ fn given_a_settling_isolated_task_when_its_child_starts_a_run_by_itself_then_the
         .load(&task.task_id)
         .expect("load")
         .expect("record");
-    harness
-        .manager
-        .set_isolation_settling_for_test(&task.task_id, true);
 
     handle.publish_self_resumed();
 
     let after = wait_self_resume_refusal(&harness, &task.task_id);
     assert_eq!(after.status, before.status);
     assert_eq!(after.notification.run_epoch, before.notification.run_epoch);
-    harness
-        .manager
-        .set_isolation_settling_for_test(&task.task_id, false);
 }

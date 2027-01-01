@@ -375,6 +375,36 @@ fn given_a_same_rung_retry_pause_when_the_task_is_cancelled_then_the_wait_wakes_
 }
 
 #[test]
+fn given_a_same_rung_retry_pause_when_the_manager_shuts_down_then_the_wait_wakes_and_no_retry_starts()
+ {
+    let runner = FakeRunner::new();
+    let harness = designated_harness_with_delay(
+        vec![category_record("vendor-b", "secondary-model")],
+        &runner,
+        Some(60_000),
+    );
+    let task_id = start_with_parent(&harness);
+    let first = launched(&runner, &task_id, 1);
+    let before = harness.manager.processed_outcomes();
+    first.fail(
+        RunnerFailureKind::ChildTurnFailed,
+        "unknown provider for model vendor-a/primary-model",
+    );
+    wait_until("same-rung retry wait", || {
+        harness.store.has_task_change_waiter(&task_id)
+    });
+    harness.manager.begin_shutdown(false);
+    wait_until("outcome watcher finished", || {
+        harness.manager.processed_outcomes() > before
+    });
+    assert_eq!(
+        runner.started_count(),
+        1,
+        "shutdown must not launch the retry"
+    );
+}
+
+#[test]
 fn given_an_unrecognized_failure_when_the_only_model_fails_then_the_task_fails_without_a_typed_chain_exhaustion()
  {
     let runner = FakeRunner::new();
