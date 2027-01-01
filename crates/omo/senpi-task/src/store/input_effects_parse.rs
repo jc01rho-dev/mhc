@@ -38,11 +38,23 @@ pub fn parse_uncertain_inputs(
                 None => None,
                 Some(epoch) => Some(epoch.as_i64().ok_or("run_epoch is not a number")?),
             };
+            let expand_prompt_templates = match item.get("expandPromptTemplates") {
+                None => None,
+                Some(Value::Bool(expand)) => Some(*expand),
+                Some(_) => return Err("expandPromptTemplates is not a boolean".to_string()),
+            };
+            let unknown_command_as_text = match item.get("unknownCommandAsText") {
+                None => false,
+                Some(Value::Bool(as_text)) => *as_text,
+                Some(_) => return Err("unknownCommandAsText is not a boolean".to_string()),
+            };
             Ok(IdentifiedInput {
                 kind,
                 message: string("message")?,
                 streaming_behavior,
                 client_message_id: string("clientMessageId")?,
+                expand_prompt_templates,
+                unknown_command_as_text,
                 run_epoch,
             })
         })

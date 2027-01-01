@@ -92,6 +92,7 @@ fn native_call(arguments: Value) -> ToolCall {
         error_message: None,
         thought_signature: None,
         namespace: None,
+        open_ai_completions_google_thought_signature: None,
     }
 }
 
@@ -571,6 +572,7 @@ async fn relays_a_copied_blocks_controls_to_its_exact_outer_index_and_drops_thos
             error_message: None,
             thought_signature: None,
             namespace: None,
+            open_ai_completions_google_thought_signature: None,
         }),
         ContentBlock::text(" after"),
     ]);

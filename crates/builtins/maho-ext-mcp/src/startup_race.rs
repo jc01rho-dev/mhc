@@ -37,6 +37,8 @@ pub async fn connect_and_refresh_mcp_catalog(
         return Ok(());
     }
     entry.cache_refreshed_after_connect = true;
+    let folder_free =
+        crate::config::folder_free_hash(config, &entry.config_hash, entry.agent_dir.as_deref());
     let result = crate::catalog_cache::collect_server_catalog_for_cache_in(
         &entry.connection,
         Duration::from_secs_f64(
@@ -47,6 +49,7 @@ pub async fn connect_and_refresh_mcp_catalog(
         ),
         &entry.config_hash,
         entry.agent_dir.as_deref(),
+        folder_free.as_deref(),
     )
     .await;
     if !is_current_startup_attempt(&entry.connection, generation) {
@@ -173,11 +176,13 @@ pub async fn connect_and_refresh_mcp_catalog_unlocked(
             .unwrap_or(crate::config::MCP_DEFAULT_REQUEST_TIMEOUT_MS)
             / 1000.0,
     );
+    let folder_free = crate::config::folder_free_hash(config, &config_hash, agent_dir.as_deref());
     let result = crate::catalog_cache::collect_server_catalog_for_cache_in(
         &connection,
         timeout,
         &config_hash,
         agent_dir.as_deref(),
+        folder_free.as_deref(),
     )
     .await;
     if !is_current_startup_attempt(&connection, generation) {

@@ -104,6 +104,17 @@ pub fn create_task_child_planner_with_tiers(
     )
 }
 
+// Only `false` is a rule: read as an allowlist, `true` would strip every tool the category does not name.
+fn category_denial(tools: Option<&Value>) -> Option<Vec<String>> {
+    let deny: Vec<String> = tools?
+        .as_object()?
+        .iter()
+        .filter(|(_, enabled)| enabled.as_bool() == Some(false))
+        .map(|(name, _)| name.clone())
+        .collect();
+    (!deny.is_empty()).then_some(deny)
+}
+
 fn base_model(model: &str) -> String {
     senpi_task::senpi::split_model_decorators(model.trim(), false).base
 }
@@ -315,6 +326,20 @@ pub fn create_task_child_planner_live(
             }
             if let Some(pin) = spec.model.as_deref().filter(|model| !model.is_empty()) {
                 let live = registry_resolver();
+                // A workpool agent may pin a model on a category: the pin replaces its model, never its denials. As in
+                // resolve_category, a retired name means its replacement unless the user configured that very name.
+                let pinned_tools = spec.category.as_deref().and_then(|category| {
+                    let categories = config.get("categories")?;
+                    categories
+                        .get(category)
+                        .or_else(|| {
+                            let canonical =
+                                senpi_task::category::canonical_category_name(category);
+                            categories.get(canonical.as_str())
+                        })
+                        .and_then(|entry| entry.get("tools"))
+                });
+                let tool_denylist = category_denial(pinned_tools);
                 return match resolve_gated_explicit_pin(
                     pin,
                     live.as_deref(),
@@ -331,6 +356,7 @@ pub fn create_task_child_planner_live(
                             model: canonical,
                             resolved_model: Some(metadata),
                             variant: thinking_level,
+                            tool_denylist,
                             ..ResolvedChildPlan::default()
                         },
                         false,
@@ -392,6 +418,7 @@ pub fn create_task_child_planner_live(
                             resolved_model: Some(resolved),
                             variant,
                             category: Some(category),
+                            tool_denylist: category_denial(spec.tools.as_ref()),
                             prompt_append: spec.prompt_append,
                             ..ResolvedChildPlan::default()
                         },

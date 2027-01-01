@@ -770,6 +770,7 @@ fn summary_tool_call_stream(model: &Model) -> maho_ai::types::AssistantMessageEv
             error_message: None,
             thought_signature: None,
             namespace: None,
+            open_ai_completions_google_thought_signature: None,
         },
     )];
     stream.push(maho_ai::types::AssistantMessageEvent::Done {
@@ -1025,6 +1026,7 @@ async fn anthropic_summary_replays_only_used_tool_schemas_and_forbids_calls() {
             error_message: None,
             thought_signature: None,
             namespace: None,
+            open_ai_completions_google_thought_signature: None,
         },
     )];
     let tool_result = maho_ai::types::Message::ToolResult(maho_ai::types::ToolResultMessage {

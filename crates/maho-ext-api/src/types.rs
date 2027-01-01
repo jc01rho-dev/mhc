@@ -2731,6 +2731,11 @@ pub trait ExtensionUi: Send + Sync {
     fn supports_secret_input(&self) -> bool {
         false
     }
+    /// Optional capability: this UI shows one dialog, so a second one dismisses the first, which then
+    /// settles without an answer (senpi `capabilities.singleDialog`, senpi#9963).
+    fn single_dialog(&self) -> bool {
+        false
+    }
     /// Collect a private single-line secret or fail closed with [`crate::secret_input::SecretInputUnavailableError`].
     fn input_secret<'a>(
         &'a self,
@@ -6558,6 +6563,15 @@ impl ExtensionRuntime {
         state.live_message_renderers.clear();
         state.live_entry_renderers.clear();
         state.live_filesystem_policies.clear();
+        state.actions = None;
+        state.session_actions = None;
+        if state.registered_providers.is_empty() {
+            state.provider_actions = None;
+        }
+    }
+    pub fn weak_state_alive(&self) -> impl Fn() -> bool + Send + Sync + 'static {
+        let weak = Arc::downgrade(&self.state);
+        move || weak.strong_count() > 0
     }
     pub fn bind_providers(
         &self,
@@ -6600,10 +6614,12 @@ impl ExtensionRuntime {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (
-                state.provider_actions.clone(),
-                std::mem::take(&mut state.registered_providers),
-            )
+            let actions = if state.stale.is_some() {
+                state.provider_actions.take()
+            } else {
+                state.provider_actions.clone()
+            };
+            (actions, std::mem::take(&mut state.registered_providers))
         };
         if let Some(actions) = actions {
             for (name, path) in providers {
@@ -8369,6 +8385,8 @@ pub struct ExtensionError {
 /// Additional session-owned events from agent-session.ts:312-494. Agent lifecycle events
 /// retain the real agent union; open records stay data, with no dependency on maho-core.
 #[derive(Clone, Debug)]
+// `Agent(AgentEvent)` is the largest variant; boxing it would touch every event matcher.
+#[allow(clippy::large_enum_variant)]
 pub enum AgentSessionEvent {
     Agent(AgentEvent),
     AgentEnd {

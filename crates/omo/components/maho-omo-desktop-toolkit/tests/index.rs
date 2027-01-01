@@ -144,6 +144,13 @@ fn test_context(session_id: &str) -> ExtensionContext {
 }
 
 fn setup(offered: &str, timeout_ms: u64) -> (ExtensionApi, ExtensionRuntime, ExtensionContext) {
+    setup_with(offered, create_desktop_toolkit_component(Some(timeout_ms)))
+}
+
+fn setup_with(
+    offered: &str,
+    component: DesktopToolkitComponent,
+) -> (ExtensionApi, ExtensionRuntime, ExtensionContext) {
     let runtime = ExtensionRuntime::default();
     let mut profile = ExtensionSessionProfile::default();
     profile
@@ -159,7 +166,7 @@ fn setup(offered: &str, timeout_ms: u64) -> (ExtensionApi, ExtensionRuntime, Ext
         EventBus::default(),
         runtime.clone(),
     );
-    create_desktop_toolkit_component(Some(timeout_ms)).register(&mut api);
+    component.register(&mut api);
     (api, runtime, test_context("test"))
 }
 #[tokio::test]
@@ -236,6 +243,31 @@ async fn timeout_and_unoffered_toolkit() {
         .unwrap();
         assert_eq!(result.details, json!({"ok":false,"reason":reason}));
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn discovery_timeout_is_separate_from_the_call_timeout() {
+    let component = create_desktop_toolkit_component(Some(20)).with_discovery_timeout_ms(1_000);
+    let (_api, runtime, context) = setup_with("browser", component);
+    let execute = runtime
+        .extension_tool_executor("desktop-toolkit", DESKTOP_TOOLKIT_TOOL_NAME)
+        .unwrap();
+    let started = tokio::time::Instant::now();
+    let result = execute(
+        "call",
+        json!({"op":"acquire","toolkit":"browser"}),
+        None,
+        None,
+        &context,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.details, json!({"ok":false,"reason":"timeout"}));
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(1_000),
+        "the short call timeout must not cut discovery short: {:?}",
+        started.elapsed()
+    );
 }
 
 #[tokio::test]

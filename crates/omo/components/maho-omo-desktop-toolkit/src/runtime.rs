@@ -110,6 +110,8 @@ struct Runtime {
     events: maho_ext_api::EventBus,
     offered: BTreeSet<String>,
     timeout_ms: u64,
+    /// The discovery (grant acquire) timeout, separate from the tool-call timeout.
+    discovery_timeout_ms: u64,
     /// Registers tools after the registration phase, on a copy of this extension's api.
     late_api: Mutex<ExtensionApi>,
 }
@@ -150,7 +152,7 @@ impl Runtime {
         let settled = tokio::select! {
             received = receive => received.unwrap_or_else(|_| Err("cancelled".into())),
             () = aborted => Err("cancelled".into()),
-            () = tokio::time::sleep(Duration::from_millis(self.timeout_ms)) => Err("timeout".into()),
+            () = tokio::time::sleep(Duration::from_millis(self.discovery_timeout_ms)) => Err("timeout".into()),
         };
         lock(&self.shared.pending).remove(&request_id);
         settled
@@ -293,7 +295,7 @@ impl Runtime {
 
 /// Asks the app for a toolkit it hosts for this session's thread; only toolkits listed in
 /// `omo_toolkits` are requested.
-pub(crate) fn register_runtime(api: &mut ExtensionApi, timeout_ms: u64) {
+pub(crate) fn register_runtime(api: &mut ExtensionApi, timeout_ms: u64, discovery_timeout_ms: u64) {
     let mut tool = ToolDefinition::new(
         DESKTOP_TOOLKIT_TOOL_NAME,
         "Internal channel for skills: ask the app for a toolkit it hosts for this thread, such as its in-app browser. Not for direct use.",
@@ -317,6 +319,7 @@ pub(crate) fn register_runtime(api: &mut ExtensionApi, timeout_ms: u64) {
         events: api.events.clone(),
         offered: offered_toolkits(&api.profile.session_context),
         timeout_ms,
+        discovery_timeout_ms,
         late_api: Mutex::new(placeholder),
     });
 

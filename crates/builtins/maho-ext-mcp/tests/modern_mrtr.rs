@@ -17,7 +17,8 @@ use maho_ext_api::AbortSignal;
 use maho_ext_api::*;
 use maho_ext_mcp::modern::request::{DEFAULT_REQUEST_TIMEOUT_MS, mcp_request_with_clock};
 use maho_ext_mcp::{
-    config_schema::{Auth, LogLevel, McpServerConfig, Transport},
+    auth::{context::resolve_server_auth, token_store::McpStoredAuth},
+    config_schema::{Auth, AuthMode, LogLevel, McpServerConfig, Transport},
     connection::ServerConnection,
     errors::{McpError, McpErrorKind},
     health::{with_mcp_retriable_failed_send_retry, with_mcp_session_expiry_retry},
@@ -2453,5 +2454,72 @@ async fn raw_request_uses_the_same_mrtr_adapter_and_final_custom_schema() {
     let reqs = server.requests();
     assert_eq!(reqs.len(), 2);
     assert_eq!(reqs[1]["params"]["requestState"], "");
+    server.close();
+}
+
+/// senpi#10106: a background credential resync can dispose the client before the resend dispatch guard runs, and
+/// the request must report MCP_MRTR_CONTEXT_CHANGED rather than a transport failure.
+#[tokio::test]
+async fn client_close_after_credential_change_reports_context_changed() {
+    let server = MrtrStub::start(vec![], false).await;
+    let root = tempfile::tempdir().unwrap();
+    let config = McpServerConfig {
+        enabled: Some(true),
+        transport: Some(Transport::Http),
+        url: Some(server.url.clone()),
+        auth: Some(Auth::Mode(AuthMode::Oauth)),
+        ..Default::default()
+    };
+    let plan = resolve_server_auth(
+        "fixture",
+        &config,
+        root.path(),
+        None,
+        reqwest::Client::new(),
+    );
+    let provider = plan.provider.clone().expect("oauth provider");
+    let now = chrono::Utc::now().timestamp_millis() as f64;
+    provider
+        .store
+        .write(McpStoredAuth {
+            access_token: Some("token-a".into()),
+            issuer: Some("https://as.test".into()),
+            resource: Some(server.url.clone()),
+            expires_at: Some(now + 600_000.0),
+            obtained_at: Some(now),
+            ..Default::default()
+        })
+        .unwrap();
+    let connection = ServerConnection::new(
+        "fixture",
+        config,
+        None,
+        Arc::new(Mutex::new(
+            McpLogger::new("fixture", root.path(), None).unwrap(),
+        )),
+    );
+    connection.set_auth(plan.refresh.expect("refresh manager"));
+    let client = connection.connect().await.expect("connected client");
+    server.hang.store(true, Ordering::SeqCst);
+    let request_client = client.clone();
+    let request = tokio::spawn(async move {
+        request_client
+            .request(
+                "tools/call",
+                json!({"name": "fixture"}),
+                Duration::from_secs(30),
+            )
+            .await
+    });
+    server.next_request().await;
+    provider.store.update(|_| None).unwrap();
+    connection.dispose().await.unwrap();
+    let error = within("the request to stop", request)
+        .await
+        .unwrap()
+        .expect_err("the request stops on the closed client");
+    let mrtr = as_mcp_mrtr_error(&error).expect("mcp mrtr error");
+    assert_eq!(mrtr.code, McpMrtrErrorCode::ContextChanged);
+    assert_eq!(server.requests().len(), 1);
     server.close();
 }

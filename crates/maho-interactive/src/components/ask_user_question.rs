@@ -311,10 +311,17 @@ impl AskUserQuestionComponent {
                 .trim()
                 .to_string();
             if !live.is_empty() {
+                let question = self.state.active_question();
+                // A multi-select draft keeps its ticked options beside the typed note (senpi#8211).
+                let selected = if question.multi_select {
+                    self.state.selected_for(&question.id).to_vec()
+                } else {
+                    Vec::new()
+                };
                 draft.answers.insert(
-                    self.state.active_question().id.clone(),
+                    question.id.clone(),
                     QuestionAnswer {
-                        selected: Vec::new(),
+                        selected,
                         text: Some(live),
                     },
                 );

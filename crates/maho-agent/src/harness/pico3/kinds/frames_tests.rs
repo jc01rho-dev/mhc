@@ -125,6 +125,26 @@ fn toolcall_end_retains_signature_when_end_omits_it() {
 }
 
 #[test]
+fn toolcall_end_sets_and_clears_the_chat_completions_google_signature() {
+    let mut tracked: JsonObject = serde_json::from_str(r#"{"message":{"content":[{"type":"toolCall","id":"a","name":"run","arguments":{},"openAICompletionsGoogleThoughtSignature":"c3RhbGU="}]}}"#).expect("output");
+    let frame: AssistantMessageFrame = serde_json::from_str(
+        r#"{"type":"toolcall_end","contentIndex":0,"id":"b","name":"done","arguments":{"x":1},"openAICompletionsGoogleThoughtSignature":"ZmluYWw="}"#,
+    )
+    .expect("frame");
+    apply_frame(&mut tracked, &frame).expect("apply");
+    let expected: JsonObject = serde_json::from_str(r#"{"message":{"content":[{"type":"toolCall","id":"b","name":"done","arguments":{"x":1},"openAICompletionsGoogleThoughtSignature":"ZmluYWw="}]}}"#).expect("expected");
+    assert_eq!(tracked, expected);
+
+    let frame: AssistantMessageFrame = serde_json::from_str(
+        r#"{"type":"toolcall_end","contentIndex":0,"id":"b","name":"done","arguments":{"x":1}}"#,
+    )
+    .expect("frame");
+    apply_frame(&mut tracked, &frame).expect("apply");
+    let expected: JsonObject = serde_json::from_str(r#"{"message":{"content":[{"type":"toolCall","id":"b","name":"done","arguments":{"x":1}}]}}"#).expect("expected");
+    assert_eq!(tracked, expected);
+}
+
+#[test]
 fn thinking_end_clears_redaction_and_signature_when_omitted() {
     let mut tracked: JsonObject = serde_json::from_str(r#"{"message":{"content":[{"type":"thinking","thinking":"old","thinkingSignature":"stale","redacted":true}]}}"#).expect("output");
     apply_frame(

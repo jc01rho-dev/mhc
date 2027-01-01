@@ -109,10 +109,9 @@ impl InteractiveTerminal {
         if !self.started {
             return;
         }
-        self.mode.borrow().set_terminal_dimensions(
-            usize::from(terminal.columns()),
-            usize::from(terminal.rows()),
-        );
+        self.mode
+            .borrow()
+            .set_terminal_dimensions(terminal.columns(), terminal.rows());
         self.mode.borrow_mut().drain_events();
         self.mode.borrow_mut().tick_now();
         self.mode
@@ -142,9 +141,7 @@ impl InteractiveTerminal {
             .base_mut()
             .set_clear_on_shrink(shrink);
         terminal.set_progress(progress);
-        if self.mode.borrow_mut().take_pending_bell() {
-            terminal.write("\x07");
-        }
+        self.mode.borrow_mut().flush_terminal_writes(terminal);
         self.renderer
             .borrow_mut()
             .base_mut()
