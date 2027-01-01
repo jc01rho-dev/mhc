@@ -873,6 +873,7 @@ impl StreamParser for Gemma4StreamParser {
                             error_message: None,
                             thought_signature: None,
                             namespace: None,
+                            open_ai_completions_google_thought_signature: None,
                         };
                         match validate_tool_arguments(tool, &tool_call) {
                             Ok(Value::Object(validated_arguments)) => {

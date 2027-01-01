@@ -2673,8 +2673,14 @@ pub fn infer_openai_thinking_level_map(model: &Model) -> Option<ThinkingLevelMap
             .thinking_level_map
             .clone()
             .unwrap_or_else(gpt_6_astra_thinking_level_map);
+        // OpenAI's persistent mode is not an effort: it takes a deadline and the clock tool.
+        // Until that is built, the level runs as max (senpi#9837).
+        let persistent = match map.get(&ModelThinkingLevel::Max) {
+            None => Some("max".to_owned()),
+            Some(value) => value.clone(),
+        };
         map.entry(ModelThinkingLevel::Persistent)
-            .or_insert_with(|| Some("disabled".to_owned()));
+            .or_insert(persistent);
         return Some(map);
     }
     if let Some(map) = &model.thinking_level_map {
@@ -2716,8 +2722,7 @@ pub fn get_supported_thinking_levels(model: &Model) -> Vec<ModelThinkingLevel> {
         .filter(|level| {
             let mapped = mapped_level(model, *level);
             if *level == ModelThinkingLevel::Persistent {
-                return model.api == "openai-responses"
-                    && matches!(&mapped, Some(Some(value)) if value == "disabled");
+                return model.api == "openai-responses" && matches!(&mapped, Some(Some(_)));
             }
             if matches!(mapped, Some(None)) {
                 return false;

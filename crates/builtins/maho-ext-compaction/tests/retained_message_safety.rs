@@ -38,6 +38,33 @@ fn google_signatures_require_bounded_base64() {
         assert_eq!(has_unsafe_retained_content(&[v]), unsafe_value);
     }
 }
+
+/// senpi#9761: the Chat Completions Google signature is accepted only for its owning API and
+/// only when it is a bounded base64 signature.
+#[test]
+fn chat_completions_google_signature_is_safe_only_for_its_owning_api() {
+    let signed = |api: &str, signature: Value| {
+        let mut v = assistant();
+        v["api"] = json!(api);
+        v["content"] = json!([{"type":"toolCall","id":"call","name":"read","arguments":{},"openAICompletionsGoogleThoughtSignature": signature}]);
+        v
+    };
+    assert!(!has_unsafe_retained_content(&[signed(
+        "openai-completions",
+        json!("b3BhcXVl")
+    )]));
+    assert!(has_unsafe_retained_content(&[signed(
+        "anthropic-messages",
+        json!("b3BhcXVl")
+    )]));
+    let too_long = "abcd".repeat(16_385);
+    for invalid in ["", "not base64", too_long.as_str()] {
+        assert!(
+            has_unsafe_retained_content(&[signed("openai-completions", json!(invalid))]),
+            "{invalid:?}"
+        );
+    }
+}
 #[test]
 fn redacted_thinking_requires_signature() {
     let mut v = assistant();

@@ -118,7 +118,7 @@ fn describe_count_tampering(before: &[AgreementItem], after: &[AgreementItem]) -
         };
         if kept.n < item.n {
             return Some(format!(
-                "agreement {} was broken {} times; automation cannot lower that count (/agreements ack)",
+                "agreement {} has a recorded count of {}; automation cannot lower that count (/agreements ack)",
                 item.id, item.n
             ));
         }
@@ -142,7 +142,7 @@ fn flagged_drop(id: &str) -> String {
 // Removing a counted item and re-adding it later would restart its count at zero.
 fn counted_removal(item: &AgreementItem) -> String {
     format!(
-        "agreement {} was broken {} times; automation cannot remove it and restart that count (/agreements drop)",
+        "agreement {} has a recorded count of {}; automation cannot remove it and restart that count (/agreements drop)",
         item.id, item.n
     )
 }

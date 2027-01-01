@@ -105,28 +105,50 @@ async fn recv_widget_request(
 /// Awaiting stdin readiness instead lets those complete during the wait, and the caller ends the
 /// wait as soon as the work it polls is woken: senpi's event loop runs a settled promise at once.
 #[cfg(unix)]
-struct InputWait(tokio::io::unix::AsyncFd<std::os::fd::RawFd>);
+struct InputWait {
+    stdin: tokio::io::unix::AsyncFd<std::os::fd::RawFd>,
+    resize: Option<tokio::signal::unix::Signal>,
+}
 #[cfg(unix)]
 impl InputWait {
     /// `None` when stdin cannot join the runtime's reactor; the loop then blocks in `pump`.
     fn new() -> Option<Self> {
-        tokio::io::unix::AsyncFd::with_interest(0, tokio::io::Interest::READABLE)
-            .ok()
-            .map(Self)
+        Self::on(0)
     }
 
-    /// Waits up to `wait_ms` for stdin. Readiness is edge-triggered, so bytes a read left behind
-    /// end the wait before it starts.
-    async fn wait(&self, wait_ms: u64) {
+    fn on(fd: std::os::fd::RawFd) -> Option<Self> {
+        let stdin =
+            tokio::io::unix::AsyncFd::with_interest(fd, tokio::io::Interest::READABLE).ok()?;
+        let resize =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change()).ok();
+        Some(Self { stdin, resize })
+    }
+
+    /// Waits up to `wait_ms` for stdin or a terminal resize (`SIGWINCH`). Readiness is
+    /// edge-triggered, so bytes a read left behind end the wait before it starts.
+    async fn wait(&mut self, wait_ms: u64) {
         if wait_ms == 0 || maho_tui::terminal::stdin_has_input() {
             return;
         }
+        self.wait_inner(wait_ms).await;
+    }
+
+    async fn wait_inner(&mut self, wait_ms: u64) {
+        let resize = async {
+            match &mut self.resize {
+                Some(signal) => {
+                    let _ = signal.recv().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
         tokio::select! {
-            ready = self.0.readable() => {
+            ready = self.stdin.readable() => {
                 if let Ok(mut guard) = ready {
                     guard.clear_ready();
                 }
             }
+            () = resize => {}
             () = tokio::time::sleep(std::time::Duration::from_millis(wait_ms)) => {}
         }
     }
@@ -447,7 +469,7 @@ pub async fn run(
     // still restored on the way out (a hangup shuts down like the main loop does).
     let mut binding_error: Option<String> = None;
     #[cfg(unix)]
-    let input_wait = InputWait::new();
+    let mut input_wait = InputWait::new();
     {
         let binding = mode.start_extension_binding();
         tokio::pin!(binding);
@@ -493,7 +515,7 @@ pub async fn run(
             }
             // The binding's session_start handlers progress during the input wait and end it.
             #[cfg(unix)]
-            let pumped = match &input_wait {
+            let pumped = match &mut input_wait {
                 Some(input) => {
                     let wait_ms =
                         terminal.input_wait_ms(screen.borrow().base().min_render_interval_ms());
@@ -854,6 +876,23 @@ pub async fn run(
             let resized = size != last_size;
             last_size = size;
             mode.set_terminal_dimensions(size.0, size.1);
+            let fullscreen_view = match &*screen.borrow() {
+                maho_interactive::tui_renderer::InteractiveTui::Fullscreen(alt) => {
+                    Some((!alt.is_following_output(), alt.is_search_active()))
+                }
+                _ => None,
+            };
+            if let Some((scrolled_up, searching)) = fullscreen_view {
+                mode.set_transcript_rearm_on_resize_suppressed(scrolled_up || searching);
+                if (searching || scrolled_up)
+                    && mode.is_transcript_hydrating()
+                    && mode.publish_all_transcript()
+                {
+                    mode.mark_frame_dirty();
+                }
+            } else {
+                mode.set_transcript_rearm_on_resize_suppressed(true);
+            }
             let host_requested = host.render.replace(false);
             let host_invalidate = host.invalidate.replace(false);
             let full_redraw_requested = host.full_redraw.replace(false);
@@ -927,6 +966,14 @@ pub async fn run(
                 screen.borrow_mut().do_render(&mut terminal);
                 host.full_redraws.set(screen.borrow_mut().base_mut().full_redraws());
             }
+            let mut warm_completed = false;
+            if mode.can_warm_transcript()
+                && mode.warm_transcript_chunk()
+                && terminal.columns() == size.0
+            {
+                mode.mark_frame_dirty();
+                warm_completed = true;
+            }
             // After the frame, whose render drains the extension requests that carry the report.
             if stdout_is_tty { mode.write_program_status(&mut screen.borrow_mut(), &mut terminal); }
             // First poll of a turn started this iteration, and any action parked so this frame
@@ -970,6 +1017,17 @@ pub async fn run(
                 mode.has_pending_autocomplete(),
                 frame_ms,
             );
+            // While hydration is still in progress, keep the frame cadence for its next chunk
+            // without dropping the input wait: `wait_ms == 0` skips stdin readiness, which would
+            // spin the loop until hydration ends. Only the completion frame (about to publish the
+            // full transcript) is due immediately.
+            let wait_ms = if warm_completed {
+                0
+            } else if mode.can_warm_transcript() {
+                wait_ms.min(frame_ms)
+            } else {
+                wait_ms
+            };
             let wait_now = u64::try_from(clock.elapsed().as_millis()).map_err(|error| error.to_string())?;
             let wait_ms = mode.quit_window_wait_ms(wait_now).map_or(wait_ms, |due| due.min(wait_ms));
             let wait_ms = if terminal.is_write_backpressured() {
@@ -983,7 +1041,7 @@ pub async fn run(
             #[cfg(unix)]
             let mut widget_request = None;
             #[cfg(unix)]
-            let pumped = match &input_wait {
+            let pumped = match &mut input_wait {
                 Some(input) => {
                     let (terminate, hangup, interrupt) = &mut signals;
                     let signalled = tokio::select! {
@@ -2347,6 +2405,86 @@ mod tests {
         assert!(input_has_content(&chunks(&["\x1b[200~paste\x1b[201~"])));
     }
 
+    /// `SIGWINCH` is process-wide: every `Signal` stream in the test binary receives it. `cargo
+    /// test` runs these two tests on parallel threads, so they take this lock for their whole body
+    /// and each consumes its own signal before the next one starts.
+    #[cfg(unix)]
+    static SIGWINCH_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sigwinch_wakes_idle_input_wait() {
+        use std::os::fd::AsRawFd;
+        let _sigwinch = SIGWINCH_TEST_LOCK.lock().await;
+        let (read_end, _write_end) =
+            std::os::unix::net::UnixStream::pair().expect("unix socket pair");
+        read_end.set_nonblocking(true).expect("nonblocking");
+        let mut input = InputWait::on(read_end.as_raw_fd()).expect("input wait");
+        let started = std::time::Instant::now();
+        let sender = tokio::spawn(async {
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            let pid = i32::try_from(std::process::id()).expect("pid fits i32");
+            nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(pid),
+                nix::sys::signal::Signal::SIGWINCH,
+            )
+            .expect("send SIGWINCH");
+        });
+        tokio::time::timeout(
+            std::time::Duration::from_millis(IDLE_POLL_INTERVAL_MS * 4),
+            input.wait_inner(IDLE_POLL_INTERVAL_MS),
+        )
+        .await
+        .expect("idle wait woke");
+        sender.await.expect("signal task");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(150),
+            "SIGWINCH should wake idle wait before the 250 ms poll timeout, got {elapsed:?}"
+        );
+        // The wake above consumed the broadcast. Should this wait have ended on its timeout
+        // instead, the signal would still be pending for the next test, so drain it here.
+        input.wait_inner(50).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sigwinch_burst_coalesces_and_idle_wait_does_not_spin() {
+        use std::os::fd::AsRawFd;
+        let _sigwinch = SIGWINCH_TEST_LOCK.lock().await;
+        let (read_end, _write_end) =
+            std::os::unix::net::UnixStream::pair().expect("unix socket pair");
+        read_end.set_nonblocking(true).expect("nonblocking");
+        let mut input = InputWait::on(read_end.as_raw_fd()).expect("input wait");
+        // `raise` targets this thread, so every handler run lands before the first wait starts.
+        // A process-directed `kill(getpid(), SIGWINCH)` is delivered to another thread of the
+        // test process (the group leader) and can land after the first wake already consumed the
+        // coalesced burst; that late signal would end the follow-up idle wait at once.
+        for _ in 0..10 {
+            nix::sys::signal::raise(nix::sys::signal::Signal::SIGWINCH).expect("raise SIGWINCH");
+        }
+        // First wait consumes the coalesced burst immediately.
+        let first_start = std::time::Instant::now();
+        tokio::time::timeout(
+            std::time::Duration::from_millis(IDLE_POLL_INTERVAL_MS * 4),
+            input.wait_inner(IDLE_POLL_INTERVAL_MS),
+        )
+        .await
+        .expect("burst wait woke");
+        assert!(
+            first_start.elapsed() < std::time::Duration::from_millis(100),
+            "coalesced SIGWINCH burst should wake immediately"
+        );
+
+        // A follow-up wait with no signal must sleep for the full interval rather than spinning.
+        let idle_start = std::time::Instant::now();
+        input.wait_inner(60).await;
+        assert!(
+            idle_start.elapsed() >= std::time::Duration::from_millis(45),
+            "idle wait without SIGWINCH must not spin, elapsed {:?}",
+            idle_start.elapsed()
+        );
+    }
     /// senpi writes the debug log on Shift+Ctrl+D. The mode renders through the screen the host
     /// shares with it, so the key must not be handled while that screen is borrowed.
     #[tokio::test]
