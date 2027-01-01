@@ -94,18 +94,10 @@ pub fn user_reporter(paths: &[String], debug: &HerdrDebug) -> Option<String> {
         .cloned()
 }
 fn read_source(path: &str) -> std::io::Result<Vec<u8>> {
-    let mut file = std::fs::File::open(path)?;
-    let length = usize::try_from(file.metadata()?.len().min(REPORTER_READ_LIMIT)).unwrap_or(0);
-    let mut source = vec![0u8; length];
-    let mut read = 0;
-    while read < length {
-        let count = file.read(&mut source[read..])?;
-        if count == 0 {
-            break;
-        }
-        read += count;
-    }
-    source.truncate(read);
+    let mut source = Vec::new();
+    std::fs::File::open(path)?
+        .take(REPORTER_READ_LIMIT)
+        .read_to_end(&mut source)?;
     Ok(source)
 }
 struct CachedRecord {
@@ -403,21 +395,21 @@ impl Extension for HerdrExtension {
         api.on(EventKind::SessionStart,Arc::new(move|event,ctx|{
             let state=start.clone();let bus=bus.clone();let deps=start_deps.clone();Box::pin(async move{
                 let ExtensionEvent::SessionStart(event)=event else{return Ok(EventResult::None)};
+                // The name alone says nothing: any herdr tool may carry it (omo#18274), so the loaded file's text decides.
+                // Read and reported outside the reporter lock: the read is disk I/O and the notice an outside UI callback.
+                let socket=match ((deps.env)("HERDR_ENV"),(deps.env)("HERDR_SOCKET_PATH"),(deps.env)("HERDR_PANE_ID")){
+                    (Some(enabled),Some(socket),Some(pane)) if enabled=="1"&&!socket.is_empty()&&!pane.is_empty()=>Some((socket,pane)),
+                    _=>None,
+                };
+                let reporter=socket.as_ref().filter(|_|ctx.mode==ExtensionMode::Tui).and_then(|_|user_reporter(&ctx.loaded_extension_paths,&deps.debug));
                 {
                     let mut guard=state.lock().expect("reporter lock");if guard.stopped||guard.bound.is_some()||ctx.mode!=ExtensionMode::Tui{return Ok(EventResult::None);}
                     // Program status (OSC 7501) reaches any terminal that reads it, such as herdr panes that set no
                     // HERDR_* variables (senpi#5321); only the herdr socket client keeps those preconditions.
                     guard.bound=Some(ctx.session_manager.clone());guard.ui=Some(ctx.ui.clone());
-                    if let (Some(enabled),Some(socket),Some(pane))=((deps.env)("HERDR_ENV"),(deps.env)("HERDR_SOCKET_PATH"),(deps.env)("HERDR_PANE_ID"))
-                        &&enabled=="1"&&!socket.is_empty()&&!pane.is_empty(){
-                        // The name alone says nothing: any herdr tool may carry it (omo#18274), so the loaded file's text decides.
-                        match user_reporter(&ctx.loaded_extension_paths,&deps.debug){
-                            Some(reporter)=>{
-                                (deps.debug)(&format!("Herdr builtin deferred to a loaded user reporter: {reporter}"));
-                                ctx.ui.notify(&format!("This pane's herdr status comes from {reporter}, not from {}.",maho_core::config::app_command()),NotificationType::Info);
-                            }
-                            None=>guard.client=Some(Arc::new(HerdrClient::new(socket,pane,deps.now.clone()))),
-                        }
+                    if let Some((socket,pane))=socket
+                        &&reporter.is_none(){
+                        guard.client=Some(Arc::new(HerdrClient::new(socket,pane,deps.now.clone())));
                     }
                     guard.state.turn_active = !ctx.is_idle();guard.state.child_count=count_running_child_tasks(&ctx.cwd,ctx.session_manager.session_id());
                     for channel in ["herdr:blocked","terminal_monitor_state"]{
@@ -440,6 +432,10 @@ impl Extension for HerdrExtension {
                         })));
                     }
                 }
+                if let Some(reporter)=reporter {
+                    (deps.debug)(&format!("Herdr builtin deferred to a loaded user reporter: {reporter}"));
+                    ctx.ui.notify(&format!("This pane's herdr status comes from {reporter}, not from {}.",maho_core::config::app_command()),NotificationType::Info);
+                }
                 report_title(state.clone(),ctx).await;
                 publish(state.clone()).await;
                 // Herdr accepts a resume command only after this reporter holds the pane.
@@ -448,9 +444,11 @@ impl Extension for HerdrExtension {
                 if !guard.stopped && guard.client.is_some() {
                     // A herdr restart reopens the pane from the last reported resume command, which herdr drops when its
                     // process probe names another agent in the pane; an unchanged re-report is a no-op and restores it.
+                    let mut interval=tokio::time::interval_at(tokio::time::Instant::now()+RESUME_REASSERT,RESUME_REASSERT);
+                    // A late wake (a stopped process, a slow report) re-reports once, not once per missed tick.
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                     let resume_state=state.clone();
                     guard.resume_timer=Some(tokio::spawn(async move{
-                        let mut interval=tokio::time::interval_at(tokio::time::Instant::now()+RESUME_REASSERT,RESUME_REASSERT);
                         loop{
                             interval.tick().await;
                             if resume_state.lock().expect("reporter lock").stopped{break;}

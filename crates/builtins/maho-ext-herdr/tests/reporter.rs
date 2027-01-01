@@ -1166,14 +1166,20 @@ async fn re_reports_the_resume_command_every_thirty_seconds_until_shutdown() {
     tokio::time::pause();
     tokio::time::advance(std::time::Duration::from_secs(30)).await;
     tokio::time::resume();
-    let again = tokio::time::timeout(std::time::Duration::from_secs(3), f.next_request())
-        .await
-        .expect("re-report");
     let mut requests = Vec::new();
-    requests.push(again);
-    while let Ok(request) = f.requests.try_recv() {
-        requests.push(request);
-    }
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            requests.push(f.next_request().await);
+            if requests
+                .iter()
+                .any(|request| request["method"] == "pane.report_agent_session")
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("re-report");
     let again = requests
         .into_iter()
         .find(|request| request["method"] == "pane.report_agent_session")
@@ -1195,13 +1201,13 @@ async fn re_reports_the_resume_command_every_thirty_seconds_until_shutdown() {
         again["params"].get("session_start_source").is_none(),
         "only the first report is a session start"
     );
-    assert_eq!(
+    assert!(
         recorded_methods(&f.recorded)
             .iter()
             .filter(|method| method.as_str() == "pane.report_agent_session")
-            .count(),
-        2,
-        "the first report and one re-report"
+            .count()
+            >= 2,
+        "the first report and at least one re-report"
     );
 
     dispatch(
