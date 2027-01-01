@@ -7,8 +7,8 @@ use crate::{
 };
 use maho_ext_api::{
     BusSubscription, EventKind, EventResult, Extension, ExtensionApi, ExtensionContext,
-    ExtensionEvent, ExtensionMode, ExtensionUi, ProgramStatus, ProgramStatusState, SessionManager,
-    SessionReason,
+    ExtensionEvent, ExtensionMode, ExtensionUi, NotificationType, ProgramStatus,
+    ProgramStatusState, SessionManager, SessionReason,
 };
 use serde_json::{Value, json};
 use std::{
@@ -25,6 +25,16 @@ use tokio::task::JoinHandle;
 pub type HerdrEnv = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 pub type HerdrClock = Arc<dyn Fn() -> u64 + Send + Sync>;
 pub type HerdrDebug = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Herdr drops a reported resume command whenever its process probe names another agent in the pane. That
+/// happens when herdr cannot read this process's `HERDR_AGENT` hint and finds a provider's `claude` child by
+/// name. An unchanged re-report is a no-op for herdr and restores a dropped command.
+const RESUME_REASSERT: std::time::Duration = std::time::Duration::from_secs(30);
+/// A user reporter is a text file; reading stops at this many bytes.
+const REPORTER_READ_LIMIT: u64 = 1024 * 1024;
+/// What a `herdr-*` extension that reports the pane itself contains; one that reports from another file says
+/// the second.
+const REPORTER_SIGNS: [&[u8]; 2] = [b"pane.report_agent", b"HERDR_REPORTER="];
 
 #[derive(Clone)]
 pub struct HerdrDependencies {
@@ -48,23 +58,47 @@ impl Default for HerdrDependencies {
     }
 }
 
-pub fn has_user_reporter(paths: &[String]) -> bool {
-    paths.iter().any(|path| {
-        let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
-        if !name.starts_with("herdr-")
-            || ![".ts", ".js", ".mjs"].iter().any(|ext| name.ends_with(ext))
-        {
-            return false;
-        }
-        let mut header = [0u8; 400];
-        std::fs::File::open(path)
-            .and_then(|mut file| file.read(&mut header))
-            .map_or(true, |length| {
-                !header[..length]
-                    .windows(b"HERDR_INTEGRATION_ID=".len())
-                    .any(|window| window == b"HERDR_INTEGRATION_ID=")
-            })
-    })
+/// The loaded extension that reports this pane itself. The name alone says nothing: any herdr tool may carry
+/// it (omo#18274). A file nobody can read counts as one, since two reporters on one pane would overwrite each
+/// other.
+pub fn user_reporter(paths: &[String], debug: &HerdrDebug) -> Option<String> {
+    paths
+        .iter()
+        .find(|path| {
+            let path = path.as_str();
+            let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+            if !name.starts_with("herdr-")
+                || ![".ts", ".js", ".mjs"].iter().any(|ext| name.ends_with(ext))
+            {
+                return false;
+            }
+            let source = match read_source(path) {
+                Ok(source) => source,
+                Err(_) => {
+                    debug(&format!(
+                        "Herdr reporter unreadable; treating it as one: {path}"
+                    ));
+                    return true;
+                }
+            };
+            if source[..source.len().min(400)]
+                .windows(b"HERDR_INTEGRATION_ID=".len())
+                .any(|window| window == b"HERDR_INTEGRATION_ID=")
+            {
+                return false;
+            }
+            REPORTER_SIGNS
+                .iter()
+                .any(|sign| source.windows(sign.len()).any(|window| window == *sign))
+        })
+        .cloned()
+}
+fn read_source(path: &str) -> std::io::Result<Vec<u8>> {
+    let mut source = Vec::new();
+    std::fs::File::open(path)?
+        .take(REPORTER_READ_LIMIT)
+        .read_to_end(&mut source)?;
+    Ok(source)
 }
 struct CachedRecord {
     modified: Option<std::time::SystemTime>,
@@ -171,6 +205,7 @@ struct ReporterState {
     title: Option<String>,
     subscriptions: Vec<BusSubscription>,
     poll: Option<JoinHandle<()>>,
+    resume_timer: Option<JoinHandle<()>>,
     pending: Vec<JoinHandle<()>>,
 }
 impl ReporterState {
@@ -268,6 +303,37 @@ async fn publish(state: Arc<Mutex<ReporterState>>) {
         publish_finish(state, work, key).await;
     }
 }
+/// `reportResume`: the pane's resume command. Only the first report is a session start; a re-report omits
+/// `session_start_source` so it does not read as a new session to herdr.
+fn report_resume(
+    state: &Arc<Mutex<ReporterState>>,
+    session_start_source: Option<String>,
+) -> Option<Delivery> {
+    let mut guard = state.lock().expect("reporter lock");
+    if guard.stopped || guard.bound.is_none() {
+        return None;
+    }
+    let mut params = guard.session_ref();
+    params.insert("agent".into(), "pi".into());
+    let resume_target = guard
+        .bound
+        .as_ref()
+        .map(|bound| {
+            bound.session_file().map_or_else(
+                || bound.session_id().to_owned(),
+                |path| path.to_string_lossy().into_owned(),
+            )
+        })
+        .unwrap_or_default();
+    params.insert(
+        "resume_argv".into(),
+        json!([maho_core::config::app_command(), "--session", resume_target]),
+    );
+    if let Some(source) = session_start_source {
+        params.insert("session_start_source".into(), source.into());
+    }
+    enqueue(&mut guard, HerdrMethod::ReportAgentSession, params)
+}
 async fn report_title(state: Arc<Mutex<ReporterState>>, ctx: &ExtensionContext) {
     let title = ctx.session_manager.get_session_name().unwrap_or_default();
     let work = {
@@ -279,7 +345,7 @@ async fn report_title(state: Arc<Mutex<ReporterState>>, ctx: &ExtensionContext) 
         enqueue(
             &mut guard,
             HerdrMethod::ReportMetadata,
-            json!({"title":title,"display_agent":title})
+            json!({"title":title,"display_agent":maho_core::config::app_command()})
                 .as_object()
                 .expect("object")
                 .clone(),
@@ -320,6 +386,7 @@ impl Extension for HerdrExtension {
             title: None,
             subscriptions: Vec::new(),
             poll: None,
+            resume_timer: None,
             pending: Vec::new(),
         }));
         let start = state.clone();
@@ -328,13 +395,20 @@ impl Extension for HerdrExtension {
         api.on(EventKind::SessionStart,Arc::new(move|event,ctx|{
             let state=start.clone();let bus=bus.clone();let deps=start_deps.clone();Box::pin(async move{
                 let ExtensionEvent::SessionStart(event)=event else{return Ok(EventResult::None)};
+                // The name alone says nothing: any herdr tool may carry it (omo#18274), so the loaded file's text decides.
+                // Read and reported outside the reporter lock: the read is disk I/O and the notice an outside UI callback.
+                let socket=match ((deps.env)("HERDR_ENV"),(deps.env)("HERDR_SOCKET_PATH"),(deps.env)("HERDR_PANE_ID")){
+                    (Some(enabled),Some(socket),Some(pane)) if enabled=="1"&&!socket.is_empty()&&!pane.is_empty()=>Some((socket,pane)),
+                    _=>None,
+                };
+                let reporter=socket.as_ref().filter(|_|ctx.mode==ExtensionMode::Tui).and_then(|_|user_reporter(&ctx.loaded_extension_paths,&deps.debug));
                 {
                     let mut guard=state.lock().expect("reporter lock");if guard.stopped||guard.bound.is_some()||ctx.mode!=ExtensionMode::Tui{return Ok(EventResult::None);}
                     // Program status (OSC 7501) reaches any terminal that reads it, such as herdr panes that set no
                     // HERDR_* variables (senpi#5321); only the herdr socket client keeps those preconditions.
                     guard.bound=Some(ctx.session_manager.clone());guard.ui=Some(ctx.ui.clone());
-                    if let (Some(enabled),Some(socket),Some(pane))=((deps.env)("HERDR_ENV"),(deps.env)("HERDR_SOCKET_PATH"),(deps.env)("HERDR_PANE_ID"))
-                        &&enabled=="1"&&!socket.is_empty()&&!pane.is_empty()&&!has_user_reporter(&ctx.loaded_extension_paths){
+                    if let Some((socket,pane))=socket
+                        &&reporter.is_none(){
                         guard.client=Some(Arc::new(HerdrClient::new(socket,pane,deps.now.clone())));
                     }
                     guard.state.turn_active = !ctx.is_idle();guard.state.child_count=count_running_child_tasks(&ctx.cwd,ctx.session_manager.session_id());
@@ -358,12 +432,30 @@ impl Extension for HerdrExtension {
                         })));
                     }
                 }
+                if let Some(reporter)=reporter {
+                    (deps.debug)(&format!("Herdr builtin deferred to a loaded user reporter: {reporter}"));
+                    ctx.ui.notify(&format!("This pane's herdr status comes from {reporter}, not from {}.",maho_core::config::app_command()),NotificationType::Info);
+                }
                 report_title(state.clone(),ctx).await;
                 publish(state.clone()).await;
                 // Herdr accepts a resume command only after this reporter holds the pane.
-                let work={let mut guard=state.lock().expect("reporter lock");let mut params=guard.session_ref();params.insert("agent".into(),"pi".into());let resume_target=guard.bound.as_ref().map(|bound|bound.session_file().map_or_else(||bound.session_id().to_owned(),|path|path.to_string_lossy().into_owned())).unwrap_or_default();params.insert("resume_argv".into(),json!([maho_core::config::app_command(),"--session",resume_target]));params.insert("session_start_source".into(),format!("{:?}",event.reason).to_lowercase().into());enqueue(&mut guard,HerdrMethod::ReportAgentSession,params)};
-                if let Some(work)=work{let _result=work.await;}
+                if let Some(work)=report_resume(&state,Some(format!("{:?}",event.reason).to_lowercase())){let _result=work.await;}
                 let mut guard=state.lock().expect("reporter lock");
+                if !guard.stopped && guard.client.is_some() {
+                    // A herdr restart reopens the pane from the last reported resume command, which herdr drops when its
+                    // process probe names another agent in the pane; an unchanged re-report is a no-op and restores it.
+                    let mut interval=tokio::time::interval_at(tokio::time::Instant::now()+RESUME_REASSERT,RESUME_REASSERT);
+                    // A late wake (a stopped process, a slow report) re-reports once, not once per missed tick.
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    let resume_state=state.clone();
+                    guard.resume_timer=Some(tokio::spawn(async move{
+                        loop{
+                            interval.tick().await;
+                            if resume_state.lock().expect("reporter lock").stopped{break;}
+                            if let Some(work)=report_resume(&resume_state,None){let _result=work.await;}
+                        }
+                    }));
+                }
                 let poll_state=state.clone();let poll_ctx=ctx.clone();guard.poll=Some(tokio::spawn(async move{
                     let mut interval=tokio::time::interval_at(tokio::time::Instant::now()+std::time::Duration::from_secs(4),std::time::Duration::from_secs(4));
                     loop{
@@ -398,7 +490,7 @@ impl Extension for HerdrExtension {
                             return Ok(EventResult::None);
                         }
                         if let ExtensionEvent::SessionShutdown(event) = event {
-                            let (pending, poll) = {
+                            let (pending, poll, resume_timer) = {
                                 let mut guard = state.lock().expect("reporter lock");
                                 if guard.stopped {
                                     return Ok(EventResult::None);
@@ -408,14 +500,21 @@ impl Extension for HerdrExtension {
                                 if let Some(poll) = &poll {
                                     poll.abort();
                                 }
+                                let resume_timer = guard.resume_timer.take();
+                                if let Some(resume_timer) = &resume_timer {
+                                    resume_timer.abort();
+                                }
                                 guard.subscriptions.clear();
-                                (std::mem::take(&mut guard.pending), poll)
+                                (std::mem::take(&mut guard.pending), poll, resume_timer)
                             };
                             if event.reason == SessionReason::Quit {
                                 ctx.ui.set_program_status(None);
                             }
                             if let Some(poll) = poll {
                                 let _result = poll.await;
+                            }
+                            if let Some(resume_timer) = resume_timer {
+                                let _result = resume_timer.await;
                             }
                             for work in pending {
                                 let _result = work.await;

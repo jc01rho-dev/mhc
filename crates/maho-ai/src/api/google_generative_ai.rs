@@ -956,6 +956,7 @@ fn handle_chunk(
                         .filter(|signature| !signature.is_empty())
                         .map(str::to_owned),
                     namespace: None,
+                    open_ai_completions_google_thought_signature: None,
                 };
 
                 output

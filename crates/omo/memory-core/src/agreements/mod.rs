@@ -1,6 +1,7 @@
 //! Working-agreement ledger: per-person `system/agreements.md` with violation counts.
 
 pub mod events;
+pub mod explain;
 pub mod format;
 pub mod guard;
 pub mod ledger_file;
@@ -16,8 +17,9 @@ mod replay_tests;
 
 pub use events::{
     agreement_event_key, legacy_agreement_event_key, legacy_agreement_events,
-    parse_agreement_event_line, serialize_agreement_events,
+    parse_agreement_event_line, serialize_agreement_events, source_event_key,
 };
+pub use explain::{AgreementExplanation, AgreementItemExplanation, explain_agreement};
 pub use format::{
     AgreementsLedgerParse, agreement_id, normalize_agreement_text, parse_agreements_ledger,
     serialize_agreements_ledger, sort_agreements,

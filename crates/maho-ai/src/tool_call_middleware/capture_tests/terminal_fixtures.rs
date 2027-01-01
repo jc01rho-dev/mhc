@@ -57,6 +57,7 @@ fn call(id: &str, arguments: Value) -> ToolCall {
         error_message: None,
         thought_signature: None,
         namespace: None,
+        open_ai_completions_google_thought_signature: None,
     }
 }
 

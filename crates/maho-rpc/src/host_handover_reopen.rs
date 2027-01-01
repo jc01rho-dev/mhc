@@ -17,16 +17,11 @@ pub const HANDOVER_PARKED_REOPEN_POLL_MS: u64 = 250;
 pub const HANDOVER_PARKED_REOPEN_MAX_ATTEMPTS: u32 = 8;
 pub const HANDOVER_PARKED_REOPEN_QUIET_STREAK: u32 = 8;
 pub const HANDOVER_PARKED_PREDECESSOR_POLL_MS: u64 = 2_000;
-/// `task_status` values after which a parked session is never reopened.
-pub const TERMINAL_TASK_STATUSES: [&str; 6] = [
-    "completed",
-    "cancelled",
-    "error",
-    "failed",
-    "lost",
-    "interrupted",
-];
 pub use crate::host_handover_parked::HandoverParkedEntry;
+/// `task_status` values after which a parked session is never reopened.
+pub use crate::host_handover_parked_work::{
+    TERMINAL_TASK_STATUSES, ended_task_status as terminal_task_status, served_when_host_ended,
+};
 /// A refusal from the opener; `session_path_in_use` means the predecessor still holds the path's claim.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReopenError {
@@ -39,12 +34,6 @@ impl std::fmt::Display for ReopenError {
     }
 }
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-/// senpi#7426 `servedWhenHostEnded`: only a park written while its session was loaded (`live`, senpi#7020) counts as
-/// this watch's to reopen; an absent flag is a plain park (an idle sweep's, an unload's, an older host's) and stays
-/// this generation and every later one until a client opens or prompts it.
-pub fn served_when_host_ended(entry: &HandoverParkedEntry) -> bool {
-    entry.live == Some(true)
-}
 /// The per-entry parked-session record.
 pub trait HandoverParkedStore: Send + Sync {
     /// Every park, a claimed one that a host which died mid-reopen left behind included.
@@ -141,23 +130,6 @@ async fn inherited_parks(
                 || entry.parked_by.as_deref() != holder.map(|holder| holder.host_instance.as_str())
         })
         .collect()
-}
-/// The terminal `task_status` of an entry: its own overlay key wins, else the session context's.
-pub fn terminal_task_status(entry: &HandoverParkedEntry) -> Option<&str> {
-    let status = match entry
-        .context_overlay
-        .as_ref()
-        .and_then(Value::as_object)
-        .filter(|overlay| overlay.contains_key("task_status"))
-    {
-        Some(overlay) => overlay.get("task_status"),
-        None => entry
-            .session_context
-            .as_ref()
-            .and_then(|context| context.get("task_status")),
-    }
-    .and_then(Value::as_str)?;
-    TERMINAL_TASK_STATUSES.contains(&status).then_some(status)
 }
 pub async fn reopen_handover_parked_sessions(
     store: &dyn HandoverParkedStore,
@@ -334,10 +306,17 @@ async fn reopen_one(
     // oh-my-openagent#16533: a live standalone process (a TUI) runs this session: it is that process's, not this host's
     // to restore, and a park kept for it would be offered to every later start again. A holder read that fails keeps
     // the park for the next pass rather than opening it blind.
+    // A draining predecessor's holder is this endpoint's own generation, not a standalone terminal: the
+    // family pids keep the park for the `session_path_in_use` retry (senpi#9943). A reused pid is not family.
+    let family_paths = holder.and_then(|holder| holder.paths.clone());
     match crate::session_held::held_by_standalone_process(
         &entry.session_path,
         entry.durable_session_id.as_deref(),
-        crate::session_held::no_family,
+        || async move {
+            family_paths
+                .map(|paths| crate::host_reservations::daemon_holder_pids(&paths, None))
+                .unwrap_or_default()
+        },
     )
     .await
     {
@@ -861,6 +840,58 @@ mod tests {
             Box::pin(async { Ok(()) }) as BoxFuture<'static, Result<(), ReopenError>>
         };
         let holder = successor(Some(agent_dir));
+        tokio::time::pause();
+        reopen_handover_parked_sessions(&store, &opener, Some(&holder)).await;
+        assert_eq!(locked(&opened).as_slice(), std::slice::from_ref(&path));
+        assert!(locked(&store.entries).is_empty());
+        assert_eq!(locked(&store.cleared).as_slice(), [path]);
+    }
+
+    // senpi#9943: a park held by this endpoint's own generation (its host child) is family, not a standalone
+    // terminal, so the successor reopens it instead of dropping the park.
+    #[tokio::test]
+    async fn a_park_held_by_this_endpoints_own_generation_is_reopened() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent_dir = temp.path().join("agent");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        let path = transcript(temp.path(), "family.jsonl", WORK_ID, "running");
+        let foreign = crate::session_held::test_support::plant_foreign_holder(&path, WORK_ID).await;
+        let socket = agent_dir.join("host.sock").to_string_lossy().into_owned();
+        let paths = crate::host_daemon_paths::create_host_daemon_paths(&socket, &agent_dir);
+        let generation = crate::host_daemon_paths::generation_paths(&paths, "successor");
+        std::fs::create_dir_all(&generation.dir).unwrap();
+        let os_start = match crate::host_child_observation::observe_process(foreign.pid()) {
+            crate::host_child_observation::ProcessObservation::Present { os_start, .. } => {
+                Some(os_start)
+            }
+            _ => None,
+        };
+        std::fs::write(
+            &generation.child_pid_file,
+            serde_json::json!({
+                "pid": foreign.pid(),
+                "processStartTime": crate::host_reservations::read_process_start_time(foreign.pid()),
+                "osStart": os_start,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let store = MemoryStore::default();
+        locked(&store.entries).push(entry(&path));
+        let opened: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = opened.clone();
+        let opener = move |parked: HandoverParkedEntry| {
+            locked(&seen).push(parked.session_path);
+            Box::pin(async { Ok(()) }) as BoxFuture<'static, Result<(), ReopenError>>
+        };
+        let holder = ReopenHolder {
+            host_instance: "successor".into(),
+            host_socket: None,
+            should_reopen: None,
+            paths: Some(paths),
+            on_progress: None,
+            agent_dir: Some(agent_dir),
+        };
         tokio::time::pause();
         reopen_handover_parked_sessions(&store, &opener, Some(&holder)).await;
         assert_eq!(locked(&opened).as_slice(), std::slice::from_ref(&path));
