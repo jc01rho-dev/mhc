@@ -10,11 +10,12 @@ pub const JS_KERNEL_GUARD_TOOL_NAME: &str = "js_kernel_guard";
 
 pub const NO_EVAL: &str = "This session has no eval tool. Where instructions say tool.<name>(...), call that tool directly by its name. Do not run a skill's cell code another way, such as through bash; if a step needs a cell, say so.";
 
-/// Appends the guidance once when this session lists `js_kernel_guard` directly and not through an
-/// eval tool. `None` leaves the system prompt unchanged.
+/// Appends the guidance once when this session lists `js_kernel_guard` directly and has no `eval`
+/// tool. `None` leaves the system prompt unchanged.
 pub fn append_no_eval_guidance(event: &BeforeAgentStartEvent) -> Option<String> {
     let tools = &event.system_prompt_options.tools;
     if !tools.iter().any(|tool| tool == JS_KERNEL_GUARD_TOOL_NAME)
+        || tools.iter().any(|tool| tool == "eval")
         || event.system_prompt.contains(NO_EVAL)
     {
         return None;

@@ -849,6 +849,8 @@ mod tests {
         let accepted = Arc::new(AtomicUsize::new(0));
         let fetch_calls = Arc::clone(&calls);
         let fetch_accepted = Arc::clone(&accepted);
+        // 500 is neither retried (429/502/503/504) nor rejected (400/401/413): one call settles the
+        // send with `PostOutcome::RetryLater`.
         let fetch: OtlpFetch = Arc::new(move |_url: String, _request: OtlpRequest| {
             let call = fetch_calls.fetch_add(1, Ordering::SeqCst);
             let status = if call == 0 { 500 } else { 200 };

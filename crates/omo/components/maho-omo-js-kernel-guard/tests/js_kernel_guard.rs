@@ -2,6 +2,11 @@
 //! prelude runs in Bun, the eval kernel's runtime: against stand-in `process` objects as upstream
 //! does, and once against Bun's own `process`.
 use maho_ext_api::*;
+use maho_omo_js_kernel_guard::{
+    JS_KERNEL_GUARD_TOOL_NAME, JsKernelGuardComponent,
+    no_eval_guidance::{NO_EVAL, append_no_eval_guidance},
+    prelude::{JS_KERNEL_GUARD_GLOBAL, PROCESS_EXIT_IN_CELL, js_kernel_guard_prelude_source},
+};
 use serde_json::{Value, json};
 use std::{path::Path, sync::Arc};
 
@@ -296,6 +301,13 @@ fn a_session_without_an_eval_tool_is_told_once_what_the_cell_form_means() {
 fn a_session_with_an_eval_tool_keeps_its_instructions() {
     assert!(
         append_no_eval_guidance(&before_agent_start(&["eval", "read"], "senpi base")).is_none()
+    );
+    assert!(
+        append_no_eval_guidance(&before_agent_start(
+            &["eval", "js_kernel_guard"],
+            "senpi base"
+        ))
+        .is_none()
     );
 }
 

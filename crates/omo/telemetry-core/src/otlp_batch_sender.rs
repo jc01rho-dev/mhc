@@ -496,6 +496,8 @@ mod tests {
         }))
     }
 
+    /// 500 is neither retried (429/502/503/504) nor rejected (400/401/413), so `post_with_retry`
+    /// settles one send with `PostOutcome::RetryLater` after a single fetch call.
     fn status_fetch(
         calls: Arc<AtomicU64>,
         status: impl Fn(u64) -> u16 + Send + Sync + 'static,
@@ -653,6 +655,7 @@ mod tests {
         );
 
         let mut now_ms = 1_000_000u64;
+        sender.pump().await;
         for (index, pause) in [60_000u64, 120_000, 240_000, 480_000, 900_000]
             .into_iter()
             .enumerate()
