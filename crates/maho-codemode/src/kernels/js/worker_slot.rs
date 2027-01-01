@@ -9,6 +9,10 @@ use crate::{
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
 
+/// The host's upper bound on a retire offer answer. The worker's own offer window is 200 ms; a worker whose event
+/// loop is blocked by a synchronous call never reads the offer, so the host must stop waiting on it.
+pub(super) const RETIRE_OFFER_TIMEOUT_MS: u64 = 3000;
+
 struct RetireOffer {
     held: Vec<Value>,
     answer: Option<tokio::sync::oneshot::Sender<Result<bool, String>>>,
@@ -188,6 +192,32 @@ impl WorkerSlot {
         }
     }
 
+    /// Gives up on an offer the worker did not answer in time: the offer is released as a decline, what it held back
+    /// is flushed, and a cancel is posted so the offer the worker never read cannot end it once its loop is free.
+    pub async fn expire_offer(&mut self) {
+        let Some(offer) = self.offer.take() else {
+            return;
+        };
+        if let Some(answer) = offer.answer {
+            let _ = answer.send(Ok(false));
+        }
+        let Some(worker) = &mut self.worker else {
+            return;
+        };
+        if worker
+            .post_message(&serde_json::json!({"type": "retire-cancel"}))
+            .await
+            .is_err()
+        {
+            return;
+        }
+        for held in offer.held {
+            if worker.post_message(&held).await.is_err() {
+                break;
+            }
+        }
+    }
+
     pub async fn next_message(&mut self) -> Result<Value, ProcessError> {
         let message = match self
             .worker
@@ -275,8 +305,9 @@ impl WorkerSlot {
         Ok(message)
     }
     pub async fn retire(&mut self) -> Result<WorkerRetirement, ProcessError> {
-        // The worker is going either way; what an offer held back was meant for it.
-        self.settle_offer(Ok(true));
+        // The worker is being torn down by the host (reset, close or a memory recycle), not retiring itself, so an
+        // offer still open was never accepted; what it held back is meant for a worker that is going away.
+        self.settle_offer(Ok(false));
         self.generation += 1;
         let watches = self.watches.clone();
         let (result, ()) = tokio::join!(self.retire_process(), WorkerWatches::retire(&watches));

@@ -56,7 +56,7 @@ function closedError(method) {
 	return error;
 }
 
-function createKernelWebView(NativeWebView, requestPort) {
+export function createKernelWebView(NativeWebView, requestPort) {
 	let connecting = null;
 	const proxied = new WeakSet();
 	const live = new Set();
@@ -101,15 +101,20 @@ function createKernelWebView(NativeWebView, requestPort) {
 				const ref = new WeakRef(view);
 				natives.add(ref);
 				const close = view.close.bind(view);
-				view.close = () => {
-					natives.delete(ref);
-					close();
-				};
 				// A process kernel's Chrome is its own child: once its stopped cell's views were the last open, it ends (senpi#7984).
-				onCellRelease(() => {
-					ref.deref()?.close();
+				const forgetRelease = onCellRelease(() => {
+					try {
+						ref.deref()?.close();
+					} catch {
+						// A view whose browser already died has nothing left to close; Chrome still has to end.
+					}
 					if (![...natives].some((each) => each.deref() !== undefined)) NativeWebView.closeAll();
 				});
+				view.close = () => {
+					natives.delete(ref);
+					forgetRelease?.();
+					close();
+				};
 				// oxlint-disable-next-line eslint/no-constructor-return -- Worker-safe calls must return the native view instead of the main-thread proxy.
 				return view;
 			}

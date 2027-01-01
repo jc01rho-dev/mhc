@@ -120,9 +120,15 @@ pub trait EvalKernel: Send + Sync {
     }
     /// Ends the kernel only when nothing is alive in it (senpi#7770). `None`: the kernel cannot tell, which only a
     /// JavaScript kernel can. `Some(true)`: it ended itself and is closed exactly as after `close()`. `Some(false)`:
-    /// something a cell left is alive, or a cell is running or queued; the kernel stays, state intact.
+    /// something a cell left is alive, or a cell is running or queued; the kernel stays, state intact. Calling this
+    /// must have no effect until the returned future is polled.
     fn retire_if_idle(&self) -> Option<EvalKernelFuture<'_, bool>> {
         None
+    }
+    /// Whether `retire_if_idle` offers the kernel retirement rather than closing it outright. A side-effect-free probe
+    /// for callers that only need to know which kind of kernel they wrap.
+    fn supports_retire_if_idle(&self) -> bool {
+        false
     }
 }
 
@@ -169,6 +175,9 @@ impl EvalKernel for crate::kernels::js::context_manager::JavaScriptKernel {
     }
     fn retire_if_idle(&self) -> Option<EvalKernelFuture<'_, bool>> {
         Some(Box::pin(async move { Ok(self.retire_if_idle().await) }))
+    }
+    fn supports_retire_if_idle(&self) -> bool {
+        true
     }
 }
 

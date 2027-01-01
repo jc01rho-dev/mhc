@@ -33,6 +33,61 @@ async fn a_stops_process_table_reads_are_not_tracked_as_the_cells_children() {
     assert_eq!(report["grandchildGone"], true, "{report}");
 }
 
+#[tokio::test]
+async fn windows_tree_kill_runs_its_tools_as_engine_spawns() {
+    let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("assets")
+        .join("kernels")
+        .join("js");
+    let root = std::env::temp_dir().join(format!(
+        "mhc-engine-spawn-windows-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let script = root.join("driver.mjs");
+    std::fs::write(&script, WINDOWS_DRIVER).unwrap();
+    let output = tokio::process::Command::new("bun")
+        .arg(&script)
+        .arg(&assets)
+        .output()
+        .await
+        .expect("bun driver");
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(
+        output.status.success(),
+        "driver failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("driver report json");
+    assert_eq!(report["depthBefore"], false, "{report}");
+    assert_eq!(report["depthAfter"], false, "{report}");
+    let calls = report["calls"].as_array().expect("tool calls");
+    assert_eq!(calls.len(), 2, "{report}");
+    assert!(calls.iter().all(|call| call["engine"] == true), "{report}");
+}
+
+const WINDOWS_DRIVER: &str = r#"
+import { pathToFileURL } from "node:url";
+import { join } from "node:path";
+
+const jsDir = process.argv[2];
+const { killWindowsTree } = await import(pathToFileURL(join(jsDir, "windows-tree-kill.js")).href);
+const { spawnAsEngine, isEngineSpawn } = await import(pathToFileURL(join(jsDir, "engine-spawn.js")).href);
+
+const calls = [];
+const run = (file, _args, _options, done) => {
+	calls.push({ tool: file, engine: isEngineSpawn() });
+	done(null, file.toLowerCase().includes("powershell") ? "7000 99 600 child.exe\r\n" : "", "");
+};
+let depthBefore = false;
+spawnAsEngine(() => {
+	depthBefore = isEngineSpawn();
+});
+await killWindowsTree(7000, { run, report: () => {}, selfPid: 99 });
+console.log(JSON.stringify({ depthBefore, depthAfter: isEngineSpawn(), calls }));
+"#;
+
 #[cfg(unix)]
 const DRIVER: &str = r#"
 import { pathToFileURL } from "node:url";
@@ -52,6 +107,9 @@ while (!line.includes("\n")) {
 	line += new TextDecoder().decode(value);
 }
 const grandchild = Number(line.trim());
+if (!Number.isInteger(grandchild) || grandchild <= 0) {
+	throw new Error(`driver read no grandchild pid: ${JSON.stringify(line)}`);
+}
 
 let engineDepth = false;
 spawnAsEngine(() => {

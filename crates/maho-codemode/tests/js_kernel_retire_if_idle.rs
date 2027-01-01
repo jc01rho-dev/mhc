@@ -93,34 +93,45 @@ async fn an_idle_kernel_with_nothing_alive_retires_and_closes() {
         assert_eq!(value(&kernel, "set", "globalThis.x = 1; 1").await, json!(1));
         let pid = kernel.pid();
 
-        assert!(
-            kernel.retire_if_idle().await,
-            "nothing is alive in the kernel"
-        );
+        // Where the runtime gives the process kernel no private control fd (Windows), the control stream keeps
+        // the process alive and the kernel always declines an offer instead of retiring itself.
+        if cfg!(unix) || matches!(isolation, Isolation::Worker) {
+            assert!(
+                kernel.retire_if_idle().await,
+                "nothing is alive in the kernel"
+            );
 
-        if let Some(pid) = pid {
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while is_process_alive(pid).await {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("retired kernel process is gone");
-        }
-        assert!(
-            kernel
-                .run(
-                    KernelRunInput {
-                        cell_id: "after".into(),
-                        code: "x".into(),
-                        timeout_ms: Some(5_000),
-                    },
-                    |_| {},
-                )
+            if let Some(pid) = pid {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while is_process_alive(pid).await {
+                        tokio::task::yield_now().await;
+                    }
+                })
                 .await
-                .is_err(),
-            "a retired kernel refuses cells"
-        );
+                .expect("retired kernel process is gone");
+            }
+            assert!(
+                kernel
+                    .run(
+                        KernelRunInput {
+                            cell_id: "after".into(),
+                            code: "x".into(),
+                            timeout_ms: Some(5_000),
+                        },
+                        |_| {},
+                    )
+                    .await
+                    .is_err(),
+                "a retired kernel refuses cells"
+            );
+        } else {
+            assert!(
+                !kernel.retire_if_idle().await,
+                "a process kernel without a private control fd declines retirement"
+            );
+            assert_eq!(value(&kernel, "after", "x").await, json!(1));
+            kernel.close().await.expect("close");
+        }
     }
 }
 
@@ -188,6 +199,142 @@ async fn a_left_child_process_declines_and_keeps_state() {
         value(&kernel, "stop", "globalThis.child?.kill('SIGKILL'); 0").await;
         kernel.close().await.expect("close");
     }
+}
+
+#[tokio::test]
+async fn a_defined_kernel_tool_declines_and_keeps_state() {
+    for isolation in [Isolation::Worker, Isolation::Process] {
+        let kernel = kernel_for("retire-kernel-tool", isolation).await;
+        assert_eq!(value(&kernel, "set", "globalThis.x = 1; 1").await, json!(1));
+        let defined = value(
+            &kernel,
+            "define",
+            "tool(function echoValue() { return 1; }, { description: 'echo' }).name",
+        )
+        .await;
+        assert_eq!(defined, json!("echoValue"));
+
+        assert!(
+            !kernel.retire_if_idle().await,
+            "a defined kernel tool keeps the kernel"
+        );
+        assert_eq!(value(&kernel, "read", "x").await, json!(1));
+        kernel.close().await.expect("close");
+    }
+}
+
+#[tokio::test]
+async fn a_message_held_during_an_offer_is_flushed_when_the_offer_declines() {
+    let kernel = kernel_for("retire-held-flush", Isolation::Worker).await;
+    assert_eq!(value(&kernel, "set", "globalThis.x = 1; 1").await, json!(1));
+    // Block the loop past the offer window so the memory query reaches the host while the offer is open.
+    assert_eq!(
+        value(
+            &kernel,
+            "block",
+            "setTimeout(() => { const end = Date.now() + 800; while (Date.now() < end) {} }, 0); 0"
+        )
+        .await,
+        json!(0)
+    );
+
+    let (retired, memory) = tokio::join!(kernel.retire_if_idle(), kernel.memory_query());
+    assert!(!retired, "the worker's live timer kept it from retiring");
+    assert!(
+        memory.is_ok(),
+        "the held memory query is flushed after the decline: {memory:?}"
+    );
+    assert_eq!(value(&kernel, "read", "x").await, json!(1));
+    kernel.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn an_unanswered_offer_times_out_and_a_late_offer_cannot_end_the_kernel() {
+    for isolation in [Isolation::Worker, Isolation::Process] {
+        let kernel = kernel_for("retire-offer-timeout", isolation).await;
+        assert_eq!(value(&kernel, "set", "globalThis.x = 1; 1").await, json!(1));
+        // Block the worker's event loop longer than the host waits for an offer answer.
+        assert_eq!(
+            value(
+                &kernel,
+                "block",
+                "setTimeout(() => { const end = Date.now() + 6000; while (Date.now() < end) {} }, 0); 0"
+            )
+            .await,
+            json!(0)
+        );
+
+        let started = tokio::time::Instant::now();
+        assert!(
+            !kernel.retire_if_idle().await,
+            "an offer the blocked worker never answered is declined by the host"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(5000),
+            "the host stopped waiting before the worker's loop was free: {:?}",
+            started.elapsed()
+        );
+        // The late retire-offer was cancelled: the kernel still holds its state once its loop is free.
+        assert_eq!(value(&kernel, "read", "x").await, json!(1));
+        kernel.close().await.expect("close");
+    }
+}
+
+#[tokio::test]
+async fn a_reset_during_an_open_offer_reports_a_decline_and_keeps_the_kernel() {
+    let kernel = kernel_for("retire-reset-race", Isolation::Worker).await;
+    assert_eq!(value(&kernel, "set", "globalThis.x = 1; 1").await, json!(1));
+    assert_eq!(
+        value(
+            &kernel,
+            "block",
+            "setTimeout(() => { const end = Date.now() + 1500; while (Date.now() < end) {} }, 0); 0"
+        )
+        .await,
+        json!(0)
+    );
+    let mut retire = Box::pin(kernel.retire_if_idle());
+    tokio::select! {
+        biased;
+        retired = retire.as_mut() => panic!("the offer was answered before the reset: {retired}"),
+        () = std::future::ready(()) => {}
+    }
+    kernel.reset().await.expect("reset");
+    assert!(
+        !retire.await,
+        "a forced reset is not an accepted retirement"
+    );
+    assert_eq!(
+        value(&kernel, "after-reset", "typeof x === 'undefined'").await,
+        json!(true)
+    );
+    kernel.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn a_close_during_an_open_offer_reports_a_decline() {
+    let kernel = kernel_for("retire-close-race", Isolation::Worker).await;
+    assert_eq!(value(&kernel, "set", "globalThis.x = 1; 1").await, json!(1));
+    assert_eq!(
+        value(
+            &kernel,
+            "block",
+            "setTimeout(() => { const end = Date.now() + 1500; while (Date.now() < end) {} }, 0); 0"
+        )
+        .await,
+        json!(0)
+    );
+    let mut retire = Box::pin(kernel.retire_if_idle());
+    tokio::select! {
+        biased;
+        retired = retire.as_mut() => panic!("the offer was answered before the close: {retired}"),
+        () = std::future::ready(()) => {}
+    }
+    kernel.close().await.expect("close");
+    assert!(
+        !retire.await,
+        "a forced close is not an accepted retirement"
+    );
 }
 
 #[tokio::test]

@@ -68,6 +68,8 @@ struct Inner {
     on_parked: OnParked,
     /// Present only when the wrapped kernel has kernel tools, so a probe for them sees what it saw before.
     has_kernel_tools: bool,
+    /// Whether the wrapped kernel can be offered retirement instead of being closed outright.
+    retire_offers: bool,
     state: Mutex<State>,
     me: Weak<Inner>,
 }
@@ -86,12 +88,14 @@ impl IdleParkingKernel {
         on_parked: Option<OnParked>,
     ) -> Self {
         let has_kernel_tools = first.clone().kernel_tools().is_some();
+        let retire_offers = first.supports_retire_if_idle();
         let inner = Arc::new_cyclic(|me| Inner {
             language,
             idle_minutes,
             restart,
             on_parked: on_parked.unwrap_or_else(|| Arc::new(|| {})),
             has_kernel_tools,
+            retire_offers,
             state: Mutex::new(State {
                 kernel: Some(first),
                 ..Default::default()
@@ -112,10 +116,10 @@ pub fn park_when_idle(
     restart: RestartParkedKernel,
     on_parked: Option<OnParked>,
 ) -> Arc<dyn EvalKernel> {
-    let minutes = idle_minutes.unwrap_or(if kernel.retire_if_idle().is_none() {
-        0.0
-    } else {
+    let minutes = idle_minutes.unwrap_or(if kernel.supports_retire_if_idle() {
         DEFAULT_RETIRE_IDLE_MINUTES
+    } else {
+        0.0
     });
     if minutes > 0.0 {
         Arc::new(IdleParkingKernel::new(
@@ -221,23 +225,34 @@ impl Inner {
             };
             if let Some(inner) = me.upgrade() {
                 let mut state = inner.lock();
+                // The wrapper may have been closed or its kernel replaced while the offer was in flight: a closed
+                // wrapper parks and announces nothing, and close() takes the kernel itself once parking settles.
+                let current = !state.closed
+                    && state
+                        .kernel
+                        .as_ref()
+                        .is_some_and(|held| Arc::ptr_eq(held, &kernel));
                 let mut parked = false;
-                match &outcome {
-                    Ok(true) => {
-                        inner.mark_parked(&mut state);
-                        parked = true;
-                    }
-                    Ok(false) => {}
-                    Err(error) => {
-                        inner.mark_parked(&mut state);
-                        parked = true;
-                        state.park_failure = Some(format!(
-                            "the idle {language} kernel could not be stopped: {error}; run the cell again to start a fresh kernel"
-                        ));
+                if current {
+                    match &outcome {
+                        Ok(true) => {
+                            inner.mark_parked(&mut state);
+                            parked = true;
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            inner.mark_parked(&mut state);
+                            parked = true;
+                            state.park_failure = Some(format!(
+                                "the idle {language} kernel could not be stopped: {error}; run the cell again to start a fresh kernel"
+                            ));
+                        }
                     }
                 }
                 state.parking = None;
-                inner.arm(&mut state);
+                if current {
+                    inner.arm(&mut state);
+                }
                 drop(state);
                 if parked {
                     (inner.on_parked)();
@@ -263,10 +278,12 @@ impl Inner {
 
     fn park_reason(&self) -> String {
         let minutes = self.idle_minutes;
-        format!(
-            "being idle for {minutes} minute{} with nothing running in it (memory.idleParkMinutes)",
-            if minutes == 1.0 { "" } else { "s" }
-        )
+        let window = format!("{minutes} minute{}", if minutes == 1.0 { "" } else { "s" });
+        if self.retire_offers {
+            format!("being idle for {window} with nothing running in it (memory.idleParkMinutes)")
+        } else {
+            format!("being idle for {window} (memory.idleParkMinutes)")
+        }
     }
 
     fn restart_failure(&self, error: &str) -> String {

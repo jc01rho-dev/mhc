@@ -301,6 +301,7 @@ fn valid_host_message(value: &Value) -> bool {
         Some("interrupt") => optional(value, "reason", Value::is_string),
         Some("close") => true,
         Some("retire-offer") => true,
+        Some("retire-cancel") => true,
         Some("webview-port") => {
             nonempty(value, "requestId")
                 && match value.get("ok").and_then(Value::as_bool) {

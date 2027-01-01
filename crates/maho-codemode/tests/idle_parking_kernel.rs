@@ -226,6 +226,8 @@ async fn idle_kernel_is_parked_and_the_next_cell_runs_on_a_fresh_kernel_with_a_r
         notice.contains("every global is lost") && notice.contains("memory.idleParkMinutes"),
         "{notice}"
     );
+    // A kernel that cannot be offered retirement is closed outright, so the notice names no idle liveness check.
+    assert!(!notice.contains("with nothing running in it"), "{notice}");
 
     let next = parked.run(cell("later")).await.unwrap();
     assert!(next.get("notice").is_none() && next.get("kernelState").is_none());
@@ -574,6 +576,9 @@ impl EvalKernel for OfferingKernel {
             Ok(retired)
         }))
     }
+    fn supports_retire_if_idle(&self) -> bool {
+        true
+    }
 }
 
 type Offer = tokio::sync::oneshot::Sender<bool>;
@@ -593,15 +598,22 @@ async fn a_declined_offer_keeps_the_kernel_with_no_notice_and_the_window_starts_
 
     tokio::time::sleep(MINUTE).await;
     let _ = next_offer(&mut offers).await.send(false);
+    tokio::task::yield_now().await;
+    assert!(first.ran().is_empty());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(!first.is_closed());
+
+    // A decline re-arms the window with no cell in between: the next offer comes after another minute.
+    tokio::time::sleep(MINUTE).await;
+    let _ = next_offer(&mut offers).await.send(false);
+    tokio::task::yield_now().await;
+    assert!(!first.is_closed());
 
     let result = parked.run(cell("after-offer")).await.unwrap();
     assert_eq!(first.ran(), ["after-offer"]);
     assert!(result.get("kernelState").is_none() && result.get("notice").is_none());
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert!(!first.is_closed());
-
-    tokio::time::sleep(MINUTE).await;
-    let _ = next_offer(&mut offers).await.send(false);
     parked.close().await.unwrap();
 }
 
@@ -633,6 +645,11 @@ async fn an_accepted_offer_parks_the_kernel_and_the_next_cell_runs_on_a_fresh_on
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(second.ran(), ["after-retire"]);
     assert_eq!(result["kernelState"], "restarted");
+    let notice = result["notice"].as_str().unwrap();
+    assert!(
+        notice.contains("with nothing running in it") && notice.contains("memory.idleParkMinutes"),
+        "{notice}"
+    );
     let next = parked.run(cell("later")).await.unwrap();
     assert!(next.get("kernelState").is_none());
     parked.close().await.unwrap();
@@ -751,4 +768,38 @@ async fn an_explicit_window_closes_a_kernel_that_cannot_tell_and_the_next_cell_r
     assert_eq!(second.ran(), ["after-park"]);
     assert_eq!(result["kernelState"], "restarted");
     wrapped.close().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_close_during_an_offer_skips_the_park_notice_and_still_closes_the_kernel() {
+    let (first, mut offers) = OfferingKernel::new(1);
+    let (restart, calls) = restarts(vec![]);
+    let (parked_tx, mut parked_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let parked = Arc::new(IdleParkingKernel::new(
+        EvalLanguage::Js,
+        1.0,
+        first.clone(),
+        restart,
+        Some(Arc::new(move || {
+            let _ = parked_tx.send(());
+        })),
+    ));
+
+    tokio::time::sleep(MINUTE).await;
+    let offer = next_offer(&mut offers).await;
+    let closing = tokio::spawn({
+        let parked = parked.clone();
+        async move { parked.close().await }
+    });
+    tokio::task::yield_now().await;
+    let _ = offer.send(true);
+    closing.await.unwrap().unwrap();
+
+    assert!(first.is_closed(), "close still closes the kernel it parked");
+    assert_eq!(first.close_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(
+        parked_rx.try_recv().is_err(),
+        "a closed wrapper announces no park"
+    );
 }

@@ -5,7 +5,7 @@ use super::{
     },
     local_module_loader::{LocalModuleLoader, LocalModuleLoaderOptions, PREPARED_CELL_PREFIX},
     run_queue::{JavaScriptRunQueue, stopped_result},
-    worker_slot::WorkerSlot,
+    worker_slot::{RETIRE_OFFER_TIMEOUT_MS, WorkerSlot},
     worker_startup::WorkerStartupOptions,
 };
 use crate::bridge::protocol::BridgeConnectionConfig;
@@ -768,6 +768,9 @@ async fn run_actor(
     >::new();
     let origin = tokio::time::Instant::now();
     let mut deadline = None;
+    let mut offer_answer: Option<oneshot::Receiver<Result<bool, String>>> = None;
+    let mut offer_response: Option<oneshot::Sender<Result<bool, String>>> = None;
+    let mut offer_deadline: Option<tokio::time::Instant> = None;
     let mut host_entry: Option<super::host_entries::HostEntry> = None;
     loop {
         if recovery.is_none() && memory_generation != slot.generation() {
@@ -975,10 +978,10 @@ async fn run_actor(
                     }
                     match slot.offer_retire().await {
                         Some(receiver)=>{
-                            tokio::spawn(async move {
-                                let outcome=receiver.await.unwrap_or(Ok(false));
-                                let _=response.send(outcome);
-                            });
+                            if let Some(stale)=offer_response.take() {let _=stale.send(Ok(false));}
+                            offer_answer=Some(receiver);
+                            offer_response=Some(response);
+                            offer_deadline=Some(tokio::time::Instant::now()+Duration::from_millis(RETIRE_OFFER_TIMEOUT_MS));
                         }
                         None=>{let _=response.send(Ok(false));}
                     }
@@ -1000,6 +1003,17 @@ async fn run_actor(
                     if let Err(error)=slot.retire().await {maho_ext_api::diagnostic(&format!("JS retirement failed: {error}"));}
                     break;
                 }
+            },
+            answer=async {match offer_answer.as_mut() {Some(receiver)=>receiver.await.unwrap_or(Ok(false)),None=>std::future::pending().await}},if offer_answer.is_some()=>{
+                offer_answer=None;
+                offer_deadline=None;
+                if let Some(response)=offer_response.take() {let _=response.send(answer);}
+            },
+            ()=async {match offer_deadline {Some(deadline)=>tokio::time::sleep_until(deadline).await,None=>std::future::pending().await}},if offer_deadline.is_some()=>{
+                offer_deadline=None;
+                offer_answer=None;
+                slot.expire_offer().await;
+                if let Some(response)=offer_response.take() {let _=response.send(Ok(false));}
             },
             result=async {match host_entry.as_mut() {Some(entry)=>entry.result().await,None=>std::future::pending().await}},if host_entry.is_some()=>{
                 host_entry.take();
