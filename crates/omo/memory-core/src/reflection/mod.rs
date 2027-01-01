@@ -3,6 +3,7 @@
 pub mod abandoned;
 pub mod assets;
 pub mod completion_links;
+pub mod completion_protected;
 pub mod completion_repair;
 pub mod completion_secret_scan;
 pub mod completion_shrink;
@@ -38,6 +39,7 @@ pub use assets::{
 pub use completion_links::{
     LinkRepair, RecognizedLinkRepair, apply_link_repair, recognize_link_repair,
 };
+pub use completion_protected::find_protected_notes;
 pub use completion_repair::{
     DROPPED_TRAILER, DroppedEntry, STABLE_LOG_OUTPUT, commit_count, describe_dropped_entries,
     squash_without_paths,

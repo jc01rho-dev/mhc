@@ -11,6 +11,7 @@ use crate::memfs::{describe_frontmatter_violation, is_memory_content_path, split
 use crate::sync::redact::redact_secret_like_material;
 
 use super::completion_links::{apply_link_repair, recognize_link_repair};
+use super::completion_protected::find_protected_notes;
 use super::completion_repair::{
     DroppedEntry, commit_count, read_dropped_trailers as read_trailers_at, squash_without_paths,
 };
@@ -136,8 +137,9 @@ pub fn validate_dream_token_budget(
     }
 }
 
-/// Validation options: a dream may condense a note to a summary; in any other run, a note cut to
-/// less than half that lost most of its lines is restored.
+/// Validation options: a dream may condense a note to a summary and archive facts; in any other
+/// run (the default), a note cut to less than half that lost most of its lines is restored, and so
+/// is everything under `notes/facts/` (#16207).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CompletionValidationOptions {
     pub may_condense: bool,
@@ -279,9 +281,9 @@ fn validate_completion_inner(
 /// later failure: a run that then fails is discarded, so the rewrite is never merged. The squashed
 /// commit carries one `Omo-Completion-Dropped` trailer per dropped entry, so validating the same tip
 /// again reports them. Each round collects every per-entry failure (secret-like content or name,
-/// invalid frontmatter); when there are any, the branch is rewritten without those entries and
-/// screened again. Structural refusals (a path escaping the repository, no changed paths) still fail
-/// the whole run.
+/// invalid frontmatter, a protected note, most of a note lost); when there are any, the branch is
+/// rewritten without those entries and screened again. Structural refusals (a path escaping the
+/// repository, no changed paths) still fail the whole run.
 fn screen_entries(
     exec: &dyn GitExec,
     worktree: &ReflectionWorktree,
@@ -337,6 +339,13 @@ fn screen_entries(
         let secrets = find_secret_like_failures(exec, dir, recorded_base, &tip_sha)?;
         let mut invalid =
             find_frontmatter_failures(exec, dir, recorded_base, &tip_sha, &changed_paths)?;
+        for (path, reason) in
+            find_protected_notes(exec, dir, recorded_base, &tip_sha, options.may_condense)?
+        {
+            if !invalid.iter().any(|(existing, _)| existing == &path) {
+                invalid.push((path, reason));
+            }
+        }
         // Checked on the notes that will land: an entry about to be dropped is out of the branch in
         // the next round.
         if !options.may_condense && secrets.is_empty() && invalid.is_empty() {

@@ -2,10 +2,10 @@
 //!
 //! A reflection or dream child runs with file tools only (omo #16172): no shell, so no git. The
 //! parent stages and commits what it left in its worktree before the completion gate validates
-//! the run. An emptied file is the child's deletion, since no file tool can remove one. The
-//! message is the child's; the Agent-ID trailer is the parent's to state. A clean worktree, or one
-//! whose git administration files the child changed, is left untouched so the completion gate
-//! decides it: no git command runs against a tampered worktree.
+//! the run. An emptied file is never a deletion (#16207): an existing one gets its text back, a new
+//! one is left out. The message is the child's; the Agent-ID trailer is the parent's to state. A
+//! clean worktree, or one whose git administration files the child changed, is left untouched so
+//! the completion gate decides it: no git command runs against a tampered worktree.
 
 use memory_core::git::exec::{GitExecOptions, GitExecResult};
 use memory_core::memfs::quote_unsafe_description;
@@ -74,8 +74,21 @@ pub fn commit_reflection_child_edits(
         return Ok(ChildEditsCommit::Untouched);
     }
     let misplaced = take_misplaced_message(&worktree.dir, &paths, target_doc.is_some())?;
+    let mut emptied: Vec<String> = Vec::new();
     for entry in &paths {
-        settle_edit(&worktree.dir.join(&entry.path), &entry.path)?;
+        if settle_edit(&worktree.dir.join(&entry.path), &entry.path, entry.is_new)?
+            == SettledEdit::Emptied
+        {
+            emptied.push(entry.path.clone());
+        }
+    }
+    if !emptied.is_empty() {
+        let mut args = vec!["--literal-pathspecs", "checkout", "-q", "HEAD", "--"];
+        args.extend(emptied.iter().map(String::as_str));
+        let restored = git(worktree, &args, None)?;
+        if restored.code != 0 {
+            return Ok(failed("git checkout", &restored.stderr));
+        }
     }
     if !misplaced.1.is_empty() {
         let mut args = vec!["--literal-pathspecs", "checkout", "-q", "HEAD", "--"];
@@ -188,27 +201,37 @@ fn porcelain_paths(stdout: &str) -> Vec<PorcelainPath> {
     paths
 }
 
-fn settle_edit(file: &Path, path: &str) -> Result<(), String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettledEdit {
+    Kept,
+    Emptied,
+}
+
+fn settle_edit(file: &Path, path: &str, is_new: bool) -> Result<SettledEdit, String> {
     let metadata = match std::fs::symlink_metadata(file) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(SettledEdit::Kept),
         Err(error) => return Err(format!("{}: {error}", file.display())),
     };
     if !metadata.is_file() {
-        return Ok(());
+        return Ok(SettledEdit::Kept);
     }
     if metadata.len() == 0 {
-        return std::fs::remove_file(file).map_err(|error| format!("{}: {error}", file.display()));
+        if !is_new {
+            return Ok(SettledEdit::Emptied);
+        }
+        std::fs::remove_file(file).map_err(|error| format!("{}: {error}", file.display()))?;
+        return Ok(SettledEdit::Kept);
     }
     if !path.ends_with(".md") {
-        return Ok(());
+        return Ok(SettledEdit::Kept);
     }
     let bytes = std::fs::read(file).map_err(|error| format!("{}: {error}", file.display()))?;
     let text = String::from_utf8_lossy(&bytes);
     if let Some(quoted) = quote_unsafe_description(&text) {
         std::fs::write(file, quoted).map_err(|error| format!("{}: {error}", file.display()))?;
     }
-    Ok(())
+    Ok(SettledEdit::Kept)
 }
 
 /// Takes message files out of the worktree root. Answers the text this run wrote; one an earlier
@@ -475,10 +498,13 @@ mod tests {
         .expect("write commit message");
         let edited = worktree.dir.join("system/fact.md");
         std::fs::write(&edited, "fact\n").expect("write fact");
-        // Emptying a tracked file deletes it and commits the deletion.
+        // Emptying a tracked file restores its text; it is never a deletion (#16207).
         let tracked = worktree.dir.join("system/base.md");
         std::fs::write(&tracked, "").expect("empty tracked");
-        // A symlink to an empty file is never unlinked by `remove_if_emptied`.
+        // An emptied new file is left out of the commit.
+        let new_empty = worktree.dir.join("system/blank-new.md");
+        std::fs::write(&new_empty, "").expect("write new empty");
+        // A symlink to an empty file is never unlinked by `settle_edit`.
         let empty_target = root.path().join("outside-empty.md");
         std::fs::write(&empty_target, "").expect("write empty target");
         let symlink_path = worktree.dir.join("link-empty.md");
@@ -489,10 +515,15 @@ mod tests {
                 .expect("commit");
         assert_eq!(result, ChildEditsCommit::Committed);
         assert!(edited.exists());
-        assert!(!tracked.exists(), "emptied tracked file must be removed");
+        assert_eq!(
+            std::fs::read_to_string(&tracked).expect("restored tracked"),
+            "base\n",
+            "emptied tracked file gets its text back"
+        );
+        assert!(!new_empty.exists(), "emptied new file is left out");
         assert!(
             std::fs::symlink_metadata(&symlink_path).is_ok(),
-            "symlink must not be removed by remove_if_emptied"
+            "symlink must not be removed by settle_edit"
         );
         assert!(empty_target.exists());
         let log = Command::new("git")

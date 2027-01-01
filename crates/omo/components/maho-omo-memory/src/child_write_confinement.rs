@@ -6,21 +6,39 @@
 //! write is refused. The OS sandbox does not run under `sandbox: "off"`, an unavailable sandbox under
 //! `"auto"`, or on Windows; this filesystem policy holds everywhere. The composition registers it
 //! before its disabled gate, so it holds in a child that loads extensions with omo switched off.
+//!
+//! Inside the worktree it also keeps existing notes (#16207): `write` only creates files, a note marked
+//! `read_only: true` stays as it is, and only a dream changes `notes/facts/`. `revert_file` takes an edit
+//! back to the run's launch commit and `delete_file` deletes, so neither needs an empty `write`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use maho_ext_api::{ExtensionApi, FilesystemPolicy};
+use maho_ext_api::{ExtensionApi, FilesystemPolicy, ToolDefinition, ToolError, ToolResult};
 use maho_tools::FilesystemPolicyDecision;
 use maho_tools::filesystem_policy::FilesystemOperation;
 
 pub const CHILD_CONFINEMENT_LOADED_FILENAME: &str = "confinement-loaded";
+
+const FACTS_DIR: &str = "notes/facts/";
+const NEVER_DELETED: [&str; 2] = ["system/agreements.md", "system/boundaries.md"];
+const REVERT_FILE_TOOL_NAME: &str = "revert_file";
+const DELETE_FILE_TOOL_NAME: &str = "delete_file";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProtectionAction {
+    Create,
+    Change,
+    Delete,
+}
 
 #[derive(Clone)]
 struct Roots {
     root: PathBuf,
     commit_message: Option<PathBuf>,
     inputs: Vec<PathBuf>,
+    dream: bool,
+    base_sha: Option<String>,
 }
 
 impl Roots {
@@ -43,6 +61,72 @@ impl Roots {
             || self.inside_tree(target)
             || self.inputs.iter().any(|path| path.as_path() == target)
     }
+
+    fn repository_path(&self, target: &Path) -> Option<String> {
+        target
+            .strip_prefix(&self.root)
+            .ok()
+            .map(|relative| relative.to_string_lossy().replace('\\', "/"))
+    }
+
+    /// Why this run may not do that to a file it can reach, or `None`.
+    fn protection(&self, action: ProtectionAction, target: &Path) -> Option<String> {
+        if self.commit_message.as_deref() == Some(target) {
+            return (action == ProtectionAction::Delete).then(|| {
+                "The commit message file cannot be deleted or moved; overwrite it with `write`."
+                    .to_string()
+            });
+        }
+        let path = self.repository_path(target)?;
+        if !self.dream && path.to_ascii_lowercase().starts_with(FACTS_DIR) {
+            return Some(format!(
+                "{path}: only the facts writer and dreams change {FACTS_DIR}. Put what you learned into another note."
+            ));
+        }
+        if std::fs::symlink_metadata(target).is_err() {
+            return None;
+        }
+        if action == ProtectionAction::Create {
+            return Some(format!(
+                "{path} already exists, and `write` only creates new files. Change it with `edit`, take your changes back with `revert_file`, or remove it with `delete_file`."
+            ));
+        }
+        if action == ProtectionAction::Delete
+            && NEVER_DELETED.contains(&path.to_ascii_lowercase().as_str())
+        {
+            return Some(format!("{path} may not be deleted or moved."));
+        }
+        if std::fs::symlink_metadata(target).is_ok_and(|metadata| metadata.is_file())
+            && std::fs::read_to_string(target).is_ok_and(|content| is_read_only_note(&content))
+        {
+            return Some(format!(
+                "{path} is marked read_only: true and stays as it is."
+            ));
+        }
+        None
+    }
+}
+
+fn is_read_only_note(content: &str) -> bool {
+    let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
+    let header = memory_core::memfs::split_frontmatter(&normalized)
+        .map(|(header, _)| header)
+        .unwrap_or_default();
+    header.lines().any(|line| {
+        let Some(rest) = line.strip_prefix("read_only:") else {
+            return false;
+        };
+        let value = rest.trim();
+        let value = value
+            .strip_prefix('"')
+            .or_else(|| value.strip_prefix('\''))
+            .unwrap_or(value);
+        let value = value
+            .strip_suffix('"')
+            .or_else(|| value.strip_suffix('\''))
+            .unwrap_or(value);
+        value == "true"
+    })
 }
 
 const INPUT_ENV_NAMES: [&str; 8] = [
@@ -67,52 +151,73 @@ fn canonical_file(path: &Path) -> Option<PathBuf> {
     Some(parent.join(path.file_name()?))
 }
 
-/// The write policy of a reflection child, `None` in every other process. A child whose `MEMORY_DIR`
-/// cannot be resolved may write nothing.
-fn child_write_policy(read: impl Fn(&str) -> Option<String>) -> Option<FilesystemPolicy> {
-    if read("SENPI_MEMORY_REFLECTION").as_deref() != Some("1") {
-        return None;
-    }
+fn child_write_roots(read: &dyn Fn(&str) -> Option<String>) -> Option<Arc<Roots>> {
     let memory_dir = read("MEMORY_DIR").unwrap_or_default();
     let inputs: Vec<PathBuf> = INPUT_ENV_NAMES
         .iter()
         .filter_map(|name| read(name))
         .filter_map(|path| canonical_file(Path::new(&path)))
         .collect();
-    let roots = std::fs::canonicalize(&memory_dir).ok().map(|root| {
+    std::fs::canonicalize(&memory_dir).ok().map(|root| {
         Arc::new(Roots {
             root,
             commit_message: read("COMMIT_MESSAGE_PATH")
                 .and_then(|path| canonical_file(Path::new(&path))),
             inputs,
+            dream: read("SENPI_MEMORY_DREAM").as_deref() == Some("1"),
+            base_sha: read("MEMORY_BASE_SHA"),
         })
-    });
+    })
+}
+
+fn refusal_message(memory_dir: &str, target: &Path) -> String {
+    format!(
+        "Writes outside this run's memory worktree are refused: {} is not under MEMORY_DIR={memory_dir}. Make the change under MEMORY_DIR (the same repository-relative path), and the harness commits it.",
+        target.display()
+    )
+}
+
+fn policy_for_roots(roots: Option<Arc<Roots>>, memory_dir: String) -> FilesystemPolicy {
     let exclude_roots = roots.clone();
-    Some(FilesystemPolicy {
+    FilesystemPolicy {
         check: Arc::new(move |request| {
-            let allowed = match request.operation {
-                FilesystemOperation::Write => roots
-                    .as_ref()
-                    .is_some_and(|roots| roots.allows_write(&request.canonical_path)),
-                FilesystemOperation::Read | FilesystemOperation::Enumerate => roots
-                    .as_ref()
-                    .is_some_and(|roots| roots.allows_read(&request.canonical_path)),
-            };
-            let decision = if allowed {
-                FilesystemPolicyDecision::Allow
-            } else if request.operation == FilesystemOperation::Write {
-                FilesystemPolicyDecision::Deny {
-                    reason: format!(
-                        "Writes outside this run's memory worktree are refused: {} is not under MEMORY_DIR={memory_dir}. Make the change under MEMORY_DIR (the same repository-relative path), and the harness commits it.",
-                        request.canonical_path.display()
-                    ),
-                }
-            } else {
-                FilesystemPolicyDecision::Deny {
-                    reason: format!(
-                        "Reads outside this run's memory worktree and its input files are refused: {} is not under MEMORY_DIR={memory_dir}. For a memory file, read the same repository-relative path under MEMORY_DIR.",
-                        request.canonical_path.display()
-                    ),
+            let decision = match request.operation {
+                FilesystemOperation::Write => match roots.as_ref() {
+                    None => FilesystemPolicyDecision::Deny {
+                        reason: refusal_message(&memory_dir, &request.canonical_path),
+                    },
+                    Some(roots) => {
+                        if !roots.allows_write(&request.canonical_path) {
+                            FilesystemPolicyDecision::Deny {
+                                reason: refusal_message(&memory_dir, &request.canonical_path),
+                            }
+                        } else {
+                            let action = if request.tool_name == "write" {
+                                ProtectionAction::Create
+                            } else {
+                                ProtectionAction::Change
+                            };
+                            match roots.protection(action, &request.canonical_path) {
+                                Some(reason) => FilesystemPolicyDecision::Deny { reason },
+                                None => FilesystemPolicyDecision::Allow,
+                            }
+                        }
+                    }
+                },
+                FilesystemOperation::Read | FilesystemOperation::Enumerate => {
+                    let allowed = roots
+                        .as_ref()
+                        .is_some_and(|roots| roots.allows_read(&request.canonical_path));
+                    if allowed {
+                        FilesystemPolicyDecision::Allow
+                    } else {
+                        FilesystemPolicyDecision::Deny {
+                            reason: format!(
+                                "Reads outside this run's memory worktree and its input files are refused: {} is not under MEMORY_DIR={memory_dir}. For a memory file, read the same repository-relative path under MEMORY_DIR.",
+                                request.canonical_path.display()
+                            ),
+                        }
+                    }
                 }
             };
             Box::pin(async move { Ok(decision) })
@@ -128,7 +233,177 @@ fn child_write_policy(read: impl Fn(&str) -> Option<String>) -> Option<Filesyste
                 Err(_) => true,
             }
         })),
+    }
+}
+
+/// The write policy of a reflection child, `None` in every other process. A child whose `MEMORY_DIR`
+/// cannot be resolved may write nothing.
+fn child_write_policy(read: impl Fn(&str) -> Option<String>) -> Option<FilesystemPolicy> {
+    if read("SENPI_MEMORY_REFLECTION").as_deref() != Some("1") {
+        return None;
+    }
+    let memory_dir = read("MEMORY_DIR").unwrap_or_default();
+    let roots = child_write_roots(&read);
+    Some(policy_for_roots(roots, memory_dir))
+}
+
+fn real_target(root: &Path, path: &str) -> PathBuf {
+    let requested = Path::new(path);
+    let absolute = if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        root.join(requested)
+    };
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    let mut existing = absolute.as_path();
+    loop {
+        if let Ok(canonical) = std::fs::canonicalize(existing) {
+            let mut resolved = canonical;
+            for part in missing.iter().rev() {
+                resolved.push(part);
+            }
+            return resolved;
+        }
+        let Some(name) = existing.file_name() else {
+            return absolute;
+        };
+        missing.push(name.to_os_string());
+        match existing.parent() {
+            Some(parent) => existing = parent,
+            None => return absolute,
+        }
+    }
+}
+
+fn git_output(roots: &Roots, args: &[&str]) -> Result<Vec<u8>, String> {
+    let output = std::process::Command::new("git")
+        .arg("--literal-pathspecs")
+        .args(args)
+        .current_dir(&roots.root)
+        .output()
+        .map_err(|error| format!("git: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(output.stdout)
+}
+
+/// The file's content in the commit this run started from, or `None` when it is not in it.
+fn launch_content(roots: &Roots, relative: &str) -> Result<Option<Vec<u8>>, String> {
+    let Some(base_sha) = roots.base_sha.as_deref() else {
+        return Err("the run's launch commit is unknown".to_string());
+    };
+    let listed = git_output(roots, &["ls-tree", "-z", base_sha, "--", relative])?;
+    if listed.is_empty() {
+        return Ok(None);
+    }
+    let header_end = listed
+        .iter()
+        .position(|byte| *byte == b'\t')
+        .unwrap_or(listed.len());
+    let header = String::from_utf8_lossy(&listed[..header_end]).into_owned();
+    let mut parts = header.split(' ');
+    let _mode = parts.next();
+    let kind = parts.next().unwrap_or_default();
+    let id = parts.next().unwrap_or_default();
+    if kind != "blob" {
+        return Err(format!("{relative} is not a file."));
+    }
+    git_output(roots, &["cat-file", "blob", id]).map(Some)
+}
+
+fn revert_file(roots: &Roots, target: &Path) -> Result<String, String> {
+    if roots.commit_message.as_deref() == Some(target) {
+        return Err("The commit message file is not part of the memory repository.".to_string());
+    }
+    let Some(relative) = roots.repository_path(target) else {
+        return Err(refusal_message(&roots.root.to_string_lossy(), target));
+    };
+    if let Some(content) = launch_content(roots, &relative)? {
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        std::fs::write(target, content).map_err(|error| error.to_string())?;
+        return Ok(format!(
+            "Restored {relative} to what it was when this run started."
+        ));
+    }
+    if std::fs::symlink_metadata(target).is_err() {
+        return Err(format!(
+            "{relative} did not exist when this run started, and does not now."
+        ));
+    }
+    std::fs::remove_file(target).map_err(|error| error.to_string())?;
+    Ok(format!("Removed {relative}, which this run had created."))
+}
+
+fn delete_file(roots: &Roots, target: &Path) -> Result<String, String> {
+    if let Some(reason) = roots.protection(ProtectionAction::Delete, target) {
+        return Err(reason);
+    }
+    let Some(relative) = roots.repository_path(target) else {
+        return Err(refusal_message(&roots.root.to_string_lossy(), target));
+    };
+    let metadata =
+        std::fs::symlink_metadata(target).map_err(|_| format!("{relative} does not exist."))?;
+    if !metadata.is_file() {
+        return Err(format!("{relative} is not a file."));
+    }
+    std::fs::remove_file(target).map_err(|error| error.to_string())?;
+    Ok(format!("Deleted {relative}."))
+}
+
+fn file_tool_parameters() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "path": {
+                "type": "string",
+                "description": "Path of the file, absolute or relative to MEMORY_DIR"
+            }
+        },
+        "required": ["path"]
     })
+}
+
+fn file_tool(
+    name: &'static str,
+    description: &'static str,
+    roots: Arc<Roots>,
+    run: fn(&Roots, &Path) -> Result<String, String>,
+) -> ToolDefinition {
+    ToolDefinition::new(
+        name,
+        description,
+        file_tool_parameters(),
+        Arc::new(move |call| {
+            let roots = Arc::clone(&roots);
+            let path = call
+                .params
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            Box::pin(async move {
+                let Some(path) = path else {
+                    return Err(ToolError::Message(format!("{name}: `path` is required")));
+                };
+                let target = real_target(&roots.root, &path);
+                if !roots.allows_write(&target) {
+                    return Err(ToolError::Message(refusal_message(
+                        &roots.root.to_string_lossy(),
+                        &target,
+                    )));
+                }
+                run(&roots, &target)
+                    .map(ToolResult::text)
+                    .map_err(ToolError::Message)
+            })
+        }),
+    )
 }
 
 /// Registers the reflection child's write policy; a no-op outside such a child.
@@ -136,21 +411,38 @@ pub fn register_child_write_confinement(
     api: &mut ExtensionApi,
     read: impl Fn(&str) -> Option<String>,
 ) {
-    if let Some(policy) = child_write_policy(&read) {
-        api.register_filesystem_policy(policy);
-        if let Some(loaded) = read("COMMIT_MESSAGE_PATH")
-            .and_then(|path| canonical_file(Path::new(&path)))
-            .and_then(|path| {
-                path.parent()
-                    .map(|parent| parent.join(CHILD_CONFINEMENT_LOADED_FILENAME))
-            })
+    if read("SENPI_MEMORY_REFLECTION").as_deref() != Some("1") {
+        return;
+    }
+    let memory_dir = read("MEMORY_DIR").unwrap_or_default();
+    let roots = child_write_roots(&read);
+    api.register_filesystem_policy(policy_for_roots(roots.clone(), memory_dir));
+    if let Some(roots) = roots {
+        api.register_tool(file_tool(
+            REVERT_FILE_TOOL_NAME,
+            "Take back every change this run made to one memory file: restores it to its content at the start of the run, or removes it if this run created it.",
+            Arc::clone(&roots),
+            revert_file,
+        ));
+        api.register_tool(file_tool(
+            DELETE_FILE_TOOL_NAME,
+            "Delete one memory file.",
+            roots,
+            delete_file,
+        ));
+    }
+    if let Some(loaded) = read("COMMIT_MESSAGE_PATH")
+        .and_then(|path| canonical_file(Path::new(&path)))
+        .and_then(|path| {
+            path.parent()
+                .map(|parent| parent.join(CHILD_CONFINEMENT_LOADED_FILENAME))
+        })
+    {
+        let _ = std::fs::write(&loaded, "");
+        #[cfg(unix)]
         {
-            let _ = std::fs::write(&loaded, "");
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&loaded, std::fs::Permissions::from_mode(0o600));
-            }
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&loaded, std::fs::Permissions::from_mode(0o600));
         }
     }
 }
@@ -171,28 +463,46 @@ mod tests {
         .is_err()
     }
 
+    async fn refused_by(policy: &FilesystemPolicy, path: &Path, tool_name: &str) -> Option<String> {
+        check_filesystem_policy(
+            Some(&policy.check),
+            path,
+            FilesystemOperation::Write,
+            tool_name,
+        )
+        .await
+        .err()
+        .map(|error| error.to_string())
+    }
+
     async fn read_refused(policy: &FilesystemPolicy, path: &Path) -> bool {
         check_filesystem_policy(Some(&policy.check), path, FilesystemOperation::Read, "read")
             .await
             .is_err()
     }
 
-    fn policy_for(memory_dir: &Path, commit_message: &Path) -> FilesystemPolicy {
-        let values = [
-            ("SENPI_MEMORY_REFLECTION", "1".to_owned()),
-            ("MEMORY_DIR", memory_dir.to_string_lossy().into_owned()),
-            (
-                "COMMIT_MESSAGE_PATH",
-                commit_message.to_string_lossy().into_owned(),
+    fn roots_for(memory_dir: &Path, commit_message: &Path) -> Arc<Roots> {
+        Arc::new(Roots {
+            root: std::fs::canonicalize(memory_dir).expect("canonical memory dir"),
+            commit_message: Some(
+                commit_message
+                    .parent()
+                    .map(|parent| {
+                        std::fs::canonicalize(parent)
+                            .expect("canonical message parent")
+                            .join(commit_message.file_name().expect("message name"))
+                    })
+                    .expect("message parent"),
             ),
-        ];
-        child_write_policy(|name| {
-            values
-                .iter()
-                .find(|(key, _)| *key == name)
-                .map(|(_, value)| value.clone())
+            inputs: Vec::new(),
+            dream: false,
+            base_sha: None,
         })
-        .expect("reflection child policy")
+    }
+
+    fn policy_for(memory_dir: &Path, commit_message: &Path) -> FilesystemPolicy {
+        let roots = roots_for(memory_dir, commit_message);
+        policy_for_roots(Some(roots), memory_dir.to_string_lossy().into_owned())
     }
 
     #[test]
@@ -202,7 +512,7 @@ mod tests {
             Some(
                 std::env::current_dir()
                     .and_then(std::fs::canonicalize)
-                    .unwrap()
+                    .expect("cwd")
                     .join("commit-message.txt")
             )
         );
@@ -267,7 +577,7 @@ mod tests {
     async fn a_reflection_child_without_a_resolvable_worktree_writes_nothing() {
         let root = tempfile::tempdir().unwrap();
         let missing = root.path().join("missing");
-        let policy = policy_for(&missing, &root.path().join("commit-message.txt"));
+        let policy = policy_for_roots(None, missing.to_string_lossy().into_owned());
 
         assert!(refused(&policy, &missing.join("note.md")).await);
     }
@@ -376,5 +686,151 @@ mod tests {
         assert!(enumerate_refused(worktree.join(".git")).await);
         assert!(enumerate_refused(parent.clone()).await);
         assert!(enumerate_refused(session.clone()).await);
+    }
+
+    #[tokio::test]
+    async fn write_only_creates_and_read_only_notes_and_facts_stay_as_they_are() {
+        let root = tempfile::tempdir().unwrap();
+        let worktree = root.path().join("worktree");
+        let session = root.path().join("session");
+        std::fs::create_dir_all(worktree.join("notes/facts")).unwrap();
+        std::fs::create_dir_all(worktree.join("system")).unwrap();
+        std::fs::create_dir_all(&session).unwrap();
+        std::fs::write(
+            worktree.join("notes/locked.md"),
+            "---\ndescription: locked\nread_only: true\n---\nbody\n",
+        )
+        .unwrap();
+        std::fs::write(worktree.join("notes/topic.md"), "topic\n").unwrap();
+        std::fs::write(worktree.join("notes/facts/2026-12.md"), "- fact\n").unwrap();
+        let policy = policy_for(&worktree, &session.join("commit-message.txt"));
+
+        assert!(!refused(&policy, &worktree.join("notes/new.md")).await);
+        let reason = refused_by(&policy, &worktree.join("notes/topic.md"), "write")
+            .await
+            .expect("write on an existing note is refused");
+        assert!(reason.contains("already exists"), "{reason}");
+        assert!(
+            refused_by(&policy, &worktree.join("notes/topic.md"), "edit")
+                .await
+                .is_none(),
+            "an existing note is changed with edit"
+        );
+        let reason = refused_by(&policy, &worktree.join("notes/locked.md"), "edit")
+            .await
+            .expect("a read_only note stays");
+        assert!(reason.contains("read_only"), "{reason}");
+        let reason = refused_by(&policy, &worktree.join("notes/facts/2026-12.md"), "edit")
+            .await
+            .expect("only the facts writer and dreams change facts");
+        assert!(reason.contains("facts writer"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn a_dream_may_change_facts_and_delete_a_note_but_keeps_agreements() {
+        let root = tempfile::tempdir().unwrap();
+        let raw_worktree = root.path().join("worktree");
+        let session = root.path().join("session");
+        std::fs::create_dir_all(raw_worktree.join("notes/facts")).unwrap();
+        std::fs::create_dir_all(raw_worktree.join("system")).unwrap();
+        std::fs::create_dir_all(&session).unwrap();
+        let worktree = std::fs::canonicalize(&raw_worktree).expect("canonical worktree");
+        std::fs::write(worktree.join("notes/facts/2026-12.md"), "- fact\n").unwrap();
+        std::fs::write(worktree.join("system/agreements.md"), "- agreement\n").unwrap();
+        let roots = Arc::new(Roots {
+            dream: true,
+            ..(*roots_for(&worktree, &session.join("commit-message.txt"))).clone()
+        });
+        let policy = policy_for_roots(
+            Some(Arc::clone(&roots)),
+            worktree.to_string_lossy().into_owned(),
+        );
+
+        assert!(
+            refused_by(&policy, &worktree.join("notes/facts/2026-12.md"), "edit")
+                .await
+                .is_none()
+        );
+        assert!(
+            refused_by(&policy, &worktree.join("system/agreements.md"), "edit")
+                .await
+                .is_none(),
+            "agreements may be edited; only deletion is refused"
+        );
+        let reason = delete_file(&roots, &worktree.join("system/agreements.md"))
+            .expect_err("agreements may not be deleted");
+        assert!(reason.contains("may not be deleted"), "{reason}");
+        assert_eq!(
+            delete_file(&roots, &worktree.join("notes/facts/2026-12.md")).expect("delete"),
+            "Deleted notes/facts/2026-12.md."
+        );
+        assert!(!worktree.join("notes/facts/2026-12.md").exists());
+    }
+
+    #[test]
+    fn revert_file_restores_a_changed_note_and_removes_a_new_one() {
+        let root = tempfile::tempdir().unwrap();
+        let raw_repo = root.path().join("worktree");
+        let session = root.path().join("session");
+        std::fs::create_dir_all(&raw_repo).unwrap();
+        std::fs::create_dir_all(&session).unwrap();
+        let repo = std::fs::canonicalize(&raw_repo).expect("canonical repo");
+        let status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .expect("git init");
+        assert!(status.success());
+        std::fs::write(repo.join("notes.md"), "before\n").unwrap();
+        for args in [
+            vec!["add", "-A"],
+            vec![
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "commit",
+                "-qm",
+                "seed",
+            ],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&repo)
+                .status()
+                .expect("git");
+            assert!(status.success());
+        }
+        let base = String::from_utf8_lossy(
+            &std::process::Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&repo)
+                .output()
+                .expect("git rev-parse")
+                .stdout,
+        )
+        .trim()
+        .to_owned();
+        let roots = Arc::new(Roots {
+            base_sha: Some(base),
+            ..(*roots_for(&repo, &session.join("commit-message.txt"))).clone()
+        });
+        std::fs::write(repo.join("notes.md"), "after\n").unwrap();
+        std::fs::write(repo.join("fresh.md"), "new\n").unwrap();
+
+        assert_eq!(
+            revert_file(&roots, &repo.join("notes.md")).expect("revert"),
+            "Restored notes.md to what it was when this run started."
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("notes.md")).unwrap(),
+            "before\n"
+        );
+        assert_eq!(
+            revert_file(&roots, &repo.join("fresh.md")).expect("remove"),
+            "Removed fresh.md, which this run had created."
+        );
+        assert!(!repo.join("fresh.md").exists());
+        assert!(revert_file(&roots, &repo.join("fresh.md")).is_err());
     }
 }
