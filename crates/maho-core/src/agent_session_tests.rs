@@ -38332,6 +38332,142 @@ mod retry_cancellation_queue {
         session.dispose().await;
     }
 
+    /// A continuation has no `prompt()` caller to reject: a notice stranded behind its failed
+    /// compaction must surface as the continuation's error, and the stored rejection must not
+    /// outlive the turn.
+    #[tokio::test]
+    async fn a_continuation_rejects_when_its_failed_compaction_strands_a_notice() {
+        let (session, _requests) = retry_session_with(vec![answered("done")], 0, 0);
+        let mut extension = maho_ext_api::LoadedExtension::new(
+            "<inline:refused-continuation>",
+            session.cwd().into(),
+            Default::default(),
+        );
+        // The refusal is recorded while the run ends, as the turn's admission check does.
+        let weak = Arc::downgrade(&session.inner);
+        extension.handlers.insert(
+            maho_ext_api::EventKind::AgentEnd,
+            vec![Arc::new(move |_, _| {
+                if let Some(inner) = weak.upgrade() {
+                    let ending = AgentSession { inner };
+                    ending.state().required_compaction_admission_error =
+                        Some(RequiredCompactionError.to_string());
+                }
+                Box::pin(async { Ok(maho_ext_api::EventResult::None) })
+            })],
+        );
+        session
+            .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+                vec![extension],
+                Default::default(),
+                Default::default(),
+                test_extension_context(&session),
+            ))
+            .await;
+        session.with_session_manager_mut(|manager| {
+            manager
+                .append_message(serde_json::json!({"role":"user","content":"task","timestamp":0}));
+            manager.append_message(
+                serde_json::to_value(maho_ai::providers::faux::faux_assistant_message(
+                    "answer",
+                    Default::default(),
+                ))
+                .expect("assistant"),
+            );
+        });
+        session.rebuild_session_context().expect("context");
+        session
+            .follow_up("next task", None, Default::default())
+            .await
+            .expect("followup");
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            session.continue_session(),
+        )
+        .await
+        .expect("bounded continuation")
+        .expect_err("the stranded notice rejects the continuation");
+        assert_eq!(error.to_string(), RequiredCompactionError.to_string());
+        assert_eq!(
+            session.state().agent_end_continuation,
+            Some("required-compaction")
+        );
+        assert!(
+            session
+                .state()
+                .required_compaction_admission_error
+                .is_none()
+        );
+        session.dispose().await;
+    }
+
+    /// A wake turn has no `prompt()` caller to reject: a notice stranded behind its failed
+    /// compaction must surface as a `ContinuationError`, and the stored rejection must not
+    /// outlive the turn.
+    #[tokio::test]
+    async fn a_wake_turn_reports_a_notice_stranded_by_its_failed_compaction() {
+        let (session, _requests) = retry_session_with(vec![answered("done")], 0, 0);
+        let mut extension = maho_ext_api::LoadedExtension::new(
+            "<inline:refused-wake>",
+            session.cwd().into(),
+            Default::default(),
+        );
+        let weak = Arc::downgrade(&session.inner);
+        extension.handlers.insert(
+            maho_ext_api::EventKind::AgentEnd,
+            vec![Arc::new(move |_, _| {
+                if let Some(inner) = weak.upgrade() {
+                    let ending = AgentSession { inner };
+                    ending.state().required_compaction_admission_error =
+                        Some(RequiredCompactionError.to_string());
+                }
+                Box::pin(async { Ok(maho_ext_api::EventResult::None) })
+            })],
+        );
+        session
+            .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+                vec![extension],
+                Default::default(),
+                Default::default(),
+                test_extension_context(&session),
+            ))
+            .await;
+        let (error_tx, mut errors) = tokio::sync::mpsc::unbounded_channel();
+        let _errors = session.subscribe(Arc::new(move |event| {
+            if let AgentSessionEvent::ContinuationError { error_message } = event {
+                let _ = error_tx.send(error_message.clone());
+            }
+        }));
+        let actions = SessionExtensionActions(Arc::downgrade(&session.inner));
+        let _receipt = maho_ext_api::ExtensionActions::send_message_with_receipt(
+            &actions,
+            maho_ext_api::CustomMessage {
+                custom_type: "omo-senpi:wake".to_owned(),
+                content: vec![maho_tools::definition::ToolContent::text("first notice")],
+                display: false,
+                details: None,
+            },
+            maho_ext_api::SendMessageOptions {
+                trigger_turn: true,
+                deliver_as: Some(maho_ext_api::DeliverAs::Steer),
+            },
+        )
+        .expect("accepted wake");
+        let error = tokio::time::timeout(std::time::Duration::from_secs(5), errors.recv())
+            .await
+            .expect("the stranded notice is reported")
+            .expect("error sender");
+        assert_eq!(error, RequiredCompactionError.to_string());
+        assert!(!session.agent_run_active.load(Ordering::SeqCst));
+        assert!(
+            session
+                .state()
+                .required_compaction_admission_error
+                .is_none()
+        );
+        session.dispose().await;
+    }
+
     /// Records `last_agent_end_continuation()` from every AgentStart/AgentSettled the session runs.
     async fn observe_continuations(session: &AgentSession) -> RecordedContinuations {
         let observed = RecordedContinuations::default();

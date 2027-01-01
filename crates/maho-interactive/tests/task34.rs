@@ -11,7 +11,8 @@ use maho_interactive::components::ask_user_question::{
     AskUserQuestionComponent, AskUserQuestionOptions,
 };
 use maho_interactive::components::ask_user_question_state::{
-    NOT_ANSWERED_NOTICE, QuestionDraft, QuestionRequest, QuestionResponse, format_countdown_label,
+    NOT_ANSWERED_NOTICE, QuestionDraft, QuestionFocus, QuestionRequest, QuestionResponse,
+    format_countdown_label,
 };
 use maho_interactive::components::first_time_setup::{
     FirstTimeSetupComponent, FirstTimeSetupOptions, FirstTimeSetupResult,
@@ -175,6 +176,63 @@ fn ask_user_enter_submits_a_one_question_multi_select_card() {
     component.handle_input("\r");
     let response = captured.borrow().clone().expect("Enter submits");
     assert_eq!(response.answers["q0"].selected, ["A", "B"]);
+}
+
+/// senpi#8211: the draft a multi-select card reports while a note is typed carries the ticked
+/// options beside the note; a single-select draft carries the typed answer without any tick.
+#[test]
+fn ask_user_draft_carries_a_multi_select_note_with_its_ticks() {
+    let _keybindings = install_keybindings();
+    let drafts = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&drafts);
+    let mut options = AskUserQuestionOptions::new(theme());
+    options.on_progress = Some(Box::new(move |draft: &QuestionDraft| {
+        sink.borrow_mut().push(draft.clone());
+    }));
+    let mut component =
+        AskUserQuestionComponent::new(multi_select_request(1), Box::new(|_response| {}), options);
+
+    // Space ticks A; typing opens the note editor with that character and keeps the tick.
+    component.handle_input(" ");
+    component.handle_input("S");
+    component.handle_input("S");
+    let multi = drafts
+        .borrow()
+        .last()
+        .cloned()
+        .expect("a draft was reported");
+    let answer = multi.answers.get("q0").expect("q0 draft answer");
+    assert_eq!(answer.selected, ["A"]);
+    assert_eq!(answer.text.as_deref(), Some("SS"));
+
+    let drafts = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&drafts);
+    let mut options = AskUserQuestionOptions::new(theme());
+    options.on_progress = Some(Box::new(move |draft: &QuestionDraft| {
+        sink.borrow_mut().push(draft.clone());
+    }));
+    let single: QuestionRequest = serde_json::from_value(serde_json::json!({
+        "requestId": "single",
+        "questions": [{"id": "q0", "header": "Q0", "question": "Pick?", "multiSelect": false,
+            "options": [{"label": "A"}, {"label": "B"}]}],
+        "waitForAnswer": true, "timeoutMs": 0
+    }))
+    .expect("request");
+    let mut component = AskUserQuestionComponent::new(single, Box::new(|_response| {}), options);
+    component.state.activate_option("q0", "A");
+    component.state.focus = QuestionFocus::OwnAnswer;
+    component.handle_input("S");
+    let single_draft = drafts
+        .borrow()
+        .last()
+        .cloned()
+        .expect("a draft was reported");
+    let answer = single_draft.answers.get("q0").expect("q0 draft answer");
+    assert!(
+        answer.selected.is_empty(),
+        "a single-select draft carries no ticks"
+    );
+    assert_eq!(answer.text.as_deref(), Some("S"));
 }
 
 #[test]

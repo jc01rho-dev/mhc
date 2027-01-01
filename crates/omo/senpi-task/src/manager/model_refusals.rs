@@ -11,7 +11,7 @@ use crate::manager::credential_failure::{
     is_credential_failure, is_model_not_found, runtime_fallback_candidates,
     terminal_failure_message, usage_limit_scope,
 };
-use crate::manager::parent_model_fallback::base_selector;
+use crate::senpi::split_model_decorators;
 use crate::state::{ModelRefusal, ModelRefusalReason, ParentModelFallbackReason, TaskRecord};
 
 pub const MODEL_CHAIN_EXHAUSTED: &str = "model_chain_exhausted";
@@ -92,7 +92,7 @@ pub fn build_model_refusal(
         at.clone(),
     );
     ModelRefusal {
-        model: base_selector(model).to_string(),
+        model: split_model_decorators(model, false).base,
         reason,
         detail: excerpt.detail,
         resets: excerpt.resets,
@@ -256,6 +256,28 @@ mod tests {
             "Every designated model for category \"deep\" was refused, and a child never runs on any other model:"
         ));
         assert!(message.contains("- anthropic/primary: usage limit (resets 3:20am)"));
+    }
+
+    #[test]
+    fn a_refusal_keeps_a_tag_behind_a_colon_as_part_of_the_models_name() {
+        for (selector, expected) in [
+            (
+                "ollama/deepseek-v4.1-flash:1214",
+                "ollama/deepseek-v4.1-flash:1214",
+            ),
+            (
+                "ollama/deepseek-v4.1-flash:1214:high",
+                "ollama/deepseek-v4.1-flash:1214",
+            ),
+        ] {
+            let refusal = build_model_refusal(
+                selector,
+                ModelRefusalReason::UsageLimit,
+                Some("weekly usage limit"),
+                "t0".to_string(),
+            );
+            assert_eq!(refusal.model, expected, "{selector}");
+        }
     }
 
     #[test]

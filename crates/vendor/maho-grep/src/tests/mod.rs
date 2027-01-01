@@ -5,4 +5,5 @@ mod context_and_columns;
 mod corpus;
 mod identity_access;
 mod ordering;
+mod perf_regression;
 mod regex_and_filters;

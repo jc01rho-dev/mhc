@@ -22,7 +22,8 @@ use super::super::types::{
 };
 use super::super::utils::output_capture::{OutputCapture, OutputCaptureHandlers};
 use crate::shell_lookup::{
-    configured_bash, find_system_unix_bash, find_system_windows_bash, shell_behind_git_launcher,
+    SYSTEM_SHELL, configured_bash, find_system_unix_bash, find_system_windows_bash,
+    shell_behind_git_launcher,
 };
 
 const MAX_TIMEOUT_MS: u64 = 2_147_483_647;
@@ -416,7 +417,7 @@ pub(super) fn run_command_bounded(
 pub(crate) fn get_shell_config(
     custom_shell_path: Option<&str>,
 ) -> Result<ShellConfig, ExecutionError> {
-    if let Some(custom) = custom_shell_path {
+    if let Some(custom) = custom_shell_path.filter(|path| *path != SYSTEM_SHELL) {
         if path_exists(custom) {
             return ok(get_bash_shell_config(custom));
         }
@@ -456,7 +457,7 @@ pub(crate) fn get_shell_config(
     })
 }
 
-/// `getShellEnv(baseEnv, extraEnv, inheritEnv)`.
+/// `getShellEnv(baseEnv, extraEnv, inheritEnv)`. A `null` in `extra_env` removes the variable.
 fn get_shell_env(
     base_env: Option<&std::collections::BTreeMap<String, String>>,
     extra_env: Option<&serde_json::Map<String, serde_json::Value>>,
@@ -475,8 +476,14 @@ fn get_shell_env(
     }
     if let Some(extra_env) = extra_env {
         for (key, value) in extra_env {
-            if let Some(value) = value.as_str() {
-                result.insert(key.clone(), value.to_string());
+            match value {
+                serde_json::Value::String(value) => {
+                    result.insert(key.clone(), value.clone());
+                }
+                serde_json::Value::Null => {
+                    result.remove(key);
+                }
+                _ => {}
             }
         }
     }
@@ -1869,6 +1876,33 @@ mod parity_tests {
             env,
             std::collections::BTreeMap::from([("EXTRA".into(), "visible".into())])
         );
+    }
+
+    #[test]
+    fn a_null_override_removes_a_base_variable_and_other_values_are_ignored() {
+        // Given: a base with two variables and an override that removes one of them.
+        let base = std::collections::BTreeMap::from([
+            ("MAHO_NULL_OVERRIDE_GONE".into(), "gone".into()),
+            ("MAHO_NULL_OVERRIDE_KEPT".into(), "kept".into()),
+        ]);
+        let extra = serde_json::Map::from_iter([
+            ("MAHO_NULL_OVERRIDE_GONE".into(), serde_json::json!(null)),
+            ("MAHO_NULL_OVERRIDE_SET".into(), serde_json::json!("set")),
+            ("MAHO_NULL_OVERRIDE_NUMBER".into(), serde_json::json!(1)),
+        ]);
+        // When: the environment is inherited with the overrides applied.
+        let env = get_shell_env(Some(&base), Some(&extra), true);
+        // Then: a null removes the variable, a string sets it, and anything else is ignored.
+        assert_eq!(env.get("MAHO_NULL_OVERRIDE_GONE"), None);
+        assert_eq!(
+            env.get("MAHO_NULL_OVERRIDE_KEPT").map(String::as_str),
+            Some("kept")
+        );
+        assert_eq!(
+            env.get("MAHO_NULL_OVERRIDE_SET").map(String::as_str),
+            Some("set")
+        );
+        assert_eq!(env.get("MAHO_NULL_OVERRIDE_NUMBER"), None);
     }
 
     #[test]

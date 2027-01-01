@@ -8,6 +8,21 @@
 
 use std::collections::BTreeMap;
 
+/// The variables one session owns: the eval kernels and the host daemon both drop an inherited
+/// value of another session, so a name added to one list only would leak the value of another
+/// session.
+pub const SESSION_ENV: [&str; 9] = [
+    "PI_SESSION_ID",
+    "PI_SESSION_FILE",
+    "PI_SESSION_CWD",
+    "PI_GOAL_STORE_FILE",
+    "PI_PROVIDER",
+    "PI_MODEL",
+    "PI_REASONING_LEVEL",
+    "OMO_BROWSER_ENGINE",
+    "SENPI_KERNEL_BASH",
+];
+
 const SUFFIXES: [&str; 11] = [
     "_TOKEN",
     "_SECRET",

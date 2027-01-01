@@ -1220,8 +1220,10 @@ pub struct InteractiveMode {
     pub terminal_title: Option<String>,
     /// senpi `setProgramStatus`: the latest extension report the host has not written yet.
     pending_program_status: Option<Option<maho_ext_api::ProgramStatus>>,
-    /// senpi `ui.terminal.write("\x07")` on ask-user question arrival, written by the host on the next frame.
-    pending_bell: bool,
+    /// Bytes for the terminal itself, written by the host on the next frame: the bell of an arriving question
+    /// (senpi `ui.terminal.write("\x07")`) and OSC 52 copies. While the UI runs, the process-wide stdout
+    /// writer leads to the debug log.
+    pending_terminal_writes: String,
     /// senpi `activeToolExecutions` (insertion-ordered) and `activeToolExecutionTerminalTitle`.
     active_tool_executions: Vec<(String, String)>,
     active_tool_execution_terminal_title: Option<String>,
@@ -1843,11 +1845,29 @@ impl InteractiveMode {
             self.install_native_tool_renderers(name, renderers);
         }
     }
-    pub(crate) fn set_terminal_dimensions(&self, columns: usize, rows: usize) {
-        self.terminal_dimensions.set((
-            u16::try_from(columns).unwrap_or(u16::MAX),
-            u16::try_from(rows).unwrap_or(u16::MAX),
-        ));
+    pub fn set_terminal_dimensions(&self, columns: u16, rows: u16) {
+        self.terminal_dimensions.set((columns, rows));
+    }
+    /// The columns a mounted, visible side column leaves for the transcript and the dock. Callers
+    /// pass the terminal width; the fullscreen layout hands its chat viewport the pane width itself
+    /// and renders `render_document`/`render_dock` directly, so the subtraction happens once here.
+    fn transcript_width(&self, terminal: usize) -> usize {
+        // A fullscreen renderer borrows itself for the whole frame while it renders the mode, so
+        // ask it only while it is free; a mounted column exists only in fullscreen.
+        let fullscreen = self
+            .mounted_renderer
+            .as_ref()
+            .and_then(std::rc::Weak::upgrade)
+            .is_some_and(|renderer| match renderer.try_borrow() {
+                Ok(renderer) => !renderer.is_regular(),
+                Err(_) => self.mounted_side_column.is_some(),
+            });
+        match &self.side_column {
+            Some(column) if fullscreen && terminal >= column.min_columns => terminal
+                .saturating_sub((column.width)(terminal))
+                .max(column.min_transcript_columns.min(terminal)),
+            _ => terminal,
+        }
     }
     /// An aborted run may never emit `AgentEnd`; move the scrollback hold to `until-input`
     /// there too so it cannot stay armed past the turn (#2836).
@@ -1873,7 +1893,7 @@ impl InteractiveMode {
         }
     }
 
-    pub(crate) fn set_mounted_renderer(
+    pub fn set_mounted_renderer(
         &mut self,
         renderer: Rc<RefCell<crate::tui_renderer::InteractiveTui>>,
     ) {
@@ -3863,7 +3883,7 @@ impl InteractiveMode {
             widgets: Vec::new(),
             terminal_title: None,
             pending_program_status: None,
-            pending_bell: false,
+            pending_terminal_writes: String::new(),
             markdown_transformers: built_in_markdown_transformers.clone(),
             built_in_markdown_transformers,
             reveal: crate::streaming_reveal::StreamingRevealController::new(smooth, fps, hide),
@@ -7213,9 +7233,11 @@ impl InteractiveMode {
     pub fn take_pending_selection_copy(&mut self) -> bool {
         std::mem::take(&mut self.pending_selection_copy)
     }
-    /// A pending terminal bell (BEL) for the loop that owns the terminal.
-    pub fn take_pending_bell(&mut self) -> bool {
-        std::mem::take(&mut self.pending_bell)
+    /// Sends what waits for the terminal, called by the loop that owns it.
+    pub fn flush_terminal_writes(&mut self, terminal: &mut dyn maho_tui::terminal::Terminal) {
+        if !self.pending_terminal_writes.is_empty() {
+            terminal.write(&std::mem::take(&mut self.pending_terminal_writes));
+        }
     }
     /// senpi: `if (opts?.notifyArrival !== false && settingsManager.getAskUserSettings().bell) terminal.write("\x07")`.
     /// Native questions carry no host `askedAtMs`, so every in-process arrival is new.
@@ -7224,7 +7246,7 @@ impl InteractiveMode {
             .session
             .with_settings_manager(|settings| settings.get_ask_user_settings().bell)
         {
-            self.pending_bell = true;
+            self.pending_terminal_writes.push('\x07');
         }
     }
     /// A `/settings` `tuiMode`/`terminalMouse` change for the host loop (senpi `switchTuiMode`):
@@ -9584,7 +9606,7 @@ impl InteractiveMode {
         match result {
             Ok(sequence) => {
                 if let Some(sequence) = sequence {
-                    maho_tui::process_stdio::stdout_write(&sequence);
+                    self.pending_terminal_writes.push_str(&sequence);
                 }
                 match flash {
                     CopyFlash::Status(message) => self.show_status(message),
@@ -9689,25 +9711,25 @@ impl InteractiveMode {
                 }
                 applied
             },
-            |mode, applied| {
-                mode.clipboard_blocks_submission = false;
-                for result in applied {
-                    match result {
-                        Ok(CopyOutcome::Copied(sequence)) => {
-                            if let Some(sequence) = sequence {
-                                maho_tui::process_stdio::stdout_write(&sequence);
-                            }
-                            mode.show_status("Copied selected message to clipboard".into());
-                        }
-                        Ok(CopyOutcome::Empty) => {
-                            mode.show_error("Selected entry has no text to copy")
-                        }
-                        Err(error) => mode.show_error(&error),
-                    }
-                }
-            },
+            |mode, applied| mode.finish_tree_copies(applied),
         );
         true
+    }
+
+    fn finish_tree_copies(&mut self, applied: Vec<Result<CopyOutcome, String>>) {
+        self.clipboard_blocks_submission = false;
+        for result in applied {
+            match result {
+                Ok(CopyOutcome::Copied(sequence)) => {
+                    if let Some(sequence) = sequence {
+                        self.pending_terminal_writes.push_str(&sequence);
+                    }
+                    self.show_status("Copied selected message to clipboard".into());
+                }
+                Ok(CopyOutcome::Empty) => self.show_error("Selected entry has no text to copy"),
+                Err(error) => self.show_error(&error),
+            }
+        }
     }
 
     fn park_tree_navigation(
@@ -17469,6 +17491,7 @@ impl InteractiveMode {
         self.drain_events();
         self.tick(self.clock.elapsed().as_secs_f64() * 1000.0);
         self.reuse_cached_document = false;
+        let width = self.transcript_width(width);
         let rendered = (self.render_document_frame(width), self.render_dock(width));
         self.finish_render_frame();
         rendered
@@ -17481,6 +17504,7 @@ impl InteractiveMode {
         dock_follows_document: bool,
     ) -> Option<(usize, Vec<String>)> {
         let reuse = std::mem::take(&mut self.reuse_cached_document);
+        let width = self.transcript_width(width);
         let (cached_width, doc_len) = self.cached_document_meta?;
         if !reuse
             || cached_width != width
@@ -19062,5 +19086,91 @@ mod tests {
             prepare_import_destination(&free, &session_dir).expect("free destination"),
             session_dir.join("other.jsonl")
         );
+    }
+
+    /// Builds a mode for the copy-frame tests: no extension UI and no provider call.
+    async fn copy_frame_mode() -> InteractiveMode {
+        use maho_test_support::{faux::FauxScript, faux_session::FauxSession};
+        struct Host;
+        impl maho_tui::components::editor::EditorTuiHost for Host {
+            fn request_render(&self) {}
+            fn terminal_rows(&self) -> usize {
+                24
+            }
+        }
+        let handle = FauxSession::new(FauxScript {
+            name: "copy-frame".into(),
+            prompt: String::new(),
+            responses: vec![],
+        })
+        .run_native_handle()
+        .await
+        .expect("private session");
+        InteractiveMode::new(
+            std::sync::Arc::new(handle.agent_session().clone()),
+            crate::theme::Theme::builtin("dark", crate::theme::ColorMode::Truecolor)
+                .expect("theme"),
+            std::rc::Rc::new(Host),
+        )
+    }
+
+    /// Records what the UI writes to the terminal that owns it.
+    #[derive(Default)]
+    struct RecordingTerminal {
+        writes: String,
+    }
+    impl maho_tui::terminal::Terminal for RecordingTerminal {
+        fn start(
+            &mut self,
+            _on_input: maho_tui::terminal::InputHandler,
+            _on_resize: maho_tui::terminal::ResizeHandler,
+        ) {
+        }
+        fn stop(&mut self) -> Result<(), maho_tui::terminal::TerminalError> {
+            Ok(())
+        }
+        fn drain_input(&mut self, _max_ms: u64, _idle_ms: u64) {}
+        fn write(&mut self, data: &str) {
+            self.writes.push_str(data);
+        }
+        fn columns(&self) -> u16 {
+            80
+        }
+        fn rows(&self) -> u16 {
+            24
+        }
+        fn kitty_protocol_active(&self) -> bool {
+            false
+        }
+        fn move_by(&mut self, _lines: i64) {}
+        fn hide_cursor(&mut self) {}
+        fn show_cursor(&mut self) {}
+        fn clear_line(&mut self) {}
+        fn clear_from_cursor(&mut self) {}
+        fn clear_screen(&mut self) {}
+        fn set_title(&mut self, _title: &str) {}
+        fn set_progress(&mut self, _active: bool) {}
+    }
+
+    /// senpi writes OSC 52 on the terminal the UI owns: a copy frame waits in the mode and the host
+    /// writes it once, never through process stdout.
+    #[tokio::test]
+    async fn osc52_copy_frames_wait_for_the_terminal_the_ui_owns() {
+        let frame = "\x1b]52;c;aGVsbG8=\x07";
+        let mut mode = copy_frame_mode().await;
+        let mut terminal = RecordingTerminal::default();
+
+        mode.finish_text_copy(
+            Ok(Some(frame.to_string())),
+            CopyFlash::Status("Copied!".into()),
+        );
+        mode.flush_terminal_writes(&mut terminal);
+        mode.flush_terminal_writes(&mut terminal);
+        assert_eq!(terminal.writes, frame);
+
+        mode.finish_tree_copies(vec![Ok(CopyOutcome::Copied(Some(frame.to_string())))]);
+        mode.flush_terminal_writes(&mut terminal);
+        mode.flush_terminal_writes(&mut terminal);
+        assert_eq!(terminal.writes, format!("{frame}{frame}"));
     }
 }

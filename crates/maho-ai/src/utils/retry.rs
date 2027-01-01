@@ -91,6 +91,12 @@ fn quota_exhaustion_patterns() -> Vec<String> {
         "billing",
         "credits_required",
         "credits are required",
+        // Anthropic Console spend limits (senpi#3637): 400 invalid_request_error when an account
+        // or workspace hits its configured limit, and 429 rate_limit_error carrying
+        // details.error_code enforced_spend_limit_reached when the org hits its tier spend cap.
+        "enforced_spend_limit_reached",
+        r"reached your specified (?:workspace )?API usage limits",
+        r"reached your API usage limits",
     ]);
     patterns.extend(owned(USAGE_LIMIT_EXHAUSTION.markers));
     patterns.push(regex::escape(ANTHROPIC_THIRD_PARTY_BILLING_MARKER));
@@ -192,6 +198,7 @@ static RETRYABLE_PROVIDER_ERROR_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
         "getaddrinfo",
         "ENOTFOUND",
         "EAI_AGAIN",
+        "ETIMEDOUT",
         "upstream.?connect",
         "upstream.?unavailable",
         "reset before headers",
@@ -1335,6 +1342,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn classifies_connect_timeouts_as_retryable_and_leaves_ambiguous_send_errors_unclassified() {
+        for message in [
+            "error sending request for url (https://api.example.com/v1/messages): connection timed out",
+            "error sending request for url (https://api.example.com/v1/messages) through the proxy http://127.0.0.1:8080: operation timed out",
+            "ETIMEDOUT",
+        ] {
+            let assistant = error_message(message);
+            assert!(
+                is_retryable_error_message(message),
+                "connect timeout must be retryable: {message}"
+            );
+            assert!(
+                is_retryable_assistant_error(&assistant),
+                "assistant connect timeout must be retryable: {message}"
+            );
+            assert!(
+                !is_provider_stream_stall_error(&assistant),
+                "connect timeout is not a stream stall: {message}"
+            );
+        }
+        assert_eq!(
+            classify_error_message(
+                "error sending request for url (https://api.example.com/v1/messages)"
+            ),
+            ErrorMessageClass::Unknown,
+            "bare send error (which may happen after the body went out) must not be blindly retried"
+        );
+    }
+
     /// "matches Claude Agent SDK session lock contention"
     #[test]
     fn matches_claude_agent_sdk_session_lock_contention() {
@@ -1560,6 +1597,22 @@ mod tests {
         assert!(!is_retryable_assistant_error(&error_message(
             credits_required
         )));
+    }
+
+    /// senpi#3637: Anthropic's three documented spend-limit refusals are terminal quota
+    /// exhaustion, so a spent key does not burn same-model retries.
+    #[test]
+    fn keeps_anthropic_spend_limit_errors_non_retryable() {
+        for message in [
+            r#"400 {"type":"error","error":{"type":"invalid_request_error","message":"You have reached your specified API usage limits. You will regain access on 2026-11-01 at 00:00 UTC."}}"#,
+            r#"400 {"type":"error","error":{"type":"invalid_request_error","message":"You have reached your specified workspace API usage limits. You will regain access on 2026-11-01 at 00:00 UTC."}}"#,
+            r#"429 {"type":"error","error":{"type":"rate_limit_error","message":"You have reached your API usage limits: your organization has crossed its monthly API usage threshold.","details":{"error_code":"enforced_spend_limit_reached"}}}"#,
+        ] {
+            assert!(
+                !is_retryable_assistant_error(&error_message(message)),
+                "{message}"
+            );
+        }
     }
 
     /// "classifies assistant error messages"

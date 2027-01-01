@@ -280,6 +280,7 @@ mod tests {
             mcp_registration_identity(&[entry("a", Some("changed"))], None)
         );
         let catalog = crate::catalog_cache::McpCachedServerCatalog {
+            folder_free_hash: None,
             modern: false,
             config_hash: "h".into(),
             credential_identity: None,
