@@ -4238,9 +4238,9 @@
       },
       {
         "path": "scripts/typescript/check-no-excuse-rules.ts",
-        "bytes": 15752,
-        "sha256": "b6fd35e57d9f331b5e63c94ebbe8f2715409eafc4b300dc09f7d94a499183649",
-        "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/programming/scripts/typescript/check-no-excuse-rules.ts"
+        "bytes": 16187,
+        "sha256": "faaf568a975ed808cfa56b5f3b74ae21cf64aaee016392b5885707cc6d2ca1cb",
+        "source": "mhc clean-room (base lazycodex@75b01747 MIT where present); omo 73faf144d reports a missing typescript instead of auto-installing: skills/programming/scripts/typescript/check-no-excuse-rules.ts"
       },
       {
         "path": "scripts/typescript/check-test-junk-rules.ts",
