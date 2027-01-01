@@ -30,7 +30,7 @@ use crate::lockfile_policy::{
     CredentialStoreBusyError, FILE_STORAGE_LOCK_RETRY_BUDGET_MS, FILE_STORAGE_SYNC_LOCK_BUDGET_MS,
     acquire_lock_async, acquire_lock_sync,
 };
-use crate::paths::{get_file_content_revision, normalize_path};
+use crate::paths::{content_revision, get_file_content_revision, normalize_path};
 use crate::resolve_config_value::{is_command_config_value, resolve_config_value};
 use crate::text::strip_bom;
 
@@ -1157,6 +1157,15 @@ impl ReadOnlyAuthStorage {
 
 type RefreshLocks = std::sync::Mutex<HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>>;
 
+/// What the in-memory snapshot was last loaded from (senpi#6511). `Unloaded` also stands for a
+/// failed load, so the next reader tries again; `Loaded(None)` is a store loaded with no auth.json
+/// present, which is a settled state rather than a reason to reload every time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ReadRevision {
+    Unloaded,
+    Loaded(Option<String>),
+}
+
 pub struct AuthStorage {
     storage: AuthStorageBackend,
     auth_path: Option<String>,
@@ -1169,7 +1178,10 @@ pub struct AuthStorage {
     taken_notices: std::sync::Mutex<std::collections::HashSet<String>>,
     replacements: std::sync::Mutex<HashMap<String, CredentialReplacement>>,
     /// The auth.json content revision the in-memory snapshot was last read from (senpi#6511).
-    read_revision: std::sync::Mutex<Option<String>>,
+    read_revision: std::sync::Mutex<ReadRevision>,
+    /// Serializes loads so `data` and `read_revision` move together, and an older load can never
+    /// overwrite a newer snapshot after a newer revision was recorded.
+    load_lock: std::sync::Mutex<()>,
     pub(crate) account_mutation: tokio::sync::Mutex<()>,
     refresh_locks: RefreshLocks,
 }
@@ -1198,7 +1210,8 @@ impl AuthStorage {
             notices: std::sync::Mutex::new(Vec::new()),
             taken_notices: std::sync::Mutex::new(std::collections::HashSet::new()),
             replacements: std::sync::Mutex::new(HashMap::new()),
-            read_revision: std::sync::Mutex::new(None),
+            read_revision: std::sync::Mutex::new(ReadRevision::Unloaded),
+            load_lock: std::sync::Mutex::new(()),
             account_mutation: tokio::sync::Mutex::new(()),
             refresh_locks: std::sync::Mutex::new(HashMap::new()),
         };
@@ -1236,7 +1249,8 @@ impl AuthStorage {
             notices: std::sync::Mutex::new(Vec::new()),
             taken_notices: std::sync::Mutex::new(std::collections::HashSet::new()),
             replacements: std::sync::Mutex::new(HashMap::new()),
-            read_revision: std::sync::Mutex::new(None),
+            read_revision: std::sync::Mutex::new(ReadRevision::Unloaded),
+            load_lock: std::sync::Mutex::new(()),
             account_mutation: tokio::sync::Mutex::new(()),
             refresh_locks: std::sync::Mutex::new(HashMap::new()),
         };
@@ -1413,30 +1427,39 @@ impl AuthStorage {
     /// A load writes nothing back; a `linked_signin` refusal is recorded but never overwrites the parsed
     /// snapshot. senpi#7815.
     pub fn reload(&self) {
+        let _load = self
+            .load_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let linked = self.refuse_linked().is_err();
         let mut skipped = None;
-        let result: Result<(AuthStorageData, bool, bool), String> = match &self.storage {
-            AuthStorageBackend::File(backend) => backend.with_lock(|current| {
-                let (data, repaired, migrated, moved_skip) = Self::parse_storage_load(current)?;
-                skipped = moved_skip;
-                if migrated && !linked {
-                    backup_auth_file(self.auth_path.as_deref(), current);
-                }
-                if (repaired || migrated) && !linked {
-                    Ok((
-                        (data.clone(), repaired, migrated),
-                        Some(serialize_auth_data(&data)),
-                    ))
-                } else {
-                    Ok(((data, repaired, migrated), None))
-                }
-            }),
-            AuthStorageBackend::InMemory(backend) => backend.with_lock(|current| {
-                let (data, repaired, migrated, moved_skip) = Self::parse_storage_load(current)?;
-                skipped = moved_skip;
-                Ok(((data, repaired, migrated), None))
-            }),
-        };
+        let result: Result<(AuthStorageData, bool, bool, ReadRevision), String> =
+            match &self.storage {
+                AuthStorageBackend::File(backend) => backend.with_lock(|current| {
+                    // The revision is computed from the bytes this load actually read (or the
+                    // serialized bytes it writes back) under the store's lock, so it can never name
+                    // content newer than the snapshot.
+                    let (data, repaired, migrated, moved_skip) = Self::parse_storage_load(current)?;
+                    skipped = moved_skip;
+                    if migrated && !linked {
+                        backup_auth_file(self.auth_path.as_deref(), current);
+                    }
+                    if (repaired || migrated) && !linked {
+                        let serialized = serialize_auth_data(&data);
+                        let revision = ReadRevision::Loaded(Some(content_revision(&serialized)));
+                        Ok(((data, repaired, migrated, revision), Some(serialized)))
+                    } else {
+                        let revision = ReadRevision::Loaded(current.map(content_revision));
+                        Ok(((data, repaired, migrated, revision), None))
+                    }
+                }),
+                AuthStorageBackend::InMemory(backend) => backend.with_lock(|current| {
+                    let revision = ReadRevision::Loaded(current.map(content_revision));
+                    let (data, repaired, migrated, moved_skip) = Self::parse_storage_load(current)?;
+                    skipped = moved_skip;
+                    Ok(((data, repaired, migrated, revision), None))
+                }),
+            };
         if let Some(reason) = skipped {
             let message = format!(
                 "A Claude login in auth.json was left unchanged because {reason}. Claude logins from the old sign-in are no longer used; sign in again with Claude: run /login anthropic-subscription."
@@ -1450,20 +1473,19 @@ impl AuthStorage {
             }
         }
         match result {
-            Ok((data, _, _)) => {
+            Ok((data, _, _, revision)) => {
                 *Self::lock_set(&self.notices) = unused_login_notices(&data);
-                *self
+                // `data` lands before `read_revision`, under the same load lock, so a reader that
+                // sees the new revision always sees the snapshot it names.
+                let mut cached = self
                     .data
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = data;
-                // A load that failed leaves the revision unset, so the next reader tries again.
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *cached = data;
                 *self
                     .read_revision
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = self
-                    .auth_path
-                    .as_deref()
-                    .and_then(get_file_content_revision);
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = revision;
             }
             Err(error) => self
                 .errors
@@ -1486,7 +1508,7 @@ impl AuthStorage {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        if revision.is_some() && revision == known {
+        if known == ReadRevision::Loaded(revision) {
             return;
         }
         self.reload();
@@ -2020,10 +2042,18 @@ impl AuthStorage {
     }
 
     /// Records the file revision the in-memory snapshot was read from.
+    /// The content revision of auth.json this store last loaded, so a caller that just called
+    /// `read_latest()` records the revision of the snapshot it actually holds (senpi#6511).
     pub fn revision(&self) -> Option<String> {
-        self.auth_path
-            .as_deref()
-            .and_then(get_file_content_revision)
+        match self
+            .read_revision
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            ReadRevision::Loaded(revision) => revision,
+            ReadRevision::Unloaded => None,
+        }
     }
 
     pub fn register_oauth_provider(&self, provider_id: &str, oauth: Arc<dyn OAuthAuth>) {
@@ -3411,6 +3441,64 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert!(raw.get("chatgpt-subscription").is_none());
         assert!(raw.get("openai-codex").is_none());
+    }
+
+    #[test]
+    fn read_latest_skips_an_unchanged_file_and_loads_a_deleted_one() {
+        // senpi#6511: a store whose file did not change keeps its snapshot; a removed file is
+        // reloaded so the signed-out credentials stop being answered.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("auth.json");
+        std::fs::write(&path, json!({"openai": api_key("first")}).to_string()).expect("auth");
+        let storage = AuthStorage::create(&path.to_string_lossy());
+        assert!(storage.get("openai").is_some());
+        assert_eq!(
+            *storage
+                .read_revision
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            ReadRevision::Loaded(Some(content_revision(
+                &std::fs::read_to_string(&path).expect("read")
+            )))
+        );
+
+        // Same revision: read_latest leaves the in-memory snapshot alone (a sentinel survives).
+        storage
+            .data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert("sentinel".to_owned(), api_key("kept"));
+        storage.read_latest();
+        assert!(storage.get("sentinel").is_some());
+
+        // Removed file: the next read drops the credential it carried.
+        std::fs::remove_file(&path).expect("remove auth");
+        storage.read_latest();
+        assert!(storage.get("openai").is_none());
+        assert!(storage.get("sentinel").is_none());
+    }
+
+    #[test]
+    fn read_latest_retries_after_a_failed_load() {
+        // senpi#6511: a load that failed leaves no revision recorded, so the next reader tries
+        // again once the file is readable.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("auth.json");
+        std::fs::create_dir(&path).expect("unreadable auth path");
+        let storage = AuthStorage::create(&path.to_string_lossy());
+        assert!(storage.get("openai").is_none());
+        assert_eq!(
+            *storage
+                .read_revision
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            ReadRevision::Unloaded
+        );
+
+        std::fs::remove_dir(&path).expect("clear unreadable path");
+        std::fs::write(&path, json!({"openai": api_key("recovered")}).to_string()).expect("auth");
+        storage.read_latest();
+        assert_eq!(storage.get("openai"), Some(api_key("recovered")));
     }
 
     #[tokio::test]
