@@ -410,10 +410,7 @@ mod native_output_tests {
 /// duplicate never leaks to a child.
 #[cfg(all(test, target_os = "linux"))]
 mod native_stdout_tty_tests {
-    use super::{
-        get_debug_log_path, native_output::*, restore_interactive_stderr,
-        take_over_interactive_stderr,
-    };
+    use super::{get_debug_log_path, restore_interactive_stderr, take_over_interactive_stderr};
     use maho_tui::{
         fd_redirect::redirected_stdout_is_terminal,
         process_stdio::{stdout_is_terminal, stdout_write},
