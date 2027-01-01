@@ -78,6 +78,7 @@ async fn has_subscription(
     let asked = match signal {
         Some(signal) => maho_ai::utils::abort::race_with_abort_signal(spawn, signal)
             .await
+            .ok()?
             .ok()?,
         None => spawn.await.ok()?,
     };
