@@ -1,4 +1,4 @@
-use crate::session_reader_unix::spawn_reader;
+use crate::session_reader_unix::prepare_reader;
 use portable_pty::{native_pty_system, ChildKiller, PtySize};
 use std::io::{Read, Write};
 use std::os::fd::BorrowedFd;
@@ -66,10 +66,11 @@ fn assert_the_text_arrives(late: Late, held: bool) {
 
     let output = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&output);
-    let thread = spawn_reader(Box::new(reader), terminal, move |chunk: &[u8]| {
-        seen.lock().unwrap().extend_from_slice(chunk);
-    })
-    .unwrap();
+    let thread = prepare_reader(Box::new(reader), terminal)
+        .unwrap()
+        .start(move |chunk: &[u8]| {
+            seen.lock().unwrap().extend_from_slice(chunk);
+        });
     program.as_mut().unwrap().write_all(b"last line").unwrap();
     if !held {
         program = None;

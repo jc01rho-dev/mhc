@@ -1,6 +1,6 @@
 use crate::session_input::PtyInput;
 #[cfg(unix)]
-use crate::session_reader_unix::{spawn_reader, ReaderThread};
+use crate::session_reader_unix::{prepare_reader, ReaderThread};
 #[cfg(windows)]
 use crate::session_reader_windows::{spawn_reader, ReaderThread};
 use crate::session_threads::{spawn_timeout, TimeoutGuard, TimeoutKillHook};
@@ -193,14 +193,17 @@ impl PtySession {
             .master
             .take_writer()
             .map_err(|error| PtyError::new(error.to_string()))?;
-        // Before the command starts, so that a failure leaves no command behind. `pair.slave` keeps the terminal open.
+        // Prepare the reader before the command starts, so a failure leaves no command behind; the
+        // thread itself starts after the spawn so a failed spawn delivers no output.
         #[cfg(unix)]
-        let reader_thread = spawn_reader(reader, clone_terminal(&*pair.master)?, on_chunk)
+        let prepared_reader = prepare_reader(reader, clone_terminal(&*pair.master)?)
             .map_err(|error| PtyError::new(error.to_string()))?;
         let child = pair
             .slave
             .spawn_command(command)
             .map_err(|error| PtyError::new(error.to_string()))?;
+        #[cfg(unix)]
+        let reader_thread = prepared_reader.start(on_chunk);
         let pid = child.process_id();
         crate::oom_score::prefer_as_oom_victim(pid);
         #[cfg(windows)]

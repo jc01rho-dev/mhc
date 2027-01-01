@@ -9,7 +9,7 @@ use std::mem::size_of;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::null;
 use std::sync::Arc;
-use windows_sys::Win32::Foundation::{FILETIME, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
@@ -17,7 +17,8 @@ use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, TerminateJobObject,
 };
 use windows_sys::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+    GetProcessTimes, OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
+    PROCESS_TERMINATE,
 };
 
 #[derive(Debug, Clone)]
@@ -65,7 +66,13 @@ impl TerminalJob {
         };
         // SAFETY: `process` is the child's handle, which its owner keeps open for this call.
         if unsafe { AssignProcessToJobObject(job.handle(), process) } == 0 {
-            return Err(Error::last_os_error());
+            let error = Error::last_os_error();
+            // A short command can end before it is put in the job. Its children are still found by
+            // creation time and adopted below, so only a running root that refused the job fails.
+            // SAFETY: `process` is an open process handle.
+            if unsafe { WaitForSingleObject(process, 0) } != WAIT_OBJECT_0 {
+                return Err(error);
+            }
         }
         if let Some(created) = created_at(process) {
             job.own_earlier_children(pid, created);

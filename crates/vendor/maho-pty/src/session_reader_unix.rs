@@ -20,20 +20,51 @@ pub(crate) struct ReaderThread {
     delivered: Receiver<()>,
 }
 
-/// `terminal` is the descriptor `reader` reads from. One thread asks it for unread output, reads and delivers, so there
-/// is never a chunk that is read but neither delivered nor seen.
-pub(crate) fn spawn_reader(
+/// The reader resources prepared before the command is spawned, so a failed spawn leaves no thread behind.
+pub(crate) struct PreparedReader {
     reader: Box<dyn Read + Send>,
     terminal: OwnedFd,
-    on_chunk: impl FnMut(&[u8]) + Send + 'static,
-) -> std::io::Result<ReaderThread> {
+    shell: UnixStream,
+    delivering: Sender<()>,
+    shell_ended: UnixStream,
+    delivered: Receiver<()>,
+}
+
+/// Prepares the reader thread's channels and streams. Nothing is spawned until `start`, so a command that fails to
+/// start delivers no chunk. `terminal` is the descriptor `reader` reads from; one thread asks it for unread output,
+/// reads and delivers, so there is never a chunk that is read but neither delivered nor seen.
+pub(crate) fn prepare_reader(
+    reader: Box<dyn Read + Send>,
+    terminal: OwnedFd,
+) -> std::io::Result<PreparedReader> {
     let (shell_ended, shell) = UnixStream::pair()?;
     let (delivering, delivered) = mpsc::channel();
-    std::thread::spawn(move || read_terminal(delivering, reader, &terminal, shell, on_chunk));
-    Ok(ReaderThread {
+    Ok(PreparedReader {
+        reader,
+        terminal,
+        shell,
+        delivering,
         shell_ended,
         delivered,
     })
+}
+
+impl PreparedReader {
+    pub(crate) fn start(self, on_chunk: impl FnMut(&[u8]) + Send + 'static) -> ReaderThread {
+        let Self {
+            reader,
+            terminal,
+            shell,
+            delivering,
+            shell_ended,
+            delivered,
+        } = self;
+        std::thread::spawn(move || read_terminal(delivering, reader, terminal, shell, on_chunk));
+        ReaderThread {
+            shell_ended,
+            delivered,
+        }
+    }
 }
 
 impl ReaderThread {
@@ -52,25 +83,25 @@ impl ReaderThread {
 fn read_terminal(
     delivering: Sender<()>,
     mut reader: Box<dyn Read + Send>,
-    terminal: &OwnedFd,
+    terminal: OwnedFd,
     shell: UnixStream,
     mut on_chunk: impl FnMut(&[u8]),
 ) {
-    let terminal = terminal.as_raw_fd();
+    let terminal_fd = terminal.as_raw_fd();
     let mut buffer = [0_u8; 8192];
     let mut shell = Some(shell);
     let mut ended_at = None;
     while ended_at.is_none() {
-        let (readable, woken) = wait_for_either(terminal, shell.as_ref());
+        let (readable, woken) = wait_for_either(terminal_fd, shell.as_ref());
         if let Some(stream) = shell.as_mut().filter(|_| woken) {
             // Without a byte the session was dropped while its shell runs on, and nobody waits for the output.
-            if matches!(stream.read(&mut [0]), Ok(1)) {
+            if stream.read_exact(&mut [0]).is_ok() {
                 ended_at = Some(Instant::now());
             }
             shell = None;
         }
         if readable {
-            match reader.read(&mut buffer) {
+            match read_some(&mut *reader, &mut buffer) {
                 Ok(count) if count > 0 => on_chunk(&buffer[..count]),
                 _ => return,
             }
@@ -80,14 +111,14 @@ fn read_terminal(
     let ended_at = ended_at.unwrap_or_else(Instant::now);
     let mut unread = UNREAD_LIMIT;
     while unread > 0 || ended_at.elapsed() < LONGEST {
-        if !is_readable(terminal, Duration::ZERO) {
+        if !is_readable(terminal_fd, Duration::ZERO) {
             // Everything the shell wrote is delivered.
             unread = 0;
-            if !is_readable(terminal, STILL) {
+            if !is_readable(terminal_fd, STILL) {
                 break;
             }
         }
-        match reader.read(&mut buffer) {
+        match read_some(&mut *reader, &mut buffer) {
             Ok(count) if count > 0 => {
                 on_chunk(&buffer[..count]);
                 unread = unread.saturating_sub(count);
@@ -97,8 +128,19 @@ fn read_terminal(
     }
     drop(on_chunk);
     drop(delivering);
+    drop(terminal);
     // The program that holds the terminal still writes. It keeps a reader, so that it does not fail.
-    while matches!(reader.read(&mut buffer), Ok(count) if count > 0) {}
+    while matches!(read_some(&mut *reader, &mut buffer), Ok(count) if count > 0) {}
+}
+
+/// Reads once, retrying a signal that interrupted the call instead of treating it as end of output.
+fn read_some<R: Read + ?Sized>(reader: &mut R, buffer: &mut [u8]) -> std::io::Result<usize> {
+    loop {
+        match reader.read(buffer) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
 }
 
 /// Whether a read would return at once: with output, or because nobody holds the terminal any more.
