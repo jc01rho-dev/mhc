@@ -9,13 +9,15 @@ use super::installed_unit::read_installed_session_host_unit;
 use super::session_host_unit::{AGENT_DIR_ENV, OMO_HOME_ENV, SessionHostLaunch};
 use super::{ManagedUnit, unit_path};
 
-/// The omo home `env` names, when it is not the default one.
+/// The omo home `env` names, when it is not the default one: an absolute, normalized path, so a
+/// unit written from it passes the absolute-path check.
 pub fn own_omo_home(env_get: &dyn Fn(&str) -> Option<String>, home: &Path) -> Option<String> {
     let configured = env_get(OMO_HOME_ENV)
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty());
     let omo_home = crate::state_dir::omo_home_from_env(home, configured.as_deref());
-    (real(&omo_home) != real(&home.join(".omo"))).then(|| omo_home.to_string_lossy().into_owned())
+    (real(&omo_home) != real(&home.join(".omo")))
+        .then(|| resolve(&omo_home).to_string_lossy().into_owned())
 }
 
 /// The launch's own omo home, unless its agent dir lies elsewhere: a unit for the default agent
@@ -39,9 +41,16 @@ pub(crate) fn other_omo_home(
     launch: &SessionHostLaunch,
 ) -> Option<ColdWakeOutcome> {
     let unit = unit_path(host, ManagedUnit::SessionHost);
-    if !unit.exists() {
-        return None;
-    }
+    let darwin = host.platform == ServicePlatform::Darwin;
+    let installed: BTreeMap<String, String> = match std::fs::read_to_string(&unit) {
+        Ok(text) => read_installed_session_host_unit(&text, darwin)
+            .map(|unit| unit.env)
+            .unwrap_or_default(),
+        // Gone before this read: there is no unit to keep.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        // Unreadable: the default home's, like one that names no omo home.
+        Err(_) => BTreeMap::new(),
+    };
     let default_home = host.home.join(".omo");
     let own = launch
         .env()
@@ -49,13 +58,14 @@ pub(crate) fn other_omo_home(
         .find(|(key, _)| key.as_str() == OMO_HOME_ENV)
         .map(|(_, value)| PathBuf::from(value))
         .unwrap_or_else(|| default_home.clone());
-    let darwin = host.platform == ServicePlatform::Darwin;
-    let installed: BTreeMap<String, String> = std::fs::read_to_string(&unit)
-        .ok()
-        .and_then(|text| read_installed_session_host_unit(&text, darwin))
-        .map(|unit| unit.env)
-        .unwrap_or_default();
-    let agent_dir = installed.get(AGENT_DIR_ENV).map(PathBuf::from);
+    let installed_value = |key: &str| {
+        installed
+            .get(key)
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    let agent_dir = installed_value(AGENT_DIR_ENV);
     let unnamed = match agent_dir {
         Some(agent_dir)
             if agent_dir
@@ -66,21 +76,35 @@ pub(crate) fn other_omo_home(
         }
         _ => default_home.clone(),
     };
-    let omo_home = installed
-        .get(OMO_HOME_ENV)
-        .map(PathBuf::from)
-        .unwrap_or(unnamed);
+    let omo_home = installed_value(OMO_HOME_ENV).unwrap_or(unnamed);
     (real(&omo_home) != real(&own)).then(|| ColdWakeOutcome::OtherHome {
         unit: unit.to_string_lossy().into_owned(),
         omo_home: omo_home.to_string_lossy().into_owned(),
     })
 }
 
+/// The path with the symbolic links of its existing part resolved: the deepest existing ancestor is
+/// canonicalized and the components below it re-appended, so `/tmp/x` and `/private/tmp/x` name one
+/// place even before the tail exists (macOS `/tmp` -> `/private/tmp`).
 fn real(path: &Path) -> PathBuf {
-    if path.exists() {
-        std::fs::canonicalize(path).unwrap_or_else(|_| resolve(path))
-    } else {
-        resolve(path)
+    let resolved = resolve(path);
+    let mut tail = Vec::new();
+    let mut ancestor = resolved.as_path();
+    loop {
+        if let Ok(canonical) = std::fs::canonicalize(ancestor) {
+            let mut full = canonical;
+            for component in tail.iter().rev() {
+                full.push(component);
+            }
+            return full;
+        }
+        match (ancestor.file_name(), ancestor.parent()) {
+            (Some(name), Some(parent)) => {
+                tail.push(name.to_os_string());
+                ancestor = parent;
+            }
+            _ => return resolved,
+        }
     }
 }
 

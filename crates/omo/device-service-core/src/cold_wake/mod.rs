@@ -39,15 +39,19 @@ pub fn install_unit(
     unit: ManagedUnit,
     launch: &SessionHostLaunch,
 ) -> ColdWakeOutcome {
+    // The platform's own installer is picked first: only a platform that keeps a unit has a unit
+    // another omo home could own.
+    let install: fn(&ColdWakeHost, ManagedUnit, &SessionHostLaunch) -> ColdWakeOutcome =
+        match host.platform {
+            ServicePlatform::Linux => linux::install,
+            ServicePlatform::Darwin => darwin::install,
+        };
     if unit == ManagedUnit::SessionHost
         && let Some(refusal) = unit_owner::other_omo_home(host, launch)
     {
         return refusal;
     }
-    match host.platform {
-        ServicePlatform::Linux => linux::install(host, unit, launch),
-        ServicePlatform::Darwin => darwin::install(host, unit, launch),
-    }
+    install(host, unit, launch)
 }
 
 /// Stops and removes `unit`; a unit that is not there is already removed.
@@ -56,15 +60,16 @@ pub fn uninstall_unit(
     unit: ManagedUnit,
     launch: &SessionHostLaunch,
 ) -> ColdWakeOutcome {
+    let uninstall: fn(&ColdWakeHost, ManagedUnit) -> ColdWakeOutcome = match host.platform {
+        ServicePlatform::Linux => linux::uninstall,
+        ServicePlatform::Darwin => darwin::uninstall,
+    };
     if unit == ManagedUnit::SessionHost
         && let Some(refusal) = unit_owner::other_omo_home(host, launch)
     {
         return refusal;
     }
-    match host.platform {
-        ServicePlatform::Linux => linux::uninstall(host, unit),
-        ServicePlatform::Darwin => darwin::uninstall(host, unit),
-    }
+    uninstall(host, unit)
 }
 
 /// The unit's file, wherever the platform keeps it.
