@@ -342,4 +342,17 @@ fn gemini_4_neon_variants_route_and_its_siblings_do_not() {
             "model id {id}"
         );
     }
+    assert_eq!(
+        resolve_preset_name(
+            ModelMetadata {
+                id: "custom-id",
+                provider: "google",
+                name: Some("Google: Gemini 4 Neon (batch)"),
+                prompt_preset: None,
+            },
+            P::Auto,
+        ),
+        Some(P::Gemini4Neon),
+        "model display name"
+    );
 }

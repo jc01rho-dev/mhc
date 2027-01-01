@@ -267,18 +267,12 @@ signal!(
 );
 // Neon id shapes in the generated catalogs (2026-12-29): gemini-4-neon with its -fast and :batch rows, the
 // google/ and chat: prefixed forms, their display names, and OpenRouter's rolling gemini-neon-latest,
-// which serves Gemini 4 Neon. Spelled out rather than through the `signal!` macro so the predicate pair
-// reads on its own; it is the same pair the macro emits for Argon above.
-pub fn has_gemini4_neon_signal(value: &str) -> bool {
-    static PATTERN: LazyLock<Regex> = LazyLock::new(|| {
-        re(r"(?:^|[/@:._-])gemini[._-]?(?:4[._-]neon|neon[._-]latest)(?:$|[/@:._-])")
-    });
-    PATTERN.is_match(&normalize_model_id(value))
-}
-
-pub fn is_gemini4_neon_model(model: ModelWithPromptPresetMetadata<'_>) -> bool {
-    has_gemini4_neon_signal(model.id) || model.name.is_some_and(has_gemini4_neon_signal)
-}
+// which serves Gemini 4 Neon.
+signal!(
+    has_gemini4_neon_signal,
+    is_gemini4_neon_model,
+    r"(?:^|[/@:._-])gemini[._-]?(?:4[._-]neon|neon[._-]latest)(?:$|[/@:._-])"
+);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClaudeOpusVersion {

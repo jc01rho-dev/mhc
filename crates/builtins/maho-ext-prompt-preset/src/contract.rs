@@ -668,6 +668,16 @@ mod tests {
                 "accounts/fireworks/models/deepseek-v4-flash",
                 Some(PromptPresetName::DeepseekV4Flash),
             ),
+            (
+                "google",
+                "gemini-4-neon",
+                Some(PromptPresetName::Gemini4Neon),
+            ),
+            (
+                "google",
+                "~google/gemini-neon-latest",
+                Some(PromptPresetName::Gemini4Neon),
+            ),
         ];
         for (provider, id, expected) in probes {
             assert_eq!(runtime(provider, id), expected, "{provider}/{id} runtime");
