@@ -114,6 +114,16 @@ fn private_mode(_path: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// DIVERGENCE(senpi log-file-rotation.ts): upstream renames the log. The debug log is also what stdout
+/// and stderr of this process and its children point at while the terminal UI runs; after a rename
+/// they would fill a file that nobody caps. The content moves to the generation and the log stays
+/// the same file, except for a line another process adds in between, which is lost.
+fn move_content(file_path: &str, generation: &str) -> io::Result<()> {
+    std::fs::copy(file_path, generation)?;
+    private_mode(generation)?;
+    OpenOptions::new().write(true).open(file_path)?.set_len(0)
+}
+
 fn rotate_log(file_path: &str, incoming_bytes: u64, max_bytes: u64) -> io::Result<()> {
     let lock_path = format!("{file_path}.rotate-lock");
     let nonce = uuid::Uuid::new_v4().to_string();
@@ -150,10 +160,9 @@ fn rotate_log(file_path: &str, incoming_bytes: u64, max_bytes: u64) -> io::Resul
             return Ok(());
         }
         let generation = format!("{file_path}.1");
-        match std::fs::rename(file_path, &generation) {
-            Ok(()) => private_mode(&generation),
+        match move_content(file_path, &generation) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error),
+            moved => moved,
         }
     })();
     // Only our own lock: another process may have taken a fresh one if ours was cleared while we held it.
@@ -271,9 +280,15 @@ mod tests {
         settled_log_rotations();
         assert!(std::path::Path::new(&log).exists());
         let _ = std::fs::remove_file(format!("{log}.rotate-lock"));
+        let mut held = OpenOptions::new()
+            .append(true)
+            .open(&log)
+            .expect("descriptor on the log");
         assert!(rotate_log_if_needed(&log, 6, 10).is_ok());
         settled_log_rotations();
-        assert!(!std::path::Path::new(&log).exists());
+        // Whoever has the log open goes on writing to it, not to the rotated generation.
+        std::io::Write::write_all(&mut held, b"later").expect("late write");
+        assert_eq!(std::fs::read_to_string(&log).ok().as_deref(), Some("later"));
         assert_eq!(
             std::fs::read_to_string(format!("{log}.1")).ok().as_deref(),
             Some("12345")
