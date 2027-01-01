@@ -54,7 +54,8 @@ pub struct SyncStatusNotifier {
     read: SyncStatusReader,
     announced: Mutex<BTreeMap<String, String>>,
     // One transition at a time per repo: two transitions in flight could pass the announced check
-    // together or finish out of order and keep an older state (#17970).
+    // together or finish out of order and keep an older state (#17970). An entry is dropped once no
+    // transition holds or waits on it, so the map stays bounded by the repos in flight.
     queues: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
 }
 
@@ -77,16 +78,28 @@ impl SyncStatusNotifier {
                     .or_insert_with(|| Arc::new(Mutex::new(()))),
             )
         };
-        let _serialized = queue.lock().unwrap_or_else(PoisonError::into_inner);
+        {
+            let _serialized = queue.lock().unwrap_or_else(PoisonError::into_inner);
+            self.announce(&key_repo, repo, ui);
+        }
+        let mut queues = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
+        // The map's own copy and the local `queue` are the only holders left once the transition
+        // finished and nothing queued behind it.
+        if Arc::strong_count(&queue) == 2 {
+            queues.remove(&key_repo);
+        }
+    }
+
+    fn announce(&self, key_repo: &str, repo: &Path, ui: Option<&dyn SyncNoticeUi>) {
         let status = (self.read)(repo);
         let mut announced = self
             .announced
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let failure = status.as_ref().and_then(|s| s.failure());
-        let previous = announced.get(&key_repo).cloned();
+        let previous = announced.get(key_repo).cloned();
         let Some(failure) = failure else {
-            announced.remove(&key_repo);
+            announced.remove(key_repo);
             if previous.is_some()
                 && let Some(ui) = ui
             {
@@ -98,7 +111,7 @@ impl SyncStatusNotifier {
         if previous.as_deref() == Some(key.as_str()) {
             return;
         }
-        announced.insert(key_repo, key);
+        announced.insert(key_repo.to_string(), key);
         if let Some(ui) = ui {
             ui.notify(
                 &format!(
@@ -251,6 +264,90 @@ mod tests {
         .unwrap();
         assert!(active.borrow().0.is_empty());
         assert_eq!(footer.get(), 1);
+    }
+
+    struct SharedUi(Mutex<Vec<(String, String)>>);
+
+    impl SyncNoticeUi for SharedUi {
+        fn notify(&self, message: &str, level: &str) {
+            self.0.lock().unwrap().push((message.into(), level.into()));
+        }
+    }
+
+    #[test]
+    fn concurrent_changes_for_one_repo_are_serialized_and_announce_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (first_started_tx, first_started_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (second_done_tx, second_done_rx) = mpsc::channel::<()>();
+        let first_started = Mutex::new(first_started_tx);
+        let release = Mutex::new(release_rx);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let reads_ref = Arc::clone(&reads);
+        let notifier = Arc::new(SyncStatusNotifier::new(Arc::new(move |_: &Path| {
+            let call = reads_ref.fetch_add(1, Ordering::SeqCst) + 1;
+            if call == 1 {
+                let _ = first_started.lock().unwrap().send(());
+                let _ = release.lock().unwrap().recv();
+            }
+            failing(
+                "offline",
+                "Cannot reach the service.",
+                "Check your connection.",
+            )
+        })));
+        let ui = Arc::new(SharedUi(Mutex::new(Vec::new())));
+        let first = {
+            let notifier = Arc::clone(&notifier);
+            let ui = Arc::clone(&ui);
+            std::thread::spawn(move || notifier.changed(Path::new("/repo"), Some(ui.as_ref())))
+        };
+        first_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first read started");
+        let second = {
+            let notifier = Arc::clone(&notifier);
+            let ui = Arc::clone(&ui);
+            std::thread::spawn(move || {
+                notifier.changed(Path::new("/repo"), Some(ui.as_ref()));
+                let _ = second_done_tx.send(());
+            })
+        };
+        assert!(
+            second_done_rx
+                .recv_timeout(Duration::from_millis(100))
+                .is_err(),
+            "the second transition must wait for the first"
+        );
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        release_tx.send(()).unwrap();
+        first.join().unwrap();
+        second.join().unwrap();
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+        let notices = ui.0.lock().unwrap().clone();
+        assert_eq!(
+            notices,
+            vec![(
+                "Memory sync is blocked. Cannot reach the service. Check your connection."
+                    .to_string(),
+                "warning".to_string()
+            )]
+        );
+        assert!(notifier.queues.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_per_repo_queue_entry_is_dropped_once_the_transition_finishes() {
+        let notifier =
+            SyncStatusNotifier::new(reader(failing("auth", "Token expired.", "Run /login.")));
+        let ui = RefCell::new(Ui::default());
+
+        notifier.changed(Path::new("/repo"), Some(&ui));
+
+        assert!(notifier.queues.lock().unwrap().is_empty());
     }
 }
 

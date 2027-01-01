@@ -391,25 +391,6 @@ fn reclaiming_an_old_empty_lock_publishes_a_new_owner_before_running_the_task() 
     assert!(!path.exists());
 }
 
-#[cfg(unix)]
-#[test]
-fn journal_lock_release_preserves_a_replacement_owner() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("state.lock");
-    const OTHER: &str = "999998\nother-start\n";
-    with_local_journal_lock(
-        &path,
-        || {
-            std::fs::remove_file(&path).unwrap();
-            std::fs::write(&path, OTHER).unwrap();
-            Ok(())
-        },
-        None,
-    )
-    .unwrap();
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), OTHER);
-}
-
 #[test]
 fn a_panicking_task_releases_the_journal_lock_file() {
     let dir = tempfile::tempdir().unwrap();
@@ -706,25 +687,6 @@ fn test_typed_timeout_error_is_thrown_when_live_foreign_owner_keeps_lock_and_dea
             lock_path.display()
         )
     );
-}
-
-#[test]
-fn qualified_zero_wait_journal_lock_skips_live_foreign_owner_without_running_task() {
-    let temp_dir = tempfile::tempdir().unwrap();
-    let lock_path = temp_dir.path().join("state.lock");
-    std::fs::write(&lock_path, format!("{}\n", std::process::id())).unwrap();
-    let mut task_runs = 0;
-    let result = crate::journal::lock::try_with_local_journal_lock(
-        &lock_path,
-        || {
-            task_runs += 1;
-            Ok(())
-        },
-        None,
-    );
-    assert!(matches!(result, Err(JournalError::LockTimeout(_))));
-    assert_eq!(task_runs, 0);
-    assert!(lock_path.exists());
 }
 
 #[test]

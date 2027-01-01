@@ -181,6 +181,12 @@ fn normalize_secret_shadow(value: &str, drop_format: bool) -> SecretShadow {
             seams: Vec::new(),
         };
     }
+    normalize_secret_shadow_mapped(value, drop_format)
+}
+
+/// The walk behind `normalize_secret_shadow`, always mapping every shadow unit to its original
+/// UTF-16 index. Kept separate so tests can compare it with the identity fast path.
+fn normalize_secret_shadow_mapped(value: &str, drop_format: bool) -> SecretShadow {
     let mut units = Vec::new();
     let mut map = Vec::new();
     let mut seams = Vec::new();
@@ -1105,6 +1111,63 @@ mod quoted_value_tests {
         assert_eq!(
             redact_secret_like_material("\"p a s s w o r d\" : \"hunter2Abrx9\""),
             "\"p a s s w o r d\" : \"***\""
+        );
+    }
+
+    #[test]
+    fn fast_identity_and_mapped_shadows_agree_on_text_with_non_bmp_characters() {
+        let corpus = [
+            "token=abcdef",
+            "😀 token=abcdef",
+            "😀😀😀 password=\"hunter2Abrx9\"",
+            "😀 sk-proj-abc123def456 😀",
+            "😀 ghp_abcdef123456 😀",
+            "😀 Authorization: Bearer abcdef123456 😀",
+            "😀\u{200B}token=abcdef",
+            "\u{200B}😀 token=abcdef",
+            "😀\u{FEFF}token=abcdef",
+            "😀\u{00A0}token=abcdef",
+            "😀\u{E0061}token=abcdef",
+            "-----BEGIN KEY-----😀x-----END KEY-----",
+            "no secrets 😀🚀",
+        ];
+        for value in corpus {
+            for drop_format in [true, false] {
+                let fast = normalize_secret_shadow(value, drop_format);
+                let mapped = normalize_secret_shadow_mapped(value, drop_format);
+                assert_eq!(fast.units, mapped.units, "{value}");
+                assert_eq!(fast.seams, mapped.seams, "{value}");
+                assert_eq!(
+                    secret_matches(&fast),
+                    secret_matches(&mapped),
+                    "{value} drop_format={drop_format}"
+                );
+                assert_eq!(
+                    seam_matches(&fast),
+                    seam_matches(&mapped),
+                    "{value} drop_format={drop_format}"
+                );
+                for unit in 0..fast.units.len() {
+                    assert_eq!(
+                        fast.original_index(unit),
+                        mapped.original_index(unit),
+                        "{value} unit {unit}"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            scan_secret_like_material("😀 token=abcdef"),
+            vec![SecretMatch {
+                class: SecretPatternClass::CredentialAssignment,
+                start: 3,
+                end: 15,
+            }]
+        );
+        let obfuscated = "😀\u{200B}token=abcdef";
+        assert_eq!(
+            secret_matches(&normalize_secret_shadow(obfuscated, true)),
+            secret_matches(&normalize_secret_shadow_mapped(obfuscated, true))
         );
     }
 

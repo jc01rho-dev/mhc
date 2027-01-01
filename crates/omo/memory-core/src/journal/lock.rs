@@ -539,3 +539,141 @@ pub fn run_with_lock<T>(
     )?;
     Ok(result_opt.expect("result must be set after task execution"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn remove_journal_lock_if_matches_removes_the_expected_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.lock");
+        std::fs::write(&path, "123\nstart\n").unwrap();
+        assert!(remove_journal_lock_if_matches(&path, "123\nstart\n").unwrap());
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn remove_journal_lock_if_matches_restores_a_lock_a_contender_published_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.lock");
+        std::fs::write(&path, "999998\nother-start\n").unwrap();
+        assert!(!remove_journal_lock_if_matches(&path, "123\nstart\n").unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "999998\nother-start\n"
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    fn hold_directory_lock(dir: &Path) -> File {
+        use crate::locks::os_file_lock::{OsLockAttempt, try_lock_exclusive};
+        use std::os::fd::AsRawFd;
+        let file = File::open(dir).unwrap();
+        match try_lock_exclusive(file.as_raw_fd()) {
+            OsLockAttempt::Acquired => file,
+            other => panic!("could not hold the directory lock: {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    fn directory_lock_available() -> bool {
+        crate::locks::os_file_lock::os_file_lock_available()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_busy_directory_guard_times_out_without_running_the_task() {
+        if !directory_lock_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let _held = hold_directory_lock(dir.path());
+        let lock_path = dir.path().join("state.lock");
+        let ran = AtomicBool::new(false);
+        let error = acquire_and_run(
+            &lock_path,
+            || {
+                ran.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            None,
+            0,
+        )
+        .unwrap_err();
+        assert!(matches!(error, JournalError::LockTimeout(_)), "{error:?}");
+        assert!(!ran.load(Ordering::SeqCst));
+        assert!(!lock_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_busy_directory_guard_times_out_when_the_deadline_expires() {
+        if !directory_lock_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let _held = hold_directory_lock(dir.path());
+        let lock_path = dir.path().join("state.lock");
+        let ran = AtomicBool::new(false);
+        let error = acquire_and_run(
+            &lock_path,
+            || {
+                ran.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            None,
+            1,
+        )
+        .unwrap_err();
+        assert!(matches!(error, JournalError::LockTimeout(_)), "{error:?}");
+        assert!(!ran.load(Ordering::SeqCst));
+        assert!(!lock_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_busy_directory_guard_waits_for_the_holder_before_running_the_task() {
+        if !directory_lock_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let held = hold_directory_lock(dir.path());
+        let lock_path = dir.path().join("state.lock");
+        let worker_path = lock_path.clone();
+        let (observed_tx, observed_rx) = mpsc::channel::<()>();
+        let calls = AtomicUsize::new(0);
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran_in_worker = Arc::clone(&ran);
+        let worker = std::thread::spawn(move || {
+            let cancel = || {
+                // Call 0 is the loop head; call 1 happens only after the guard reported Busy.
+                if calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                    let _ = observed_tx.send(());
+                }
+                false
+            };
+            acquire_and_run(
+                &worker_path,
+                || {
+                    ran_in_worker.store(true, Ordering::SeqCst);
+                    Ok(())
+                },
+                Some(&cancel),
+                ACQUISITION_WAIT_MS,
+            )
+        });
+        observed_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the acquisition must observe the busy guard");
+        drop(held);
+        worker.join().unwrap().unwrap();
+        assert!(ran.load(Ordering::SeqCst));
+        assert!(!lock_path.exists());
+    }
+}

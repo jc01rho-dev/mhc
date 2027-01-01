@@ -53,6 +53,8 @@ pub struct SyncStatusNotifier {
     announced: Mutex<BTreeMap<PathBuf, String>>,
     // One transition at a time per repo: the read and the notice both await, and two transitions in
     // flight could pass the announced check together or finish out of order and keep an older state.
+    // An entry is dropped once no transition holds or waits on it, so the map stays bounded by the
+    // repos in flight.
     queues: Mutex<BTreeMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -65,7 +67,8 @@ impl SyncStatusNotifier {
         }
     }
 
-    async fn serialize(&self, repo: &Path) -> tokio::sync::OwnedMutexGuard<()> {
+    pub async fn changed(&self, repo: &Path, ui: Option<&dyn SyncNoticeUi>) {
+        let key = repo.to_path_buf();
         let queue = {
             let mut queues = self
                 .queues
@@ -73,15 +76,26 @@ impl SyncStatusNotifier {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             Arc::clone(
                 queues
-                    .entry(repo.to_path_buf())
+                    .entry(key.clone())
                     .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
             )
         };
-        queue.lock_owned().await
+        {
+            let _serialized = Arc::clone(&queue).lock_owned().await;
+            self.announce(repo, ui).await;
+        }
+        let mut queues = self
+            .queues
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The map's own copy and the local `queue` are the only holders left once the transition
+        // finished and nothing queued behind it.
+        if Arc::strong_count(&queue) == 2 {
+            queues.remove(&key);
+        }
     }
 
-    pub async fn changed(&self, repo: &Path, ui: Option<&dyn SyncNoticeUi>) {
-        let _serialized = self.serialize(repo).await;
+    async fn announce(&self, repo: &Path, ui: Option<&dyn SyncNoticeUi>) {
         let status = (self.read)(repo).await;
         let failure = match status {
             Some(SyncSurfaceStatus::Failing(f)) => Some(f),
@@ -432,5 +446,16 @@ mod tests {
         assert_eq!(notices.len(), 2);
         assert!(notices[0].0.contains("older reason"));
         assert!(notices[1].0.contains("newer reason"));
+    }
+
+    #[tokio::test]
+    async fn the_per_repo_queue_entry_is_dropped_once_the_transition_finishes() {
+        let reader: SyncStatusReader =
+            Arc::new(|_: &Path| Box::pin(async { None::<SyncSurfaceStatus> }));
+        let notifier = SyncStatusNotifier::new(reader);
+
+        notifier.changed(Path::new("/repo"), None).await;
+
+        assert!(notifier.queues.lock().unwrap().is_empty());
     }
 }

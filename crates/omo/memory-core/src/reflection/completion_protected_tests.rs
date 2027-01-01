@@ -8,6 +8,10 @@ use crate::git::exec::{GitExec, system_git_exec};
 use crate::git::{GitMemoryRepo, GitMemoryRepoOptions, GitSeedFile, InitializeGitRepoOptions};
 
 use crate::reflection::completion_protected::find_protected_notes;
+use crate::reflection::completion_validation::{
+    CompletionValidation, CompletionValidationOptions, validate_completion_with_options,
+};
+use crate::reflection::worktree::{ReflectionWorktree, create_reflection_worktree};
 
 const NOTE: &str = "---\ndescription: Test note\n---\n\nbody\n";
 const LOCKED: &str = "---\ndescription: Test note\nread_only: true\n---\n\nbody\n";
@@ -222,4 +226,172 @@ fn a_new_note_and_a_normal_edit_are_not_protected() {
     )
     .expect("protected notes");
     assert!(found.is_empty(), "{found:?}");
+}
+
+struct WorktreeFixture {
+    _temp: TempDir,
+    _repo: GitMemoryRepo,
+    worktree: ReflectionWorktree,
+    exec: Arc<dyn GitExec>,
+}
+
+fn worktree_fixture(seeds: &[(&str, &str)], run_id: &str) -> WorktreeFixture {
+    let temp = TempDir::new().expect("temp dir");
+    let repo = GitMemoryRepo::new(GitMemoryRepoOptions {
+        dir: temp.path().join("memory"),
+        agent_id: "agent-protected".to_string(),
+        exec: None,
+        install_hooks: None,
+    })
+    .expect("open repo");
+    repo.init(InitializeGitRepoOptions {
+        seed_files: seeds
+            .iter()
+            .map(|(path, content)| GitSeedFile {
+                relative_path: (*path).to_string(),
+                content: (*content).to_string(),
+            })
+            .collect(),
+        author_name: Some("Protected Agent".to_string()),
+        install_hooks: None,
+    })
+    .expect("repo init");
+    let exec = system_git_exec();
+    let worktree = create_reflection_worktree(
+        &repo,
+        run_id,
+        &temp.path().join("worktrees"),
+        exec.as_ref(),
+        None,
+    )
+    .expect("create worktree");
+    WorktreeFixture {
+        _temp: temp,
+        _repo: repo,
+        worktree,
+        exec,
+    }
+}
+
+fn validate_with(fixture: &WorktreeFixture, may_condense: bool) -> CompletionValidation {
+    validate_completion_with_options(
+        &fixture.worktree,
+        &fixture.worktree.base_commit_sha,
+        fixture.exec.as_ref(),
+        &CompletionValidationOptions { may_condense },
+    )
+}
+
+#[test]
+fn the_completion_gate_drops_protected_note_changes_and_keeps_a_valid_edit() {
+    let fixture = worktree_fixture(
+        &[
+            ("notes/facts/2026-12.md", NOTE),
+            ("notes/locked.md", LOCKED),
+            ("notes/topic.md", NOTE),
+        ],
+        "run-protected-gate",
+    );
+    write_at(
+        &fixture.worktree.dir,
+        "notes/facts/2026-12.md",
+        "---\ndescription: Test note\n---\n\nchanged\n",
+    );
+    write_at(
+        &fixture.worktree.dir,
+        "notes/locked.md",
+        "---\ndescription: Test note\nread_only: true\n---\n\nchanged\n",
+    );
+    write_at(
+        &fixture.worktree.dir,
+        "notes/topic.md",
+        "---\ndescription: Test note\n---\n\nedited body\n",
+    );
+    commit_paths(
+        fixture.exec.as_ref(),
+        &fixture.worktree.dir,
+        &[
+            "notes/facts/2026-12.md",
+            "notes/locked.md",
+            "notes/topic.md",
+        ],
+        "change protected notes",
+    );
+
+    let reflection = validate_with(&fixture, false);
+
+    match &reflection {
+        CompletionValidation::Valid {
+            changed_paths,
+            dropped,
+            ..
+        } => {
+            assert_eq!(changed_paths, &vec!["notes/topic.md".to_string()]);
+            let dropped_paths: Vec<&str> =
+                dropped.iter().map(|entry| entry.path.as_str()).collect();
+            assert_eq!(
+                dropped_paths,
+                vec!["notes/facts/2026-12.md", "notes/locked.md"]
+            );
+        }
+        other => panic!("expected Valid completion, got {other:?}"),
+    }
+    assert_eq!(
+        std::fs::read_to_string(fixture.worktree.dir.join("notes/facts/2026-12.md")).unwrap(),
+        NOTE
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.worktree.dir.join("notes/locked.md")).unwrap(),
+        LOCKED
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.worktree.dir.join("notes/topic.md")).unwrap(),
+        "---\ndescription: Test note\n---\n\nedited body\n"
+    );
+}
+
+#[test]
+fn a_dream_completion_gate_allows_a_facts_change_but_still_drops_a_read_only_note_change() {
+    let fixture = worktree_fixture(
+        &[
+            ("notes/facts/2026-12.md", NOTE),
+            ("notes/locked.md", LOCKED),
+        ],
+        "run-protected-dream",
+    );
+    write_at(
+        &fixture.worktree.dir,
+        "notes/facts/2026-12.md",
+        "---\ndescription: Test note\n---\n\nchanged\n",
+    );
+    write_at(
+        &fixture.worktree.dir,
+        "notes/locked.md",
+        "---\ndescription: Test note\nread_only: true\n---\n\nchanged\n",
+    );
+    commit_paths(
+        fixture.exec.as_ref(),
+        &fixture.worktree.dir,
+        &["notes/facts/2026-12.md", "notes/locked.md"],
+        "dream change",
+    );
+
+    let dream = validate_with(&fixture, true);
+
+    match &dream {
+        CompletionValidation::Valid {
+            changed_paths,
+            dropped,
+            ..
+        } => {
+            assert_eq!(changed_paths, &vec!["notes/facts/2026-12.md".to_string()]);
+            assert_eq!(dropped.len(), 1);
+            assert_eq!(dropped[0].path, "notes/locked.md");
+        }
+        other => panic!("expected Valid completion, got {other:?}"),
+    }
+    assert_eq!(
+        std::fs::read_to_string(fixture.worktree.dir.join("notes/locked.md")).unwrap(),
+        LOCKED
+    );
 }

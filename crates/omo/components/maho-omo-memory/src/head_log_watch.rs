@@ -199,3 +199,100 @@ pub fn watch_head_log(
         }
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
+
+    fn watch_fixture(dir: &Path) -> (HeadLogWatch, Arc<Mutex<Vec<String>>>, Arc<AtomicUsize>) {
+        let git_dir = dir.join(".git");
+        fs::create_dir_all(git_dir.join("logs")).expect("logs dir");
+        let (events, _rx) = mpsc::channel();
+        let warnings: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let changes = Arc::new(AtomicUsize::new(0));
+        let warn_sink = Arc::clone(&warnings);
+        let change_sink = Arc::clone(&changes);
+        let watch = HeadLogWatch {
+            git_dir: git_dir.clone(),
+            log: git_dir.join("logs").join("HEAD"),
+            generation: 0,
+            events,
+            close: None,
+            stopped: Arc::new(AtomicBool::new(false)),
+            rearms_without_event: 0,
+            on_change: Arc::new(move || {
+                change_sink.fetch_add(1, Ordering::SeqCst);
+            }),
+            warn: Arc::new(move |message: &str| {
+                warn_sink
+                    .lock()
+                    .expect("warn sink")
+                    .push(message.to_string());
+            }),
+        };
+        (watch, warnings, changes)
+    }
+
+    #[test]
+    fn try_rearm_stops_and_warns_once_the_cap_is_reached() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut watch, warnings, _) = watch_fixture(dir.path());
+        let closed = Arc::new(AtomicBool::new(false));
+        let closed_in = Arc::clone(&closed);
+        watch.close = Some(Box::new(move || {
+            closed_in.store(true, Ordering::SeqCst);
+        }));
+        for _ in 0..MAX_REARMS_WITHOUT_EVENT {
+            assert!(watch.try_rearm());
+        }
+        assert_eq!(watch.rearms_without_event, MAX_REARMS_WITHOUT_EVENT);
+        let generation = watch.generation;
+
+        assert!(!watch.try_rearm());
+
+        assert!(watch.stopped.load(Ordering::Acquire));
+        assert!(closed.load(Ordering::SeqCst));
+        assert!(watch.close.is_none());
+        assert_eq!(watch.generation, generation + 1);
+        let warnings = warnings.lock().unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].contains("HEAD reflog kept changing while its watch was armed"),
+            "{}",
+            warnings[0]
+        );
+    }
+
+    #[test]
+    fn a_real_watch_event_resets_the_rearm_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut watch, _, changes) = watch_fixture(dir.path());
+        watch.rearms_without_event = MAX_REARMS_WITHOUT_EVENT;
+        let event = notify::Event::new(notify::EventKind::Modify(ModifyKind::Data(
+            notify::event::DataChange::Any,
+        )));
+
+        watch.handle(Signal::Direct(0, Ok(event)));
+
+        assert_eq!(watch.rearms_without_event, 0);
+        assert_eq!(changes.load(Ordering::SeqCst), 1);
+        assert!(!watch.stopped.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn an_access_event_neither_notifies_nor_resets_the_rearm_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut watch, _, changes) = watch_fixture(dir.path());
+        watch.rearms_without_event = 3;
+        let event = notify::Event::new(notify::EventKind::Access(notify::event::AccessKind::Open(
+            notify::event::AccessMode::Any,
+        )));
+
+        watch.handle(Signal::Direct(0, Ok(event)));
+
+        assert_eq!(watch.rearms_without_event, 3);
+        assert_eq!(changes.load(Ordering::SeqCst), 0);
+    }
+}
