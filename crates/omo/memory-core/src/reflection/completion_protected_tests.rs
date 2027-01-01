@@ -145,6 +145,60 @@ fn a_reflection_may_not_change_facts_read_only_notes_or_empty_an_existing_note()
 }
 
 #[test]
+fn a_reflection_may_not_change_boundaries_or_agreements_even_with_case_variants() {
+    let fixture = fixture(&[
+        ("system/boundaries.md", NOTE),
+        ("system/agreements.md", NOTE),
+        ("notes/Locked.MD", LOCKED),
+    ]);
+    write_at(
+        &fixture.dir,
+        "system/boundaries.md",
+        "---\ndescription: Test note\n---\n\nchanged\n",
+    );
+    write_at(
+        &fixture.dir,
+        "system/agreements.md",
+        "---\ndescription: Test note\n---\n\nchanged\n",
+    );
+    write_at(
+        &fixture.dir,
+        "notes/Locked.MD",
+        "---\ndescription: Test note\nread_only: true\n---\n\nchanged\n",
+    );
+    let tip = commit_paths(
+        fixture.exec.as_ref(),
+        &fixture.dir,
+        &[
+            "system/boundaries.md",
+            "system/agreements.md",
+            "notes/Locked.MD",
+        ],
+        "change protected",
+    );
+    let found = find_protected_notes(
+        fixture.exec.as_ref(),
+        &fixture.dir,
+        &fixture.base,
+        &tip,
+        false,
+    )
+    .expect("protected notes");
+    assert_eq!(
+        found.get("system/boundaries.md").map(String::as_str),
+        Some("system/boundaries.md may not be changed, deleted, or moved")
+    );
+    assert_eq!(
+        found.get("system/agreements.md").map(String::as_str),
+        Some("system/agreements.md may not be changed, deleted, or moved")
+    );
+    assert_eq!(
+        found.get("notes/Locked.MD").map(String::as_str),
+        Some("the note is marked read_only: true")
+    );
+}
+
+#[test]
 fn a_new_note_and_a_normal_edit_are_not_protected() {
     let fixture = fixture(&[("notes/topic.md", NOTE)]);
     write_at(

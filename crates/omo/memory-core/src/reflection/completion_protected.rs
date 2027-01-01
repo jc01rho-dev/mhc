@@ -79,7 +79,7 @@ pub fn find_protected_notes(
             );
             continue;
         }
-        if !is_blob_mode(old_mode) || !path.ends_with(".md") {
+        if !is_blob_mode(old_mode) || !lowered.ends_with(".md") {
             continue;
         }
         let before = match exec.run_in(dir, &["cat-file", "blob", old_id]) {
