@@ -56,6 +56,7 @@ pub struct OutputObserverGuard {
 pub struct TerminalCompletionHandle {
     exit: tokio::sync::watch::Receiver<Option<Result<PtyExit, String>>>,
     output: Arc<Mutex<OutputState>>,
+    programs: Arc<dyn Fn() -> Option<String> + Send + Sync>,
 }
 
 impl TerminalCompletionHandle {
@@ -83,7 +84,7 @@ impl TerminalCompletionHandle {
             self.exit_result(),
             self.full_output().unwrap_or_default(),
         );
-        view.programs_warning = self.programs_may_remain();
+        view.programs_warning = (self.programs)();
         view
     }
 }
@@ -754,6 +755,7 @@ impl TerminalRuntimeSession {
         TerminalCompletionHandle {
             exit: self.exit_signal.clone(),
             output: Arc::clone(&self.output),
+            programs: self.programs_doubt_handle(),
         }
     }
     pub fn subscribe_output(
