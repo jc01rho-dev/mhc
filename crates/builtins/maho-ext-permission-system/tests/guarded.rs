@@ -87,6 +87,8 @@ fn credential_files_are_detected_even_when_cwd_is_the_agent_dir() {
     assert!(is_credential_path("./auth.json.lock", agent, home, agent));
     let parsers = create_builtin_parser_registry_in(agent, ShellKind::Bash);
     for name in [
+        "legacy-credentials.json",
+        ".legacy-credentials-moving.json",
         "oauth.json",
         "oauth.json.migrated",
         "oauth.json.migrated.12",
