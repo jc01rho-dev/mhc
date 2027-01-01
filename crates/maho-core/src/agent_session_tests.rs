@@ -24013,6 +24013,7 @@ fn a_typed_assistant_stream_keeps_one_recovery_carrier() {
                 reason: maho_ai::types::DoneReason::Stop,
                 message: partial,
             },
+            response_id: None,
         })
         .expect("update carries the start carrier");
     let end = session
