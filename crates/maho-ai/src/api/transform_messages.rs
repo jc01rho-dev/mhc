@@ -161,6 +161,17 @@ pub struct TransformMessagesOptions {
 
 pub type NormalizeToolCallId<'a> = &'a dyn Fn(&str, &Model, &AssistantMessage) -> String;
 
+/// Whether a tool call's Chat Completions Google signature may be replayed to the target model.
+/// `preserve_provider_state` is `preserve_thinking || has_tool_calls`, so a tool-call block always
+/// preserves provider state; the parameter keeps the replay boundary explicit (senpi#7893).
+fn replays_google_tool_signature(
+    is_same_model: bool,
+    preserve_provider_state: bool,
+    target_api: &str,
+) -> bool {
+    is_same_model && preserve_provider_state && target_api == "openai-completions"
+}
+
 pub fn transform_messages(
     messages: &[Message],
     model: &Model,
@@ -286,6 +297,17 @@ pub fn transform_messages_with_sources(
                                 && tool_call.thought_signature.is_some()
                             {
                                 normalized_tool_call.thought_signature = None;
+                            }
+                            if !replays_google_tool_signature(
+                                is_same_model,
+                                preserve_provider_state,
+                                &model.api,
+                            ) && tool_call
+                                .open_ai_completions_google_thought_signature
+                                .is_some()
+                            {
+                                normalized_tool_call.open_ai_completions_google_thought_signature =
+                                    None;
                             }
                             if (!is_same_model || normalize_same_model_tool_call_ids)
                                 && let Some(normalize) = normalize_tool_call_id
@@ -866,6 +888,7 @@ mod tests {
             error_message: None,
             thought_signature: None,
             namespace: None,
+            open_ai_completions_google_thought_signature: None,
         });
         let messages = vec![
             assistant_message(vec![call.clone()], StopReason::ToolUse),
@@ -913,6 +936,7 @@ mod tests {
             error_message: None,
             thought_signature: None,
             namespace: None,
+            open_ai_completions_google_thought_signature: None,
         });
         let messages = vec![
             assistant_message(vec![call], StopReason::Error),
@@ -935,6 +959,159 @@ mod tests {
             &TransformMessagesOptions::default(),
         );
         assert!(transformed.is_empty());
+    }
+
+    fn tool_call_assistant(api: &str, provider: &str, model: &str, call: &ContentBlock) -> Message {
+        let Message::Assistant(mut message) =
+            assistant_message(vec![call.clone()], StopReason::ToolUse)
+        else {
+            panic!("assistant")
+        };
+        let assistant = std::sync::Arc::make_mut(&mut message);
+        assistant.api = api.to_owned();
+        assistant.provider = ProviderId::from(provider);
+        assistant.model = model.to_owned();
+        Message::Assistant(message)
+    }
+
+    /// senpi#7893: the Chat Completions Google signature replays only to the same model and API.
+    #[test]
+    fn chat_completions_google_thought_signature_is_replayed_only_for_its_owning_model() {
+        let call = ContentBlock::ToolCall(ToolCall {
+            id: "call_1".into(),
+            name: "read".into(),
+            arguments: serde_json::Map::new(),
+            thought_signature: Some("legacy".into()),
+            open_ai_completions_google_thought_signature: Some("Z29vZ2xl".into()),
+            ..ToolCall::default()
+        });
+        let mut model = text_model();
+        model.api = "openai-completions".into();
+        model.provider = ProviderId::from("openrouter");
+        model.id = "gemini-via-proxy".into();
+
+        let replay = transform_messages(
+            &[tool_call_assistant(
+                "openai-completions",
+                "openrouter",
+                "gemini-via-proxy",
+                &call,
+            )],
+            &model,
+            None,
+            &TransformMessagesOptions::default(),
+        );
+        let Message::Assistant(assistant) = &replay[0] else {
+            panic!("assistant")
+        };
+        let ContentBlock::ToolCall(replayed) = &assistant.content[0] else {
+            panic!("tool call")
+        };
+        assert_eq!(
+            replayed
+                .open_ai_completions_google_thought_signature
+                .as_deref(),
+            Some("Z29vZ2xl")
+        );
+        assert_eq!(replayed.thought_signature.as_deref(), Some("legacy"));
+
+        let mut other_model = model.clone();
+        other_model.id = "other-model".into();
+        let cross_model = transform_messages(
+            &[tool_call_assistant(
+                "openai-completions",
+                "openrouter",
+                "gemini-via-proxy",
+                &call,
+            )],
+            &other_model,
+            None,
+            &TransformMessagesOptions::default(),
+        );
+        let Message::Assistant(assistant) = &cross_model[0] else {
+            panic!("assistant")
+        };
+        let ContentBlock::ToolCall(replayed) = &assistant.content[0] else {
+            panic!("tool call")
+        };
+        assert_eq!(replayed.open_ai_completions_google_thought_signature, None);
+        assert_eq!(replayed.thought_signature, None);
+
+        let mut anthropic_api = model.clone();
+        anthropic_api.api = "anthropic-messages".into();
+        let other_api = transform_messages(
+            &[tool_call_assistant(
+                "openai-completions",
+                "openrouter",
+                "gemini-via-proxy",
+                &call,
+            )],
+            &anthropic_api,
+            None,
+            &TransformMessagesOptions::default(),
+        );
+        let Message::Assistant(assistant) = &other_api[0] else {
+            panic!("assistant")
+        };
+        let ContentBlock::ToolCall(replayed) = &assistant.content[0] else {
+            panic!("tool call")
+        };
+        assert_eq!(replayed.open_ai_completions_google_thought_signature, None);
+        assert_eq!(replayed.thought_signature, None);
+
+        // A tool-call block always preserves provider state (preserve_provider_state =
+        // preserve_thinking || has_tool_calls), so preserve_thinking=false still replays; the
+        // preserve_provider_state=false boundary is covered by the predicate test below.
+        let preserved_without_thinking = transform_messages(
+            &[tool_call_assistant(
+                "openai-completions",
+                "openrouter",
+                "gemini-via-proxy",
+                &call,
+            )],
+            &model,
+            None,
+            &TransformMessagesOptions {
+                preserve_thinking: Some(false),
+                ..TransformMessagesOptions::default()
+            },
+        );
+        let Message::Assistant(assistant) = &preserved_without_thinking[0] else {
+            panic!("assistant")
+        };
+        let ContentBlock::ToolCall(replayed) = &assistant.content[0] else {
+            panic!("tool call")
+        };
+        assert_eq!(
+            replayed
+                .open_ai_completions_google_thought_signature
+                .as_deref(),
+            Some("Z29vZ2xl")
+        );
+    }
+
+    #[test]
+    fn google_tool_signature_replay_requires_same_model_preserved_state_and_openai_completions() {
+        assert!(replays_google_tool_signature(
+            true,
+            true,
+            "openai-completions"
+        ));
+        assert!(!replays_google_tool_signature(
+            true,
+            false,
+            "openai-completions"
+        ));
+        assert!(!replays_google_tool_signature(
+            false,
+            true,
+            "openai-completions"
+        ));
+        assert!(!replays_google_tool_signature(
+            true,
+            true,
+            "anthropic-messages"
+        ));
     }
 
     fn describing_conversation() -> Vec<Message> {

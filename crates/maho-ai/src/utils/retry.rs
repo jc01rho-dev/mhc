@@ -171,6 +171,9 @@ static HTTP_408_REASON_PHRASE: LazyLock<Regex> = LazyLock::new(|| {
 static RETRYABLE_PROVIDER_ERROR_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     let mut patterns = owned(&[
         "Credential store is busy: lock",
+        // Gemini ends a generation with MALFORMED_RESPONSE and no content, intermittently and on the
+        // server; the same request usually succeeds on the next attempt (senpi#7436).
+        "Provider stopped with: MALFORMED_RESPONSE",
         "temporarily.?busy",
         r#""type"\s*:\s*"api_error""#,
         "schema_enforcement_failed",
@@ -1033,6 +1036,17 @@ mod tests {
     fn classifies_credential_store_lock_exhaustion_as_retryable() {
         assert!(is_retryable_assistant_error(&error_message(
             "Credential store is busy: lock /tmp/auth.json was held for 1234ms. Another process may be refreshing credentials"
+        )));
+    }
+
+    /// senpi#7436: only Gemini's MALFORMED_RESPONSE finish is retryable, not its sibling.
+    #[test]
+    fn classifies_gemini_malformed_response_as_retryable() {
+        assert!(is_retryable_assistant_error(&error_message(
+            "Provider stopped with: MALFORMED_RESPONSE"
+        )));
+        assert!(!is_retryable_assistant_error(&error_message(
+            "Provider stopped with: MALFORMED_FUNCTION_CALL"
         )));
     }
 

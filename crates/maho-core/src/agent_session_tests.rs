@@ -11437,6 +11437,40 @@ async fn user_abort_does_not_finish_an_active_settled_observer_window() {
     assert_eq!(session.reload_busy_reason(), None);
 }
 
+/// senpi#9998: a run that stopped for a compaction looks idle until its continuation starts, and the
+/// extension that sends it forgets it on a reload. A reload waits in that gap, unless a hold keeps the
+/// continuation as a notice.
+#[tokio::test]
+async fn a_reload_waits_for_a_compacted_turn_to_go_on() {
+    let session = test_session_with_stream_function(false);
+    assert_eq!(session.reload_busy_reason(), None);
+    {
+        let mut lifecycle = lock(&session.lifecycle);
+        lifecycle.compacting = Some(crate::lifecycle_ledger::CompactingKind::Paused);
+    }
+    assert_eq!(
+        session.reload_busy_reason(),
+        Some("A compacted turn is about to continue.")
+    );
+    session.engine_turn_hold.lock().add_hold(
+        crate::engine_turn_hold::HoldKind::SessionHold,
+        Some("session_hold:1"),
+        None,
+    );
+    assert_eq!(session.reload_busy_reason(), None);
+    {
+        let mut state = session.state();
+        state.pending_compaction_admission = Some(Arc::new(PendingCompactionAdmission {
+            controller: crate::compaction::lifecycle::CompactionAbortController::new(),
+            completed: std::sync::atomic::AtomicBool::new(false),
+        }));
+    }
+    assert_eq!(
+        session.reload_busy_reason(),
+        Some("A compacted turn is about to continue.")
+    );
+}
+
 #[tokio::test]
 async fn overlapping_settled_windows_keep_independent_completion_signals() {
     let session = test_session_with_stream_function(false);
@@ -22429,6 +22463,7 @@ async fn quota_resource_exhaustion_admits_recovery_with_orphaned_tool_call() {
             incomplete: None,
             error_message: None,
             namespace: None,
+            open_ai_completions_google_thought_signature: None,
         },
     ));
     // senpi `_willRetryAfterAgentEnd`: quota exhaustion only announces a retry when a fallback exists.
