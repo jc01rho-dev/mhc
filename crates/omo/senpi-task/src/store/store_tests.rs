@@ -96,6 +96,35 @@ fn a_task_commit_ends_the_exit_confirmation_wait() {
     );
 }
 
+/// Forgetting a task wakes its waiter instead of letting it sleep out the whole timeout.
+#[test]
+fn forgetting_a_task_wakes_its_waiter_without_waiting_out_the_timeout() {
+    let root = project();
+    let store = store_for(root.path());
+    let record = base_record("st_00000001");
+    store.save(&record).expect("save");
+    store
+        .mutate(&record.task_id, |record| TaskRecord {
+            name: Some("renamed".into()),
+            ..record.clone()
+        })
+        .expect("commit");
+    let since = store.task_change_seq(&record.task_id);
+    let waiter = store.clone();
+    let (observed, observed_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        observed
+            .send(waiter.wait_task_change("st_00000001", since, std::time::Duration::from_secs(30)))
+            .expect("report wake");
+    });
+    store.remove(&record.task_id).expect("remove");
+    assert!(
+        observed_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("forget must end the wait")
+    );
+}
+
 /// The per-task signal exists only for parked waiters. A removed task can never commit again, so its
 /// entry must be dropped instead of living as long as the daemon.
 #[test]

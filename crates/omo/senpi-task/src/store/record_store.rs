@@ -149,12 +149,24 @@ pub struct TaskRecordStore {
     config_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
-/// The commit sequences of tasks with waiters plus the store-wide wake generation; one condvar
-/// wakes every parked waiter and each predicate rechecks its own task or the wake generation.
-#[derive(Default)]
+/// The commit versions of tasks with waiters plus store-wide wake/forget versions; one condvar
+/// wakes every parked waiter and each predicate rechecks its own task or the store versions.
 struct TaskChangeState {
     sequences: std::collections::HashMap<String, u64>,
-    wake_all: u64,
+    version: u64,
+    wake_all_version: u64,
+    last_forget_version: u64,
+}
+
+impl Default for TaskChangeState {
+    fn default() -> Self {
+        Self {
+            sequences: std::collections::HashMap::new(),
+            version: 0,
+            wake_all_version: 0,
+            last_forget_version: 0,
+        }
+    }
 }
 
 type TaskChangeSignal = std::sync::Arc<(std::sync::Mutex<TaskChangeState>, std::sync::Condvar)>;
@@ -315,13 +327,11 @@ impl TaskRecordStore {
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.sequences.entry(task_id.to_string()).or_default();
-        let seq = state.sequences.get(task_id).copied().unwrap_or(0);
-        seq.saturating_add(state.wake_all)
+        *state.sequences.entry(task_id.to_string()).or_default()
     }
 
-    /// Parks until `task_id` commits past `since`, every waiter is woken, or `timeout` elapses.
-    /// Returns whether a commit or store-wide wake was observed. A task other than `task_id`
+    /// Parks until `task_id` commits past `since`, every waiter is woken, the task is forgotten,
+    /// or `timeout` elapses. Returns whether a change was observed. A task other than `task_id`
     /// commits without waking this waiter's predicate.
     pub fn wait_task_change(
         &self,
@@ -333,15 +343,20 @@ impl TaskRecordStore {
         let mut state = lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.wake_all_version > since
+            || (since > 0
+                && !state.sequences.contains_key(task_id)
+                && state.last_forget_version > since)
+        {
+            return true;
+        }
         state.sequences.entry(task_id.to_string()).or_default();
         let changed = |state: &TaskChangeState| {
-            state
-                .sequences
-                .get(task_id)
-                .copied()
-                .unwrap_or(0)
-                .saturating_add(state.wake_all)
-                > since
+            state.wake_all_version > since
+                || match state.sequences.get(task_id) {
+                    Some(&version) => version > since,
+                    None => true,
+                }
         };
         let (state, _) = condvar
             .wait_timeout_while(state, timeout, |state| !changed(state))
@@ -355,7 +370,8 @@ impl TaskRecordStore {
         let mut state = lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.wake_all = state.wake_all.saturating_add(1);
+        state.version = state.version.saturating_add(1);
+        state.wake_all_version = state.version;
         condvar.notify_all();
     }
 
@@ -375,8 +391,10 @@ impl TaskRecordStore {
         let mut state = lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(seq) = state.sequences.get_mut(task_id) {
-            *seq = seq.saturating_add(1);
+        if state.sequences.contains_key(task_id) {
+            state.version = state.version.saturating_add(1);
+            let version = state.version;
+            state.sequences.insert(task_id.to_string(), version);
             condvar.notify_all();
         }
     }
@@ -900,12 +918,15 @@ impl TaskRecordStore {
     /// A removed task can never commit again, and its id is never reused, so a parked waiter would
     /// only time out. Drop the signal instead of keeping one entry per task for the daemon's lifetime.
     fn forget_task_change(&self, task_id: &str) {
-        self.task_changes
-            .0
+        let (lock, condvar) = &*self.task_changes;
+        let mut state = lock
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .sequences
-            .remove(task_id);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.sequences.remove(task_id).is_some() {
+            state.version = state.version.saturating_add(1);
+            state.last_forget_version = state.version;
+            condvar.notify_all();
+        }
     }
 
     /// Whether a sequence entry exists for `task_id`. Test-only: the map is an implementation detail.
