@@ -758,8 +758,13 @@ mod tests {
         };
         let seed = build_seed_transcript(&messages, &options);
         assert_eq!(seed.entries.len(), 3, "user, assistant call, tool result");
+        let rendered: Vec<serde_json::Value> = seed
+            .entries
+            .iter()
+            .map(SeedTranscriptEntry::to_value)
+            .collect();
         assert!(
-            !serde_json::to_string(&seed.entries)
+            !serde_json::to_string(&rendered)
                 .expect("entries")
                 .contains("cache_control"),
             "no senpi marker when the seeded history ends on tool results"
