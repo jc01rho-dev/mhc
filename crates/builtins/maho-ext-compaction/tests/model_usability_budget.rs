@@ -116,11 +116,32 @@ fn pending_switch_targets_its_own_keep_recent_geometry() {
     );
     assert!(pending.persist_default);
     assert_eq!(pending.origin, json!("user"));
+    // One unit for both: a transcript charged at the estimate itself keeps the whole keep budget.
     assert_eq!(
         maho_ext_compaction::switch_admission::pending_switch_keep_recent_tokens(
-            &pending.projection
+            &pending.projection,
+            25_000.0,
+            25_000.0,
         ),
-        expected.max(1.)
+        expected.floor().max(1.)
+    );
+    // A transcript the provider charges four times its estimate converts the budget into the cut's unit.
+    assert_eq!(
+        maho_ext_compaction::switch_admission::pending_switch_keep_recent_tokens(
+            &pending.projection,
+            100_000.0,
+            25_000.0,
+        ),
+        (expected * 0.25).floor().max(1.)
+    );
+    // A transcript the estimate weighs heavier than the charge is never made larger on its word.
+    assert_eq!(
+        maho_ext_compaction::switch_admission::pending_switch_keep_recent_tokens(
+            &pending.projection,
+            25_000.0,
+            50_000.0,
+        ),
+        expected.floor().max(1.)
     );
     let requirement =
         maho_ext_compaction::resume_admission::create_resume_compaction_requirement(p.clone());
@@ -131,7 +152,8 @@ fn resume_slice_fits_without_mutating_transcript() {
     let p = project("faux", "small", 64000, 8000, 25000.);
     let entries:Vec<_>=(0..20).map(|i|json!({"type":"message","id":format!("e{i}"),"parentId":if i==0 {None} else {Some(format!("e{}",i-1))},"timestamp":"2025-01-01T00:00:00.000Z","message":{"role":"user","content":if i==0 {"brief".to_owned()} else {"x".repeat(6000)},"timestamp":i}})).collect();
     let before = entries.clone();
-    let slice = maho_ext_compaction::resume_slice::plan_resume_slice(&entries, &p).expect("slice");
+    let slice =
+        maho_ext_compaction::resume_slice::plan_resume_slice(&entries, &p, None).expect("slice");
     let overhead = p.required_tokens - p.live_context_tokens;
     assert!(slice.tokens_after + overhead <= p.context_window);
     assert!(slice.dropped_entries > 0);
@@ -158,7 +180,7 @@ fn persisted_resume_slice_reopens_with_budgeted_context_and_complete_transcript(
     let mut reopened = SessionManager::open(&file, Some(path), None, None).expect("open");
     let transcript = reopened.entries();
     let projection = project("faux", "small", 64000, 8000, 25000.);
-    let plan = plan_resume_slice(&reopened.branch(None), &projection).unwrap();
+    let plan = plan_resume_slice(&reopened.branch(None), &projection, None).unwrap();
     reopened.append_compaction(
         &plan.summary,
         &plan.first_kept_entry_id,

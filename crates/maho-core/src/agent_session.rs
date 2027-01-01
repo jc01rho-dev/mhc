@@ -699,7 +699,9 @@ pub struct PendingModelSwitch {
     pub persist_default: bool,
     pub requested_thinking_level: Option<ModelThinkingLevel>,
     pub notice: String,
-    pub switch_token_scale: f64,
+    /// Reported tokens per estimated token when a provider usage measured the context the switch
+    /// was admitted on (senpi#3447); `None` when the context is only estimated.
+    pub switch_token_scale: Option<f64>,
     /// The durable effect id of the RPC selection that admitted this held switch, if any (senpi#8714).
     pub effect_id: Option<String>,
 }
@@ -11864,9 +11866,10 @@ impl AgentSession {
                     downswitch: true,
                     live_context_tokens: measured,
                     // The compacted transcript has no reported usage yet: charge it at the ratio
-                    // the switch was admitted on (senpi#3447).
-                    token_scale: Some(pending.switch_token_scale),
+                    // the switch was admitted on (senpi#3447); an unreported admission passes none.
+                    token_scale: pending.switch_token_scale,
                 },
+                true,
             )?;
             // A held switch the target still cannot fit is refused once, not retried on every prompt.
             let landing_effect_id = pending.effect_id.clone();
@@ -14248,9 +14251,8 @@ impl AgentSession {
     ) -> Result<crate::compaction::compaction::CompactionResult, String> {
         use crate::compaction::compaction::{CompactionResult, prepare_compaction};
         let mut resolved = self.get_compaction_settings(Some(budget_model))?;
-        if self
-            .pending_model_switch()
-            .is_some_and(|pending| models_are_equal(Some(&pending.model), Some(budget_model)))
+        if let Some(pending) = self.pending_model_switch()
+            && models_are_equal(Some(&pending.model), Some(budget_model))
         {
             let window = budget_model.context_window;
             let ratio = match window {
@@ -14268,9 +14270,24 @@ impl AgentSession {
             } else {
                 resolved.keep_recent_tokens
             };
-            resolved.keep_recent_tokens = keep
+            let keep = keep
                 .min(((window as f64 * (1.0 - ratio - 0.05)).floor() as i64).max(1_024))
                 .max(1);
+            // The keep budget is in the reported tokens the switch is charged in, while the cut
+            // weighs messages by its own estimate (senpi#9737): convert it by the transcript's
+            // ratio of estimated to charged tokens so a dense transcript is not left too small
+            // to compact.
+            let context = self.context_message_values()?;
+            let charged_tokens =
+                charge_context_tokens(&context, pending.switch_token_scale.unwrap_or(1.0)) as f64;
+            let keep_budget_tokens =
+                crate::compaction::compaction::context_keep_budget_tokens(context.as_slice())
+                    as f64;
+            resolved.keep_recent_tokens = crate::compaction::keep_recent_tokens_in_cut_units(
+                keep as f64,
+                charged_tokens,
+                keep_budget_tokens,
+            );
         }
         if let Some(keep_recent_tokens) = keep_recent_tokens_override {
             resolved.keep_recent_tokens = keep_recent_tokens;
@@ -15634,27 +15651,83 @@ impl AgentSession {
         &self,
         failed: &maho_ai::types::AssistantMessage,
     ) -> Result<(), String> {
-        let mut messages = self.messages();
+        let messages = self.messages();
         if messages.last().and_then(AgentMessage::as_assistant) != Some(failed) {
             return Ok(());
         }
         let failed_value = serde_json::to_value(messages.last().expect("assistant tail"))
             .map_err(|error| error.to_string())?;
-        self.with_session_manager_mut(|manager| {
-            let branch = manager.current_branch();
-            if let Some(entry) = branch
-                .last()
-                .filter(|entry| entry.get("message") == Some(&failed_value))
-            {
-                return manager.set_leaf(entry.get("parentId").and_then(Value::as_str));
-            }
-            Ok(())
-        })?;
-        messages.pop();
-        self.agent.set_messages(messages);
-        let mut state = self.state();
-        state.message_revision += 1;
-        state.retired_failure_generation = Some(state.assistant_generation);
+        // Extensions write their state when a turn ends, and a usage row of a summary call may have
+        // answered meanwhile (senpi#7686). Neither is conversation, so neither keeps the failed
+        // answer in the context (senpi#9994). `None` means the branch keeps the failed answer (a
+        // later conversation entry follows it, or it is not a message entry), and then neither the
+        // branch nor the runtime transcript is touched.
+        let appended =
+            self.with_session_manager_mut(|manager| -> Result<Option<Vec<String>>, String> {
+                let branch = manager.current_branch();
+                let Some(failed_at) = branch
+                    .iter()
+                    .rposition(|entry| entry.get("message") == Some(&failed_value))
+                else {
+                    return Ok(None);
+                };
+                let failed_entry = &branch[failed_at];
+                if failed_entry.get("type").and_then(Value::as_str) != Some("message") {
+                    return Ok(None);
+                }
+                let after = &branch[failed_at + 1..];
+                if after.iter().any(|entry| {
+                    !matches!(
+                        entry.get("type").and_then(Value::as_str),
+                        Some("usage" | "custom")
+                    )
+                }) {
+                    return Ok(None);
+                }
+                let mut state = Vec::new();
+                for entry in after {
+                    if entry.get("type").and_then(Value::as_str) != Some("custom") {
+                        continue;
+                    }
+                    let Some(custom_type) = entry.get("customType").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let startup_bookkeeping =
+                        entry.get("startupBookkeeping").and_then(Value::as_bool) == Some(true);
+                    state.push((
+                        custom_type.to_owned(),
+                        entry.get("data").cloned(),
+                        startup_bookkeeping,
+                    ));
+                }
+                manager.set_leaf(failed_entry.get("parentId").and_then(Value::as_str))?;
+                // The extensions' state stays on the branch the turn goes on with.
+                let mut appended = Vec::new();
+                for (custom_type, data, startup_bookkeeping) in state {
+                    let entry =
+                        manager.append_custom_marked(&custom_type, data, startup_bookkeeping);
+                    if let Some(id) = entry.get("id").and_then(Value::as_str) {
+                        appended.push(id.to_owned());
+                    }
+                }
+                Ok(Some(appended))
+            })?;
+        let Some(appended) = appended else {
+            return Ok(());
+        };
+        let mut messages = self.messages();
+        if messages.last().and_then(AgentMessage::as_assistant) == Some(failed) {
+            messages.pop();
+            self.agent.set_messages(messages);
+        }
+        {
+            let mut state = self.state();
+            state.message_revision += 1;
+            state.retired_failure_generation = Some(state.assistant_generation);
+        }
+        for id in &appended {
+            self.emit_entry_appended(id);
+        }
         Ok(())
     }
 
@@ -17940,6 +18013,30 @@ impl AgentSession {
             .unwrap_or_else(|| self.switch_token_scale(charge.live_context_tokens))
     }
 
+    /// The ratio a held switch stores when a provider usage reported the live context
+    /// (senpi#3447); `None` for an estimated context, so a default `1.0` is never taken for a
+    /// reported scale (senpi#9737).
+    fn reported_switch_token_scale(&self, live_context_tokens: u64) -> Option<f64> {
+        if self.compacted_without_post_compaction_usage() {
+            return None;
+        }
+        let messages = self.context_message_values().ok()?;
+        if crate::compaction::compaction::estimate_context_tokens(messages.as_slice()).usage_tokens
+            == 0
+        {
+            return None;
+        }
+        let (summary_tokens, other_tokens) = context_token_parts(&messages);
+        if other_tokens == 0 {
+            return None;
+        }
+        let charged = crate::compaction::resolve_threshold_context_tokens(
+            live_context_tokens as f64,
+            (summary_tokens + other_tokens) as f64,
+        );
+        Some(((charged - summary_tokens as f64) / other_tokens as f64).max(1.0))
+    }
+
     fn switch_token_scale(&self, live_context_tokens: u64) -> f64 {
         let messages = self.context_message_values().unwrap_or_default();
         let (summary_tokens, other_tokens) = context_token_parts(&messages);
@@ -18143,10 +18240,13 @@ impl AgentSession {
         .await
     }
 
+    /// `switched`: the context is fitted to `model` by a model switch or a fallback; without it
+    /// a restored session was fitted to its own model (senpi#9737).
     fn reduce_for_switch_target(
         &self,
         model: &Model,
         charge: SwitchFitCharge,
+        switched: bool,
     ) -> Result<SwitchFitCharge, String> {
         if !self.auto_compaction_enabled() {
             return Ok(charge);
@@ -18195,7 +18295,7 @@ impl AgentSession {
                 .position(|entry| entry["id"] == entries[index]["firstKeptEntryId"])
                 .unwrap_or(index + 1)
         });
-        let mut summary = "[Resume recovery checkpoint]\nThe restored conversation was larger than this model's context window, so older context was reduced without any provider request.\nThe complete transcript is still recorded in the session file. Continue from the retained messages and treat omitted details as unknown.".to_owned();
+        let mut summary = "[Resume recovery checkpoint]\nThe conversation was larger than this model's context window has room for, so older context was reduced without any provider request.\nThe complete transcript is still recorded in the session file. Continue from the retained messages and treat omitted details as unknown.".to_owned();
         if let Some(carried) = previous
             .and_then(|index| entries[index]["summary"].as_str())
             .map(str::trim)
@@ -18237,11 +18337,19 @@ impl AgentSession {
             (after.saturating_add(overhead) <= model.context_window).then_some((cut, id, after))
         };
         let keep_budget = model.context_window.saturating_sub(overhead);
+        // The cut weighs messages by its own estimate, not in reported tokens, so the target that
+        // fits is searched for on either side of the budget only when a switch carried a scale the
+        // provider reported (senpi#9737); a guessed scale would let a dense transcript overshoot.
+        let reported_scale = if switched && charge.downswitch {
+            charge.token_scale
+        } else {
+            None
+        };
         let Some((cut, id, after)) = crate::compaction::resume_slice::plan_resume_slice_with(
             &mut entries,
             start,
             keep_budget as f64,
-            1.0,
+            reported_scale,
             fit,
         ) else {
             return Ok(charged(measured));
@@ -18272,8 +18380,22 @@ impl AgentSession {
                 .map_err(|error| error.to_string())?,
         );
         self.state().message_revision += 1;
-        self.emit(AgentSessionEvent::ResumeContextReduced { tokens_before: measured, tokens_after: after,
-            dropped_entries: cut.saturating_sub(start), notice: format!("Restored context of {measured} tokens exceeded this model's window, so older context was reduced to {after} tokens before the first prompt. The full transcript is preserved in the session file.") });
+        let notice = if switched {
+            format!(
+                "Switching to {}: the conversation's {measured} tokens do not fit its {}-token window together with the room reserved for the answer and the next compaction, so older context was reduced to {after} tokens without a summary. The full transcript is preserved in the session file.",
+                model.id, model.context_window
+            )
+        } else {
+            format!(
+                "Restored context of {measured} tokens exceeded this model's window, so older context was reduced to {after} tokens before the first prompt. The full transcript is preserved in the session file."
+            )
+        };
+        self.emit(AgentSessionEvent::ResumeContextReduced {
+            tokens_before: measured,
+            tokens_after: after,
+            dropped_entries: cut.saturating_sub(start),
+            notice,
+        });
         Ok(charged(after))
     }
 
@@ -18445,7 +18567,8 @@ impl AgentSession {
                     persist_default,
                     requested_thinking_level,
                     notice: notice.clone(),
-                    switch_token_scale: self.switch_token_scale(charge.live_context_tokens),
+                    switch_token_scale: self
+                        .reported_switch_token_scale(charge.live_context_tokens),
                     effect_id: effect_id.map(str::to_owned),
                 }),
                 effect_id,
@@ -18582,7 +18705,8 @@ impl AgentSession {
                             persist_default,
                             requested_thinking_level,
                             notice: notice.clone(),
-                            switch_token_scale: self.switch_token_scale(charge.live_context_tokens),
+                            switch_token_scale: self
+                                .reported_switch_token_scale(charge.live_context_tokens),
                             effect_id: effect_id.map(str::to_owned),
                         }),
                         effect_id,
@@ -18600,7 +18724,7 @@ impl AgentSession {
                     maho_ext_api::ModelSelectSource::Fallback
                         | maho_ext_api::ModelSelectSource::FallbackRevert
                 ) {
-                    self.reduce_for_switch_target(&model, charge)?
+                    self.reduce_for_switch_target(&model, charge, true)?
                 } else {
                     charge
                 };
@@ -18813,7 +18937,8 @@ impl AgentSession {
                         persist_default: true,
                         requested_thinking_level: None,
                         notice: notice.clone(),
-                        switch_token_scale: self.switch_token_scale(charge.live_context_tokens),
+                        switch_token_scale: self
+                            .reported_switch_token_scale(charge.live_context_tokens),
                         effect_id: None,
                     }),
                     None,
@@ -19094,6 +19219,7 @@ impl AgentSession {
                 live_context_tokens: live,
                 token_scale: None,
             },
+            false,
         )?;
         if after.live_context_tokens == live {
             self.replace_pending_model_switch(
@@ -19103,7 +19229,7 @@ impl AgentSession {
                     persist_default: false,
                     requested_thinking_level: None,
                     notice: "Resume compaction required before the first provider request".into(),
-                    switch_token_scale: 1.0,
+                    switch_token_scale: None,
                     effect_id: None,
                 }),
                 None,
