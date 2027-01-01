@@ -405,6 +405,7 @@ mod tests {
         for id in [
             "gemini-4-neon",
             "google/gemini-4-neon:batch",
+            "chat:gemini-4-neon",
             "gemini-4-neon-fast",
             "gemini-4-neon-high",
             "~google/gemini-neon-latest",

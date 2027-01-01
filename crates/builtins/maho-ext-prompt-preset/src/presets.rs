@@ -146,14 +146,6 @@ pub fn resolve_preset_name(
     {
         return Some(preset);
     }
-    // The generated Gemini 4 matcher pair resolves ahead of the shared contract, which carries the
-    // same signals in the same order (contract.rs Argon then Neon).
-    if crate::matchers::is_gemini4_argon_model(model) {
-        return Some(PromptPresetName::Gemini4Argon);
-    }
-    if crate::matchers::is_gemini4_neon_model(model) {
-        return Some(PromptPresetName::Gemini4Neon);
-    }
     // senpi presets.ts: auto resolution is the shared contract, so the two never drift.
     crate::contract::resolve_preset_name(crate::contract::ContractModel {
         provider_id: model.provider,

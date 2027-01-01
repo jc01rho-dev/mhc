@@ -132,3 +132,16 @@ pub fn build_gemini4_argon_prompt(mut options: BuildDynamicSystemPromptOptions<'
     options.workstation_dialect = Some(WorkstationDialect::Gemini);
     build_dynamic_system_prompt(&options)
 }
+
+#[cfg(test)]
+mod tests {
+    /// The pre-senpi#8279 name stays a compiling alias for external callers.
+    #[test]
+    #[allow(deprecated)]
+    fn keeps_the_pre_rename_grounding_alias() {
+        assert_eq!(
+            super::GEMINI_4_ARGON_SEARCH_GROUNDING,
+            super::GEMINI_4_SEARCH_GROUNDING
+        );
+    }
+}

@@ -318,6 +318,7 @@ fn gemini_4_neon_variants_route_and_its_siblings_do_not() {
     for id in [
         "gemini-4-neon",
         "google/gemini-4-neon:batch",
+        "chat:gemini-4-neon",
         "gemini-4-neon-fast",
         "gemini-4-neon-high",
         "~google/gemini-neon-latest",
