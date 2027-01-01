@@ -11310,6 +11310,25 @@ mod policy_refusal_exchange_tests {
         assert_eq!(ordered, [0, 2]);
     }
 
+    /// A wake delivered while a tool call is still running only accompanies the turn: the turn stays open across the
+    /// tool result, so the wake neither opens a turn nor becomes its input.
+    #[test]
+    fn a_wake_while_a_tool_call_runs_does_not_open_a_turn() {
+        let messages = [
+            user("task"),
+            json!({"role": "assistant", "content": [{"type": "toolCall", "id": "t", "name": "read", "arguments": {}}], "stopReason": "toolUse", "timestamp": 1}),
+            json!({"role": "toolResult", "toolCallId": "t", "content": [], "timestamp": 2}),
+            json!({"role": "custom", "customType": "job", "content": "job finished", "timestamp": 3}),
+            refusal(),
+        ];
+        let refused = refused_turn_indexes(&messages);
+        let ordered = (0..messages.len())
+            .filter(|index| refused.contains(index))
+            .collect::<Vec<_>>();
+        assert_eq!(ordered, [0, 1, 2, 4]);
+        assert_eq!(newest_turn_input(&messages), "task");
+    }
+
     /// Several wakes delivered as one input are marked whole when the turn they opened is refused.
     #[test]
     fn the_wakes_that_opened_a_refused_turn_are_marked_whole() {

@@ -253,14 +253,32 @@ mod tests {
         };
         assert!(!stays_as_it_is(&mislabeled, true));
         assert!(stays_as_it_is(&mislabeled, false));
-        let mut over_budget =
-            base64::engine::general_purpose::STANDARD.encode(create_png(100, 100));
-        over_budget.push_str(&"A".repeat(4_718_592));
-        let huge = ImageContent {
-            data: over_budget,
+        let wrong_signature = ImageContent {
+            data: base64::engine::general_purpose::STANDARD
+                .encode([0xff_u8, 0xd8, 0xff, 0xe0].repeat(8)),
             mime_type: "image/png".to_owned(),
         };
+        assert!(!stays_as_it_is(&wrong_signature, true));
+        assert!(stays_as_it_is(&wrong_signature, false));
+        let short_png = ImageContent {
+            data: base64::engine::general_purpose::STANDARD.encode([0x89_u8, b'P', b'N', b'G']),
+            mime_type: "image/png".to_owned(),
+        };
+        assert!(!stays_as_it_is(&short_png, true));
+        assert!(stays_as_it_is(&short_png, false));
+        // Grow the bytes before encoding so the text stays canonical and only the byte limit rejects it.
+        let mut raw = create_png(100, 100);
+        raw.resize(3_538_944, 0);
+        let huge = ImageContent {
+            data: base64::engine::general_purpose::STANDARD.encode(&raw),
+            mime_type: "image/png".to_owned(),
+        };
+        assert_eq!(
+            huge.data.len() as f64,
+            crate::utils::ImageResizeOptions::default().max_bytes
+        );
         assert!(!stays_as_it_is(&huge, true));
+        assert!(stays_as_it_is(&huge, false));
         let mut unpadded = small.clone();
         unpadded.data.push('!');
         assert!(!stays_as_it_is(&unpadded, true));
