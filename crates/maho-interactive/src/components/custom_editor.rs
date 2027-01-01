@@ -387,6 +387,24 @@ impl maho_tui::autocomplete::AutocompleteProvider for BoxedAutocomplete {
         self.0
             .request_suggestions(lines, cursor_line, cursor_col, force, signal)
     }
+    fn request_suggestions_with_partial(
+        &mut self,
+        lines: &[String],
+        cursor_line: usize,
+        cursor_col: usize,
+        force: bool,
+        signal: &maho_tui::autocomplete::AutocompleteSignal,
+        on_partial: Option<maho_tui::autocomplete::PartialSuggestionSink>,
+    ) -> maho_tui::autocomplete::SuggestionRequest {
+        self.0.request_suggestions_with_partial(
+            lines,
+            cursor_line,
+            cursor_col,
+            force,
+            signal,
+            on_partial,
+        )
+    }
     fn apply_completion(
         &self,
         lines: &[String],
