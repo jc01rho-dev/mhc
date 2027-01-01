@@ -110,6 +110,11 @@ fn record_dir(daemon_dir: &Path) -> PathBuf {
     daemon_dir.join("handover-parked")
 }
 
+/// senpi `handoverParkedDir`: where a host's parks live.
+pub fn handover_parked_dir(daemon_dir: &Path) -> PathBuf {
+    record_dir(daemon_dir)
+}
+
 fn entry_file(daemon_dir: &Path, session_path: &str) -> PathBuf {
     let key = normalized_session_key(session_path);
     let digest = Sha256::digest(key.as_bytes());
