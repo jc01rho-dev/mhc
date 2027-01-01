@@ -74,17 +74,31 @@ pub fn parse_grant(value: &Value) -> Option<Value> {
 #[derive(Clone)]
 pub struct DesktopToolkitComponent {
     pub timeout_ms: u64,
+    /// The discovery (grant acquire) timeout, separate from the tool-call timeout; `timeout_ms`
+    /// when not set on its own.
+    pub discovery_timeout_ms: u64,
 }
 impl Default for DesktopToolkitComponent {
     fn default() -> Self {
         Self {
             timeout_ms: DEFAULT_ACQUIRE_TIMEOUT_MS,
+            discovery_timeout_ms: DEFAULT_ACQUIRE_TIMEOUT_MS,
         }
     }
 }
 pub fn create_desktop_toolkit_component(timeout_ms: Option<u64>) -> DesktopToolkitComponent {
+    let timeout_ms = timeout_ms.unwrap_or(DEFAULT_ACQUIRE_TIMEOUT_MS);
     DesktopToolkitComponent {
-        timeout_ms: timeout_ms.unwrap_or(DEFAULT_ACQUIRE_TIMEOUT_MS),
+        timeout_ms,
+        discovery_timeout_ms: timeout_ms,
+    }
+}
+impl DesktopToolkitComponent {
+    /// A discovery timeout of its own (`discoveryTimeoutMs`), leaving the call timeout as it is.
+    #[must_use]
+    pub fn with_discovery_timeout_ms(mut self, discovery_timeout_ms: u64) -> Self {
+        self.discovery_timeout_ms = discovery_timeout_ms;
+        self
     }
 }
 impl Extension for DesktopToolkitComponent {
@@ -97,7 +111,7 @@ impl Extension for DesktopToolkitComponent {
             .get(TOOLKITS_CONTEXT_KEY)
             .is_some_and(|raw| !raw.trim().is_empty());
         if offered {
-            runtime::register_runtime(api, self.timeout_ms);
+            runtime::register_runtime(api, self.timeout_ms, self.discovery_timeout_ms);
             return;
         }
         let mut tool = ToolDefinition::new(

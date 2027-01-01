@@ -52,6 +52,26 @@ fn codec_reason(error: &ToolChildCodecError) -> ChannelCloseReason {
 
 type Listener = Arc<dyn Fn(ToolChildMessage) + Send + Sync>;
 
+/// Delivers one frame to each listener of the snapshot. A listener that panics is logged and skipped: it must not close
+/// the channel or hide the frame from later listeners (senpi#9742).
+fn dispatch(listeners: &[Listener], message: ToolChildMessage) {
+    for listener in listeners {
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            listener(message.clone());
+        })) {
+            let detail = payload
+                .downcast_ref::<&str>()
+                .map(|text| (*text).to_owned())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".to_owned());
+            // Best effort: a failed stderr write must not turn this into another panic (senpi#9742).
+            use std::io::Write as _;
+            let mut stderr = std::io::stderr().lock();
+            let _ = writeln!(stderr, "tool-child: channel listener failed: {detail}");
+        }
+    }
+}
+
 #[derive(Default)]
 struct ChannelState {
     listeners: Vec<(u64, Listener)>,
@@ -133,8 +153,9 @@ impl ToolChildChannel {
             state.listeners.push((id, Arc::clone(&listener)));
             (id, std::mem::take(&mut state.early))
         };
+        // The early backlog belongs to the subscriber that asks for it, never to listeners registered before.
         for message in early {
-            listener(message);
+            dispatch(std::slice::from_ref(&listener), message);
         }
         let inner = Arc::clone(&self.inner);
         Box::new(move || {
@@ -229,9 +250,7 @@ async fn read_loop<R: AsyncRead>(
                             .map(|(_, listener)| Arc::clone(listener))
                             .collect()
                     };
-                    for listener in listeners {
-                        listener(message.clone());
-                    }
+                    dispatch(&listeners, message);
                 }
             }
             Err(error) => {
@@ -673,6 +692,94 @@ mod tests {
         let types: Vec<_> = seen.iter().map(ToolChildMessage::message_type).collect();
         assert_eq!(types, ["hello", "pong"]);
         child.close();
+        listener.close().await.expect("close");
+    }
+
+    // senpi#9742: a listener that panics must not close the channel or hide frames from later listeners.
+    #[tokio::test]
+    async fn keeps_the_channel_open_and_delivers_frames_when_a_listener_panics() {
+        let _serial = crate::socket_root::test_window::serial().await;
+        let (_root, dir) = scratch();
+        let listener = open_channel_listener(&dir, 6).await.expect("listener");
+        let child = connect_channel(&listener.env).await.expect("child");
+        let server = timeout(BOUND, listener.accepted())
+            .await
+            .expect("bounded")
+            .expect("accepted");
+        let live_panics = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&live_panics);
+        let _unsubscribe = server.on_message(move |_| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            panic!("live listener boom");
+        });
+        let received = next_message(&server);
+        child
+            .send(&message(json!({ "type": "pong", "seq": 1 })))
+            .expect("send pong");
+        assert_eq!(
+            timeout(BOUND, received)
+                .await
+                .expect("bounded")
+                .expect("message"),
+            message(json!({ "type": "pong", "seq": 1 }))
+        );
+        assert_eq!(live_panics.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let second = next_message(&server);
+        child
+            .send(&message(json!({ "type": "pong", "seq": 2 })))
+            .expect("send pong");
+        assert_eq!(
+            timeout(BOUND, second)
+                .await
+                .expect("bounded")
+                .expect("message"),
+            message(json!({ "type": "pong", "seq": 2 }))
+        );
+        assert_eq!(live_panics.load(std::sync::atomic::Ordering::SeqCst), 2);
+        child.close();
+        assert_eq!(
+            timeout(BOUND, server.closed()).await.expect("bounded"),
+            ChannelCloseReason::Eof
+        );
+        listener.close().await.expect("close");
+
+        // Early replayed frames go through the same contained dispatch. The backlog a frame that arrived before any
+        // subscriber waits in is what on_message replays; queue it directly so the replay path is deterministic.
+        let (_root, dir) = scratch();
+        let listener = open_channel_listener(&dir, 7).await.expect("listener");
+        let child = connect_channel(&listener.env).await.expect("child");
+        let server = timeout(BOUND, listener.accepted())
+            .await
+            .expect("bounded")
+            .expect("accepted");
+        server
+            .inner
+            .lock()
+            .early
+            .push(message(json!({ "type": "pong", "seq": 3 })));
+        let early_panics = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&early_panics);
+        let _unsubscribe = server.on_message(move |_| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            panic!("early listener boom");
+        });
+        assert_eq!(early_panics.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let early = next_message(&server);
+        child
+            .send(&message(json!({ "type": "pong", "seq": 4 })))
+            .expect("send pong");
+        assert_eq!(
+            timeout(BOUND, early)
+                .await
+                .expect("bounded")
+                .expect("message"),
+            message(json!({ "type": "pong", "seq": 4 }))
+        );
+        child.close();
+        assert_eq!(
+            timeout(BOUND, server.closed()).await.expect("bounded"),
+            ChannelCloseReason::Eof
+        );
         listener.close().await.expect("close");
     }
 
