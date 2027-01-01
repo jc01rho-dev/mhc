@@ -209,8 +209,11 @@ impl InboxWatch {
         let poll_task = self.poll_task.clone();
         let stopped = self.stopped.clone();
         Box::pin(async move {
-            // A dropped sender is an ended task too.
-            let _settled = done.wait_for(|done| *done).await;
+            {
+                // A dropped sender is an ended task too. The guard must not outlive the statement: it is not
+                // `Send`, and the poll task is awaited below.
+                let _settled = done.wait_for(|done| *done).await;
+            }
             if stopped.load(std::sync::atomic::Ordering::SeqCst) {
                 let handle = lock(&poll_task).take();
                 if let Some(handle) = handle {
@@ -400,7 +403,7 @@ async fn watch_inbox_with(
         // Settles when arming ended - the sentinel was confirmed and removed, the bounded retry ran out
         // (after the poll's baseline was read), or it was stopped - never on the sentinel event alone, so a
         // late sentinel event cannot settle `armed` ahead of the poll's baseline.
-        let _settled = armed_done.wait_for(|done| *done).await;
+        let _ = armed_done.wait_for(|done| *done).await;
     });
     let watch_stopped = stopped.clone();
     let stop_watcher = watcher.clone();
