@@ -30,15 +30,29 @@ pub const ALLOCATOR: MahoAllocator = std::alloc::System;
 ///   address space moved, 1144 MB -> 0 MB. Turning the knob on there would cost a re-mmap whenever
 ///   the heap regrows and buy no resident memory.
 ///
-/// `dirty_decay_ms:0`/`muzzy_decay_ms:0` release dirty and muzzy pages immediately, one arena keeps
-/// the purge addressable as a single unit, the 4 KiB slabs mean a slab pinned by one surviving
-/// object holds one page instead of a multi-page run, and `tcache_max:1024` bounds the per-thread
-/// cache. jemalloc only builds its background purge thread on non-Mach-O pthread targets, so the
-/// non-Linux unix targets leave `background_thread` out instead of warning at every startup.
+/// `dirty_decay_ms:0`/`muzzy_decay_ms:0` on non-Linux unix release dirty and muzzy pages
+/// immediately because Mach-O jemalloc has no background purge thread (a non-zero decay window
+/// there could leave idle pages unpurged indefinitely until future allocations trigger decay).
+/// One arena keeps the purge addressable as a single unit, the 4 KiB slabs mean a slab pinned by
+/// one surviving object holds one page instead of a multi-page run, and `tcache_max:1024` bounds
+/// the per-thread cache.
+///
+/// PERF-DIVERGENCE(allocator.rs Linux decay): upstream/original Linux config used
+/// `dirty_decay_ms:0,muzzy_decay_ms:0`, which bypassed `background_thread:true` and forced
+/// synchronous `madvise(MADV_DONTNEED)` + `futex` wakeups on every freed 4 KiB slab (~24k
+/// `madvise` calls on startup, ~90k on a 1,000-turn RPC turn). Setting both Linux decay windows
+/// to `100` ms keeps `background_thread:true`, `narenas:1`, `slab_sizes:1-4096:1`, and
+/// `tcache_max:1024` intact: it cuts `madvise` ~42-50x, minor page faults ~4-11x, and
+/// startup/turn wall time ~44-56% while returning idle dirty/muzzy pages (including multi-GB
+/// image bursts) to the OS within ~1 s. Non-Linux unix keeps `0` and Windows keeps the system
+/// heap.
+#[cfg(target_os = "linux")]
+pub const LINUX_DECAY_MS: isize = 100;
+
 #[cfg(target_os = "linux")]
 #[unsafe(export_name = "_rjem_malloc_conf")]
-pub static JEMALLOC_CONF: &[u8; 103] =
-    b"background_thread:true,dirty_decay_ms:0,muzzy_decay_ms:0,narenas:1,slab_sizes:1-4096:1,tcache_max:1024\0";
+pub static JEMALLOC_CONF: &[u8; 107] =
+    b"background_thread:true,dirty_decay_ms:100,muzzy_decay_ms:100,narenas:1,slab_sizes:1-4096:1,tcache_max:1024\0";
 #[cfg(all(unix, not(target_os = "linux")))]
 #[unsafe(export_name = "_rjem_malloc_conf")]
 pub static JEMALLOC_CONF: &[u8; 93] =
@@ -175,14 +189,20 @@ mod tests {
         if std::env::var_os("_RJEM_MALLOC_CONF").is_some() {
             return;
         }
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(option::<isize>(b"opt.dirty_decay_ms\0"), LINUX_DECAY_MS);
+            assert_eq!(option::<isize>(b"opt.muzzy_decay_ms\0"), LINUX_DECAY_MS);
+            assert!(option::<bool>(b"opt.background_thread\0"));
+        }
         #[cfg(not(target_os = "linux"))]
-        assert!(!option::<bool>(b"opt.retain\0"));
-        assert_eq!(option::<isize>(b"opt.dirty_decay_ms\0"), 0);
-        assert_eq!(option::<isize>(b"opt.muzzy_decay_ms\0"), 0);
+        {
+            assert!(!option::<bool>(b"opt.retain\0"));
+            assert_eq!(option::<isize>(b"opt.dirty_decay_ms\0"), 0);
+            assert_eq!(option::<isize>(b"opt.muzzy_decay_ms\0"), 0);
+        }
         assert_eq!(option::<u32>(b"opt.narenas\0"), 1);
         assert_eq!(option::<usize>(b"opt.tcache_max\0"), 1024);
-        #[cfg(target_os = "linux")]
-        assert!(option::<bool>(b"opt.background_thread\0"));
     }
 
     #[test]

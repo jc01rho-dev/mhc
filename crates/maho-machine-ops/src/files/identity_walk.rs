@@ -223,7 +223,7 @@ async fn loose_identity_files(
     deadline_ms: u64,
 ) -> Result<Vec<PathBuf>, MachineOpError> {
     let mut files: Vec<PathBuf> = Vec::new();
-    for base in identity_names() {
+    for base in identity_names()? {
         let resolved = resolve(Path::new(""), &base);
         let (Some(dir), Some(name)) = (resolved.parent(), resolved.file_name()) else {
             continue;
@@ -345,22 +345,20 @@ pub(crate) fn walked(start: &Path, root: &Path, full: &Path) -> PathBuf {
 /// directory is shared, so only its identity files are hidden, entry by entry (`hides_entry`); an override that
 /// names it changes nothing.
 pub async fn protected_directories() -> Result<Vec<PathBuf>, MachineOpError> {
-    let shared = match shared_home() {
-        Some(home) => match canonicalize_filesystem_path(&home).await {
-            Ok(path) => Some(path),
-            Err(error) if error.code == OpErrorCode::PermissionDenied => None,
-            Err(error) => return Err(error),
-        },
-        None => None,
+    let shared_home = shared_home()?;
+    let shared = match canonicalize_filesystem_path(&shared_home).await {
+        Ok(path) => Some(path),
+        Err(error) if error.code == OpErrorCode::PermissionDenied => None,
+        Err(error) => return Err(error),
     };
     let mut originals: Vec<PathBuf> = Vec::new();
     let mut canonical: Vec<PathBuf> = Vec::new();
-    for dir in identity_directories() {
+    for dir in identity_directories()? {
         let resolved = match canonicalize_filesystem_path(&dir).await {
             Ok(path) => path,
             // Unresolvable for this user: it stays protected under the name it is written with.
             Err(error) if error.code == OpErrorCode::PermissionDenied => {
-                if shared_home().as_ref() != Some(&dir) {
+                if shared_home != dir {
                     originals.push(dir);
                 }
                 continue;

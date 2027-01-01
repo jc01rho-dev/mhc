@@ -1,16 +1,6 @@
 use std::collections::HashMap;
 
-pub const SESSION_ENVIRONMENT_KEYS: [&str; 9] = [
-    "PI_SESSION_ID",
-    "PI_SESSION_FILE",
-    "PI_SESSION_CWD",
-    "PI_GOAL_STORE_FILE",
-    "PI_PROVIDER",
-    "PI_MODEL",
-    "PI_REASONING_LEVEL",
-    "OMO_BROWSER_ENGINE",
-    "SENPI_KERNEL_BASH",
-];
+pub use maho_process_env::env_scrub::SESSION_ENV as SESSION_ENVIRONMENT_KEYS;
 
 /// The [`SESSION_ENVIRONMENT_KEYS`] that belong to the selected model rather than the session.
 pub const MODEL_ENVIRONMENT_KEYS: [&str; 3] = ["PI_PROVIDER", "PI_MODEL", "PI_REASONING_LEVEL"];

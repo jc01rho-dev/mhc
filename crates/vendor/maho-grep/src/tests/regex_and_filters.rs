@@ -1,5 +1,6 @@
 use super::corpus::Corpus;
-use crate::{search, CancelToken, GrepError, GrepMode};
+use crate::test_stats::search;
+use crate::{CancelToken, GrepError, GrepMode};
 
 #[test]
 fn gitignore_hidden_type_glob_parity() {

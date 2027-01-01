@@ -27,6 +27,7 @@ pub mod sdk;
 mod session;
 pub mod session_state;
 pub mod settle;
+pub mod telemetry;
 #[cfg(test)]
 mod test_process;
 pub mod trace;

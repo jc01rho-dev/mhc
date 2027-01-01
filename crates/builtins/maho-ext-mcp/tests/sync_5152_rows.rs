@@ -92,6 +92,7 @@ fn catalog_cache_round_trips_the_modern_flag_and_modern_only_fields() {
         "outputSchema": {"type": "object", "properties": {"n": {"type": "number"}}},
     });
     let catalog = |modern| McpCachedServerCatalog {
+        folder_free_hash: None,
         modern,
         config_hash: "synthetic-hmac".into(),
         credential_identity: None,
@@ -877,6 +878,7 @@ fn seed_cached_catalog(agent_dir: &Path, name: &str) {
         agent_dir,
         name,
         McpCachedServerCatalog {
+            folder_free_hash: None,
             modern: false,
             config_hash: server.config_hash.clone().expect("config hash"),
             credential_identity,
