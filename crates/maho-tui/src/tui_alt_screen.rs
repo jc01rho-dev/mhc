@@ -1350,9 +1350,9 @@ impl TuiAltScreen {
         if rect.x != 0
             || rect.width != layout.width
             || rect.y < 0
-            || !(rect.y as usize)
+            || (rect.y as usize)
                 .checked_add(rect.height)
-                .is_some_and(|bottom| bottom <= layout.height)
+                .is_none_or(|bottom| bottom > layout.height)
         {
             return None;
         }
