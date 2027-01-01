@@ -602,9 +602,10 @@ fn compare_records(a: &MirroredLimits, b: &MirroredLimits) -> std::cmp::Ordering
 /// land on the same record.
 ///
 /// Windows and plan come from the side whose `reported_at` is later: that is when its windows were really
-/// reported. Only when `reported_at` also ties are the windows the union by id (on the same id the window that
-/// sorts later wins), and the plan the value that sorts later. The error is kept when either side set it (the
-/// value that sorts later when both did): a success at the same stamp does not clear the other side's error.
+/// reported. Only when `reported_at` also ties are the windows the union by id (on the same id the reading
+/// whose own report time is later wins, and at the same time the window that sorts later), and the plan the
+/// value that sorts later. The error is kept when either side set it (the value that sorts later when both
+/// did): a success at the same stamp does not clear the other side's error.
 fn combine_concurrent(a: &MirroredLimits, b: &MirroredLimits) -> MirroredLimits {
     let error = later(a.limits.error.as_ref(), b.limits.error.as_ref()).cloned();
     if a.limits.reported_at != b.limits.reported_at {
@@ -624,31 +625,39 @@ fn combine_concurrent(a: &MirroredLimits, b: &MirroredLimits) -> MirroredLimits 
         );
     }
     let mut windows: Vec<LimitWindow> = a.limits.windows.clone();
+    let mut window_times: std::collections::BTreeMap<String, String> = a
+        .limits
+        .windows
+        .iter()
+        .map(|window| (window.id.clone(), window_time_of(&a.limits, &window.id)))
+        .collect();
     for window in &b.limits.windows {
-        match windows.iter_mut().find(|existing| existing.id == window.id) {
-            Some(existing) => {
-                if let Some(chosen) = later(Some(&*existing), Some(window)) {
-                    *existing = chosen.clone();
-                }
+        let second = (window.clone(), window_time_of(&b.limits, &window.id));
+        match windows.iter().position(|existing| existing.id == window.id) {
+            Some(index) => {
+                // Each side reports its own time for this window, so the newer reading is the one
+                // whose time is later; the window value is taken with the time that ranked it.
+                let first_time = window_times
+                    .get(&window.id)
+                    .cloned()
+                    .unwrap_or_else(|| a.limits.reported_at.clone());
+                let (chosen, chosen_time) =
+                    newer_window((windows[index].clone(), first_time), second);
+                windows[index] = chosen;
+                window_times.insert(window.id.clone(), chosen_time);
             }
-            None => windows.push(window.clone()),
+            None => {
+                windows.push(window.clone());
+                window_times.insert(window.id.clone(), second.1);
+            }
         }
     }
-    let time_in = |record: &MirroredLimits, id: &str| -> Option<String> {
-        record
-            .limits
-            .windows
-            .iter()
-            .any(|window| window.id == id)
-            .then(|| window_time_of(&record.limits, id))
-    };
     let window_reported_at = differing_times(
         windows.iter().map(|window| window.id.as_str()),
         &a.limits.reported_at,
         |id| {
-            let first = time_in(a, id);
-            let second = time_in(b, id);
-            later(first.as_ref(), second.as_ref())
+            window_times
+                .get(id)
                 .cloned()
                 .unwrap_or_else(|| a.limits.reported_at.clone())
         },
@@ -663,6 +672,31 @@ fn combine_concurrent(a: &MirroredLimits, b: &MirroredLimits) -> MirroredLimits 
         a.limits.reported_at.clone(),
         a.limits.codex_plan_allowed && b.limits.codex_plan_allowed,
     )
+}
+
+/// The newer of two readings of one window, taken with the report time that ranked it. The
+/// reading whose own report time is later (epoch milliseconds) wins; at the same instant, or with
+/// an unreadable time, the reading whose window content sorts later wins, so both isolates land on
+/// the same one.
+fn newer_window(
+    first: (LimitWindow, String),
+    second: (LimitWindow, String),
+) -> (LimitWindow, String) {
+    let rank = |(window, time): &(LimitWindow, String)| {
+        (window_time_ms(time), canonical(window), canonical(time))
+    };
+    if rank(&second) > rank(&first) {
+        second
+    } else {
+        first
+    }
+}
+
+/// An ISO report time in epoch milliseconds, when it parses.
+fn window_time_ms(iso: &str) -> Option<i64> {
+    DateTime::parse_from_rfc3339(iso)
+        .ok()
+        .map(|at| at.timestamp_millis())
 }
 
 /// `later(x, y)`: the present one, or the one whose canonical rendering sorts later (ties keep `x`).
@@ -978,6 +1012,155 @@ mod tests {
             None,
         ));
         assert_eq!(worker.snapshot()[0].windows[0].used_percent, 2.0);
+    }
+
+    fn now(seconds: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp_millis(at(seconds)).expect("now")
+    }
+
+    fn times(pairs: &[(&str, String)]) -> std::collections::BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(id, time)| ((*id).to_owned(), time.clone()))
+            .collect()
+    }
+
+    /// senpi#6970: only the windows whose own time differs from `reported_at` are recorded, and a
+    /// window no response named keeps the time it was reported at.
+    #[test]
+    fn record_tracks_a_window_time_only_when_it_differs_from_reported_at() {
+        let store = SubscriptionLimitStore::new();
+        store.record(
+            "p",
+            "a",
+            &[window("claude:5h", 10.0), window("claude:7d", 40.0)],
+            now(100),
+        );
+        let first = &store.snapshot()[0];
+        assert_eq!(first.reported_at, iso_ms(at(100)));
+        assert_eq!(first.window_reported_at, None);
+
+        // A model-only update keeps the account reading's time; its window carries its own.
+        store.record("p", "a", &[window("claude:7d_fable", 20.0)], now(200));
+        let held = &store.snapshot()[0];
+        assert_eq!(held.reported_at, iso_ms(at(100)));
+        assert_eq!(
+            held.window_reported_at,
+            Some(times(&[("claude:7d_fable", iso_ms(at(200)))]))
+        );
+
+        // A partial account update names one window: that one takes the new time, the windows it
+        // did not name keep theirs.
+        store.record("p", "a", &[window("claude:5h", 30.0)], now(300));
+        let held = &store.snapshot()[0];
+        assert_eq!(held.reported_at, iso_ms(at(300)));
+        assert_eq!(
+            held.window_reported_at,
+            Some(times(&[
+                ("claude:7d", iso_ms(at(100))),
+                ("claude:7d_fable", iso_ms(at(200))),
+            ]))
+        );
+
+        // Naming every window again equalizes their times and drops the per-window map.
+        store.record(
+            "p",
+            "a",
+            &[
+                window("claude:5h", 31.0),
+                window("claude:7d", 41.0),
+                window("claude:7d_fable", 21.0),
+            ],
+            now(400),
+        );
+        let held = &store.snapshot()[0];
+        assert_eq!(held.reported_at, iso_ms(at(400)));
+        assert_eq!(held.window_reported_at, None);
+    }
+
+    /// An overtaken poll takes only the model windows it still has a newer reading for: the taken
+    /// windows carry the poll's own time, the windows it did not take keep their held times.
+    #[test]
+    fn an_overtaken_poll_stamps_its_taken_windows_at_its_own_time() {
+        let (store, _) = overtaken_poll_store();
+        let held = &store.snapshot()[0];
+        assert_eq!(held.reported_at, iso_ms(at(100)));
+        let stamps: Vec<(String, String)> = held
+            .windows
+            .iter()
+            .map(|window| (window.id.clone(), window_time_of(held, &window.id)))
+            .collect();
+        assert_eq!(
+            stamps,
+            [
+                ("claude:5h".to_owned(), iso_ms(at(100))),
+                ("claude:7d_haiku".to_owned(), iso_ms(at(200))),
+                ("claude:7d_fable".to_owned(), iso_ms(at(250))),
+            ]
+        );
+        assert_eq!(
+            held.window_reported_at,
+            Some(times(&[
+                ("claude:7d_fable", iso_ms(at(250))),
+                ("claude:7d_haiku", iso_ms(at(200))),
+            ]))
+        );
+    }
+
+    /// Records combined at one stamp whose `reported_at` differs keep the later side's windows and
+    /// its per-window times.
+    #[test]
+    fn concurrent_records_with_different_reported_at_keep_the_later_record_times() {
+        let stamp = "2026-01-01T00:00:05.000Z";
+        let older = {
+            let mut record = limits("2026-01-01T00:00:01.000Z", vec![window("x", 1.0)], None);
+            record.updated_at = Some(stamp.into());
+            record
+        };
+        let newer = {
+            let mut record = limits("2026-01-01T00:00:03.000Z", vec![window("y", 2.0)], None);
+            record.limits.window_reported_at =
+                Some(times(&[("y", "2026-01-01T00:00:02.000Z".to_owned())]));
+            record.updated_at = Some(stamp.into());
+            record
+        };
+        for (first, second) in [(&older, &newer), (&newer, &older)] {
+            let store = SubscriptionLimitStore::new();
+            store.adopt(first.clone());
+            store.adopt(second.clone());
+            let combined = &store.snapshot()[0];
+            assert_eq!(combined.reported_at, "2026-01-01T00:00:03.000Z");
+            assert_eq!(combined.windows, [window("y", 2.0)]);
+            assert_eq!(combined.window_reported_at, newer.limits.window_reported_at);
+        }
+    }
+
+    /// Records combined at one stamp and one `reported_at` take each window from the reading whose
+    /// own time is later, even when the older window sorts later, and carry that reading's time.
+    #[test]
+    fn concurrent_records_at_the_same_reported_at_keep_each_windows_newer_reading() {
+        let reported_at = "2026-01-01T00:00:05.000Z";
+        let with_time = |used: f64, time: &str| {
+            let mut record = limits(reported_at, vec![window("w", used)], None);
+            record.limits.window_reported_at = Some(times(&[("w", time.to_owned())]));
+            record
+        };
+        let newer_time_older_value = with_time(1.0, "2026-01-01T00:00:04.000Z");
+        let older_time_newer_value = with_time(2.0, "2026-01-01T00:00:02.000Z");
+        for (first, second) in [
+            (&newer_time_older_value, &older_time_newer_value),
+            (&older_time_newer_value, &newer_time_older_value),
+        ] {
+            let store = SubscriptionLimitStore::new();
+            store.adopt(first.clone());
+            store.adopt(second.clone());
+            let combined = &store.snapshot()[0];
+            assert_eq!(combined.windows, [window("w", 1.0)]);
+            assert_eq!(
+                combined.window_reported_at,
+                Some(times(&[("w", "2026-01-01T00:00:04.000Z".to_owned())]))
+            );
+        }
     }
 
     /// Two concurrent writes at the same stamp combine symmetrically: both stores reach the same record.
