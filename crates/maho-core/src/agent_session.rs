@@ -5176,6 +5176,33 @@ impl maho_ext_api::ExtensionSessionActions for SessionExtensionActions {
     }
 }
 
+/// An extension's `switchSession` switches onto a session where nobody can be asked about a take-over, so a
+/// session another live process holds is refused with `SessionHeldError`, as every other start of it is
+/// (senpi#10053 `switchToUnheldSession`). A failed holder lookup stays advisory, as it does there.
+async fn refuse_held_switch_target(path: &str) -> Result<(), maho_ext_api::ExtensionFailure> {
+    let Ok(probes) = crate::schedule::native_probes::NativeProbes::new(std::sync::Arc::new(|| {
+        chrono::Utc::now().timestamp_millis().max(0) as u64
+    })) else {
+        return Ok(());
+    };
+    let holders =
+        match crate::foreign_session_holders::foreign_session_holders(Some(path), None, &probes)
+            .await
+        {
+            Ok(holders) => holders,
+            Err(_) => return Ok(()),
+        };
+    if holders.is_empty() {
+        return Ok(());
+    }
+    let error = crate::session_hold_errors::SessionHeldError::new(path, holders);
+    Err(maho_ext_api::ExtensionFailure::classified(
+        error.to_string(),
+        Some("SessionHeldError".to_owned()),
+        Some(crate::session_hold_errors::SessionHeldError::CODE.to_owned()),
+    ))
+}
+
 impl maho_ext_api::ExtensionCommandContextActions for SessionExtensionActions {
     fn wait_for_idle(&self) -> maho_ext_api::ExtensionFuture<'_, ()> {
         Box::pin(async move {
@@ -5319,6 +5346,7 @@ impl maho_ext_api::ExtensionCommandContextActions for SessionExtensionActions {
     ) -> maho_ext_api::ExtensionFuture<'a, maho_ext_api::SessionNavigationResult> {
         Box::pin(async move {
             let session = self.session()?;
+            refuse_held_switch_target(path).await?;
             let changed = session
                 .switch_session(path)
                 .await
