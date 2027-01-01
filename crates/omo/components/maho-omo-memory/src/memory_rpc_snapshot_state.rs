@@ -107,8 +107,9 @@ pub fn read_memory_rpc_journal_state(
 }
 /// Pin `readMemoryRpcRepoState`: one sized-tree walk per commit feeds both the token estimate and the size
 /// fields; a repeat read on the same HEAD reuses the cached stats, and a failed walk omits every size field
-/// rather than reporting a bogus zero. The timeline fields (`entriesToday`, `previousEntryAtISO`) are read
-/// alongside (pin `readMemoryRpcTimeline`).
+/// rather than reporting a bogus zero. The empty-string cache key holds the last known estimate, used when a
+/// tree walk fails on a HEAD that was never sized. The timeline fields (`entriesToday`, `previousEntryAtISO`)
+/// are read alongside (pin `readMemoryRpcTimeline`).
 pub fn read_memory_rpc_repo_state(
     repo: &GitMemoryRepo,
     cache: &mut BTreeMap<String, usize>,
@@ -180,11 +181,13 @@ pub fn read_memory_rpc_repo_state_with(
             tree_stats.insert(head, stats);
         }
         None => {
-            state.system_tokens_estimate = cache
-                .get(&head)
-                .or_else(|| cache.get(""))
-                .copied()
-                .unwrap_or(0)
+            let known = cache.get(&head).copied();
+            if let Some(tokens) = known {
+                cache.insert(String::new(), tokens);
+                state.system_tokens_estimate = tokens;
+            } else {
+                state.system_tokens_estimate = cache.get("").copied().unwrap_or(0);
+            }
         }
     }
     state.entries_today = count_entries_today(repo);

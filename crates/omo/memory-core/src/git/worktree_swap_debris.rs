@@ -119,9 +119,10 @@ pub struct StrandedWorktreeSwapError {
 
 impl StrandedWorktreeSwapError {
     pub fn from_kept(kept: Vec<KeptWorktreeSwapArtifact>) -> Self {
-        let waiting = kept
-            .iter()
-            .all(|artifact| artifact.reason.waits_for_a_process());
+        let waiting = !kept.is_empty()
+            && kept
+                .iter()
+                .all(|artifact| artifact.reason.waits_for_a_process());
         Self { kept, waiting }
     }
 }

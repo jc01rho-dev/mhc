@@ -179,8 +179,15 @@ fn plain_part(part: &str) -> String {
 pub fn plain_text(text: &str) -> String {
     let mut marked = String::new();
     let mut current = String::new();
-    for ch in text.chars() {
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
         match ch {
+            '\r' if chars.peek() == Some(&'\n') => {
+                marked.push_str(&plain_part(&current));
+                current.clear();
+                marked.push('\n');
+                chars.next();
+            }
             '\t' | '\n' => {
                 marked.push_str(&plain_part(&current));
                 current.clear();
@@ -211,7 +218,7 @@ pub fn respond(
     text: impl Into<String>,
     level: NotifyLevel,
 ) -> CommandResponse {
-    let safe = plain_text(&text.into().replace("\r\n", "\n"));
+    let safe = plain_text(&text.into());
     ctx.ui.notify(&safe, level);
     CommandResponse { text: safe, level }
 }

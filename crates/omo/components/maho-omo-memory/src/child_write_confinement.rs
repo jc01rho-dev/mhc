@@ -276,4 +276,105 @@ mod tests {
     fn other_processes_get_no_policy() {
         assert!(child_write_policy(|_| None).is_none());
     }
+
+    #[test]
+    fn only_a_reflection_child_registers_a_policy_and_writes_the_marker() {
+        let root = tempfile::tempdir().unwrap();
+        let worktree = root.path().join("worktree");
+        let session = root.path().join("session");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::create_dir_all(&session).unwrap();
+        let commit_message = session.join("commit-message.txt");
+        let marker = session.join(CHILD_CONFINEMENT_LOADED_FILENAME);
+        let api = || {
+            ExtensionApi::new(
+                maho_ext_api::LoadedExtension::new(
+                    "memory",
+                    root.path().into(),
+                    Default::default(),
+                ),
+                Default::default(),
+                Default::default(),
+                Default::default(),
+            )
+        };
+        let read = |reflection: &'static str| {
+            let memory_dir = worktree.to_string_lossy().into_owned();
+            let commit = commit_message.to_string_lossy().into_owned();
+            move |name: &str| match name {
+                "SENPI_MEMORY_REFLECTION" => Some(reflection.to_owned()),
+                "MEMORY_DIR" => Some(memory_dir.clone()),
+                "COMMIT_MESSAGE_PATH" => Some(commit.clone()),
+                _ => None,
+            }
+        };
+        let mut child = api();
+        register_child_write_confinement(&mut child, read("1"));
+        assert_eq!(child.registered.filesystem_policies.len(), 1);
+        assert!(marker.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&marker).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        std::fs::remove_file(&marker).unwrap();
+        let mut other = api();
+        register_child_write_confinement(&mut other, read("0"));
+        assert!(other.registered.filesystem_policies.is_empty());
+        assert!(!marker.exists());
+    }
+
+    #[tokio::test]
+    async fn an_input_file_is_readable_but_never_writable_and_enumeration_stays_in_the_worktree() {
+        let root = tempfile::tempdir().unwrap();
+        let worktree = root.path().join("worktree");
+        let parent = root.path().join("repo");
+        let session = root.path().join("session");
+        for dir in [&worktree, &parent, &session] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let transcript = session.join("transcript.jsonl");
+        std::fs::write(&transcript, "payload").unwrap();
+        let commit_message = session.join("commit-message.txt");
+        let values = [
+            ("SENPI_MEMORY_REFLECTION", "1".to_owned()),
+            ("MEMORY_DIR", worktree.to_string_lossy().into_owned()),
+            (
+                "COMMIT_MESSAGE_PATH",
+                commit_message.to_string_lossy().into_owned(),
+            ),
+            ("TRANSCRIPT_PATH", transcript.to_string_lossy().into_owned()),
+        ];
+        let policy = child_write_policy(|name| {
+            values
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.clone())
+        })
+        .expect("reflection child policy");
+        assert!(!read_refused(&policy, &transcript).await);
+        assert!(refused(&policy, &transcript).await);
+        assert!(!read_refused(&policy, &worktree).await);
+        let enumerate_refused = |path: std::path::PathBuf| {
+            let policy = policy.clone();
+            async move {
+                check_filesystem_policy(
+                    Some(&policy.check),
+                    &path,
+                    FilesystemOperation::Enumerate,
+                    "find",
+                )
+                .await
+                .is_err()
+            }
+        };
+        assert!(!enumerate_refused(worktree.clone()).await);
+        assert!(!enumerate_refused(worktree.join("system")).await);
+        assert!(enumerate_refused(worktree.join(".git")).await);
+        assert!(enumerate_refused(parent.clone()).await);
+        assert!(enumerate_refused(session.clone()).await);
+    }
 }

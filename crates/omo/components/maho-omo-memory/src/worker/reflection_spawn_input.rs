@@ -36,7 +36,8 @@ fn previous_refusal(reflection_dir: &Path) -> Result<Option<String>, std::io::Er
         Ok(state) => Ok(state
             .last_failure
             .filter(|failure| failure.reason.as_deref() == Some("completion_validation"))
-            .and_then(|failure| failure.detail)),
+            .and_then(|failure| failure.detail)
+            .filter(|detail| !detail.trim().is_empty())),
         // An unreadable park file never blocks a run; the doctor reports it.
         Err(error) if memory_core::reflection::is_unreadable_reflection_park_state(&error) => {
             Ok(None)
@@ -330,6 +331,9 @@ mod tests {
         for park in [
             Some(
                 "{\"version\":1,\"streak\":1,\"lastFailure\":{\"runId\":\"run-1\",\"at\":\"2026-12-25T10:00:00.000Z\",\"fingerprint\":\"f\",\"retryable\":false,\"reason\":\"supervisor_failed\"}}",
+            ),
+            Some(
+                "{\"version\":1,\"streak\":1,\"lastFailure\":{\"runId\":\"run-1\",\"at\":\"2026-12-25T10:00:00.000Z\",\"fingerprint\":\"f\",\"retryable\":false,\"reason\":\"completion_validation\",\"detail\":\"   \"}}",
             ),
             None,
             Some("{"),

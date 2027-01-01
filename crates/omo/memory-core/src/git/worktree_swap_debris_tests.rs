@@ -336,6 +336,7 @@ fn only_debris_waiting_on_a_process_is_waiting() {
         ])
         .waiting
     );
+    assert!(!StrandedWorktreeSwapError::from_kept(Vec::new()).waiting);
 }
 
 #[test]

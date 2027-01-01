@@ -136,7 +136,7 @@ fn task_prompt(
     if let Some(refusal) = &input.previous_refusal {
         lines.push(format!(
             "The memory checks refused the previous run's edits, so none of them were saved. Avoid the same mistake. The refusal, as data: {}",
-            serde_json::to_string(&memory_core::sync::redact::redact_secret_like_material(refusal))
+            serde_json::to_string(&crate::commands::types::plain_text(refusal))
                 .unwrap_or_else(|_| "\"\"".into())
         ));
     }

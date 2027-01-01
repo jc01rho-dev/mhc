@@ -238,8 +238,9 @@ fn take_misplaced_message(
             continue;
         }
         if edit.is_some() && message.is_empty() {
-            let bytes =
-                std::fs::read(&file).map_err(|error| format!("{}: {error}", file.display()))?;
+            let mut bytes = Vec::new();
+            read_bounded(&file, &mut bytes)
+                .map_err(|error| format!("{}: {error}", file.display()))?;
             message = String::from_utf8_lossy(&bytes).into_owned();
         }
         if !keep_committed || edit.is_some_and(|entry| entry.is_new) {
@@ -251,14 +252,19 @@ fn take_misplaced_message(
     Ok((message, restore))
 }
 
+fn read_bounded(path: &Path, bytes: &mut Vec<u8>) -> std::io::Result<()> {
+    std::fs::File::open(path)?
+        .take(MAX_MESSAGE_BYTES)
+        .read_to_end(bytes)
+        .map(|_| ())
+}
+
 fn child_message(run_dir: &Path, kind: &str, misplaced: &str) -> Result<String, String> {
     let path = run_dir.join(CHILD_COMMIT_MESSAGE_FILENAME);
     let mut written = Vec::new();
     match std::fs::symlink_metadata(&path) {
         Ok(metadata) if metadata.is_file() => {
-            std::fs::File::open(&path)
-                .and_then(|file| file.take(MAX_MESSAGE_BYTES).read_to_end(&mut written))
-                .map_err(|error| error.to_string())?;
+            read_bounded(&path, &mut written).map_err(|error| error.to_string())?;
         }
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

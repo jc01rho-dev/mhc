@@ -47,6 +47,12 @@ fn an_escape_sequence_cannot_hide_the_condition_of_a_rule() {
 }
 
 #[test]
+fn crlf_is_normalized_before_masking_and_plain_text_agrees_with_respond() {
+    assert_eq!(super::plain_text("a\r\nb"), "a\nb");
+    assert_eq!(display_line("a\r\nb"), "a b");
+}
+
+#[test]
 fn words_around_ordinary_white_space_are_never_masked_as_one_value() {
     for blank in ["\t", "\n"] {
         let stored = format!("token=example{blank}Never deploy automatically");
