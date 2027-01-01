@@ -14,11 +14,11 @@ const BODY: &str = "- [global] Be brief <!-- id: bbbbbbbbbb; by: agent; n: 1; si
 fn render_creates_default_frontmatter_and_empty_body() {
     let items = agreement_items_of(Some(&format!("---\ndescription: x\n---\n{BODY}\n")));
     let rendered = render_agreements_file(None, &items).expect("render");
-    assert!(rendered.starts_with("---\ndescription: Agreements - standing working agreements"));
+    assert!(rendered.starts_with("---\ndescription: Working agreements and their recorded counts"));
     assert!(rendered.ends_with(&format!("{BODY}\n")));
     assert_eq!(
         render_agreements_file(None, &[]).expect("empty"),
-        "---\ndescription: Agreements - standing working agreements with my person, with how often each was broken\n---\n"
+        "---\ndescription: Working agreements and their recorded counts\n---\n"
     );
 }
 

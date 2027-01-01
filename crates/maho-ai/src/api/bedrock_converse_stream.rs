@@ -1742,6 +1742,7 @@ fn handle_content_block_start(
         error_message: None,
         thought_signature: None,
         namespace: None,
+        open_ai_completions_google_thought_signature: None,
     }));
     blocks.push(BlockMeta {
         content_block_index: Some(content_block_index as usize),
