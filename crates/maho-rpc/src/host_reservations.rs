@@ -856,8 +856,10 @@ mod tests {
     fn a_zombie_has_ended_only_with_its_last_thread() {
         let stat = |state: &str, threads: u32| {
             // Fields 3..18 follow the state; field 20, the thread count, is index 17 after the state.
-            let fields = vec!["S"; 16].join(" ");
-            format!("1234 (node) {state} {fields} {threads} 0 0")
+            format!(
+                "1234 (node) {state} {} {threads} 0 0",
+                "S ".repeat(16).trim_end()
+            )
         };
         assert_eq!(linux_zombie_state(&stat("Z", 1)), Some(true));
         assert_eq!(linux_zombie_state(&stat("Z", 4)), Some(false));
