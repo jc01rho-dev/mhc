@@ -8,7 +8,8 @@ use std::thread;
 use super::*;
 use crate::journal::entries::{ProjectedToolCall, TranscriptProjection};
 use crate::journal::lock::{
-    JournalLockTimeoutError, try_reclaim_stale_lock, with_local_journal_lock,
+    JournalLockTimeoutError, get_process_start_identity, try_reclaim_stale_lock,
+    with_local_journal_lock,
 };
 
 fn create_journal(dir: &Path) -> TranscriptJournal {
@@ -643,15 +644,27 @@ fn test_every_contender_still_runs_serialized_when_holder_outlasts_acquisition_w
 #[cfg(unix)]
 #[test]
 fn test_reused_pid_lock_is_reclaimed_when_stale_lock_whose_live_pid_belongs_to_different_process() {
-    // given
+    // given: the payload claims this live pid with a start identity that is not ours
     let temp_dir = tempfile::tempdir().unwrap();
     let lock_path = temp_dir.path().join("state.lock");
     let current_pid = std::process::id();
-    std::fs::write(
-        &lock_path,
-        format!("{current_pid}\nps-lstart: Jan  1 00:00:00 2000\n"),
-    )
-    .unwrap();
+    let own_identity = get_process_start_identity(current_pid);
+    let recorded_identity = match &own_identity {
+        Some(identity) => {
+            let prefix_end = identity.find(':').map_or(0, |index| index + 1);
+            format!("{}0", &identity[..prefix_end])
+        }
+        None => "ps-lstart: Jan  1 00:00:00 2000".to_string(),
+    };
+    std::fs::write(&lock_path, format!("{current_pid}\n{recorded_identity}\n")).unwrap();
+
+    if own_identity.is_none() {
+        // when: the platform offers no start identity, so the owner stays unverifiable
+        let err =
+            with_local_journal_lock(&lock_path, || Ok::<(), JournalError>(()), None).unwrap_err();
+        assert!(matches!(err, JournalError::LockTimeout(_)));
+        return;
+    }
 
     // when
     let mut task_runs = 0;
