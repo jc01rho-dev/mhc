@@ -644,6 +644,7 @@ mod tests {
             pid: 101,
             boot_at_ms: 100_000,
             process_started_at_ms: 1_000_000,
+            boot_id: None,
         }
     }
 

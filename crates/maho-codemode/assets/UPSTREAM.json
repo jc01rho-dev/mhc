@@ -67,8 +67,8 @@
       "path": "kernels/js/worker-scope.js",
       "status": "patched",
       "upstreamCommit": "b7c80002e9202f0ee478d40073c62fcc01d5908f",
-      "change": "register server release hooks, roll back acquisitions racing disposal, move process groups and host-issued watch tokens with the stack, keep a POSIX group anchor listening on a per-spawn FIFO under the host-owned worker root and release it on disposal or worker exit",
-      "sha256": "73d051c2b30c96c0a4ae99f5e5c446cf7e86b95a1e4491081e6af486997af0a3"
+      "change": "register server release hooks, roll back acquisitions racing disposal, move process groups and host-issued watch tokens with the stack, keep a POSIX group anchor listening on a per-spawn FIFO under the host-owned worker root and release it on disposal or worker exit; pass the Windows tree-kill report through to stopChild (senpi#9446)",
+      "sha256": "c3fd10a32e5b6ee0546f3b7958ec542a5816b08781f4dbfbdce71c3fe69cd18e"
     },
     {
       "path": "kernels/js/cell-compiles.js",
@@ -178,11 +178,11 @@
     {
       "path": "kernels/js/process-tree.js",
       "status": "patched",
-      "upstreamCommit": "62ecc455778c184de93a9f4ac79516df5d6a8685",
-      "sha256": "0e9134878ef9daf400a2a03d568800a60a7d5b862bececbaa8343ce56435f98e",
-      "change": "the process-table reads that retire a cell's tree are engine spawns (senpi#2881), so the cell-capturing Bun.spawn neither refuses nor tracks them; mhc has no initializeProcessCleanup hook (its process-tree uses node:child_process.execFile directly, which Bun routes through Bun.spawn)",
+      "upstreamCommit": "0c4492ccc8b27fe2f0801432b466f0a866a545d9",
+      "sha256": "2711bce0e175e98099b6deabbd2d76bff57a5b7b47196dee3f1389d241c0f4cc",
+      "change": "pass the Windows tree-kill report through to killWindowsTree (senpi#9446); the process-table reads that retire a cell's tree are engine spawns (senpi#2881), so the cell-capturing Bun.spawn neither refuses nor tracks them; mhc has no initializeProcessCleanup hook (its process-tree uses node:child_process.execFile directly, which Bun routes through Bun.spawn)",
       "reviewedThrough": "63bad86b4385e0938546d9d12b4ba0e7c0fb558a",
-      "divergence": "the later initializeProcessCleanup hook is after the senpi pin 59d58cee5 (v2026.10.27-2), part of the JS eval permission core / interposition (42e0e2707c, b4e76ace01)"
+      "divergence": "verbatim at 59d58cee5 except the senpi#9446 report pass-through and the senpi#2881 engine-spawn marking; the later initializeProcessCleanup hook is after the senpi pin 59d58cee5 (v2026.10.27-2), part of the JS eval permission core / interposition (42e0e2707c, b4e76ace01)"
     },
     {
       "path": "kernels/js/retire-offer.js",
@@ -226,8 +226,8 @@
       "path": "kernels/js/worker-runtime.js",
       "status": "patched",
       "upstreamCommit": "0fade158c1adf4bc53e65ba7ccd5a9a985f7796f",
-      "change": "wait/handle globals, process-group ownership, shell-wait and memory reporting; cells bound to the kernel Bun via bindKernelBun; tool.defined()/tool.undefine() wired as upstream 4998e97f58; compile-time SyntaxError tagged js_cell_parse_error (senpi#7201); installProcessExitGuard in #installGlobals, so a cell or a module it imports calling process.exit throws ProcessExitInCell and the kernel keeps its globals (upstream 6a5b77206); display JSON/inspect fallback and print/console formatting pass through redactImageValue (senpi#8092); preludeExports records the globals an extension prelude defined so they are not reported as user globals (senpi#8106); helper Promises are tracked (promise-tracker.js) so an un-awaited read()/tool call is reported in logs, display() and returned objects and once at cell end (senpi#8077); parallel() settles every thunk through parallel-settle.js and fails with one ParallelError carrying the settled error.results (senpi#8037); senpi#7489: installs scope() on request, releases scoped resources on stop, marks auto-display only when the generated return executes, keeps moved process groups on success, and runs the payload's typescriptCode (types erased by the Rust host) only when the engine rejects the cell as JavaScript, which upstream decides on its host in typescript-cell.ts",
-      "sha256": "160157d939772f4defda7659537f70349191437327b4fd06b543220dc8b91d85",
+      "change": "wait/handle globals, process-group ownership, shell-wait and memory reporting; cells bound to the kernel Bun via bindKernelBun; tool.defined()/tool.undefine() wired as upstream 4998e97f58; compile-time SyntaxError tagged js_cell_parse_error (senpi#7201); installProcessExitGuard in #installGlobals, so a cell or a module it imports calling process.exit throws ProcessExitInCell and the kernel keeps its globals (upstream 6a5b77206); display JSON/inspect fallback and print/console formatting pass through redactImageValue (senpi#8092); preludeExports records the globals an extension prelude defined so they are not reported as user globals (senpi#8106); helper Promises are tracked (promise-tracker.js) so an un-awaited read()/tool call is reported in logs, display() and returned objects and once at cell end (senpi#8077); parallel() settles every thunk through parallel-settle.js and fails with one ParallelError carrying the settled error.results (senpi#8037); senpi#7489: installs scope() on request, releases scoped resources on stop, marks auto-display only when the generated return executes, keeps moved process groups on success, and runs the payload's typescriptCode (types erased by the Rust host) only when the engine rejects the cell as JavaScript, which upstream decides on its host in typescript-cell.ts; report a Windows tree kill that failed as [senpi:windows-tree-kill] on stderr (senpi#9446)",
+      "sha256": "e730a03e655f42e6fbaad6c2d55a57c4a14e2d88d00c9c80eac54ebf836e6f82",
       "reviewedThrough": "63bad86b4385e0938546d9d12b4ba0e7c0fb558a",
       "divergence": "port gap predating this release range (unchanged upstream between f2354d970 and 59d58cee5): cell require/createRequire (worker-require.js, f61208eee8), shadowed-global user scope (d34a1867a3), stable prelude source URL (b755c442d2), release() split for stopped cells (5d68b2faf9, 14d8a35324), injected process-group marker (worker-cwd.js INJECTED_GROUP, 7bb160e2bf), %load source file names (1d37a776bd), completion handles (f56aebf74f) and kernelTools.enabled=false (92eb8db6ac) are not ported; packages.install lives in the local-module-loader prelude; mhc owns worker memory collection here and adds handles.js wait()/handle(). Later upstream change b4e76ace01 is after the senpi pin 59d58cee5 (v2026.10.27-2). The exit guard keeps upstream's code verbatim; the omo js-kernel-guard prelude stays as the guard for kernels that never load this file"
     },
@@ -366,8 +366,8 @@
       "path": "kernels/js/windows-tree-kill.js",
       "status": "local",
       "upstreamCommit": null,
-      "change": "native kernel Windows process-tree cleanup with ancestor and system-process protection; its listing and taskkill are engine spawns (senpi#2881)",
-      "sha256": "0e4d2acfb8f66b4d20d9e6d9335686d704d9ef1bbc1901200b7561e4143edd55"
+      "change": "native kernel Windows process-tree cleanup with ancestor and system-process protection; cleanup tools start by full path below SystemRoot, the listing reads Win32_Process through [wmisearcher], and a listing or taskkill that failed is reported (senpi#9446); its listing and taskkill are engine spawns (senpi#2881)",
+      "sha256": "dc7b6e93bb50d9f4081a5f06e6a4dac030ce51647787248b4fedbc7030dd3fdf"
     },
     {
       "path": "kernels/js/process-entry.js",

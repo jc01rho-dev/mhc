@@ -49,6 +49,9 @@ impl ExtensionContextActions for ContinuationOverride {
     fn abort(&self, source: Option<AbortSource>) {
         self.inner.abort(source)
     }
+    fn end_response(&self) -> bool {
+        self.inner.end_response()
+    }
     fn has_pending_messages(&self) -> bool {
         self.inner.has_pending_messages()
     }
@@ -171,6 +174,9 @@ impl ExtensionContextActions for PendingInputOverride {
     }
     fn abort(&self, source: Option<AbortSource>) {
         self.inner.abort(source)
+    }
+    fn end_response(&self) -> bool {
+        self.inner.end_response()
     }
     fn has_pending_messages(&self) -> bool {
         true

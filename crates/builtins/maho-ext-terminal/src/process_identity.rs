@@ -265,6 +265,21 @@ pub fn same_boot(boot_at_ms: f64, other_boot_at_ms: Option<f64>) -> bool {
     (boot_at_ms - other).abs() <= BOOT_INSTANT_TOLERANCE_MS
 }
 
+/// Whether a process observed at `observed_ms` started the same time since the boot as the
+/// recorded start (senpi#9680). Setting the clock on Linux moves a recorded start, an observed
+/// start and the boot instant alike, so their difference stays.
+pub fn same_start_since_boot(
+    recorded_started_at_ms: f64,
+    recorded_boot_at_ms: f64,
+    observed_ms: f64,
+    boot_at_ms: f64,
+) -> bool {
+    same_process_start(
+        Some(recorded_started_at_ms - recorded_boot_at_ms),
+        Some(observed_ms - boot_at_ms),
+    )
+}
+
 /// The start instant the OS reports for `pid`, in epoch milliseconds, the frame
 /// `orphan_reaper::confirm_owner` reads its evidence in; `None` where the system does not say or
 /// the process is gone. Read in process on every system, with no `ps` child per spawn. On macOS
@@ -440,6 +455,24 @@ mod tests {
         };
         assert_eq!(started % 1000.0, 0.0);
         assert!(started <= fixed);
+    }
+
+    #[test]
+    fn start_since_boot_stays_when_a_clock_step_moves_both_instants() {
+        let boot = 1_000_000.0;
+        let step = 300_000.0;
+        assert!(same_start_since_boot(
+            1_200_000.0,
+            boot,
+            1_200_000.0 + step,
+            boot + step
+        ));
+        assert!(!same_start_since_boot(
+            1_200_000.0,
+            boot,
+            1_300_000.0 + step,
+            boot + step
+        ));
     }
 
     #[test]
