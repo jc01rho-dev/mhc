@@ -287,10 +287,10 @@ mod tests {
     async fn a_silent_login_is_asked_again_but_an_api_key_is_remembered() {
         let silent = tempfile::tempdir().expect("directory");
         let silent_spawns = silent.path().join("spawns");
-        let executable = executable(&silent, None, &silent_spawns);
+        let silent_executable = executable(&silent, None, &silent_spawns);
         for _ in 0..2 {
             assert_eq!(
-                ambient_cache_ttl(&executable, &home("silent"), silent.path(), None).await,
+                ambient_cache_ttl(&silent_executable, &home("silent"), silent.path(), None).await,
                 PromptCacheTtl::FiveMinutes
             );
         }
