@@ -1,6 +1,6 @@
 use maho_ext_bash_timeout::{
-    BashTimeoutDefaults, BashToolKind, apply_bash_timeout, bash_timeout_policy,
-    build_bash_timeout_prompt, resolve_bash_timeout_defaults,
+    BashTimeoutDefaults, BashToolKind, apply_bash_timeout, bash_timeout_diet_note,
+    bash_timeout_policy, build_bash_timeout_prompt, resolve_bash_timeout_defaults,
 };
 use serde_json::json;
 
@@ -181,4 +181,18 @@ fn bash_tool_kind_decides_the_policy_attachment() {
     .expect("other keeps policy");
     assert!(other.contains("45s window"));
     assert!(other.contains("tool.bash"));
+}
+
+/// The summary (diet) view carries one line: the deadline core bash applies (senpi#5345).
+#[test]
+fn the_diet_note_names_the_applied_deadline() {
+    let defaults = resolve_bash_timeout_defaults(Some("45"), None);
+    assert_eq!(
+        bash_timeout_diet_note(defaults),
+        "Bash commands without an explicit timeout are killed after 45s."
+    );
+    assert_eq!(
+        bash_timeout_diet_note(resolve_bash_timeout_defaults(None, None)),
+        "Bash commands without an explicit timeout are killed after 1800s."
+    );
 }
