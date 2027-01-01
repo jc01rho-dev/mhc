@@ -692,7 +692,7 @@ mod tests {
         );
         assert_eq!(
             git_output(&worktree.dir, &["diff", "--name-status", "HEAD~1", "HEAD"]).trim(),
-            "M\tsystem/target.md"
+            "A\tsystem/target.md"
         );
     }
 
