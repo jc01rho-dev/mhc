@@ -388,9 +388,7 @@ fn subscribe_in(
         drop(registry);
         let active = Arc::new(AtomicBool::new(true));
         let native_active = Arc::new(AtomicBool::new(true));
-        let watcher_slot: Arc<
-            Mutex<Option<maho_core::fs_watch_exit::LeavableWatcher<Box<dyn Send>>>>,
-        > = Arc::new(Mutex::new(None));
+        let watcher_slot: WatcherSlot = Arc::new(Mutex::new(None));
         let poller_slot: Arc<Mutex<Option<EntryPoller>>> = Arc::new(Mutex::new(None));
         let subscription = Subscription {
             canonical_path: std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone()),
@@ -812,8 +810,11 @@ fn spawn_directory_poller(
         .map_err(|error| error.to_string())?;
     Ok((stop, join))
 }
+/// The native directory watcher shared between a subscription and its callback.
+type WatcherSlot = Arc<Mutex<Option<maho_core::fs_watch_exit::LeavableWatcher<Box<dyn Send>>>>>;
+
 struct DirectWatch {
-    watcher: Arc<Mutex<Option<maho_core::fs_watch_exit::LeavableWatcher<Box<dyn Send>>>>>,
+    watcher: WatcherSlot,
     poller: Arc<Mutex<Option<EntryPoller>>>,
 }
 impl Drop for DirectWatch {
