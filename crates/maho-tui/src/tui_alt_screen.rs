@@ -451,13 +451,13 @@ fn parse_kitty_image_reply(data: &str) -> Option<(u32, &str)> {
     Some((id, status))
 }
 
-const ENTER_ALT_SCREEN: &str = "\x1b[?1049h";
-const EXIT_ALT_SCREEN: &str = "\x1b[?1049l";
+pub(crate) const ENTER_ALT_SCREEN: &str = "\x1b[?1049h";
+pub(crate) const EXIT_ALT_SCREEN: &str = "\x1b[?1049l";
 const DISABLE_AUTOWRAP: &str = "\x1b[?7l";
 const ENABLE_AUTOWRAP: &str = "\x1b[?7h";
 const ENABLE_ALL_MOTION_MOUSE: &str = "\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1004h\x1b[?1006h";
 const ENABLE_BUTTON_MOTION_MOUSE: &str = "\x1b[?1000h\x1b[?1002h\x1b[?1004h\x1b[?1006h";
-const DISABLE_MOUSE: &str = "\x1b[?1006l\x1b[?1004l\x1b[?1003l\x1b[?1002l\x1b[?1000l";
+pub(crate) const DISABLE_MOUSE: &str = "\x1b[?1006l\x1b[?1004l\x1b[?1003l\x1b[?1002l\x1b[?1000l";
 const FOCUS_IN: &str = "\x1b[I";
 const FOCUS_OUT: &str = "\x1b[O";
 const BEGIN_SYNCHRONIZED_OUTPUT: &str = "\x1b[?2026h";
