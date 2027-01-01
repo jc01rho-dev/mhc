@@ -1916,17 +1916,13 @@ pub(crate) mod tests {
         .expect("ready line");
         let mut other_exit = manager.get(&other).expect("session").subscribe_exit();
         assert!(manager.stop(&stuck)?);
-        assert!(
-            !manager
-                .get(&stuck)
-                .expect("stopping entry stays registered")
-                .exited()?
-        );
-        // registry.test.ts "keeps a stopped-but-live session in stopping state until exit is observed".
-        assert_eq!(
+        // senpi#10005: the shell has ended, so the session reports its exit although the program it
+        // started in its own session still holds the terminal. That program keeps running.
+        assert!(manager.get(&stuck).expect("session").exited()?);
+        assert!(matches!(
             manager.session_state(&stuck)?,
-            Some((TerminalSessionState::Stopping, None))
-        );
+            Some((TerminalSessionState::Exited, Some(_)))
+        ));
         manager.teardown()?;
         assert_eq!(manager.size(), 0);
         tokio::time::timeout(Duration::from_secs(5), async {
