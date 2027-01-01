@@ -46,12 +46,19 @@ struct WalkResult {
     complete: bool,
 }
 
+/// Receives the entries of each batch of complete lines (senpi `onEntries`).
+type WalkEntrySink<'a> = &'a mut dyn FnMut(&[WalkEntry]);
+/// Gets what a slow walk has found so far and answers whether it had something to show.
+type WalkPartialOffer<'a> = &'a mut dyn FnMut(&[WalkEntry]) -> bool;
+/// Receives partial `@` file suggestions while the walk goes on.
+type PartialItemSink<'a> = &'a mut dyn FnMut(&[AutocompleteItem]);
+
 /// Per-walk limits and the observer that hears each batch of entries as it arrives.
 struct WalkOptions<'a> {
     max_depth: Option<usize>,
     threads: Option<usize>,
     /// Receives the entries of each batch of complete lines (senpi `onEntries`).
-    on_entries: Option<&'a mut dyn FnMut(&[WalkEntry])>,
+    on_entries: Option<WalkEntrySink<'a>>,
     /// Polled while the walk waits for output (senpi's partial-results timer).
     on_poll: Option<&'a mut dyn FnMut()>,
 }
@@ -780,7 +787,7 @@ struct PartialOffer<'a> {
     due: bool,
     deadline: Instant,
     signal: &'a AutocompleteSignal,
-    on_partial: Option<&'a mut dyn FnMut(&[WalkEntry]) -> bool>,
+    on_partial: Option<WalkPartialOffer<'a>>,
 }
 
 impl PartialOffer<'_> {
@@ -1086,7 +1093,7 @@ impl CombinedAutocompleteProvider {
         query: &str,
         signal: &'a AutocompleteSignal,
         last_complete_walk: &Mutex<Option<LastCompleteWalk>>,
-        on_partial: Option<&'a mut dyn FnMut(&[WalkEntry]) -> bool>,
+        on_partial: Option<WalkPartialOffer<'a>>,
     ) -> Vec<WalkEntry> {
         let reusable = is_reusable_query(query);
         if reusable {
@@ -1166,7 +1173,7 @@ impl CombinedAutocompleteProvider {
         is_quoted_prefix: bool,
         signal: &AutocompleteSignal,
         last_complete_walk: &Mutex<Option<LastCompleteWalk>>,
-        on_partial: Option<&mut dyn FnMut(&[AutocompleteItem])>,
+        on_partial: Option<PartialItemSink<'_>>,
     ) -> Vec<AutocompleteItem> {
         if signal.is_aborted() {
             return Vec::new();
@@ -1362,7 +1369,7 @@ impl AutocompleteProvider for CombinedAutocompleteProvider {
                     &signal,
                     &last_complete_walk,
                     emit.as_mut()
-                        .map(|callback| callback as &mut dyn FnMut(&[AutocompleteItem])),
+                        .map(|callback| callback as PartialItemSink<'_>),
                 );
                 let suggestions = (!items.is_empty()).then_some(AutocompleteSuggestions {
                     items,
