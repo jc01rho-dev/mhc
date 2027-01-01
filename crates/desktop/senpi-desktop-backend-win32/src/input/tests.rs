@@ -13,9 +13,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use super::events::text_unit_events;
 use super::held::{Held, HeldButton, HeldKey, Route};
 use super::keys::{
-    Stroke, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_F1, VK_LWIN, VK_MENU, VK_RETURN, VK_SHIFT, VK_TAB,
-    WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP, chord_layout, chord_virtual_keys,
-    key_message, latin_fallback, modifier_virtual_keys, named_virtual_key,
+    chord_layout, chord_virtual_keys, key_message, latin_fallback, modifier_virtual_keys,
+    named_virtual_key, Stroke, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_F1, VK_LWIN, VK_MENU,
+    VK_RETURN, VK_SHIFT, VK_TAB, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 use super::messages::{
     absolute_coordinate, button_messages, modifier_flags, packed_point, scroll_steps, wheel_wparam,

@@ -16,7 +16,7 @@ use super::holds::hold_codes;
 use super::native::Window;
 use super::typing::desktop_unit;
 use super::typing_progress::run_text_steps;
-use super::{Win32Input, keys, messages};
+use super::{keys, messages, Win32Input};
 use crate::delivery::TextUnit;
 use crate::integrity::{self, IntegrityRid};
 use crate::stop_path::chord;

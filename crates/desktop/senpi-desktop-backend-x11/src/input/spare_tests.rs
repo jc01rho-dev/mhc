@@ -8,14 +8,14 @@ use senpi_desktop_core::error::{CoreResult, DesktopError, ErrorCode};
 use senpi_desktop_core::types::Target;
 use xkeysym::Keysym;
 
-use super::X11Input;
 use super::fake::{
-    Call, FakeInputServer, KEY_A, KEY_LEVEL3, KEY_Q, SPARE_1, SPARE_2, three_group_keymap,
-    wide_keymap,
+    three_group_keymap, wide_keymap, Call, FakeInputServer, KEY_A, KEY_LEVEL3, KEY_Q, SPARE_1,
+    SPARE_2,
 };
 use super::keys::Stroke;
 use super::server::{FakeInput, SentEvent};
 use super::tests::fake_key;
+use super::X11Input;
 
 /// The keysyms of U+D55C and U+AE00 ("Hangul" in Hangul).
 const HAN: u32 = 0x0100_d55c;

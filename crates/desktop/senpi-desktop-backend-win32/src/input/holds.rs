@@ -2,13 +2,13 @@
 
 use senpi_desktop_core::backend::{DeliveryMode, Modifiers};
 use senpi_desktop_core::error::CoreResult;
-use senpi_desktop_core::holds::{HoldControl, MouseHold, with_held};
+use senpi_desktop_core::holds::{with_held, HoldControl, MouseHold};
 use senpi_desktop_core::keys::KeyName;
 use senpi_desktop_core::types::Target;
 
-use super::dispatch::{Via, Win32Input, char_stroke, to_physical};
+use super::dispatch::{char_stroke, to_physical, Via, Win32Input};
 use super::held::{HeldButton, HeldKey, Route};
-use super::keys::{Stroke, chord_virtual_keys, named_virtual_key};
+use super::keys::{chord_virtual_keys, named_virtual_key, Stroke};
 use super::{
     background, background_pointer, compositor, messages,
     native::{self, Window},

@@ -5,9 +5,9 @@
 use senpi_desktop_core::error::{CoreResult, DesktopError};
 use xkeysym::Keysym;
 
-use super::X11Input;
 use super::keys::{Layout, TextKey};
 use super::server::InputServer;
+use super::X11Input;
 
 /// A spare keycode and the keysym this backend put on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
