@@ -251,9 +251,10 @@ mod tests {
             .collect();
         assert!(names.contains(&"LC_X"), "{names:?}");
         assert!(!names.contains(&"DB_PASSWORD"), "{names:?}");
-        let not_utf8_name = OsStr::from_bytes(b"NAME_\xff");
         assert!(
-            !handed.iter().any(|name| *name == not_utf8_name),
+            !handed
+                .iter()
+                .any(|name| name.as_bytes() == &b"NAME_\xff"[..]),
             "{handed:?}"
         );
     }
