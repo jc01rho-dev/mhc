@@ -328,6 +328,18 @@ pub(crate) fn counted_message_mask<M: Borrow<Value>>(messages: &[M]) -> Vec<bool
         .collect()
 }
 
+/// senpi `contextKeepBudgetTokens`: what a context weighs in the unit of a keep budget, which
+/// counts CJK text higher than `estimate_tokens` does and leaves out the turns a failed request
+/// never sends.
+pub fn context_keep_budget_tokens<M: Borrow<Value>>(messages: &[M]) -> u64 {
+    counted_message_mask(messages)
+        .into_iter()
+        .zip(messages)
+        .filter(|(counted, _)| *counted)
+        .map(|(_, message)| estimate_cut_point_tokens(message.borrow()))
+        .sum()
+}
+
 /// senpi estimateContextTokens: the last valid assistant usage plus the trailing estimate.
 pub fn estimate_context_tokens<M: Borrow<Value>>(messages: &[M]) -> ContextUsageEstimate {
     let counted = counted_message_mask(messages);

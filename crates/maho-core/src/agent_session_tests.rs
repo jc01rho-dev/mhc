@@ -22003,6 +22003,78 @@ async fn prompt_retries_transient_failure_and_preserves_durable_history() {
     )));
 }
 
+// senpi#9994: an extension writing its state when a turn ends leaves the failed answer in the
+// active branch, so the retry kept it in the context. The state stays; the failed part goes.
+#[tokio::test]
+async fn a_failed_answer_is_retired_behind_extension_state_that_stays_on_the_branch() {
+    let session = retry_session(
+        vec![
+            maho_ai::providers::faux::faux_assistant_message(
+                "",
+                maho_ai::providers::faux::FauxAssistantMessageOptions {
+                    stop_reason: Some(StopReason::Error),
+                    error_message: Some("overloaded_error".to_owned()),
+                    ..Default::default()
+                },
+            ),
+            maho_ai::providers::faux::faux_assistant_message("recovered", Default::default()),
+        ],
+        2,
+    );
+    let once = Arc::new(AtomicBool::new(false));
+    let writer = session.clone();
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if matches!(event, AgentSessionEvent::AutoRetryStart { .. })
+            && !once.swap(true, Ordering::SeqCst)
+        {
+            // An extension's state written at the end of the failed turn.
+            writer.with_session_manager_mut(|manager| {
+                manager.append_custom_marked("extension-state", Some(json!({"step": 1})), false)
+            });
+        }
+    }));
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.prompt("input", Default::default()),
+    )
+    .await
+    .expect("bounded prompt")
+    .expect("prompt");
+    assert_eq!(
+        session.get_last_assistant_text().as_deref(),
+        Some("recovered")
+    );
+    let context = session.with_session_manager(|manager| manager.current_context().messages);
+    assert!(
+        context.iter().all(|message| {
+            message.get("role").and_then(serde_json::Value::as_str) != Some("assistant")
+                || message
+                    .get("stopReason")
+                    .and_then(serde_json::Value::as_str)
+                    != Some("error")
+        }),
+        "the failed answer is not in the conversation: {context:?}"
+    );
+    assert!(context.iter().any(|message| {
+        message.get("role").and_then(serde_json::Value::as_str) == Some("assistant")
+            && message
+                .get("stopReason")
+                .and_then(serde_json::Value::as_str)
+                == Some("stop")
+    }));
+    let branch = session.with_session_manager(|manager| manager.current_branch());
+    let states: Vec<_> = branch
+        .iter()
+        .filter(|entry| {
+            entry.get("type").and_then(serde_json::Value::as_str) == Some("custom")
+                && entry.get("customType").and_then(serde_json::Value::as_str)
+                    == Some("extension-state")
+        })
+        .collect();
+    assert_eq!(states.len(), 1, "the extension state stays on the branch");
+    assert_eq!(states[0]["data"]["step"], 1);
+}
+
 #[tokio::test]
 async fn rate_limit_body_hint_drives_tier_delay_without_marker() {
     let session = retry_session(

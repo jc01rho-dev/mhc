@@ -35,7 +35,7 @@ pub use compaction::{
     SummarizationStreamFn, SummaryRequestOptions, SummaryTransformContext, SummaryWithUsage,
     TURN_PREFIX_SUMMARIZATION_PROMPT, UPDATE_SUMMARIZATION_INSTRUCTIONS,
     build_summarization_context, cache_friendly_context_fits, calculate_context_tokens,
-    cjk_extra_chars, combine_usage, compact, complete_summarization,
+    cjk_extra_chars, combine_usage, compact, complete_summarization, context_keep_budget_tokens,
     context_messages_for_compaction_entry, create_summarization_options, estimate_context_tokens,
     estimate_cut_point_tokens, estimate_messages_media_bytes, estimate_request_prefix_tokens,
     estimate_tokens, estimate_unmeasured_context_tokens, find_cut_point, find_turn_start_index,
