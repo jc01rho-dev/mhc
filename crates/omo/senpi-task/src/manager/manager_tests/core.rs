@@ -1213,3 +1213,66 @@ fn given_a_running_isolated_task_with_a_merge_result_when_its_child_starts_a_run
     assert_eq!(after.status, TaskStatus::Running);
     assert_eq!(after.notification.run_epoch, before.notification.run_epoch);
 }
+
+#[test]
+fn given_a_retired_isolated_task_with_a_closed_checkout_when_its_child_starts_a_run_by_itself_then_the_run_is_refused()
+ {
+    let harness = default_manager();
+    let owner = crate::dag::owner::DagTaskOwner {
+        kind: crate::dag::owner::DagOwnerKind::Dag,
+        run_id: "run".into(),
+        node_id: "node".into(),
+        fingerprint: "fingerprint".into(),
+    };
+    let crate::manager::types::OwnedStartResult::Started { task, .. } =
+        harness.manager.start_owned(&base_spec(), &owner)
+    else {
+        panic!("the owned child did not start");
+    };
+    let handle = harness.in_process.wait_handle(&task.task_id);
+    wait_until("subscribed", || handle.subscribe_count() > 0);
+    handle.complete("done");
+    let ended = wait_terminal(&harness.manager, &task.task_id);
+    assert_eq!(ended.status, TaskStatus::Completed);
+    harness
+        .store
+        .mutate(&task.task_id, |fresh: &crate::state::TaskRecord| {
+            crate::state::TaskRecord {
+                isolation: Some(applied_isolation_record()),
+                ..fresh.clone()
+            }
+        })
+        .expect("isolation");
+    harness
+        .manager
+        .set_owner_resume_fence(Arc::new(|_task: &crate::state::TaskRecord| {
+            crate::manager::types::OwnerResumeVerdict::Retire {
+                reason: "its node was removed".into(),
+            }
+        }));
+    let before = harness
+        .store
+        .load(&task.task_id)
+        .expect("load")
+        .expect("record");
+    assert_eq!(before.status, TaskStatus::Completed);
+
+    handle.publish_self_resumed();
+
+    let log_path = harness
+        .store
+        .state_dir()
+        .join("logs")
+        .join(format!("{}.jsonl", task.task_id));
+    wait_until("isolated refusal event", || {
+        std::fs::read_to_string(&log_path)
+            .is_ok_and(|log| log.contains(r#""reason":"isolated_not_revivable""#))
+    });
+    let after = harness
+        .store
+        .load(&task.task_id)
+        .expect("load")
+        .expect("record");
+    assert_eq!(after.status, TaskStatus::Completed);
+    assert_eq!(after.notification.run_epoch, before.notification.run_epoch);
+}

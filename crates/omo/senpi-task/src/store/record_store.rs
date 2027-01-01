@@ -330,7 +330,7 @@ impl TaskRecordStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let current = state.version;
-        let baseline = state.wake_all_version.max(state.last_forget_version);
+        let baseline = state.wake_all_version;
         let version = state
             .sequences
             .entry(task_id.to_string())

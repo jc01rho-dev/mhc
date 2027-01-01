@@ -68,7 +68,10 @@ fn system_after(delay_ms: i64, run: SilenceCheckRun) -> Arc<dyn SilenceCheckCanc
     let spawned = std::thread::Builder::new()
         .name("resumption-silence-check".into())
         .spawn(move || {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(delay);
+            // A deadline past `Instant`'s range (a future-dated activity mtime) never arrives; the
+            // timer then waits for cancellation instead of panicking on the addition.
+            let deadline =
+                std::time::Instant::now().checked_add(std::time::Duration::from_millis(delay));
             let mut cancelled = thread_timer
                 .cancelled
                 .lock()
@@ -78,12 +81,20 @@ fn system_after(delay_ms: i64, run: SilenceCheckRun) -> Arc<dyn SilenceCheckCanc
                     return;
                 }
                 let now = std::time::Instant::now();
-                if now >= deadline {
-                    break;
-                }
+                let wait = match deadline {
+                    Some(deadline) if now < deadline => deadline - now,
+                    Some(_) => break,
+                    None => {
+                        cancelled = thread_timer
+                            .wake
+                            .wait(cancelled)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        continue;
+                    }
+                };
                 let (guard, _) = thread_timer
                     .wake
-                    .wait_timeout(cancelled, deadline - now)
+                    .wait_timeout(cancelled, wait)
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 cancelled = guard;
             }
@@ -171,7 +182,7 @@ fn channel_entries(
         return (channel, None, None);
     };
     let since_ms = last_activity_ms(state_dir, &id, started_ms);
-    let is_silent = now - since_ms >= CHILD_SILENCE_LIMIT_MS;
+    let is_silent = now.saturating_sub(since_ms) >= CHILD_SILENCE_LIMIT_MS;
     let silent = if is_silent {
         Some(json!({"id":id,"description":description,"sinceMs":since_ms}))
     } else {
@@ -180,7 +191,9 @@ fn channel_entries(
     let check_in_ms = if is_silent {
         CHILD_SILENCE_LIMIT_MS
     } else {
-        since_ms + CHILD_SILENCE_LIMIT_MS - now
+        since_ms
+            .saturating_add(CHILD_SILENCE_LIMIT_MS)
+            .saturating_sub(now)
     };
     *next_check_ms = Some(next_check_ms.map_or(check_in_ms, |current| current.min(check_in_ms)));
     (channel, None, silent)

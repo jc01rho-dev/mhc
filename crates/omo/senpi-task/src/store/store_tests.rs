@@ -110,8 +110,9 @@ fn an_unrelated_forget_does_not_wake_another_task_waiter() {
     store.save(&target).expect("target");
     store.save(&other).expect("other");
     let _ = store.task_change_seq(&other.task_id);
-    store.remove(&other.task_id).expect("remove");
     let since = store.task_change_seq(&target.task_id);
+    store.remove(&other.task_id).expect("remove");
+    assert_eq!(store.task_change_seq(&target.task_id), since);
     assert!(!store.wait_task_change(&target.task_id, since, std::time::Duration::from_millis(50)));
     assert!(!store.wait_task_change("st_00000003", 0, std::time::Duration::from_millis(50)));
     store

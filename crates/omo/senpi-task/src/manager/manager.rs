@@ -5547,7 +5547,7 @@ impl Inner {
                 }
             }
             // Its checkout is closed: what this run writes would be lost under a record that says it was applied (#17825).
-            if !retire && closed_isolation_denial(&record, settling).is_some() {
+            if closed_isolation_denial(&record, settling).is_some() {
                 refuse_self_resumed_turn(&inner, &resumed_id, "isolated_not_revivable", "retire");
                 return;
             }
