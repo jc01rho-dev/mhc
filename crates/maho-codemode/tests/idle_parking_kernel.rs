@@ -174,7 +174,13 @@ impl EvalKernel for FakeKernel {
 }
 
 /// Restarts hand out the given kernels in order (an `Err` entry fails that restart), counting calls.
-fn restarts<K: EvalKernel + 'static>(
+fn restarts(
+    kernels: Vec<Result<Arc<FakeKernel>, String>>,
+) -> (RestartParkedKernel, Arc<AtomicUsize>) {
+    restarts_with(kernels)
+}
+
+fn restarts_with<K: EvalKernel + 'static>(
     kernels: Vec<Result<Arc<K>, String>>,
 ) -> (RestartParkedKernel, Arc<AtomicUsize>) {
     let calls = Arc::new(AtomicUsize::new(0));
@@ -204,7 +210,7 @@ fn cell(id: &str) -> EvalKernelRunInput {
 #[tokio::test(start_paused = true)]
 async fn idle_kernel_is_parked_and_the_next_cell_runs_on_a_fresh_kernel_with_a_restart_notice() {
     let (first, second) = (FakeKernel::new(1), FakeKernel::new(2));
-    let (restart, calls) = restarts(vec![Ok(second.clone())]);
+    let (restart, calls) = restarts_with(vec![Ok(second.clone())]);
     let parked = IdleParkingKernel::new(EvalLanguage::Js, 1.0, first.clone(), restart, None);
 
     first.wait_closed().await;
@@ -367,7 +373,7 @@ async fn a_cell_submitted_while_the_parked_kernel_closes_runs_on_the_fresh_kerne
     let (first, second) = (FakeKernel::new(1), FakeKernel::new(2));
     let (release, gate) = watch::channel(false);
     *first.close_gate.lock().unwrap() = Some(gate);
-    let (restart, _) = restarts(vec![Ok(second.clone())]);
+    let (restart, _) = restarts_with(vec![Ok(second.clone())]);
     let parked = Arc::new(IdleParkingKernel::new(
         EvalLanguage::Js,
         1.0,
@@ -603,7 +609,7 @@ async fn a_declined_offer_keeps_the_kernel_with_no_notice_and_the_window_starts_
 async fn an_accepted_offer_parks_the_kernel_and_the_next_cell_runs_on_a_fresh_one() {
     let (first, mut offers) = OfferingKernel::new(1);
     let (second, _second_offers) = OfferingKernel::new(2);
-    let (restart, calls) = restarts(vec![Ok(second.clone())]);
+    let (restart, calls) = restarts_with(vec![Ok(second.clone())]);
     let (parked_tx, mut parked_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
     let parked = IdleParkingKernel::new(
         EvalLanguage::Js,
@@ -666,7 +672,7 @@ async fn a_cell_submitted_during_an_offer_waits_for_the_decline_and_runs_on_that
 async fn a_cell_submitted_during_an_offer_runs_on_the_fresh_kernel_when_it_accepts() {
     let (first, mut offers) = OfferingKernel::new(1);
     let (second, _second_offers) = OfferingKernel::new(2);
-    let (restart, _) = restarts(vec![Ok(second.clone())]);
+    let (restart, _) = restarts_with(vec![Ok(second.clone())]);
     let parked = Arc::new(IdleParkingKernel::new(
         EvalLanguage::Js,
         1.0,
@@ -736,7 +742,7 @@ async fn an_explicit_zero_never_wraps_a_retirable_kernel() {
 #[tokio::test(start_paused = true)]
 async fn an_explicit_window_closes_a_kernel_that_cannot_tell_and_the_next_cell_restarts_it() {
     let (first, second) = (FakeKernel::new(1), FakeKernel::new(2));
-    let (restart, _) = restarts(vec![Ok(second.clone())]);
+    let (restart, _) = restarts_with(vec![Ok(second.clone())]);
     let first_dyn: Arc<dyn EvalKernel> = first.clone();
     let wrapped = park_when_idle(EvalLanguage::Js, Some(2.0), first_dyn, restart, None);
     tokio::time::sleep(2 * MINUTE).await;
