@@ -9,7 +9,7 @@ use maho_ext_permission_system::{
     non_interactive::handle_no_ui,
     parsers::create_builtin_parser_registry,
     service::PermissionService,
-    storage::{append_approved, clear_approved, load_approved},
+    storage::{append_approved, approved_store_path, load_approved},
     types::*,
 };
 use serde_json::{Map, Value, json};
@@ -192,6 +192,38 @@ fn ask_config_pends_until_once() {
         h.replied(),
         vec![json!({"requestID":"req-3","sessionID":"sess-1","reply":"once"})]
     );
+}
+
+// senpi#9963: a stopped call withdraws only its own request; the session's other pending
+// requests stay answerable.
+#[test]
+fn withdraw_ends_only_its_own_request() {
+    let mut h = harness(vec![rule("bash", "*", Action::Ask)], vec![]);
+    let first = h.service.ask(request(
+        "req-a",
+        "session-1",
+        "bash",
+        &["git commit"],
+        &["git *"],
+    ));
+    let second = h.service.ask(request(
+        "req-b",
+        "session-1",
+        "bash",
+        &["git push"],
+        &["git *"],
+    ));
+    h.replied.lock().expect("replied").clear();
+    h.service.withdraw("req-a");
+    assert_eq!(h.service.list().len(), 1);
+    assert_eq!(h.service.list()[0].id, "req-b");
+    assert_eq!(
+        h.replied(),
+        vec![json!({"requestID":"req-a","sessionID":"session-1","reply":"reject"})]
+    );
+    assert!(matches!(settled(first), Err(PermissionError::Rejected)));
+    h.reply("req-b", Reply::Once, None);
+    settled(second).expect("the other call stays answerable");
 }
 
 // 4. ask config -> always -> rule stored, later calls auto-allowed
@@ -674,7 +706,7 @@ fn approved_rules_persist_across_service_reconstruction() {
     append_approved(agent, project, &rules[..1]).expect("append");
     append_approved(agent, project, &rules[1..]).expect("append");
     assert_eq!(load_approved(agent, project), rules);
-    clear_approved(agent, project).expect("clear");
+    std::fs::remove_file(approved_store_path(agent, project)).expect("clear");
     assert!(load_approved(agent, project).is_empty());
 
     let mut h = harness(vec![rule("bash", "*", Action::Ask)], vec![]);

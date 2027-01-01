@@ -1,4 +1,74 @@
 use maho_ai::types::{ContentBlock, ImageContent};
+
+/// Whether `data` is the base64 text its own bytes encode to: decoding and encoding it again gives the same string.
+fn is_canonical_base64(data: &str) -> bool {
+    use base64::Engine as _;
+    if data.is_empty() || !data.len().is_multiple_of(4) {
+        return false;
+    }
+    if let Some(end) = data.find(|c: char| !(c.is_ascii_alphanumeric() || c == '+' || c == '/')) {
+        let rest = &data[end..];
+        if rest != "=" && rest != "==" {
+            return false;
+        }
+    }
+    let tail = &data[data.len() - 4..];
+    base64::engine::general_purpose::STANDARD
+        .decode(tail)
+        .is_ok_and(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes) == tail)
+}
+
+fn is_inline_mime_type(mime_type: &str) -> bool {
+    matches!(
+        mime_type,
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+    )
+}
+
+fn be_u32(bytes: &[u8], at: usize) -> Option<u32> {
+    bytes
+        .get(at..at + 4)?
+        .try_into()
+        .ok()
+        .map(u32::from_be_bytes)
+}
+
+/// Whether normalizing `image` hands it back as it is, told from its text and its first 24 bytes (senpi#9704).
+///
+/// A screenshot within the limits came back unchanged, but only after its megabytes were decoded from base64 and
+/// encoded to base64 again to be compared. That is every image a tool returns, and the `read` tool's images a
+/// second time. The answer is known beforehand when the type is one sent inline, the text is canonical base64 (so
+/// encoding its bytes gives the same string) and, with resizing on, the bytes are a PNG whose header puts it within
+/// the limits: a PNG carries no orientation that would swap its sides, and one the decoder refuses is kept as it is.
+fn stays_as_it_is(image: &ImageContent, auto_resize_images: bool) -> bool {
+    use base64::Engine as _;
+    if !is_inline_mime_type(&image.mime_type) || !is_canonical_base64(&image.data) {
+        return false;
+    }
+    if !auto_resize_images {
+        return true;
+    }
+    // Only a PNG's header says its size without decoding it; any other declared type takes the decoding path.
+    if image.mime_type != "image/png" {
+        return false;
+    }
+    let head = &image.data[..image.data.len().min(32)];
+    let Ok(header) = base64::engine::general_purpose::STANDARD.decode(head) else {
+        return false;
+    };
+    let is_png = header.len() == 24
+        && be_u32(&header, 0) == Some(0x8950_4e47)
+        && be_u32(&header, 4) == Some(0x0d0a_1a0a)
+        && be_u32(&header, 12) == Some(0x4948_4452);
+    if !is_png {
+        return false;
+    }
+    let limits = super::ImageResizeOptions::default();
+    be_u32(&header, 16).is_some_and(|width| width <= limits.max_width)
+        && be_u32(&header, 20).is_some_and(|height| height <= limits.max_height)
+        && (image.data.len() as f64) < limits.max_bytes
+}
+
 pub async fn normalize_tool_result_images(
     content: &[ContentBlock],
     auto_resize_images: Option<bool>,
@@ -16,6 +86,10 @@ pub async fn normalize_tool_result_images(
             normalized.push(block.clone());
             continue;
         };
+        if stays_as_it_is(image, auto_resize_images.unwrap_or(true)) {
+            normalized.push(block.clone());
+            continue;
+        }
         let bytes = super::image_convert::decode_base64(&image.data);
         let Ok(processed) = super::image_process::process_image(
             &bytes,
@@ -144,6 +218,81 @@ mod tests {
             normalize_tool_result_images(&content, None).await,
             std::borrow::Cow::Borrowed(_)
         ));
+    }
+
+    // senpi#9704: the answer is known from the block's text and its first 24 bytes, so a screenshot within the limits
+    // is never decoded and encoded again; every other image takes the path it took.
+    #[test]
+    fn an_image_within_limits_stays_as_it_is_without_decoding_it() {
+        let small = ImageContent {
+            data: base64::engine::general_purpose::STANDARD.encode(create_png(100, 100)),
+            mime_type: "image/png".to_owned(),
+        };
+        assert!(stays_as_it_is(&small, true));
+        assert!(stays_as_it_is(&small, false));
+        let large = ImageContent {
+            data: base64::engine::general_purpose::STANDARD.encode(create_png(2400, 100)),
+            mime_type: "image/png".to_owned(),
+        };
+        assert!(!stays_as_it_is(&large, true));
+        assert!(stays_as_it_is(&large, false));
+        let jpeg = ImageContent {
+            data: base64::engine::general_purpose::STANDARD.encode([0xff_u8, 0xd8, 0xff, 0xe0]),
+            mime_type: "image/jpeg".to_owned(),
+        };
+        assert!(!stays_as_it_is(&jpeg, true));
+        assert!(stays_as_it_is(&jpeg, false));
+        let bmp = ImageContent {
+            data: base64::engine::general_purpose::STANDARD.encode(create_tiny_bmp_1x1_red_24bpp()),
+            mime_type: "image/bmp".to_owned(),
+        };
+        assert!(!stays_as_it_is(&bmp, false));
+        let mislabeled = ImageContent {
+            data: base64::engine::general_purpose::STANDARD.encode(create_png(100, 100)),
+            mime_type: "image/jpeg".to_owned(),
+        };
+        assert!(!stays_as_it_is(&mislabeled, true));
+        assert!(stays_as_it_is(&mislabeled, false));
+        let wrong_signature = ImageContent {
+            data: base64::engine::general_purpose::STANDARD
+                .encode([0xff_u8, 0xd8, 0xff, 0xe0].repeat(8)),
+            mime_type: "image/png".to_owned(),
+        };
+        assert!(!stays_as_it_is(&wrong_signature, true));
+        assert!(stays_as_it_is(&wrong_signature, false));
+        let short_png = ImageContent {
+            data: base64::engine::general_purpose::STANDARD.encode([0x89_u8, b'P', b'N', b'G']),
+            mime_type: "image/png".to_owned(),
+        };
+        assert!(!stays_as_it_is(&short_png, true));
+        assert!(stays_as_it_is(&short_png, false));
+        // Grow the bytes before encoding so the text stays canonical and only the byte limit rejects it.
+        let mut raw = create_png(100, 100);
+        raw.resize(3_538_944, 0);
+        let huge = ImageContent {
+            data: base64::engine::general_purpose::STANDARD.encode(&raw),
+            mime_type: "image/png".to_owned(),
+        };
+        assert_eq!(
+            huge.data.len() as f64,
+            crate::utils::ImageResizeOptions::default().max_bytes
+        );
+        assert!(!stays_as_it_is(&huge, true));
+        assert!(stays_as_it_is(&huge, false));
+        let mut unpadded = small.clone();
+        unpadded.data.push('!');
+        assert!(!stays_as_it_is(&unpadded, true));
+    }
+
+    #[test]
+    fn base64_is_canonical_only_when_encoding_its_bytes_gives_it_back() {
+        assert!(is_canonical_base64("QUJD"));
+        assert!(is_canonical_base64("QQ=="));
+        assert!(!is_canonical_base64(""));
+        assert!(!is_canonical_base64("QUJD="));
+        assert!(!is_canonical_base64("QQ=A"));
+        assert!(!is_canonical_base64("AAB="));
+        assert!(!is_canonical_base64("QUJD\n"));
     }
 
     #[tokio::test]

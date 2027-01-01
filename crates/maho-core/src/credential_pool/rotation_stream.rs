@@ -500,6 +500,7 @@ impl OwnedRotationSources {
                     crate::credential_pool::round_robin_state::RoundRobinSession::account,
                 ),
                 headroom_memory: remembered,
+                weekly_reset_tie_break: false,
             }),
         }
     }

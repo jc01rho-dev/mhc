@@ -842,7 +842,8 @@ impl SessionEventFanout {
     }
     pub async fn flush_connection(&mut self, id: &str) -> Result<(), String> {
         if let Some(actor) = self.actors.get_mut(id) {
-            actor.flush().await?;
+            // The connection ends after its last handoff park: a whole message still waiting goes out (senpi `finish`).
+            actor.finish().await?;
         }
         Ok(())
     }

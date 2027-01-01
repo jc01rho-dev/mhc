@@ -71,6 +71,10 @@ pub enum LogEvent<'a> {
         path: &'a str,
         message: &'a str,
     },
+    WatchLimitReached {
+        path: &'a str,
+        message: &'a str,
+    },
     RegistrationAdded {
         id: &'a str,
     },
@@ -94,6 +98,7 @@ impl LogEvent<'_> {
             Self::RegistrationRejected { .. } => "registration_rejected",
             Self::RegistrationRejectionSuppressed { .. } => "registration_rejection_suppressed",
             Self::WatcherError { .. } => "watcher_error",
+            Self::WatchLimitReached { .. } => "watch_limit_reached",
             Self::RegistrationAdded { .. } => "registration_added",
             Self::RegistrationRemoved { .. } => "registration_removed",
         }
@@ -242,7 +247,8 @@ impl ConfigReloadLogger {
                 );
                 entry.insert("errorCount".into(), finite_number(error_count));
             }
-            LogEvent::WatcherError { path, message } => {
+            LogEvent::WatcherError { path, message }
+            | LogEvent::WatchLimitReached { path, message } => {
                 self.add_path(&mut entry, path);
                 entry.insert("message".into(), self.safe_text(message).into());
             }

@@ -6436,6 +6436,7 @@ version = "0.0.0"
 dependencies = [
  "libc",
  "portable-pty",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

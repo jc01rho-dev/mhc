@@ -6,12 +6,12 @@
 //! target itself went away.
 //! The call ends on an observation of its target, or of nothing when the target is gone.
 
+mod observed;
+
 use omo_computer_core::backend::{NotificationFingerprint, Refusal, WindowFilter};
 use omo_computer_core::error::{EngineCode, Reason};
 use omo_computer_core::observation::{Observation, SettleOutcome};
-use omo_computer_core::params::{
-    ElementState, EventKind, SurfaceState, WaitForParams, WindowState,
-};
+use omo_computer_core::params::{EventKind, SurfaceState, WaitForParams, WindowState};
 use omo_computer_core::requests::{read_wait_for, ReadRequest, WaitSpec};
 use omo_computer_core::results::{NotificationMatch, WaitOutcome, WaitResult};
 use omo_computer_core::untrusted::UntrustedText;
@@ -80,9 +80,10 @@ impl Session {
         let outcome = match predicate {
             WaitSpec::Settle(spec) => {
                 settled = self.settle_before_read(&target, Some(spec), Some(timeout_ms));
+                // `{quietMs: 0}` watched nothing, so nothing is known to be quiet.
                 settled
                     .as_ref()
-                    .map_or(WaitOutcome::Settled, |s| settle_outcome(s.outcome))
+                    .map_or(WaitOutcome::Pending, |s| settle_outcome(s.outcome))
             }
             WaitSpec::Notification { app, title } => {
                 if app.is_none() && title.is_none() {
@@ -138,15 +139,10 @@ impl Session {
                     && !self.target_listed(&target)?;
                 outcome
             }
-            WaitSpec::Text(text) => self.wait_observed(&target, timeout_ms, |_, o| {
-                Ok(o.tree.as_deref().is_some_and(|tree| tree.contains(&text)))
-            })?,
-            WaitSpec::Element {
-                mut reference,
-                state,
-            } => self.wait_observed(&target, timeout_ms, |s, o| {
-                s.element_in(&mut reference, state, o.complete)
-            })?,
+            WaitSpec::Text(text) => self.wait_text(&target, timeout_ms, &text)?,
+            WaitSpec::Element { reference, state } => {
+                self.wait_element(&target, timeout_ms, reference, state)?
+            }
             // The session-state sampler that would feed it is row 22's.
             WaitSpec::Session(_) => WaitOutcome::Unsupported,
         };
@@ -302,76 +298,6 @@ impl Session {
                     }
                 }
             }
-        }
-    }
-
-    /// Re-observes `target` on each of its observer events until `done` holds.
-    fn wait_observed(
-        &mut self,
-        target: &str,
-        timeout_ms: u64,
-        mut done: impl FnMut(&mut Self, &Observation) -> Result<bool, Unresolved>,
-    ) -> Result<WaitOutcome, Unresolved> {
-        let start = feed(self.backend.as_mut()).map(|feed| feed.now_ms());
-        let Some(start) = start else {
-            return Ok(WaitOutcome::Unsupported);
-        };
-        let deadline = start.saturating_add(timeout_ms);
-        loop {
-            let observation = self.observe_now(target)?;
-            if done(self, &observation)? {
-                return Ok(WaitOutcome::Matched);
-            }
-            let Some(mut feed) = feed(self.backend.as_mut()) else {
-                return Ok(WaitOutcome::Unsupported);
-            };
-            loop {
-                match feed.wait_event(deadline) {
-                    Err(_) => return Ok(WaitOutcome::Unsupported),
-                    Ok(None) => return Ok(WaitOutcome::Timeout),
-                    Ok(Some(event)) if event.window == target => break,
-                    Ok(Some(_)) => {}
-                }
-            }
-        }
-    }
-
-    /// Whether the element `reference` names is in `state` now. `complete` is whether the
-    /// observation read the whole window: an element missing from a partial one is not gone.
-    fn element_in(
-        &mut self,
-        reference: &mut String,
-        state: ElementState,
-        complete: bool,
-    ) -> Result<bool, Unresolved> {
-        let Some(reader) = self.backend.ax_reader() else {
-            return Ok(false);
-        };
-        let unresolved = match self.refs.resolve(reference, true, reader) {
-            Ok(found) => {
-                return Ok(match state {
-                    ElementState::Gone => false,
-                    ElementState::Enabled => found.live.enabled.unwrap_or(true),
-                    ElementState::Visible => found.live.bounds.is_some(),
-                });
-            }
-            Err(unresolved) => unresolved,
-        };
-        match (unresolved.refusal.code, unresolved.refusal.reason) {
-            // Absent as it was read. The newest observation may still hold it under a new label.
-            (EngineCode::StaleRef, Some(Reason::SavedRefAbsent)) => {
-                match self.refs.newest_by_number(reference) {
-                    None => Ok(state == ElementState::Gone && complete),
-                    Some(newest) if newest != *reference => {
-                        *reference = newest;
-                        self.element_in(reference, state, complete)
-                    }
-                    Some(_) => Ok(false),
-                }
-            }
-            // The element could not be told apart this time; the next read may tell.
-            (EngineCode::Timeout | EngineCode::AmbiguousTarget, _) => Ok(false),
-            _ => Err(unresolved),
         }
     }
 }

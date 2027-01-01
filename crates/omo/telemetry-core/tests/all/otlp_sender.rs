@@ -2,9 +2,12 @@
 
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 use serde_json::json;
 use telemetry_core::CreateOtlpTelemetryTransportInput;
+use telemetry_core::NowMs;
 use telemetry_core::OtlpResponse;
 use telemetry_core::TelemetryDiagnosticEvent;
 use telemetry_core::TelemetryDiagnosticInput;
@@ -323,4 +326,61 @@ async fn consent_that_starts_panicking_mid_run_purges_the_spool_and_resolves() {
             .iter()
             .all(|name| !name.ends_with(".otlp"))
     );
+}
+
+/// The spool-loss report carries `omo.dropped.cause`, never `omo.dropped.reason`: the collector's
+/// field-name rule forbids the `reason` suffix (omo `otlp-spool-recovery.test.ts`).
+#[tokio::test]
+async fn a_dropped_batch_is_reported_as_omo_client_dropped_with_cause_and_count() {
+    const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+    const NOW_MS: u64 = 1_700_000_000_000;
+    let root = create_spool_root();
+    // A writer 15 days behind leaves the one batch the reader's startup sweep finds expired.
+    let old_clock = Arc::new(AtomicU64::new(NOW_MS - 15 * DAY_MS));
+    let old_now = Arc::clone(&old_clock);
+    let old_clock: NowMs = Arc::new(move || old_now.load(Ordering::SeqCst));
+    let refusing = recording_fetch(Arc::new(|_url, _call| OtlpResponse {
+        status: 503,
+        retry_after: None,
+        body: Vec::new(),
+    }));
+    let old = make_transport(
+        &root.dir,
+        TransportOverrides {
+            fetch: Some(refusing.fetch.clone()),
+            now_ms: Some(old_clock),
+            flush_at: Some(1),
+            ..TransportOverrides::default()
+        },
+    );
+    capture(&old, "feature_used", json!({ "feature": "a" }));
+    old.flush().await;
+
+    let recorder = ok_fetch();
+    let reader_clock = Arc::new(AtomicU64::new(NOW_MS));
+    let reader_now = Arc::clone(&reader_clock);
+    let reader_clock: NowMs = Arc::new(move || reader_now.load(Ordering::SeqCst));
+    let transport = make_transport(
+        &root.dir,
+        TransportOverrides {
+            fetch: Some(recorder.fetch.clone()),
+            now_ms: Some(reader_clock),
+            ..TransportOverrides::default()
+        },
+    );
+    transport.flush().await;
+
+    let mut reports = Vec::new();
+    for call in recorder.calls.lock().unwrap().iter() {
+        let request = decode_logs(&call.body);
+        for record in log_records_of(&request) {
+            if record.event_name == "omo.client_dropped" {
+                reports.push(attribute_map(&record.attributes));
+            }
+        }
+    }
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].get("omo.dropped.cause"), Some(&json!("expired")));
+    assert_eq!(reports[0].get("omo.dropped.count"), Some(&json!(1)));
+    assert!(!reports[0].contains_key("omo.dropped.reason"));
 }

@@ -9,7 +9,11 @@ use senpi_desktop_core::types::Target;
 use super::dispatch::{char_stroke, to_physical, Via, Win32Input};
 use super::held::{HeldButton, HeldKey, Route};
 use super::keys::{chord_virtual_keys, named_virtual_key, Stroke};
-use super::{background, background_pointer, compositor, messages, native::Window, system};
+use super::{
+    background, background_pointer, compositor, messages,
+    native::{self, Window},
+    system,
+};
 use crate::delivery::EventKind;
 
 impl Win32Input {
@@ -20,9 +24,14 @@ impl Win32Input {
         mode: DeliveryMode,
         control: &HoldControl<'_>,
     ) -> CoreResult<()> {
-        let codes = hold_codes(keys)?;
+        let receiver = match target {
+            Target::Desktop | Target::Display(_) => native::foreground(),
+            Target::Window(id) => Some(Window::parse(id)?),
+        };
+        let codes = hold_codes(keys, receiver)?;
         match (target, mode) {
             (Target::Desktop | Target::Display(_), _) => {
+                native::refuse_elevated_front(native::foreground(), self.integrity)?;
                 self.keys_held(Via::Enigo, &codes, control, |_| (control.wait)())
             }
             (Target::Window(id), DeliveryMode::Foreground) => {
@@ -46,13 +55,18 @@ impl Win32Input {
         mode: DeliveryMode,
         control: &HoldControl<'_>,
     ) -> CoreResult<()> {
-        let codes = hold_codes(hold.keys)?;
-        let physical = to_physical(hold.x, hold.y)?;
+        let receiver = match target {
+            Target::Desktop | Target::Display(_) => native::foreground(),
+            Target::Window(id) => Some(Window::parse(id)?),
+        };
+        let codes = hold_codes(hold.keys, receiver)?;
         match (target, mode) {
             (Target::Desktop | Target::Display(_), _) => {
+                let physical = self.reachable_point(hold.x, hold.y, None)?;
                 self.system_hold(hold, physical, None, &codes, control)
             }
             (Target::Window(id), DeliveryMode::Foreground) => {
+                let physical = to_physical(hold.x, hold.y)?;
                 self.with_foreground(id, |this, window| {
                     compositor::await_next_present();
                     this.system_hold(hold, physical, Some(window), &codes, control)
@@ -169,11 +183,12 @@ impl Win32Input {
     }
 }
 
-fn hold_codes(keys: &[KeyName]) -> CoreResult<Vec<u16>> {
+pub(super) fn hold_codes(keys: &[KeyName], receiver: Option<Window>) -> CoreResult<Vec<u16>> {
     let strokes = keys
         .iter()
         .map(|&key| {
-            named_virtual_key(key).map_or_else(|| char_stroke(key), |vk| Ok(Stroke::plain(vk)))
+            named_virtual_key(key)
+                .map_or_else(|| char_stroke(key, receiver), |vk| Ok(Stroke::plain(vk)))
         })
         .collect::<CoreResult<Vec<_>>>()?;
     Ok(chord_virtual_keys(&strokes))

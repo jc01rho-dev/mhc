@@ -85,6 +85,7 @@ fn all_explicit_presets_dispatch_to_nonempty_prompts() {
         ClaudeSonnet55,
         ClaudeHaiku55,
         Gemini4Argon,
+        Gemini4Neon,
         ClaudeOpus5,
         ClaudeOpus48,
         ClaudeOpus47,

@@ -34,10 +34,11 @@ pub(super) fn parse_authorization_input(input: &str) -> AuthorizationInput {
         return AuthorizationInput { code, state };
     }
 
-    if value.contains("code=") {
+    if value.contains("code=") || value.contains("state=") || value.starts_with('?') {
+        let query = value.strip_prefix('?').unwrap_or(value);
         let mut code = None;
         let mut state = None;
-        for (key, val) in url::form_urlencoded::parse(value.as_bytes()) {
+        for (key, val) in url::form_urlencoded::parse(query.as_bytes()) {
             match key.as_ref() {
                 "code" => code = Some(val.into_owned()),
                 "state" => state = Some(val.into_owned()),
@@ -97,6 +98,18 @@ mod tests {
         assert_eq!(
             parse_authorization_input("state=xyz&code=abc"),
             expected(Some("abc"), Some("xyz"))
+        );
+    }
+
+    #[test]
+    fn query_string_without_a_code_parses_its_state() {
+        assert_eq!(
+            parse_authorization_input("?state=own-state"),
+            expected(None, Some("own-state"))
+        );
+        assert_eq!(
+            parse_authorization_input("state=own-state"),
+            expected(None, Some("own-state"))
         );
     }
 
