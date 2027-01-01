@@ -11130,6 +11130,7 @@ async fn a_session_closed_mid_reload_reports_its_extensions_removed() {
         let started = started.clone();
         let gate = gate.clone();
         let seen = removed.clone();
+        let observer = path.to_owned();
         maho_ext_host::loader::NativeAsyncExtensionFactory {
             path: path.to_owned(),
             source_info: Default::default(),
@@ -11137,6 +11138,7 @@ async fn a_session_closed_mid_reload_reports_its_extensions_removed() {
                 let started = started.clone();
                 let gate = gate.clone();
                 let seen = seen.clone();
+                let observer = observer.clone();
                 api.on(
                     maho_ext_api::EventKind::SessionShutdown,
                     Arc::new(move |_, _| {
@@ -11158,6 +11160,7 @@ async fn a_session_closed_mid_reload_reports_its_extensions_removed() {
                         } = event
                         {
                             lock(&seen).push((
+                                observer.clone(),
                                 *reason,
                                 removed
                                     .iter()
@@ -11209,15 +11212,28 @@ async fn a_session_closed_mid_reload_reports_its_extensions_removed() {
     })
     .await
     .expect("bounded reload");
+    // The retired runner broadcasts one removal notice to every extension it carried, so each of the two running
+    // extensions sees the same removed list exactly once.
+    let payload = vec![
+        "<inline:reload-closed-midway-a>".to_owned(),
+        "<inline:reload-closed-midway-b>".to_owned(),
+    ];
+    let mut seen = lock(&removed).clone();
+    seen.sort_by(|left, right| left.0.cmp(&right.0));
     assert_eq!(
-        lock(&removed).clone(),
-        [(
-            maho_ext_api::SessionReason::Reload,
-            vec![
+        seen,
+        [
+            (
                 "<inline:reload-closed-midway-a>".to_owned(),
+                maho_ext_api::SessionReason::Reload,
+                payload.clone(),
+            ),
+            (
                 "<inline:reload-closed-midway-b>".to_owned(),
-            ],
-        )]
+                maho_ext_api::SessionReason::Reload,
+                payload,
+            ),
+        ]
     );
 }
 
