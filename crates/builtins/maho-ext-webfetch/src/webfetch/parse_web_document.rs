@@ -522,6 +522,16 @@ impl DepthState {
             self.pop_one();
         }
     }
+
+    /// Whether a `table` is open in table scope, which the tree builder requires before it
+    /// handles table-only tags; elsewhere those tags are ignored.
+    fn has_table_in_scope(&self) -> bool {
+        self.stack
+            .iter()
+            .rev()
+            .find(|element| matches!(element.name.as_str(), "table" | "html" | "template"))
+            .is_some_and(|element| element.name == "table")
+    }
 }
 
 fn closes_p(name: &str) -> bool {
@@ -565,6 +575,14 @@ fn closes_p(name: &str) -> bool {
             | "table"
             | "ul"
             | "xmp"
+    )
+}
+
+/// Table-only start tags the tree builder ignores unless a `table` is open in table scope.
+fn is_table_context_tag(name: &str) -> bool {
+    matches!(
+        name,
+        "caption" | "col" | "colgroup" | "tbody" | "td" | "tfoot" | "th" | "thead" | "tr"
     )
 }
 
@@ -666,6 +684,10 @@ impl TokenSink for DepthSink {
         if tag.kind == TagKind::StartTag {
             let foreign = starts_foreign_content(&state.stack, name);
             if !foreign {
+                if is_table_context_tag(name) && !state.has_table_in_scope() {
+                    drop(state);
+                    return TokenSinkResult::Continue;
+                }
                 auto_close_for_start(name, &mut state);
             }
             let void = is_void(name) && !foreign;
@@ -688,6 +710,11 @@ impl TokenSink for DepthSink {
                 }
             }
             drop(state);
+            if foreign {
+                // Foreign elements keep the tokenizer in the data state; only HTML elements
+                // switch it to raw text.
+                return TokenSinkResult::Continue;
+            }
             return match name {
                 "script" | "style" | "xmp" | "textarea" | "iframe" | "noembed" | "noframes"
                 | "plaintext" => TokenSinkResult::RawData(RawKind::Rawtext),
@@ -974,6 +1001,60 @@ mod tests {
         assert!(check_page_depth(&svg).is_ok());
         assert!(
             check_page_depth(&format!("<svg>{}</svg>", "<g>".repeat(MAX_PAGE_DEPTH + 1))).is_err()
+        );
+    }
+    #[test]
+    fn foreign_self_closing_raw_text_elements_do_not_hide_nested_content() {
+        let stacked =
+            |levels: usize| format!("{}{}", "<div>".repeat(levels), "</div>".repeat(levels));
+        for raw in ["title", "style", "script", "textarea"] {
+            assert_eq!(
+                check_page_depth(&format!(
+                    "<svg><{raw}/></svg>{}",
+                    stacked(MAX_PAGE_DEPTH + 1)
+                )),
+                Err("Page is nested deeper than 512 levels".into()),
+                "a self-closing foreign <{raw}/> must not swallow the rest of the page"
+            );
+            assert!(
+                check_page_depth(&format!("<svg><{raw}/></svg>{}", stacked(MAX_PAGE_DEPTH)))
+                    .is_ok()
+            );
+        }
+    }
+    #[test]
+    fn table_tags_outside_a_table_do_not_discard_open_ancestors() {
+        for (open, close) in [("", ""), ("<html><body>", "</body></html>")] {
+            for tag in ["tr", "thead", "tbody", "tfoot", "caption", "colgroup"] {
+                let page = format!(
+                    "{open}{}<{tag}>{}{}{close}",
+                    "<div>".repeat(400),
+                    "<div>".repeat(400),
+                    "</div>".repeat(800),
+                );
+                assert_eq!(
+                    check_page_depth(&page),
+                    Err("Page is nested deeper than 512 levels".into()),
+                    "a stray <{tag}> outside a table must not reset the depth"
+                );
+            }
+        }
+        assert!(
+            check_page_depth(&format!("{}<td><th><col>", "<div>".repeat(MAX_PAGE_DEPTH))).is_ok()
+        );
+        assert!(
+            check_page_depth(&format!(
+                "<table><tr><td>{}</td></tr></table>",
+                "<div>".repeat(MAX_PAGE_DEPTH - 2)
+            ))
+            .is_ok()
+        );
+        assert!(
+            check_page_depth(&format!(
+                "<table><tr><td>{}</td></tr></table>",
+                "<div>".repeat(MAX_PAGE_DEPTH - 1)
+            ))
+            .is_err()
         );
     }
 }
