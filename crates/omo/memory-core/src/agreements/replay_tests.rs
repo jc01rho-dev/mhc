@@ -156,7 +156,7 @@ fn an_unsourced_date_does_not_alias_a_modern_event_after_migration() {
     let root = root.path();
     assert_eq!(apply(root, &[record("initial")], 64)[0].n, 0);
     let modern = correction("turn-1");
-    assert_eq!(apply(root, &[modern.clone()], 64)[0].n, 1);
+    assert_eq!(apply(root, std::slice::from_ref(&modern), 64)[0].n, 1);
     let mut legacy = modern;
     if let AgreementExtractionRecord::Reaffirm { source, .. } = &mut legacy {
         *source = None;

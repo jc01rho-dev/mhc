@@ -29,8 +29,10 @@ fn legacy_recovery_restores_original_before_publishing_migration() {
                 last: Some("2026-10-01".into()),
                 status: crate::agreements::AgreementStatus::Active,
             };
+            let ledger = dir.path().join(AGREEMENTS_PATH);
+            std::fs::create_dir_all(ledger.parent().unwrap()).unwrap();
             std::fs::write(
-                dir.path().join(AGREEMENTS_PATH),
+                ledger,
                 crate::agreements::render_agreements_file(None, std::slice::from_ref(&item))
                     .unwrap(),
             )
