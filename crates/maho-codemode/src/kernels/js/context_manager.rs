@@ -976,7 +976,7 @@ async fn run_actor(
                     match slot.offer_retire().await {
                         Some(receiver)=>{
                             tokio::spawn(async move {
-                                let outcome=receiver.await.unwrap_or_else(|_| Ok(false));
+                                let outcome=receiver.await.unwrap_or(Ok(false));
                                 let _=response.send(outcome);
                             });
                         }
@@ -1025,7 +1025,7 @@ async fn run_actor(
                     if slot.take_retire_accepted() {
                         // The offered worker ended itself: nothing was alive in it, so the kernel is closed as after close().
                         if let Some(entry)=host_entry.take() {entry.abort().await;}
-                        runs.settle_all("JS kernel closed");calls.clear_tool_calls();deadline=None;
+                        runs.settle_all("JS kernel closed");calls.clear_tool_calls();
                         if let Err(error)=slot.retire().await {maho_ext_api::diagnostic(&format!("JS retirement failed: {error}"));}
                         break;
                     }
