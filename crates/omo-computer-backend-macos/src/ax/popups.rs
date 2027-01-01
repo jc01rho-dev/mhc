@@ -109,7 +109,7 @@ impl<S: AxServer> MacAx<S> {
 
     /// Waits on the observer feed until `popup` shows `title`; read once more at the deadline
     /// for an app that notifies nothing.
-    fn reported(&mut self, popup: Element, title: &str) -> BackendResult<Delivered> {
+    pub(super) fn reported(&mut self, popup: Element, title: &str) -> BackendResult<Delivered> {
         let until = self.server.now_ms().saturating_add(STEP_MS);
         let mut last = false;
         loop {
