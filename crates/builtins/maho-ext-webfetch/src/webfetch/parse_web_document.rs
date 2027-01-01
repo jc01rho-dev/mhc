@@ -581,14 +581,13 @@ fn auto_close_for_start(name: &str, state: &mut DepthState) {
         "thead" | "tbody" | "tfoot" | "caption" | "colgroup" => {
             state.clear_to(&["table", "template", "html"])
         }
-        "option" => {
+        "option"
             if state
                 .stack
                 .last()
-                .is_some_and(|element| element.name == "option")
-            {
-                state.pop_one();
-            }
+                .is_some_and(|element| element.name == "option") =>
+        {
+            state.pop_one();
         }
         "optgroup" => {
             if state
@@ -606,15 +605,15 @@ fn auto_close_for_start(name: &str, state: &mut DepthState) {
                 state.pop_one();
             }
         }
-        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
             if state.stack.last().is_some_and(|element| {
                 matches!(
                     element.name.as_str(),
                     "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
                 )
-            }) {
-                state.pop_one();
-            }
+            }) =>
+        {
+            state.pop_one();
         }
         _ => {}
     }
