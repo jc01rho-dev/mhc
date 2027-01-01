@@ -17,6 +17,7 @@ pub const PARSE_ERROR: i64 = -32_700;
 pub const INVALID_REQUEST: i64 = -32_600;
 pub const METHOD_NOT_FOUND: i64 = -32_601;
 pub const INVALID_PARAMS: i64 = -32_602;
+pub const INTERNAL_ERROR: i64 = -32_603;
 
 struct Failure {
     code: i64,
@@ -111,6 +112,16 @@ fn dispatch(session: &mut Session, name: &str, params: Value) -> Result<Value, F
     let not_found = || method_not_found(name);
     let method = Method::from_name(name).ok_or_else(not_found)?;
     let value = match method {
+        Method::EngineHello => {
+            parse::<omo_computer_core::params::EmptyParams>(params)?;
+            json!(crate::hello::current().map_err(|error| {
+                failure(
+                    INTERNAL_ERROR,
+                    "Internal error",
+                    Some(json!({ "detail": error.to_string() })),
+                )
+            })?)
+        }
         Method::SessionOpen => json!(session.open(parse(params)?).map_err(|r| refused(&r))?),
         Method::StopPathStart => json!(session
             .stop_path_start_checked(parse(params)?)
@@ -162,7 +173,7 @@ fn dispatch(session: &mut Session, name: &str, params: Value) -> Result<Value, F
         _ => {
             return session
                 .host_call(method, params)
-                .map_or_else(|| Err(not_found()), |r| r.map_err(host_failure))
+                .map_or_else(|| Err(not_found()), |r| r.map_err(host_failure));
         }
     };
     Ok(value)
