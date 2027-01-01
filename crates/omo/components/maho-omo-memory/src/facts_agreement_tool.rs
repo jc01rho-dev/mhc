@@ -105,10 +105,10 @@ impl FactsAgreementTool {
     ) -> FactsRecordToolResult {
         let key = canonical_call(args);
         let repeated = !counters.refused.insert(key);
-        if !clarify || repeated {
-            if let Some(on_failure) = &self.on_failure {
-                on_failure(reason);
-            }
+        if (!clarify || repeated)
+            && let Some(on_failure) = &self.on_failure
+        {
+            on_failure(reason);
         }
         let mut refused = result(format!("Agreement rejected: {reason}"), true);
         refused.terminate = repeated;
