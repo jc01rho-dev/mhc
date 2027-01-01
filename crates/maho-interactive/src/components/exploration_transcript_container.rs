@@ -142,6 +142,21 @@ impl ExplorationTranscriptContainer {
         &mut self.children
     }
 
+    /// Whether a projected exploration group still draws its spinner (senpi: a pending group
+    /// requests frames on its own, without a working row or tool output).
+    pub fn has_pending_exploration(&self) -> bool {
+        self.groups
+            .iter()
+            .any(|(_, group)| group.borrow().is_pending())
+    }
+
+    /// Feeds the mode clock to the projected groups so their spinner glyph advances.
+    pub fn tick_exploration_groups(&mut self, now_ms: f64) {
+        for (_, group) in &self.groups {
+            group.borrow_mut().set_now_ms(now_ms);
+        }
+    }
+
     /// senpi `clear`: drop the projection and its groups, re-arm hydration, then clear the children.
     pub fn clear(&mut self) {
         self.display.children_mut().clear();
@@ -335,6 +350,14 @@ impl ExplorationTranscriptContainer {
             members_at_set,
         );
 
+        // A group that left the projection stops animating: senpi cancels the timers of projected
+        // groups the new projection no longer shows.
+        self.groups.retain(|(_, group)| {
+            let group_ptr = Rc::as_ptr(group) as *const ();
+            projected
+                .iter()
+                .any(|child| Rc::as_ptr(child) as *const () == group_ptr)
+        });
         self.remember_projection_from(from);
         *self.display.children_mut() = projected;
     }
@@ -382,6 +405,7 @@ impl Component for ExplorationTranscriptContainer {
     }
 
     fn dispose(&mut self) {
+        self.groups.clear();
         self.display.dispose();
     }
 }

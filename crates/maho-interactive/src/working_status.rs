@@ -12,6 +12,12 @@ pub fn large_session_working_status_interval(
         default_ms
     }
 }
+/// senpi `workingStatusAnimation`: the working row's presentation (its color shimmer) keeps its
+/// own 80 ms cadence while the content (the elapsed text) follows the session cadence.
+pub const WORKING_STATUS_PRESENTATION_INTERVAL_MS: u64 = 80;
+pub fn working_status_presentation_interval(content_interval_ms: u64) -> u64 {
+    WORKING_STATUS_PRESENTATION_INTERVAL_MS.min(content_interval_ms)
+}
 pub fn format_working_elapsed_seconds(elapsed: f64) -> String {
     let total = elapsed.floor().max(0.) as u64;
     let seconds = total % 60;
