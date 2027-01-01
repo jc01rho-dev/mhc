@@ -2,7 +2,7 @@
 
 use maho_ext_api::*;
 use maho_ext_herdr::reporter::{
-    Herdr, HerdrDependencies, HerdrExtension, count_running_child_tasks, has_user_reporter,
+    Herdr, HerdrDebug, HerdrDependencies, HerdrExtension, count_running_child_tasks, user_reporter,
 };
 use serde_json::{Value, json};
 use std::path::Path;
@@ -33,31 +33,63 @@ fn reporter_registration() {
 }
 #[test]
 fn managed_and_user_reporters() {
+    let debug = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log: HerdrDebug = {
+        let debug = debug.clone();
+        Arc::new(move |message| debug.lock().expect("debug").push(message.to_owned()))
+    };
     let directory = tempfile::tempdir().expect("dir");
     let path = directory.path().join("herdr-managed.ts");
-    std::fs::write(&path, b"HERDR_INTEGRATION_ID=managed").expect("fixture");
-    assert!(!has_user_reporter(&[path.to_string_lossy().into_owned()]));
-    std::fs::write(&path, b"user reporter").expect("fixture");
-    assert!(has_user_reporter(&[path.to_string_lossy().into_owned()]));
+    let listed = || vec![path.to_string_lossy().into_owned()];
+    std::fs::write(&path, b"HERDR_INTEGRATION_ID=managed pane.report_agent").expect("fixture");
+    assert_eq!(user_reporter(&listed(), &log), None);
+    // omo#18274: the name alone says nothing; only a file that reports the pane itself is a reporter.
+    std::fs::write(&path, b"export const tool = 'herdr status';").expect("fixture");
+    assert_eq!(user_reporter(&listed(), &log), None);
+    std::fs::write(&path, b"send('pane.report_agent', {})").expect("fixture");
+    assert_eq!(user_reporter(&listed(), &log), listed().into_iter().next());
+    std::fs::write(&path, b"HERDR_REPORTER=herdr-self").expect("fixture");
+    assert_eq!(user_reporter(&listed(), &log), listed().into_iter().next());
     std::fs::write(
         &path,
-        format!("{}HERDR_INTEGRATION_ID=late", " ".repeat(400)),
+        format!(
+            "{}HERDR_INTEGRATION_ID=late pane.report_agent",
+            " ".repeat(400)
+        ),
     )
     .expect("fixture");
-    assert!(
-        has_user_reporter(&[path.to_string_lossy().into_owned()]),
+    assert_eq!(
+        user_reporter(&listed(), &log),
+        listed().into_iter().next(),
         "a marker past the first 400 bytes is not a managed header"
     );
-    assert!(has_user_reporter(&[directory
-        .path()
-        .join("herdr-missing.js")
-        .to_string_lossy()
-        .into_owned()]));
-    assert!(!has_user_reporter(&[directory
-        .path()
-        .join("unrelated.ts")
-        .to_string_lossy()
-        .into_owned()]));
+    let missing = vec![
+        directory
+            .path()
+            .join("herdr-missing.js")
+            .to_string_lossy()
+            .into_owned(),
+    ];
+    assert_eq!(user_reporter(&missing, &log), missing.first().cloned());
+    assert!(
+        debug
+            .lock()
+            .expect("debug")
+            .iter()
+            .any(|message| message.contains("Herdr reporter unreadable; treating it as one")),
+        "an unreadable reporter counts as one and says so"
+    );
+    assert_eq!(
+        user_reporter(
+            &[directory
+                .path()
+                .join("unrelated.ts")
+                .to_string_lossy()
+                .into_owned()],
+            &log
+        ),
+        None
+    );
 }
 #[test]
 fn child_ownership() {
@@ -205,6 +237,7 @@ impl ModelRegistry for Registry {
 #[derive(Default)]
 struct Ui {
     program_statuses: Mutex<Vec<Option<ProgramStatus>>>,
+    notifications: Mutex<Vec<String>>,
 }
 impl ExtensionUi for Ui {
     fn set_program_status(&self, status: Option<ProgramStatus>) {
@@ -234,7 +267,12 @@ impl ExtensionUi for Ui {
     ) -> UiFuture<'a, Option<String>> {
         Box::pin(async { None })
     }
-    fn notify(&self, _: &str, _: NotificationType) {}
+    fn notify(&self, message: &str, _: NotificationType) {
+        self.notifications
+            .lock()
+            .expect("notifications")
+            .push(message.to_owned());
+    }
     fn set_status(&self, _: &str, _: Option<&str>) {}
     fn set_widget(&self, _: &str, _: Option<WidgetContent>, _: ExtensionWidgetOptions) {}
     fn set_header(&self, _: Option<ComponentFactory>) {}
@@ -512,6 +550,11 @@ async fn lifecycle_transcript_reports_live_bus_and_shutdown_releases_once() {
     assert_eq!(recorded_states(&f.recorded), vec!["idle"]);
     let first = f.recorded.lock().expect("recorded").clone();
     assert_eq!(first[0]["params"]["title"], "Reporter QA");
+    assert_eq!(
+        first[0]["params"]["display_agent"],
+        maho_core::config::app_command(),
+        "the sidebar agent label names the launcher, not the session name (oh-my-openagent#11397)"
+    );
     assert_eq!(
         first[2]["params"]["agent_session_path"],
         "/sessions/root.jsonl"
@@ -920,6 +963,15 @@ async fn reports_title_changes_and_clearing_without_duplicating_lifecycle_state(
         vec!["Reporter QA", "Renamed", ""],
         "an unchanged title is not re-sent"
     );
+    assert!(
+        f.recorded
+            .lock()
+            .expect("recorded")
+            .iter()
+            .filter(|request| request["method"] == "pane.report_metadata")
+            .all(|request| request["params"]["display_agent"] == maho_core::config::app_command()),
+        "the sidebar label stays on the branded command across renames"
+    );
     assert_eq!(
         recorded_states(&f.recorded),
         vec!["idle"],
@@ -1078,11 +1130,110 @@ async fn four_second_poll_refreshes_child_records_and_stops_on_shutdown() {
     f.finish().await;
 }
 
+/// senpi 87f9ccf5fd/d1ffee4b27: herdr drops a reported resume command when its process probe names another agent
+/// in the pane, so the reporter re-sends the unchanged command every 30 seconds until shutdown, and only the
+/// first report reads as a session start.
+#[tokio::test]
+async fn re_reports_the_resume_command_every_thirty_seconds_until_shutdown() {
+    let mut f = fixture().await;
+    let mut api = ExtensionApi::new(
+        LoadedExtension::new("herdr", "/tmp".into(), SourceInfo::default()),
+        ExtensionSessionProfile::default(),
+        EventBus::default(),
+        ExtensionRuntime::default(),
+    );
+    register(&mut api, f.socket.clone());
+    let ctx = context(
+        f.session.clone(),
+        f.idle.clone(),
+        ExtensionMode::Tui,
+        Vec::new(),
+    );
+    dispatch(&api, EventKind::SessionStart, &mut start_event(), &ctx).await;
+    for _ in 0..3 {
+        let _ = f.next_request().await;
+    }
+    let first = f
+        .recorded
+        .lock()
+        .expect("recorded")
+        .iter()
+        .find(|request| request["method"] == "pane.report_agent_session")
+        .expect("the first resume report")
+        .clone();
+    assert_eq!(first["params"]["session_start_source"], "startup");
+
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(30)).await;
+    tokio::time::resume();
+    let mut requests = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            requests.push(f.next_request().await);
+            if requests
+                .iter()
+                .any(|request| request["method"] == "pane.report_agent_session")
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("re-report");
+    let again = requests
+        .into_iter()
+        .find(|request| request["method"] == "pane.report_agent_session")
+        .expect("the 30 second re-report");
+    assert_eq!(again["params"]["agent"], "pi");
+    assert_eq!(
+        again["params"]["agent_session_path"],
+        "/sessions/root.jsonl"
+    );
+    assert_eq!(
+        again["params"]["resume_argv"],
+        json!([
+            maho_core::config::app_command(),
+            "--session",
+            "/sessions/root.jsonl"
+        ])
+    );
+    assert!(
+        again["params"].get("session_start_source").is_none(),
+        "only the first report is a session start"
+    );
+    assert!(
+        recorded_methods(&f.recorded)
+            .iter()
+            .filter(|method| method.as_str() == "pane.report_agent_session")
+            .count()
+            >= 2,
+        "the first report and at least one re-report"
+    );
+
+    dispatch(
+        &api,
+        EventKind::SessionShutdown,
+        &mut shutdown_event(SessionReason::Quit),
+        &ctx,
+    )
+    .await;
+    let settled = recorded_methods(&f.recorded).len();
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(60)).await;
+    tokio::time::resume();
+    assert_eq!(
+        recorded_methods(&f.recorded).len(),
+        settled,
+        "the re-report does not survive teardown"
+    );
+    f.finish().await;
+}
+
 #[tokio::test]
 async fn defers_to_user_reporter_and_ignores_non_tui_or_missing_env() {
     let f = fixture().await;
     let user = f.directory.path().join("herdr-user.ts");
-    std::fs::write(&user, "user reporter").expect("fixture");
+    std::fs::write(&user, "send('pane.report_agent', {})").expect("fixture");
     let mut api = ExtensionApi::new(
         LoadedExtension::new("herdr", "/tmp".into(), SourceInfo::default()),
         ExtensionSessionProfile::default(),
@@ -1091,15 +1242,25 @@ async fn defers_to_user_reporter_and_ignores_non_tui_or_missing_env() {
     );
     register(&mut api, f.socket.clone());
 
-    let deferred = context(
+    let ui = Arc::new(Ui::default());
+    let mut deferred = context(
         f.session.clone(),
         f.idle.clone(),
         ExtensionMode::Tui,
         vec![user.to_string_lossy().into_owned()],
     );
+    deferred.ui = ui.clone();
     dispatch(&api, EventKind::SessionStart, &mut start_event(), &deferred).await;
     dispatch(&api, EventKind::SessionStart, &mut start_event(), &deferred).await;
     assert!(f.recorded.lock().expect("recorded").is_empty());
+    assert_eq!(
+        ui.notifications.lock().expect("notifications").as_slice(),
+        [format!(
+            "This pane's herdr status comes from {}, not from {}.",
+            user.display(),
+            maho_core::config::app_command()
+        )]
+    );
 
     let mut non_tui = ExtensionApi::new(
         LoadedExtension::new("herdr", "/tmp".into(), SourceInfo::default()),
