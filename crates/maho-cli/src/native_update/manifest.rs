@@ -123,13 +123,61 @@ fn regular_files(
     Ok(())
 }
 
+/// The regular files below `root`, relative to it.
+pub fn files(root: &Path) -> Result<BTreeSet<PathBuf>, String> {
+    let mut files = BTreeSet::new();
+    regular_files(root, root, &mut files)?;
+    Ok(files)
+}
+
+/// Whether `right` is a regular file with the content and, on Unix, the permissions of `left`.
+pub fn same_file(left: &Path, right: &Path) -> Result<bool, String> {
+    let failed =
+        |path: &Path, error: std::io::Error| format!("inspect {}: {error}", path.display());
+    let expected = fs::symlink_metadata(left).map_err(|error| failed(left, error))?;
+    let actual = match fs::symlink_metadata(right) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(failed(right, error)),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if expected.permissions().mode() & 0o777 != actual.permissions().mode() & 0o777 {
+            return Ok(false);
+        }
+    }
+    if !actual.is_file() || actual.len() != expected.len() {
+        return Ok(false);
+    }
+    Ok(sha256(left)? == sha256(right)?)
+}
+
 pub fn validate(root: &Path) -> Result<(), String> {
     validate_for_profile(root, super::signature::PROFILE)
 }
 
-/// Validates a package against the profile that would install it. Split from `validate` so the MIT
-/// shape can be exercised by a default-features test binary, which is itself the SUL profile.
+/// Checks a downloaded package against the profile that would install it: every listed file matches,
+/// and there are no others. Split from `validate` so the MIT shape can be exercised by a
+/// default-features test binary, which is itself the SUL profile.
 pub fn validate_for_profile(root: &Path, expected_profile: &str) -> Result<(), String> {
+    let listed = validate_listed_for_profile(root, expected_profile)?;
+    if files(root)? != listed {
+        return Err("package contains files missing from its manifest".into());
+    }
+    Ok(())
+}
+
+/// Checks that every file the manifest lists matches and returns their paths, `manifest.json`
+/// included. An installed package may hold more files: its scripts write caches beside themselves.
+pub fn validate_listed(root: &Path) -> Result<BTreeSet<PathBuf>, String> {
+    validate_listed_for_profile(root, super::signature::PROFILE)
+}
+
+fn validate_listed_for_profile(
+    root: &Path,
+    expected_profile: &str,
+) -> Result<BTreeSet<PathBuf>, String> {
     let manifest_path = root.join("manifest.json");
     let metadata = fs::symlink_metadata(&manifest_path).map_err(|e| format!("manifest: {e}"))?;
     if !metadata.is_file() || metadata.len() > 32 * 1024 * 1024 {
@@ -224,19 +272,14 @@ pub fn validate_for_profile(root: &Path, expected_profile: &str) -> Result<(), S
             return Err(format!("package file integrity mismatch: {}", entry.path));
         }
     }
-    let mut actual = BTreeSet::new();
-    regular_files(root, root, &mut actual)?;
-    if actual != expected {
-        return Err("package contains files missing from its manifest".into());
-    }
-    Ok(())
+    Ok(expected)
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    fn fixture(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    pub(in crate::native_update) fn fixture(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
         let write = |name: &str| -> Result<serde_json::Value, Box<dyn std::error::Error>> {
             let path = root.join(name);
             fs::create_dir_all(path.parent().ok_or("missing parent")?)?;
@@ -293,6 +336,10 @@ mod tests {
         fixture(root.path())?;
         fs::write(root.path().join("user-notes.txt"), b"preserve me")?;
         assert!(validate_for_profile(root.path(), "sul").is_err());
+        assert!(
+            validate_listed(root.path()).is_ok(),
+            "extra files are not damage in an installed package"
+        );
         assert_eq!(
             fs::read(root.path().join("user-notes.txt"))?,
             b"preserve me"

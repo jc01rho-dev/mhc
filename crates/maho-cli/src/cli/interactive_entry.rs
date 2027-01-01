@@ -240,11 +240,19 @@ pub async fn run(
     let auto_update = session
         .with_settings_manager(|settings| settings.get_bool("autoUpdate"))
         .unwrap_or(true);
-    tokio::spawn(watch_releases(
-        version_sender,
-        crate::native_update::release::available_cached,
-        move |release| startup_update(release, auto_update),
-    ));
+    tokio::spawn(async move {
+        if auto_update && let Err(error) = crate::native_update::auto_refresh_launcher().await {
+            let _ = version_sender.send(StartupNotice::Warning(format!(
+                "Could not update the mhc launcher: {error}"
+            )));
+        }
+        watch_releases(
+            version_sender,
+            crate::native_update::release::available_cached,
+            move |release| startup_update(release, auto_update),
+        )
+        .await;
+    });
     let theme_setting = parsed
         .use_theme
         .clone()
@@ -2000,6 +2008,7 @@ mod tests {
                 crate::native_update::install::Installed {
                     version: release.version,
                     warnings: Vec::new(),
+                    changed: true,
                 },
             ))
         })
@@ -2018,6 +2027,7 @@ mod tests {
         let installed = crate::native_update::install::Installed {
             version: "2099.1.1".into(),
             warnings: vec!["w".into()],
+            changed: true,
         };
         match super::update_notice(
             test_release(),
@@ -2116,6 +2126,7 @@ mod tests {
                             crate::native_update::install::Installed {
                                 version: release.version,
                                 warnings: Vec::new(),
+                                changed: true,
                             },
                         ))
                     }
