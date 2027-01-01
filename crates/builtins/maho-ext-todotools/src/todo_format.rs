@@ -512,6 +512,10 @@ mod tests {
             );
         }
         assert_eq!(preset_handoff_cue_kind(None), HandoffCueKind::Default);
+        assert_eq!(
+            preset_handoff_cue_kind(Some(PromptPresetName::Gemini4Neon)),
+            HandoffCueKind::ProgressBlock
+        );
         // senpi#8279: the progress-block cue names the block while work is open and drops it once all closed.
         assert_eq!(
             format_handoff_cue_with_kind(
