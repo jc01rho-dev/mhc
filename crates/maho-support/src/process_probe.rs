@@ -75,6 +75,23 @@ pub fn probe(pid: u32) -> ProcessProbe {
     }
 }
 
+/// A random identifier the kernel mints once per boot (`/proc/sys/kernel/random/boot_id` on
+/// Linux). Unlike the boot instant, a wall-clock step does not move it, so a record can tell a
+/// clock step from a real reboot (senpi#9680). `None` where the platform has no such identifier.
+pub fn boot_id() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .ok()
+            .map(|id| id.trim().to_owned())
+            .filter(|id| !id.is_empty())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 /// The start token and the start in milliseconds since the Unix epoch.
 type Start = (Option<String>, Option<u64>);
 
