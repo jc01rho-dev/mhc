@@ -50,4 +50,16 @@ mod tests {
         );
         assert_eq!(strip_display_controls("plain text", ""), "plain text");
     }
+
+    #[test]
+    fn keeps_joiners_and_ordinary_text_and_drops_controls() {
+        assert_eq!(
+            strip_display_controls("배포 전에 \u{001b}[32m확인\u{001b}[0m\u{0007}\u{202e}", ""),
+            "배포 전에 [32m확인[0m"
+        );
+        assert_eq!(
+            strip_display_controls("می\u{200c}خواهم", ""),
+            "می\u{200c}خواهم"
+        );
+    }
 }

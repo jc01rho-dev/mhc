@@ -154,12 +154,10 @@ fn strip_colour_code(piece: &str) -> &str {
     let mut end = None;
     for (index, ch) in rest.char_indices() {
         if ch == 'm' {
-            if index > 0 {
-                end = Some(index + 1);
-            }
+            end = Some(index + 1);
             break;
         }
-        if !(ch.is_ascii_digit() || ch == ';') {
+        if !(ch.is_ascii_digit() || ch == ';' || ch == ':') {
             break;
         }
     }

@@ -15,6 +15,7 @@ fn a_secret_split_or_prefixed_by_display_controls_stays_masked() {
         format!("x\u{0007}{SECRET}"),
         "ghp_AAAABBBB\u{200b}CCCCDDDD1111".to_owned(),
         "ghp_AAAABBBB\u{1b}[32mCCCCDDDD1111".to_owned(),
+        "ghp_AAAABBBB\u{1b}[mCCCCDDDD1111".to_owned(),
         "ghp_AAAABBBB\u{000b}CCCCDDDD1111".to_owned(),
         "ghp_AAAABBBB\u{000c}CCCCDDDD1111".to_owned(),
         "ghp_AAAABBBB\rCCCCDDDD1111".to_owned(),

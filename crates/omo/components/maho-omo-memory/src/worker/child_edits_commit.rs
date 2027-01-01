@@ -226,7 +226,12 @@ fn take_misplaced_message(
         let edit = edits.iter().find(|entry| entry.path == name);
         let metadata = match std::fs::symlink_metadata(&file) {
             Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if keep_committed && edit.is_some_and(|entry| !entry.is_new) {
+                    restore.push(name.to_owned());
+                }
+                continue;
+            }
             Err(error) => return Err(format!("{}: {error}", file.display())),
         };
         if !metadata.is_file() {
@@ -646,6 +651,43 @@ mod tests {
         assert_eq!(
             git_output(&worktree.dir, &["diff", "--name-status", "HEAD~1", "HEAD"]).trim(),
             "A\tsystem/brief.md"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_targeted_dream_restores_a_deleted_committed_message_file() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let (_repo, worktree) = init_repo_with_seed(
+            root.path(),
+            &[("commit-message.txt", "fix(dream): an older run\n")],
+        );
+        let run_dir = guarded_run_dir(root.path());
+        std::fs::remove_file(worktree.dir.join("commit-message.txt")).expect("delete message");
+        std::fs::write(
+            run_dir.join(CHILD_COMMIT_MESSAGE_FILENAME),
+            "chore(dream): maintain the target\n",
+        )
+        .expect("write run message");
+        std::fs::write(worktree.dir.join("system/target.md"), "changed\n").expect("write target");
+        assert_eq!(
+            commit_reflection_child_edits(
+                &worktree,
+                &run_dir,
+                "agent-test",
+                "dream",
+                Some("system/target.md")
+            )
+            .expect("commit"),
+            ChildEditsCommit::Committed
+        );
+        assert_eq!(
+            git_output(&worktree.dir, &["show", "HEAD:commit-message.txt"]),
+            "fix(dream): an older run\n"
+        );
+        assert_eq!(
+            git_output(&worktree.dir, &["diff", "--name-status", "HEAD~1", "HEAD"]).trim(),
+            "M\tsystem/target.md"
         );
     }
 
