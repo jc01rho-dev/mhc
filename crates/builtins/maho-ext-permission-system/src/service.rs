@@ -891,6 +891,8 @@ impl PermissionService {
         if previous.agent_dir != self.agent_dir || previous.project_dir != self.project_dir {
             return;
         }
+        // Answers stay local until SessionShutdown writes them, so every rule past the persisted
+        // count is one this store has not taken.
         let current = previous.approved.borrow();
         let local = current
             .get(previous.persisted_approved_count.get()..)

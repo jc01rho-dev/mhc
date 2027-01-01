@@ -1352,25 +1352,22 @@ mod tests {
         };
         let kept = authorize_tool_call(&state, &counter, &prompt_turn, &kept_event, &ctx, false);
         let driver = async {
-            let mut kept_answer = None;
-            // Keep the stopped call's answer sender alive: dropping it would dismiss that prompt
-            // before the stop reaches the call.
-            let mut stopped_answer = None;
-            for _ in 0..2 {
-                let (title, answer) = asked.recv().await.expect("prompt");
-                if title.contains("echo kept") {
-                    kept_answer = Some(answer);
-                } else {
-                    stopped_answer = Some(answer);
-                }
-            }
+            // The first call's prompt is open; both calls wait in the service, and the second opens
+            // only after the first is stopped (or already alongside it).
+            let (first_title, first_answer) = asked.recv().await.expect("first prompt");
+            assert!(first_title.contains("echo stopped"), "{first_title}");
+            let pending = lock_state(&state).as_ref().expect("policy").service.list();
+            assert_eq!(pending.len(), 2, "both calls wait for an answer");
             stop_tx.send(()).expect("stop the first call");
             stopped_rx.await.expect("the first call dropped");
-            kept_answer
-                .expect("the kept call asked")
+            let pending = lock_state(&state).as_ref().expect("policy").service.list();
+            assert_eq!(pending.len(), 1, "the other call's request stays");
+            let (second_title, second_answer) = asked.recv().await.expect("second prompt");
+            assert!(second_title.contains("echo kept"), "{second_title}");
+            second_answer
                 .send(Some("Allow once".into()))
                 .expect("answer");
-            drop(stopped_answer);
+            drop(first_answer);
         };
         let ((), kept_result, ()) = tokio::join!(stopped, kept, driver);
         assert!(
