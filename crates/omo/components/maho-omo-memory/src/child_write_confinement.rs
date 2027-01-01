@@ -21,6 +21,7 @@ struct Roots {
 }
 
 const FACTS_DIR: &str = "notes/facts/";
+const NEVER_CHANGED: [&str; 2] = ["system/agreements.md", "system/boundaries.md"];
 
 impl Roots {
     fn allows(&self, target: &Path) -> bool {
@@ -124,14 +125,36 @@ fn child_write_policy(read: impl Fn(&str) -> Option<String>) -> Option<Filesyste
             } else if let Some(roots) = roots.as_ref()
                 && roots.allows(&request.canonical_path)
             {
-                let action = if request.tool_name == "write" {
-                    "create"
+                if roots.commit_message.as_deref() == Some(request.canonical_path.as_path())
+                    && request.tool_name != "write"
+                    && request.tool_name != "edit"
+                {
+                    FilesystemPolicyDecision::Deny {
+                        reason: "The commit message file cannot be deleted or moved; overwrite it with `write`."
+                            .to_string(),
+                    }
+                } else if NEVER_CHANGED.contains(
+                    &roots
+                        .repository_path(&request.canonical_path)
+                        .to_lowercase()
+                        .as_str(),
+                ) {
+                    FilesystemPolicyDecision::Deny {
+                        reason: format!(
+                            "{} may not be changed, deleted, or moved by a reflection child.",
+                            roots.repository_path(&request.canonical_path)
+                        ),
+                    }
                 } else {
-                    "change"
-                };
-                match roots.protection(action, &request.canonical_path) {
-                    None => FilesystemPolicyDecision::Allow,
-                    Some(reason) => FilesystemPolicyDecision::Deny { reason },
+                    let action = if request.tool_name == "write" {
+                        "create"
+                    } else {
+                        "change"
+                    };
+                    match roots.protection(action, &request.canonical_path) {
+                        None => FilesystemPolicyDecision::Allow,
+                        Some(reason) => FilesystemPolicyDecision::Deny { reason },
+                    }
                 }
             } else {
                 FilesystemPolicyDecision::Deny {
@@ -327,6 +350,41 @@ mod tests {
         )
         .await;
         assert!(allowed.is_ok(), "a new note is allowed");
+        for protected in ["system/agreements.md", "system/boundaries.md"] {
+            let path = worktree.join(protected);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "---\ndescription: Protected\n---\n\nbody\n").unwrap();
+            let denied = check_filesystem_policy(
+                Some(&policy.check),
+                &canonicalize_filesystem_path(&path).await.unwrap(),
+                FilesystemOperation::Write,
+                "apply_patch",
+            )
+            .await;
+            assert!(denied.is_err(), "{protected} must stay protected");
+        }
+        let commit_message_ok = check_filesystem_policy(
+            Some(&policy.check),
+            &canonicalize_filesystem_path(&commit_message).await.unwrap(),
+            FilesystemOperation::Write,
+            "write",
+        )
+        .await;
+        assert!(
+            commit_message_ok.is_ok(),
+            "write may set the commit message"
+        );
+        let commit_message_patch = check_filesystem_policy(
+            Some(&policy.check),
+            &canonicalize_filesystem_path(&commit_message).await.unwrap(),
+            FilesystemOperation::Write,
+            "apply_patch",
+        )
+        .await;
+        assert!(
+            commit_message_patch.is_err(),
+            "apply_patch may not delete or move the commit message"
+        );
 
         let dream = policy_for_kind(&worktree, &commit_message, "dream");
         let dream_facts = check_filesystem_policy(

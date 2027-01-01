@@ -82,7 +82,7 @@ pub fn find_protected_notes(
         }
         let before = match exec.run_in(dir, &["cat-file", "blob", old_id]) {
             Ok(result) if result.code == 0 => result.stdout,
-            Ok(_) => {
+            Ok(result) => {
                 let stderr = result.stderr.trim();
                 return Err(if stderr.is_empty() {
                     format!("git cat-file blob {old_id} failed")
