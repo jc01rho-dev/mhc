@@ -1350,12 +1350,19 @@ mod tests {
             }
             let _ = stopped_tx.send(());
         };
-        let kept = authorize_tool_call(&state, &counter, &prompt_turn, &kept_event, &ctx, false);
         let driver = async {
-            // The first call's prompt is open; both calls wait in the service, and the second opens
-            // only after the first is stopped (or already alongside it).
+            // The first call's prompt is open; start the second call only then and poll it once so
+            // its request is registered and it waits for the single-dialog turn, deterministically.
             let (first_title, first_answer) = asked.recv().await.expect("first prompt");
             assert!(first_title.contains("echo stopped"), "{first_title}");
+            let kept =
+                authorize_tool_call(&state, &counter, &prompt_turn, &kept_event, &ctx, false);
+            tokio::pin!(kept);
+            tokio::select! {
+                biased;
+                _ = &mut kept => panic!("the second call must wait for its turn"),
+                _ = std::future::ready(()) => {}
+            }
             let pending = lock_state(&state).as_ref().expect("policy").service.list();
             assert_eq!(pending.len(), 2, "both calls wait for an answer");
             stop_tx.send(()).expect("stop the first call");
@@ -1368,8 +1375,9 @@ mod tests {
                 .send(Some("Allow once".into()))
                 .expect("answer");
             drop(first_answer);
+            kept.await
         };
-        let ((), kept_result, ()) = tokio::join!(stopped, kept, driver);
+        let ((), kept_result) = tokio::join!(stopped, driver);
         assert!(
             kept_result.expect("no extension failure").is_none(),
             "stopping one call must not refuse the other calls of the session"
