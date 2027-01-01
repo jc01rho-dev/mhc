@@ -13882,7 +13882,8 @@ impl AgentSession {
         &self,
         instructions: Option<&str>,
     ) -> Result<crate::compaction::compaction::CompactionResult, String> {
-        self.compact_with_reason(instructions, "manual").await
+        self.compact_with_reason(instructions, "manual", false)
+            .await
     }
 
     /// An extension's `ctx.compact` (senpi's `compaction` context action): same admission, but labeled
@@ -13891,7 +13892,8 @@ impl AgentSession {
         &self,
         instructions: Option<&str>,
     ) -> Result<crate::compaction::compaction::CompactionResult, String> {
-        self.compact_with_reason(instructions, "extension").await
+        self.compact_with_reason(instructions, "extension", false)
+            .await
     }
 
     /// An extension compaction that continues the run (senpi#9537): the run is written as compacting for as long
@@ -13901,7 +13903,8 @@ impl AgentSession {
         instructions: Option<&str>,
     ) -> Result<crate::compaction::compaction::CompactionResult, String> {
         self.begin_compacting(crate::lifecycle_ledger::CompactingKind::Paused);
-        self.compact_with_reason(instructions, "extension").await
+        self.compact_with_reason(instructions, "extension", true)
+            .await
     }
 
     fn lifecycle_ended_by_person(&self) -> bool {
@@ -13933,6 +13936,7 @@ impl AgentSession {
         &self,
         instructions: Option<&str>,
         reason: &str,
+        continuing: bool,
     ) -> Result<crate::compaction::compaction::CompactionResult, String> {
         let pending = crate::compaction::lifecycle::CompactionAbortController::new();
         let pending_outcome = Arc::new(PendingCompactionAdmission {
@@ -14000,7 +14004,7 @@ impl AgentSession {
         let result = if pending.aborted() {
             Err("Compaction cancelled".to_owned())
         } else {
-            self.compact_for_model(instructions, &self.model(), reason)
+            self.compact_for_model_continuing(instructions, &self.model(), reason, continuing)
                 .await
         };
         pending_outcome
@@ -14028,13 +14032,26 @@ impl AgentSession {
         budget_model: &Model,
         reason: &str,
     ) -> Result<crate::compaction::compaction::CompactionResult, String> {
-        self.compact_for_model_with_retry(
+        self.compact_for_model_continuing(instructions, budget_model, reason, false)
+            .await
+    }
+
+    /// `continuing`: a compaction an extension runs to go on with its run (`continuesRun`, senpi#9649).
+    async fn compact_for_model_continuing(
+        &self,
+        instructions: Option<&str>,
+        budget_model: &Model,
+        reason: &str,
+        continuing: bool,
+    ) -> Result<crate::compaction::compaction::CompactionResult, String> {
+        self.compact_for_model_with_retry_continuing(
             instructions,
             budget_model,
             reason,
             !matches!(reason, "manual" | "extension"),
             false,
             None,
+            continuing,
         )
         .await
     }
@@ -14050,6 +14067,32 @@ impl AgentSession {
         will_retry: bool,
         allow_summary_only: bool,
         keep_recent_tokens_override: Option<i64>,
+    ) -> Result<crate::compaction::compaction::CompactionResult, String> {
+        self.compact_for_model_with_retry_continuing(
+            instructions,
+            budget_model,
+            reason,
+            will_retry,
+            allow_summary_only,
+            keep_recent_tokens_override,
+            false,
+        )
+        .await
+    }
+
+    /// `continuing`: a compaction that continues a paused run. A model change cancels it as it does a required one,
+    /// and it is made again on the new model; when it cannot be made again, the paused run is told its last message
+    /// was not answered instead of staying silent (senpi#9649).
+    #[allow(clippy::too_many_arguments)]
+    async fn compact_for_model_with_retry_continuing(
+        &self,
+        instructions: Option<&str>,
+        budget_model: &Model,
+        reason: &str,
+        will_retry: bool,
+        allow_summary_only: bool,
+        keep_recent_tokens_override: Option<i64>,
+        continuing: bool,
     ) -> Result<crate::compaction::compaction::CompactionResult, String> {
         let mut invalidated_reruns: usize = 0;
         let mut failed_release = FailedCompactionReleaseGuard {
@@ -14080,13 +14123,28 @@ impl AgentSession {
             .await;
             let invalidated = std::mem::take(&mut self.state().compaction_invalidated);
             let required = !matches!(reason, "manual" | "extension");
-            if result.is_ok()
-                || !required
-                || !invalidated
-                || self.state().user_aborted
-                || self.state().compaction_explicitly_aborted
-                || invalidated_reruns >= MAX_INVALIDATED_COMPACTION_RERUNS
-            {
+            let ended_by_person = self.lifecycle_ended_by_person();
+            let reruns = (required || continuing)
+                && result.is_err()
+                && invalidated
+                && !self.state().user_aborted
+                && !self.state().compaction_explicitly_aborted
+                && invalidated_reruns < MAX_INVALIDATED_COMPACTION_RERUNS
+                && !(continuing && ended_by_person);
+            if !reruns {
+                // senpi#9649: a continuing compaction a model change cancelled, and that cannot run again, leaves the
+                // paused run with no answer at all unless it says so.
+                if continuing
+                    && result.is_err()
+                    && invalidated
+                    && !self.state().user_aborted
+                    && !self.state().compaction_explicitly_aborted
+                    && !ended_by_person
+                {
+                    self.emit(AgentSessionEvent::ContinuationError {
+                        error_message: "The model changed again while the conversation was being summarized, so your last message was not answered. Send it again.".to_owned(),
+                    });
+                }
                 failed_release.armed = result.is_err();
                 return result;
             }
@@ -21353,6 +21411,25 @@ impl AgentSession {
         self.rebuild_runtime_for_reload().await.map(|_| ())
     }
 
+    /// senpi#9582: a session closed after its extensions were shut down for a reload still tells them they were removed,
+    /// as the reload's own clean-up does. Nothing else would: the closed session installs no next runtime.
+    async fn report_reload_removed_for_closed_session(&self, old: &Option<ExtensionRunner>) {
+        let Some(old) = old.as_ref() else {
+            return;
+        };
+        let removed: Vec<_> = old
+            .extensions
+            .iter()
+            .map(|extension| extension.identity.clone())
+            .collect();
+        if removed.is_empty() {
+            return;
+        }
+        let mut old = old.clone();
+        old.emit_removed_extensions(maho_ext_api::SessionReason::Reload, removed)
+            .await;
+    }
+
     async fn rebuild_runtime_for_reload(&self) -> Result<maho_ext_api::ReloadVetoDecision, String> {
         // A rebuild queued behind another must not run on a session disposed while it waited: nothing would ever
         // retire the runner it installed (senpi#2852 review). `dispose` can also land at any await below, so the
@@ -21448,6 +21525,9 @@ impl AgentSession {
                 if let Some(candidate) = next.take() {
                     candidate.invalidate(stale);
                 }
+                if retired {
+                    self.report_reload_removed_for_closed_session(&old).await;
+                }
                 return Ok(maho_ext_api::ReloadVetoDecision::default());
             }
             // The old extensions stay, and so does what they contributed and the skills they hid.
@@ -21468,6 +21548,9 @@ impl AgentSession {
             if let Some(candidate) = next.take() {
                 candidate.invalidate(stale);
             }
+            if retired {
+                self.report_reload_removed_for_closed_session(&old).await;
+            }
             return Ok(maho_ext_api::ReloadVetoDecision::default());
         }
         // Only a rebuild that got this far retires the old runner (senpi `_rebuildRuntimeForReload`).
@@ -21479,6 +21562,7 @@ impl AgentSession {
             if let Some(candidate) = next.take() {
                 candidate.invalidate(stale);
             }
+            self.report_reload_removed_for_closed_session(&old).await;
             return Ok(maho_ext_api::ReloadVetoDecision::default());
         }
         let retiring = self.install_session_control();
