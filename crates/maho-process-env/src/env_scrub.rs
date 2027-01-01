@@ -94,7 +94,7 @@ pub fn non_utf8_env(passthrough: Option<&[String]>) -> Vec<(String, OsString)> {
 /// Drop from a non-UTF-8 environment the names the text scrub removes: a secret key, an engine-only name
 /// (senpi#7901) or a host hand-off name (see [`crate::host_identity_env::child_environment_of`]).
 pub fn retain_child_names(
-    non_utf8_env: &mut [(String, OsString)],
+    non_utf8_env: &mut Vec<(String, OsString)>,
     passthrough: Option<&[String]>,
     engine_only: &[String],
 ) {
