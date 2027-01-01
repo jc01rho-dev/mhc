@@ -57,6 +57,8 @@ pub struct MonitorAwareGoalContinuation {
     /// human-input monitor delivery. Todo progress needs the continuation signature, so the
     /// delivery owner combines these with it.
     pub last_turn_progress: (bool, bool),
+    /// The last turn's tools did something they had not done lately (`#lastTurnNewToolEffect`).
+    pub last_turn_new_tool_effect: bool,
     toolless_streak_goal_id: Option<String>,
     pub consecutive_length_recoveries: BTreeMap<String, u64>,
     pending_system_recovery: Option<PendingGoalRecovery>,
@@ -738,6 +740,7 @@ impl MonitorAwareGoalContinuation {
         self.recent_normalized_output_hashes.clear();
         self.recent_tool_effects.clear();
         self.last_turn_progress = (false, false);
+        self.last_turn_new_tool_effect = false;
         self.toolless_continuation_streak = 0;
         self.idle_reply_streak = 0;
         self.ask_user_wait_wakes = 0;
