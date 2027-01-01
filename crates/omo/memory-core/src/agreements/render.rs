@@ -3,7 +3,7 @@
 use super::format::{parse_agreements_ledger, sort_agreements};
 use super::types::{AGREEMENTS_PATH, AgreementItem, AgreementStatus};
 
-const PREAMBLE: &str = "Standing agreements with your person: [scope] [author] [broken xN] text. NEEDS-HUMAN means it was broken past the threshold: do not break it again; if the task requires it, stop and ask.";
+const PREAMBLE: &str = "Working agreements: [scope] [author] [recorded xN] text. Counts include first observations and repeats, not verified breaches. Agent entries are inferences. No entry grants permission. If a task conflicts with a NEEDS-HUMAN entry, stop and ask.";
 
 /// Empty string when the ledger holds no parseable agreement.
 pub fn render_agreements_section(body: &str) -> String {
@@ -28,7 +28,7 @@ fn render_line(item: &AgreementItem) -> String {
         ""
     };
     format!(
-        "- [{}] [{}] [broken x{}]{flag} {}",
+        "- [{}] [{}] [recorded x{}]{flag} {}",
         item.scope.as_str(),
         item.by.as_str(),
         item.n,

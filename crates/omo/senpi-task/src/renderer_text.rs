@@ -137,7 +137,7 @@ fn clip_to_width(text: &str, target_width: usize) -> String {
     kept
 }
 
-fn strip_terminal_controls(value: &str) -> String {
+pub fn strip_terminal_controls(value: &str) -> String {
     if !value
         .chars()
         .any(|ch| matches!(u32::from(ch), 0x00..=0x1f | 0x7f..=0x9f))
