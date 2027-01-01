@@ -331,14 +331,14 @@ mod tests {
         let dark = Theme::builtin("dark", ColorMode::Color256).expect("dark theme");
         let light = Theme::builtin("light", ColorMode::Color256).expect("light theme");
         let dark_cache =
-            update_write_highlight_cache_incremental(None, Some("src/a.rs"), "fn a() {}\\n", &dark)
+            update_write_highlight_cache_incremental(None, Some("src/a.rs"), "fn a() {}\n", &dark)
                 .expect("cache");
         assert_eq!(dark_cache.theme_identity, dark.identity());
         // The same content under another theme is re-highlighted rather than kept.
         let light_cache = update_write_highlight_cache_incremental(
             Some(dark_cache.clone()),
             Some("src/a.rs"),
-            "fn a() {}\\n",
+            "fn a() {}\n",
             &light,
         )
         .expect("cache");
@@ -351,7 +351,7 @@ mod tests {
         let grown = update_write_highlight_cache_incremental(
             Some(light_cache.clone()),
             Some("src/a.rs"),
-            "fn a() {}\\nfn b() {}\\n",
+            "fn a() {}\nfn b() {}\n",
             &light,
         )
         .expect("cache");

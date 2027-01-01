@@ -1758,7 +1758,7 @@ fn pending_exploration_group_holds_the_frame_cadence_until_it_settles() {
     use maho_interactive::tool_progress::tool_spinner_glyph;
     use maho_tui::tui::Component;
     let (mut mode, _directory) = native_mode();
-    // The glyph the exploring header starts with; the mode's own clock moves it on.
+    // The spinner glyph the exploring header shows; the mode's own clock moves it on.
     let exploring_glyph =
         |mode: &mut maho_interactive::interactive_mode::InteractiveMode| -> String {
             let line = mode
@@ -1767,7 +1767,11 @@ fn pending_exploration_group_holds_the_frame_cadence_until_it_settles() {
                 .map(|line| maho_tui::utils::strip_terminal_sequences(&line))
                 .find(|line| line.contains("Exploring"))
                 .expect("exploring header");
-            line.chars().next().expect("spinner glyph").to_string()
+            (0..10)
+                .map(tool_spinner_glyph)
+                .find(|glyph| line.contains(glyph))
+                .expect("spinner glyph")
+                .to_string()
         };
     mode.handle_event(&AgentEvent::ToolExecutionStart {
         parent_tool_call_id: None,
@@ -1776,10 +1780,6 @@ fn pending_exploration_group_holds_the_frame_cadence_until_it_settles() {
         args: serde_json::json!({ "path": "fixture.ts" }),
     });
     let first = exploring_glyph(&mut mode);
-    assert!(
-        (0..10).any(|frame| tool_spinner_glyph(frame) == first.as_str()),
-        "the pending group draws a spinner frame: {first:?}"
-    );
     assert!(
         mode.frame_is_animating(),
         "a pending exploration spinner keeps the frame cadence"
@@ -1798,10 +1798,6 @@ fn pending_exploration_group_holds_the_frame_cadence_until_it_settles() {
         // The spinner follows the mode's wall clock, one frame per 80 ms: yield until it crosses.
         std::thread::yield_now();
     };
-    assert!(
-        (0..10).any(|frame| tool_spinner_glyph(frame) == moved.as_str()),
-        "the advanced frame is a spinner frame: {moved:?}"
-    );
     assert!(
         mode.frame_is_animating(),
         "the pending group still animates one spinner frame later"
