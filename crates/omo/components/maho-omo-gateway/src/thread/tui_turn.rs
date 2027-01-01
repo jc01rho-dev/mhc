@@ -342,20 +342,21 @@ async fn refresh_loop(inner: Arc<PublisherInner>) {
                 let renamed = tokio::task::spawn_blocking(move || fs::rename(&temp, &destination))
                     .await
                     .unwrap_or_else(|_| Err(std::io::Error::other("refresh rename task failed")));
-                let mut state = lock_state(&inner);
-                if state.generation == current {
-                    if renamed.is_ok() {
+                let should_warn = {
+                    let mut state = lock_state(&inner);
+                    if state.generation != current {
+                        false
+                    } else if renamed.is_ok() {
                         state.warned = false;
                         continue;
+                    } else {
+                        let should_warn = !state.warned;
+                        state.warned = true;
+                        should_warn
                     }
-                    let should_warn = !state.warned;
-                    state.warned = true;
-                    drop(state);
-                    if should_warn {
-                        (inner.log)(PUBLISH_WARNING);
-                    }
-                } else {
-                    drop(state);
+                };
+                if should_warn {
+                    (inner.log)(PUBLISH_WARNING);
                 }
                 let temp = refresh_temp.clone();
                 let _ = tokio::task::spawn_blocking(move || remove_file_force(&temp)).await;
