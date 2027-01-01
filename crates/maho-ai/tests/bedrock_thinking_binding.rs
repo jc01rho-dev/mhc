@@ -345,3 +345,44 @@ async fn keeps_a_running_tool_call_after_the_retry() {
         );
     }
 }
+
+#[tokio::test]
+async fn drops_reasoning_for_a_tool_turn_that_lost_its_thinking_before_a_text_block() {
+    let server = Server::start(vec![refused(MISMATCH), answered()]).await;
+    let model = budgeted(&server);
+    let messages = vec![
+        user("a question", 1),
+        reply(
+            &model,
+            json!([
+                { "type": "thinking", "thinking": "a thought", "thinkingSignature": "c2lnbmF0dXJl" },
+                { "type": "text", "text": "Let me look that up." },
+                { "type": "toolCall", "id": "call_1", "name": "look", "arguments": {} }
+            ]),
+            "toolUse",
+        ),
+        Message::ToolResult(maho_ai::types::ToolResultMessage {
+            nested_calls: None,
+            tool_call_id: "call_1".into(),
+            tool_name: "look".into(),
+            content: vec![ContentBlock::text("an answer")],
+            details: None,
+            usage: None,
+            added_tool_names: None,
+            is_error: false,
+            timestamp: 3,
+        }),
+    ];
+    let result = ask(&server, &model, messages, None).await;
+    assert_eq!(result.stop_reason, StopReason::Stop);
+    let bodies = server.bodies();
+    assert_eq!(bodies.len(), 2);
+    assert!(bodies[1]["messages"].to_string().contains("call_1"));
+    assert!(
+        bodies[1]["messages"]
+            .to_string()
+            .contains("Let me look that up.")
+    );
+    assert!(!replayed(&bodies[1]));
+    assert!(bodies[1].get("additionalModelRequestFields").is_none());
+}

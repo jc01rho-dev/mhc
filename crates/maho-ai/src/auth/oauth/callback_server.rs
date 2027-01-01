@@ -180,11 +180,11 @@ pub async fn prompt_for_paste(
         let Some(refusal) = refusal else {
             return Ok(input);
         };
-        if attempt == MAX_PASTE_ATTEMPTS {
-            return Ok(input);
-        }
         if signal.aborted() || interaction.signal.aborted() {
             anyhow::bail!("Login cancelled");
+        }
+        if attempt == MAX_PASTE_ATTEMPTS {
+            return Ok(input);
         }
         message = format!(
             "{refusal}{}:",
@@ -755,6 +755,46 @@ mod tests {
                 .unwrap_or_else(|p| p.into_inner())
                 .len(),
             1
+        );
+    }
+
+    #[tokio::test]
+    async fn prompt_for_paste_reports_cancellation_on_the_last_attempt() {
+        let controller = AbortController::new();
+        let signal = controller.signal();
+        let inner = Arc::new(PasteInteraction {
+            signal: signal.clone(),
+            answers: Mutex::new(
+                (0..MAX_PASTE_ATTEMPTS)
+                    .map(|n| format!("wrong-{n}"))
+                    .collect(),
+            ),
+            prompts: Mutex::new(Vec::new()),
+        });
+        let interaction = ProviderAuthInteraction::new(signal.clone(), inner.clone());
+        let error = prompt_for_paste(
+            &interaction,
+            "Paste the code:",
+            "http://localhost/callback",
+            &signal,
+            false,
+            Some(&|input: &str| {
+                if input == "wrong-9" {
+                    controller.abort(None);
+                }
+                Some(format!("Not {input}"))
+            }),
+        )
+        .await
+        .expect_err("cancelled");
+        assert_eq!(error.to_string(), "Login cancelled");
+        assert_eq!(
+            inner
+                .prompts
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .len(),
+            MAX_PASTE_ATTEMPTS
         );
     }
 }

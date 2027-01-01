@@ -905,17 +905,30 @@ fn build_additional_model_request_fields_with(
     Some(result)
 }
 
-fn last_reply_starts_with_tool_call(messages: &[Message]) -> bool {
-    messages
+/// Budget-based Claude refuses a tool turn whose assistant message does not open with thinking,
+/// so an active tool turn that lost its leading thinking must go without reasoning too.
+fn active_tool_turn_needs_thinking_suppressed(messages: &[Message]) -> bool {
+    let turn_start = messages
         .iter()
-        .rev()
-        .find_map(|message| match message {
-            Message::Assistant(assistant) => Some(assistant),
-            _ => None,
-        })
-        .is_some_and(|assistant| {
-            matches!(assistant.content.first(), Some(ContentBlock::ToolCall(_)))
-        })
+        .rposition(|message| matches!(message, Message::User(_)))
+        .map_or(0, |index| index + 1);
+    let turn = &messages[turn_start..];
+    if !turn
+        .iter()
+        .any(|message| matches!(message, Message::ToolResult(_)))
+    {
+        return false;
+    }
+    turn.iter().any(|message| match message {
+        Message::Assistant(assistant) => {
+            assistant
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::ToolCall(_)))
+                && !matches!(assistant.content.first(), Some(ContentBlock::Thinking(_)))
+        }
+        _ => false,
+    })
 }
 
 fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
@@ -1357,10 +1370,11 @@ async fn drive(
     let mut sent_preferred_strict_tools;
     let response = loop {
         let (replay, removed_thinking) = thinking_recovery.strip(context);
-        // Budget-based Claude refuses a last tool turn without its thinking, so that request goes without thinking.
+        // Budget-based Claude refuses an active tool turn whose assistant message does not open
+        // with thinking, so a turn that lost its leading thinking goes without reasoning too.
         let suppress_reasoning = removed_thinking
             && !supports_adaptive_thinking(model)
-            && last_reply_starts_with_tool_call(&replay.messages);
+            && active_tool_turn_needs_thinking_suppressed(&replay.messages);
         let binds_thinking = thinking_recovery.binding_allowed()
             && is_anthropic_claude_model(model)
             && crate::api::anthropic_thinking_binding::replays_signed_thinking(&replay.messages);
@@ -1368,7 +1382,7 @@ async fn drive(
             &replay,
             model,
             cache_retention,
-            option_str(options, "reasoning").is_some(),
+            option_str(options, "reasoning").is_some() && !suppress_reasoning,
             env,
         )
         .map_err(|message| BedrockFailure {

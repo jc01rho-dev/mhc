@@ -544,9 +544,10 @@ impl ChatGptSubscriptionOAuth {
 /// Why a paste is no answer to this sign-in, so the prompt asks again (senpi#9574).
 fn manual_input_refusal(input: &str, state: &str) -> Option<String> {
     let parsed = parse_authorization_input(input);
-    if let Some(parsed_state) = parsed.state.as_deref().filter(|state| !state.is_empty()) {
-        return (parsed_state != state)
-            .then(|| super::callback_server::FOREIGN_SIGN_IN_PASTE.to_owned());
+    if let Some(parsed_state) = parsed.state.as_deref().filter(|state| !state.is_empty())
+        && parsed_state != state
+    {
+        return Some(super::callback_server::FOREIGN_SIGN_IN_PASTE.to_owned());
     }
     if parsed.code.as_deref().is_some_and(|code| !code.is_empty()) {
         None
@@ -1340,6 +1341,18 @@ mod tests {
             Some("Paste the authorization code or the full redirect URL from the browser")
         );
         assert_eq!(super::manual_input_refusal("the-code", "own-state"), None);
+        for missing_code in [
+            "https://auth.openai.com/oauth/authorize?response_type=code&client_id=app&state=own-state",
+            "http://localhost:53692/auth/callback?state=own-state",
+            "?state=own-state",
+            "#own-state",
+        ] {
+            assert_eq!(
+                super::manual_input_refusal(missing_code, "own-state").as_deref(),
+                Some("Paste the authorization code or the full redirect URL from the browser"),
+                "{missing_code}"
+            );
+        }
         assert_eq!(
             super::manual_input_refusal(
                 "http://localhost:53692/auth/callback?code=own&state=own-state",
