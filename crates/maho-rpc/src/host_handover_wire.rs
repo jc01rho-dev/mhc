@@ -210,12 +210,7 @@ pub async fn answer_begin_handover(
 
 const SUCCESSOR_PROBE_TIMEOUT_MS: u64 = 10_000;
 
-/// Runs the handover the host decided on (senpi `performIdleHandover`): the ordinary generation handoff, launched
-/// from the runtime of the CLI that asked, with that CLI's daemon environment. The successor is told the runtime
-/// it must report (`EXPECTED_RUNTIME_BUILD_ID_ENV`) and exits before it listens when it computes another one. The
-/// env is applied EXACTLY: every name this host has and the CLI did not send is removed; the successor's identity
-/// is forced after it (`host_handoff::successor_launch_env`). `presenter_bootstrap` is
-/// the running host's successor enrollment channel (`HostCore::presenter_successor_bootstrap`).
+/// Overrides that leave exactly `requested`: every other name this process has, whatever its value, is deleted.
 fn exact_environment(
     requested: &std::collections::BTreeMap<String, String>,
 ) -> std::collections::HashMap<String, Option<String>> {
@@ -228,7 +223,12 @@ fn exact_environment(
     env
 }
 
-/// Overrides that leave exactly `requested`: every other name this process has, whatever its value, is deleted.
+/// Runs the handover the host decided on (senpi `performIdleHandover`): the ordinary generation handoff, launched
+/// from the runtime of the CLI that asked, with that CLI's daemon environment. The successor is told the runtime
+/// it must report (`EXPECTED_RUNTIME_BUILD_ID_ENV`) and exits before it listens when it computes another one. The
+/// env is applied EXACTLY: every name this host has and the CLI did not send is removed; the successor's identity
+/// is forced after it (`host_handoff::successor_launch_env`). `presenter_bootstrap` is
+/// the running host's successor enrollment channel (`HostCore::presenter_successor_bootstrap`).
 pub async fn perform_idle_handover(
     request: IdleHandoverRequest,
     socket: &str,

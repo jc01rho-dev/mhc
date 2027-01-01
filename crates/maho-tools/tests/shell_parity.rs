@@ -436,3 +436,65 @@ async fn a_removal_wins_over_a_value_that_is_not_utf8() {
     maho_support::process_env::delete("DATA");
     assert_eq!(run(None, report()).await, "none|none");
 }
+
+#[cfg(unix)]
+type NonUtf8Names = Arc<Mutex<Vec<(String, std::ffi::OsString)>>>;
+
+#[cfg(unix)]
+struct NonUtf8Capture(NonUtf8Names);
+#[cfg(unix)]
+impl BashOperations for NonUtf8Capture {
+    fn exec<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a Path,
+        options: BashExecOptions,
+    ) -> ToolFuture<'a, BashExit> {
+        Box::pin(async move {
+            *self.0.lock().expect("test") = options.non_utf8_env;
+            Ok(BashExit { exit_code: Some(0) })
+        })
+    }
+}
+
+#[cfg(unix)]
+async fn executed_non_utf8_env(
+    env: Option<std::collections::BTreeMap<String, String>>,
+) -> Vec<(String, std::ffi::OsString)> {
+    let seen: NonUtf8Names = Arc::new(Mutex::new(Vec::new()));
+    let operations = NonUtf8Capture(Arc::clone(&seen));
+    execute_bash_with_operations(
+        "ignored",
+        Path::new("."),
+        &operations,
+        BashExecutorOptions {
+            env,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("execution");
+    seen.lock().expect("test").clone()
+}
+
+/// `options.env` is the caller's whole environment: this process's values that no text map can hold do not
+/// ride beside it, while a command that starts from the ambient environment gets them.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_given_executor_environment_does_not_get_the_process_non_utf8_variables() {
+    use maho_support::test_env::has_not_utf8_variables;
+    if !has_not_utf8_variables(concat!(
+        module_path!(),
+        "::a_given_executor_environment_does_not_get_the_process_non_utf8_variables"
+    )) {
+        return;
+    }
+    let inherited: Vec<String> = executed_non_utf8_env(None)
+        .await
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    assert!(inherited.iter().any(|name| name == "LC_X"), "{inherited:?}");
+    let given = executed_non_utf8_env(Some(std::collections::BTreeMap::new())).await;
+    assert!(given.is_empty(), "{given:?}");
+}

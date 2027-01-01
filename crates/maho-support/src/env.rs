@@ -49,7 +49,13 @@ pub fn non_utf8_env(keep: impl Fn(&str) -> bool) -> Vec<(String, OsString)> {
 
 /// Whether two names are the same variable: Windows ignores their case.
 pub fn same_name(left: &str, right: &str) -> bool {
-    if cfg!(windows) {
+    same_name_on(left, right, cfg!(windows))
+}
+
+/// [`same_name`] with the platform comparison made explicit, so a test can exercise the Windows rule on
+/// any host.
+pub fn same_name_on(left: &str, right: &str, windows: bool) -> bool {
+    if windows {
         left.eq_ignore_ascii_case(right)
     } else {
         left == right

@@ -223,6 +223,8 @@ mod tests {
     #[test]
     fn a_host_gets_the_allowed_names_that_are_not_utf8_and_no_others() {
         use maho_support::test_env::has_not_utf8_variables;
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
         if !has_not_utf8_variables(concat!(
             module_path!(),
             "::a_host_gets_the_allowed_names_that_are_not_utf8_and_no_others"
@@ -231,17 +233,27 @@ mod tests {
         }
         let mut command = tokio::process::Command::new("true");
         set_host_environment(&mut command, BTreeMap::new(), &[]);
-        let handed: Vec<String> = command
+        let handed: Vec<&OsStr> = command
             .as_std()
             .get_envs()
             .filter(|(_, value)| value.is_some())
-            .filter_map(|(name, _)| name.to_str().map(str::to_owned))
+            .map(|(name, _)| name)
             .collect();
-        assert!(handed.iter().any(|name| name == "LC_X"), "{handed:?}");
+        assert!(!handed.is_empty(), "some variables must have been handed");
         assert!(
-            !handed
-                .iter()
-                .any(|name| name == "DB_PASSWORD" || name.starts_with("LC_\u{fffd}")),
+            handed.iter().all(|name| name.to_str().is_some()),
+            "a name that is not UTF-8 must not reach the host: {handed:?}"
+        );
+        let names: Vec<&str> = handed
+            .iter()
+            .copied()
+            .filter_map(|name| name.to_str())
+            .collect();
+        assert!(names.contains(&"LC_X"), "{names:?}");
+        assert!(!names.contains(&"DB_PASSWORD"), "{names:?}");
+        let not_utf8_name = OsStr::from_bytes(b"NAME_\xff");
+        assert!(
+            !handed.iter().any(|name| *name == not_utf8_name),
             "{handed:?}"
         );
     }

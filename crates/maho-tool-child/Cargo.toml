@@ -39,6 +39,7 @@ tikv-jemallocator = { version = "=0.7.0", features = ["background_threads"] }
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_Console", "Win32_System_JobObjects", "Win32_Security", "Win32_System_Pipes", "Win32_System_Diagnostics_ToolHelp", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
+maho-support = { path = "../maho-support", features = ["test-env"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
 

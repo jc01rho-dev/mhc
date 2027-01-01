@@ -45,13 +45,28 @@ pub fn build_claude_cli_environment(
 /// environment, which wins. No lane may get a credential, a host redirect or Node's own switches this
 /// way. A `CLAUDE_CONFIG_DIR` stays: an account with its own dir has it pinned in the text environment.
 pub(crate) fn non_utf8_environment() -> Vec<(String, std::ffi::OsString)> {
-    maho_support::non_utf8_env(|name| {
-        name == "CLAUDE_CONFIG_DIR"
-            || !(crate::auth_environment::is_managed_auth_name(name)
-                || HOST_REDIRECT_NAMES.contains(&name)
-                || INHERITED_CREDENTIAL_DESCRIPTORS.contains(&name)
-                || matches!(name, "NODE_OPTIONS" | "DEBUG" | "DEBUG_CLAUDE_AGENT_SDK"))
-    })
+    maho_support::non_utf8_env(keeps_non_utf8_name)
+}
+
+/// Whether the inherited non-UTF-8 variable `name` reaches a child beside the text environment: only the
+/// pinned config dir of an account does, and no credential, host redirect or Node switch.
+fn keeps_non_utf8_name(name: &str) -> bool {
+    keeps_non_utf8_name_on(name, cfg!(windows))
+}
+
+/// [`keeps_non_utf8_name`] with the platform comparison made explicit, so a test can exercise the
+/// Windows rule on any host.
+fn keeps_non_utf8_name_on(name: &str, windows: bool) -> bool {
+    let same = |blocked: &str| maho_support::env::same_name_on(name, blocked, windows);
+    same("CLAUDE_CONFIG_DIR")
+        || !(crate::auth_environment::is_managed_auth_name(name)
+            || HOST_REDIRECT_NAMES.iter().any(|blocked| same(*blocked))
+            || INHERITED_CREDENTIAL_DESCRIPTORS
+                .iter()
+                .any(|blocked| same(*blocked))
+            || ["NODE_OPTIONS", "DEBUG", "DEBUG_CLAUDE_AGENT_SDK"]
+                .iter()
+                .any(|blocked| same(*blocked)))
 }
 
 #[cfg(test)]
@@ -98,6 +113,33 @@ mod tests {
                 .collect::<BTreeMap<_, _>>(),
             environment
         );
+    }
+
+    /// Windows environment names are case-insensitive: a lowercase or mixed-case spelling of a host redirect,
+    /// an inherited credential descriptor or a Node switch must not slip past the non-UTF-8 block list.
+    #[test]
+    fn non_utf8_block_list_ignores_case_on_windows_only() {
+        for blocked in [
+            "node_options",
+            "debug",
+            "debug_claude_agent_sdk",
+            "claude_securestorage_config_dir",
+            "browser",
+            "claude_code_oauth_token_file_descriptor",
+        ] {
+            assert!(
+                !keeps_non_utf8_name_on(blocked, true),
+                "{blocked} must be blocked on Windows"
+            );
+            assert!(
+                keeps_non_utf8_name_on(blocked, false),
+                "{blocked} is another variable on a POSIX host"
+            );
+        }
+        assert!(keeps_non_utf8_name_on("DATA", true));
+        assert!(keeps_non_utf8_name_on("DATA", false));
+        assert!(keeps_non_utf8_name_on("CLAUDE_CONFIG_DIR", true));
+        assert!(keeps_non_utf8_name_on("claude_config_dir", true));
     }
 
     #[cfg(unix)]

@@ -15,5 +15,8 @@ path = "src/lib.rs"
 [dependencies]
 maho-support = { path = "../maho-support" }
 
+[dev-dependencies]
+maho-support = { path = "../maho-support", features = ["test-env"] }
+
 [lints]
 workspace = true

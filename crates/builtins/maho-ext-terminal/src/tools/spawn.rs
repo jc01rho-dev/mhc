@@ -69,20 +69,22 @@ pub fn command_options_with_env(
     cwd: Option<&std::path::Path>,
     policy: &ShellPolicy,
     env: BTreeMap<String, String>,
-    non_utf8_env: Vec<(String, std::ffi::OsString)>,
+    mut non_utf8_env: Vec<(String, std::ffi::OsString)>,
 ) -> std::io::Result<ShellLaunch> {
     // Before shell resolution, whose own error would hide why nothing runs.
     refuse_unloaded(policy)?;
     let shell = maho_tools::shell::get_shell_config(policy.shell_path.as_deref())
         .map_err(std::io::Error::other)?;
-    let mut launch = launch_for(
-        command,
-        cwd,
-        policy,
-        env,
-        shell,
-        &maho_tools::env_scrub::engine_only_names(),
-    )?;
+    let engine_only = maho_tools::env_scrub::engine_only_names();
+    let mut launch = launch_for(command, cwd, policy, env, shell, &engine_only)?;
+    // SAFETY-DIVERGENCE(senpi tools/bash.ts): the inherited values the text map cannot hold get the same
+    // scrubbing the map did: secrets the passthrough does not keep, engine-only names (senpi#7901) and the
+    // host's hand-off names.
+    maho_tools::env_scrub::retain_child_names(
+        &mut non_utf8_env,
+        policy.env_passthrough.as_deref(),
+        &engine_only,
+    );
     launch.options.non_utf8_env = non_utf8_env;
     Ok(launch)
 }

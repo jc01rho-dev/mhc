@@ -112,3 +112,62 @@ async fn engine_only_names_never_reach_the_eval_child() {
         "the engine's own environment keeps the name"
     );
 }
+
+/// senpi#7901 / senpi#5635: an engine-only name or a host hand-off name whose value is not UTF-8 is not
+/// carried into the eval child by the same route the text map uses.
+#[cfg(unix)]
+#[tokio::test]
+async fn engine_only_and_handoff_names_with_a_value_that_is_not_utf8_never_reach_the_eval_child() {
+    use maho_support::test_env::has_not_utf8_variables_with;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    if !has_not_utf8_variables_with(
+        concat!(
+            module_path!(),
+            "::engine_only_and_handoff_names_with_a_value_that_is_not_utf8_never_reach_the_eval_child"
+        ),
+        &[
+            ("X_SECRET_SOCKET", OsStr::from_bytes(b"sock\xff")),
+            ("SENPI_RPC_HOST_INSTANCE_ID", OsStr::from_bytes(b"host\xff")),
+        ],
+    ) {
+        return;
+    }
+    maho_process_env::env_scrub::set_engine_only_env(
+        vec![
+            "X_SECRET_SOCKET".to_owned(),
+            "X_SESSION_ONLY_SECRET".to_owned(),
+            "SENPI_ENGINE_ONLY_ENV".to_owned(),
+        ],
+        true,
+    );
+    let root = tempfile::tempdir().expect("root");
+    let session = CodemodeSessionManager::start(CreateCodemodeSessionManagerOptions {
+        session_id: "engine-only-not-utf8".into(),
+        cwd: root.path().into(),
+        settings: CodemodeSettings::default(),
+        local_roots: None,
+        artifacts_dir: Some(root.path().into()),
+        session_env: None,
+        executor: Arc::new(Executor),
+        list_tools: None,
+        complete: Arc::new(|_| Box::pin(async { Ok(json!({})) })),
+    })
+    .await
+    .expect("session");
+    let kernel = session.get_javascript_kernel().await.expect("kernel");
+    let result = tokio::time::timeout(
+        Duration::from_secs(15),
+        kernel.run_eval(EvalKernelRunInput {
+            cell_id: "engine-only-not-utf8".into(),
+            code: "[typeof process.env.X_SECRET_SOCKET, typeof process.env.SENPI_RPC_HOST_INSTANCE_ID, typeof process.env.DATA].join('|')".into(),
+            ..Default::default()
+        }),
+    )
+    .await
+    .expect("bounded")
+    .expect("cell");
+    let repr = result["valueRepr"].as_str().unwrap_or_default().to_owned();
+    session.dispose().await.expect("dispose");
+    assert_eq!(repr, "\"undefined|undefined|string\"");
+}

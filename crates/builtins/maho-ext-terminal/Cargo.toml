@@ -50,3 +50,7 @@ unwrap_used = "deny"
 [[test]]
 name = "integration"
 path = "tests/main.rs"
+
+[[test]]
+name = "non_utf8_env"
+path = "tests/non_utf8_env.rs"
