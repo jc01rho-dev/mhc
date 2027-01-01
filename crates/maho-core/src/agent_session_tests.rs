@@ -22109,6 +22109,52 @@ async fn a_failed_answer_is_retired_behind_extension_state_that_stays_on_the_bra
     assert_eq!(states[0]["data"]["step"], 1);
 }
 
+// senpi#9994: the failed answer is retired only while it is the branch's last conversation entry.
+// A message that follows it keeps the failed answer on the branch, so the runtime transcript keeps
+// it too: retiring it there alone would split memory from the persisted session.
+#[tokio::test]
+async fn a_failed_answer_followed_by_a_later_message_is_retired_nowhere() {
+    let failed = maho_ai::providers::faux::faux_assistant_message(
+        "",
+        maho_ai::providers::faux::FauxAssistantMessageOptions {
+            stop_reason: Some(StopReason::Error),
+            error_message: Some("overloaded_error".to_owned()),
+            ..Default::default()
+        },
+    );
+    let session = retry_session(vec![], 0);
+    let failed_json = serde_json::to_value(&failed).expect("failed JSON");
+    session.with_session_manager_mut(|manager| {
+        manager.append_message(json!({"role": "user", "content": "input", "timestamp": 0}));
+        manager.append_message(failed_json.clone());
+        manager.append_message(json!({"role": "user", "content": "later", "timestamp": 1}));
+    });
+    session.agent.set_messages(vec![
+        make_user_message("input", None, None, None),
+        AgentMessage::from(maho_ai::types::Message::Assistant(std::sync::Arc::new(
+            failed.clone(),
+        ))),
+        make_user_message("later", None, None, None),
+    ]);
+    session
+        .retire_failed_retry_assistant(&failed)
+        .expect("a refused retirement is not an error");
+    assert!(
+        session
+            .messages()
+            .iter()
+            .any(|message| message.as_assistant() == Some(&failed)),
+        "the runtime transcript keeps the failed answer"
+    );
+    let branch = session.with_session_manager(|manager| manager.current_branch());
+    assert_eq!(branch.len(), 3, "the branch is untouched: {branch:?}");
+    assert!(
+        branch
+            .iter()
+            .any(|entry| entry.get("message") == Some(&failed_json))
+    );
+}
+
 #[tokio::test]
 async fn rate_limit_body_hint_drives_tier_delay_without_marker() {
     let session = retry_session(

@@ -89,6 +89,8 @@ pub fn plan_resume_slice(
     projection: &ModelUsabilityBudgetProjection,
     reported_scale: Option<f64>,
 ) -> Option<ResumeSlicePlan> {
+    // Only a positive finite ratio is a reported scale; anything else is no report at all.
+    let reported_scale = reported_scale.filter(|scale| scale.is_finite() && *scale > 0.0);
     let token_scale = reported_scale.unwrap_or(1.0);
     let overhead = projection.system_prompt_tokens
         + projection.active_tool_schema_tokens

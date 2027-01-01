@@ -33,10 +33,14 @@ pub fn plan_resume_slice_with<T: Clone>(
     reported_scale: Option<f64>,
     mut plan_at: impl FnMut(&mut Vec<Value>, usize) -> Option<T>,
 ) -> Option<T> {
-    if keep_budget < MIN_KEEP_TOKENS {
+    if !keep_budget.is_finite() || keep_budget < MIN_KEEP_TOKENS {
         return None;
     }
+    // Only a positive finite ratio is a reported scale; anything else is no report at all.
+    let reported_scale = reported_scale.filter(|scale| scale.is_finite() && *scale > 0.0);
     let token_scale = reported_scale.unwrap_or(1.0);
+    // The cut weighs messages in its own estimate, the budget is charged in reported tokens.
+    let budget = keep_budget / token_scale;
     // `find_cut_point` compares an integer sum against the target, where JS compares it against a
     // number, so a fractional target rounds up (a sum of 100 is not >= 100.5, 101 is).
     let cut_target = |target: f64| -> i64 {
@@ -55,30 +59,28 @@ pub fn plan_resume_slice_with<T: Clone>(
             cut_target(target),
         )
         .first_kept_entry_index;
+        // A plan that drops nothing is no reduction.
+        if cut <= boundary {
+            return None;
+        }
         measured
             .entry(cut)
             .or_insert_with(|| plan_at(entries, cut))
             .clone()
             .map(|plan| (cut, plan))
     };
-    let mut fitting = keep_budget;
-    let mut too_large = keep_budget;
-    let mut best = plan_for(&mut *entries, keep_budget);
+    let mut fitting = budget;
+    let mut too_large = budget;
+    let mut best = plan_for(&mut *entries, budget);
     // Without a reported scale the measure is a guess that puts Korean text at about a quarter of
     // its real tokens, so a plan that fits by it is not made larger.
-    let keep_budget_plan = best
-        .as_ref()
-        .is_some_and(|(cut, _)| reported_scale.is_none() || *cut <= boundary);
-    if keep_budget_plan {
+    if best.is_some() && reported_scale.is_none() {
         return best.map(|(_, plan)| plan);
     }
     // The cut weighs messages by its own estimate, not in reported tokens, so the target that
-    // fits is searched for on either side of the budget: a larger one keeps more. A plan that
-    // drops nothing would be no reduction.
+    // fits is searched for on either side of the budget: a larger one keeps more.
     if best.is_some() {
-        if let Some((cut, plan)) = plan_for(&mut *entries, f64::INFINITY)
-            && cut > boundary
-        {
+        if let Some((_, plan)) = plan_for(&mut *entries, f64::INFINITY) {
             return Some(plan);
         }
         let mut plan = best.clone();
@@ -97,7 +99,7 @@ pub fn plan_resume_slice_with<T: Clone>(
     }
     // To within 1/64 of the budget, which is less than one message usually weighs.
     while best.is_some() {
-        if too_large - fitting <= (keep_budget / 64.0).max(1.0) {
+        if too_large - fitting <= (budget / 64.0).max(1.0) {
             break;
         }
         let target = ((fitting + too_large) / 2.0).floor();

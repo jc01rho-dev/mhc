@@ -15509,58 +15509,62 @@ impl AgentSession {
             serde_json::to_value(&messages[message_index]).map_err(|error| error.to_string())?;
         // Extensions write their state when a turn ends, and a usage row of a summary call may have
         // answered meanwhile (senpi#7686). Neither is conversation, so neither keeps the failed
-        // answer in the context (senpi#9994).
-        let appended = self.with_session_manager_mut(|manager| -> Result<Vec<String>, String> {
-            let branch = manager.current_branch();
-            let Some(failed_at) = branch
-                .iter()
-                .rposition(|entry| entry.get("message") == Some(&failed_value))
-            else {
-                return Ok(Vec::new());
-            };
-            let failed_entry = &branch[failed_at];
-            if failed_entry.get("type").and_then(Value::as_str) != Some("message") {
-                return Ok(Vec::new());
-            }
-            let after = &branch[failed_at + 1..];
-            if after.iter().any(|entry| {
-                !matches!(
-                    entry.get("type").and_then(Value::as_str),
-                    Some("usage" | "custom")
-                )
-            }) {
-                return Ok(Vec::new());
-            }
-            let mut state = Vec::new();
-            for entry in after {
-                if entry.get("type").and_then(Value::as_str) != Some("custom") {
-                    continue;
-                }
-                let Some(custom_type) = entry.get("customType").and_then(Value::as_str) else {
-                    continue;
+        // answer in the context (senpi#9994). `None` means the branch keeps the failed answer (a
+        // later conversation entry follows it, or it is not a message entry), and then neither the
+        // branch nor the runtime transcript is touched.
+        let appended =
+            self.with_session_manager_mut(|manager| -> Result<Option<Vec<String>>, String> {
+                let branch = manager.current_branch();
+                let Some(failed_at) = branch
+                    .iter()
+                    .rposition(|entry| entry.get("message") == Some(&failed_value))
+                else {
+                    return Ok(None);
                 };
-                let startup_bookkeeping =
-                    entry.get("startupBookkeeping").and_then(Value::as_bool) == Some(true);
-                state.push((
-                    custom_type.to_owned(),
-                    entry.get("data").cloned(),
-                    startup_bookkeeping,
-                ));
-            }
-            manager.set_leaf(failed_entry.get("parentId").and_then(Value::as_str))?;
-            // The extensions' state stays on the branch the turn goes on with.
-            let mut appended = Vec::new();
-            for (custom_type, data, startup_bookkeeping) in state {
-                let entry = manager.append_custom_marked(&custom_type, data, startup_bookkeeping);
-                if let Some(id) = entry.get("id").and_then(Value::as_str) {
-                    appended.push(id.to_owned());
+                let failed_entry = &branch[failed_at];
+                if failed_entry.get("type").and_then(Value::as_str) != Some("message") {
+                    return Ok(None);
                 }
-            }
-            Ok(appended)
-        })?;
-        for id in &appended {
-            self.emit_entry_appended(id);
-        }
+                let after = &branch[failed_at + 1..];
+                if after.iter().any(|entry| {
+                    !matches!(
+                        entry.get("type").and_then(Value::as_str),
+                        Some("usage" | "custom")
+                    )
+                }) {
+                    return Ok(None);
+                }
+                let mut state = Vec::new();
+                for entry in after {
+                    if entry.get("type").and_then(Value::as_str) != Some("custom") {
+                        continue;
+                    }
+                    let Some(custom_type) = entry.get("customType").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let startup_bookkeeping =
+                        entry.get("startupBookkeeping").and_then(Value::as_bool) == Some(true);
+                    state.push((
+                        custom_type.to_owned(),
+                        entry.get("data").cloned(),
+                        startup_bookkeeping,
+                    ));
+                }
+                manager.set_leaf(failed_entry.get("parentId").and_then(Value::as_str))?;
+                // The extensions' state stays on the branch the turn goes on with.
+                let mut appended = Vec::new();
+                for (custom_type, data, startup_bookkeeping) in state {
+                    let entry =
+                        manager.append_custom_marked(&custom_type, data, startup_bookkeeping);
+                    if let Some(id) = entry.get("id").and_then(Value::as_str) {
+                        appended.push(id.to_owned());
+                    }
+                }
+                Ok(Some(appended))
+            })?;
+        let Some(appended) = appended else {
+            return Ok(());
+        };
         let mut messages = self.messages();
         if let Some(index) = messages
             .iter()
@@ -15569,9 +15573,14 @@ impl AgentSession {
             messages.remove(index);
             self.agent.set_messages(messages);
         }
-        let mut state = self.state();
-        state.message_revision += 1;
-        state.retired_failure_generation = Some(state.assistant_generation);
+        {
+            let mut state = self.state();
+            state.message_revision += 1;
+            state.retired_failure_generation = Some(state.assistant_generation);
+        }
+        for id in &appended {
+            self.emit_entry_appended(id);
+        }
         Ok(())
     }
 
