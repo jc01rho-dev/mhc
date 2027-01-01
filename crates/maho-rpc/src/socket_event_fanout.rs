@@ -903,9 +903,12 @@ mod tests {
         #[tokio::test(start_paused = true)]
         async fn sends_a_small_message_at_once() {
             let (actor, seen, _) = paced_actor();
-            paced_update(&actor, 0, LARGE);
+            paced_update(&actor, 0, 1_000);
             settled(&seen, 1).await;
-            paced_update(&actor, 1, 1_000);
+            assert_eq!(seen.lock().unwrap().as_slice(), ["whole 0"]);
+            // A small update right after a large one is not held for the pacing window either.
+            paced_update(&actor, 1, LARGE);
+            settled(&seen, 2).await;
             paced_update(&actor, 2, 1_000);
             settled(&seen, 3).await;
             assert_eq!(
@@ -984,7 +987,7 @@ mod tests {
             tokio::time::advance(std::time::Duration::ZERO).await;
             actor.close();
             assert!(
-                tokio::time::timeout(std::time::Duration::from_millis(1), actor.failed())
+                tokio::time::timeout(std::time::Duration::from_millis(1), actor.drained())
                     .await
                     .is_ok(),
                 "closing ends the wait at once"
