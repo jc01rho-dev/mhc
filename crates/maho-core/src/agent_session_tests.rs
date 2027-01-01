@@ -6507,7 +6507,7 @@ fn extension_settings_read_live_configured_values() {
     let session = test_session();
     session.agent.set_model(test_model());
     let actions = SessionExtensionActions(Arc::downgrade(&session.inner));
-    assert_eq!(actions.get_prompt_cache_goal_backstop_max_seconds(), 270.0);
+    assert_eq!(actions.get_prompt_cache_goal_backstop_max_seconds(), None);
     session.with_settings_manager_mut(|manager| manager.set(crate::settings_manager::SettingsScope::Global,
         &serde_json::json!({
             "lookAt":{"enabled":false,"models":["faux/faux-1"]},
@@ -6546,7 +6546,10 @@ fn extension_settings_read_live_configured_values() {
             keep_recent_tokens: 400
         }
     );
-    assert_eq!(actions.get_prompt_cache_goal_backstop_max_seconds(), 99.0);
+    assert_eq!(
+        actions.get_prompt_cache_goal_backstop_max_seconds(),
+        Some(99.0)
+    );
     assert_eq!(
         actions.get_prompt_cache_keep_alive_settings(),
         maho_ext_api::PromptCacheKeepAliveSettings {
@@ -16684,7 +16687,10 @@ fn extension_context_reads_configured_settings_and_timeout_bounds() {
     )).expect("settings");
     let actions = SessionExtensionActions(Arc::downgrade(&session.inner));
     assert_eq!(actions.get_prompt_cache_safe_wait_seconds(), None);
-    assert_eq!(actions.get_prompt_cache_goal_backstop_max_seconds(), 99.0);
+    assert_eq!(
+        actions.get_prompt_cache_goal_backstop_max_seconds(),
+        Some(99.0)
+    );
     let keep_alive = actions.get_prompt_cache_keep_alive_settings();
     assert!(keep_alive.enabled);
     assert_eq!(

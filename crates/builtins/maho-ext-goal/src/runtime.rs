@@ -348,7 +348,13 @@ impl GoalRuntime {
             ExtensionEvent::SessionTree { .. } | ExtensionEvent::SessionCompact(_) => {
                 self.sync_goal_wake_mode(context).await?;
             }
-            ExtensionEvent::AgentStart => state.accounting.agent_start(goal.as_ref(), now),
+            ExtensionEvent::AgentStart => {
+                state.accounting.agent_start(goal.as_ref(), now);
+                self.monitor
+                    .lock()
+                    .map_err(|error| ExtensionFailure::new(error.to_string()))?
+                    .note_turn_started();
+            }
             ExtensionEvent::MessageStart {
                 message:
                     maho_agent::types::AgentMessage::Custom(
@@ -387,6 +393,10 @@ impl GoalRuntime {
                 abort_source,
                 will_retry,
             } => {
+                self.monitor
+                    .lock()
+                    .map_err(|error| ExtensionFailure::new(error.to_string()))?
+                    .note_turn_ended();
                 goal = state
                     .accounting
                     .agent_end(
@@ -455,9 +465,16 @@ impl GoalRuntime {
                         let used_tools =
                             crate::continuation::continuation_turn_used_tools(messages)
                                 || human_input;
+                        let answered_monitor_wake = monitor.awaiting_monitor_wake_reply
+                            || messages
+                                .iter()
+                                .any(crate::continuation::is_monitor_notification);
+                        monitor.awaiting_monitor_wake_reply = false;
+                        let checked_after_ms = monitor.take_answering_wait_check_ms();
                         monitor.record_assistant_output(
                             &crate::lifecycle_helpers::last_assistant_text(messages),
                             used_tools,
+                            answered_monitor_wake,
                         );
                         monitor.record_settled_continuation_turn(&goal.id, messages, used_tools);
                         let tool_effect = monitor.record_tool_effect(messages);
@@ -467,16 +484,20 @@ impl GoalRuntime {
                         }
                         monitor.last_turn_progress = (tool_effect.progress, human_input);
                         monitor.last_turn_new_tool_effect = tool_effect.new_effect;
-                        let answered_monitor_wake = monitor.awaiting_monitor_wake_reply
-                            || messages
-                                .iter()
-                                .any(crate::continuation::is_monitor_notification);
-                        monitor.awaiting_monitor_wake_reply = false;
                         monitor.record_idle_reply(
                             messages,
                             used_tools,
                             tool_effect.new_effect || human_input,
                             answered_monitor_wake,
+                        );
+                        // senpi dbe3480ea: the channels this turn heard about, the losses it explains and
+                        // the quiet wait step.
+                        monitor.note_channels_after_turn(
+                            messages,
+                            human_input,
+                            tool_effect.new_call,
+                            tool_effect.new_effect,
+                            checked_after_ms,
                         );
                     }
                 }
@@ -508,7 +529,7 @@ impl GoalRuntime {
                             },
                         )
                     } else {
-                        (0.0, 0.0)
+                        (None, 0.0)
                     };
                     self.monitor
                         .lock()
@@ -1038,7 +1059,7 @@ mod tests {
                 .monitor
                 .lock()
                 .unwrap()
-                .wake_sources
+                .wake_source_snapshot()
                 .contains_key("old")
         );
         second.emit(
@@ -1070,7 +1091,14 @@ mod tests {
             "wake_source_state",
             &serde_json::json!({"source":"task","activeCount":1}),
         );
-        assert!(runtime.monitor.lock().unwrap().wake_sources.is_empty());
+        assert!(
+            runtime
+                .monitor
+                .lock()
+                .unwrap()
+                .wake_source_snapshot()
+                .is_empty()
+        );
         session.dispose().await;
     }
     #[tokio::test]

@@ -1,7 +1,10 @@
 use crate::monitor_continuation::ArmedTimer;
+use crate::wait_progress::GoalWaitKind;
 use maho_ext_api::{ExtensionContext, ExtensionFailure, ExtensionFuture, NotificationType};
 use std::sync::Arc;
 pub type GoalTimerDelivery = Arc<dyn Fn(ArmedTimer) -> ExtensionFuture<'static, ()> + Send + Sync>;
+/// Runs after the sources of a restored wait ran out of time to report (senpi dbe3480ea).
+pub type GoalReconcileCallback = Arc<dyn Fn() -> ExtensionFuture<'static, ()> + Send + Sync>;
 pub type DueGoalDelivery = Arc<
     dyn Fn(crate::monitor_continuation::DueGoalContinuation) -> ExtensionFuture<'static, ()>
         + Send
@@ -13,6 +16,10 @@ pub struct GoalContinuationTimer {
     /// The independent deadline retry, a real callback armed beside the primary wait so losing the primary
     /// callback cannot lose the deadline (senpi#4050).
     deadline: Option<tokio::task::JoinHandle<Result<(), ExtensionFailure>>>,
+    /// The early look at a channel that stalled, went silent or went away (senpi dbe3480ea).
+    channel: Option<tokio::task::JoinHandle<Result<(), ExtensionFailure>>>,
+    /// Ends the time the sources of a restored wait have to report.
+    report: Option<tokio::task::JoinHandle<Result<(), ExtensionFailure>>>,
 }
 impl GoalContinuationTimer {
     pub async fn sync_monitor(
@@ -21,16 +28,22 @@ impl GoalContinuationTimer {
         now: Arc<dyn Fn() -> f64 + Send + Sync>,
         ctx: ExtensionContext,
         delivery: DueGoalDelivery,
+        on_reports_expired: GoalReconcileCallback,
     ) -> Result<(), ExtensionFailure> {
-        let (armed, deadline) = {
+        let (armed, deadline, channel, report) = {
             let monitor = monitor
                 .lock()
                 .map_err(|error| ExtensionFailure::new(error.to_string()))?;
-            (monitor.armed_timer, monitor.deadline_timer)
+            (
+                monitor.armed_timer,
+                monitor.deadline_timer,
+                monitor.channel_timer,
+                monitor.report_timer,
+            )
         };
-        let Some(armed) = armed else {
+        if armed.is_none() && channel.is_none() && report.is_none() {
             return self.cancel().await;
-        };
+        }
         // Both arms run the same callback; only the wait still recorded may be consumed, so a lost primary
         // callback cannot lose the deadline and the two arms can never deliver twice (senpi#4050).
         let fire: GoalTimerDelivery = {
@@ -65,7 +78,86 @@ impl GoalContinuationTimer {
                 })
             })
         };
-        self.arm_timers(armed, deadline, now(), ctx, fire).await
+        match armed {
+            Some(armed) => {
+                self.arm_timers(armed, deadline, now(), ctx.clone(), fire)
+                    .await?;
+            }
+            None => {
+                // A parked monitor has no primary wait; only its extra arms run.
+                if let Some(worker) = self.worker.take() {
+                    worker.abort();
+                }
+                if let Some(worker) = self.deadline.take() {
+                    worker.abort();
+                }
+            }
+        }
+        let channel_fire: GoalTimerDelivery = {
+            let monitor = monitor.clone();
+            let now = now.clone();
+            let ctx = ctx.clone();
+            let delivery = delivery.clone();
+            Arc::new(move |expected| {
+                let monitor = monitor.clone();
+                let now = now.clone();
+                let ctx = ctx.clone();
+                let delivery = delivery.clone();
+                Box::pin(async move {
+                    let idle = ctx.is_idle();
+                    let pending = ctx.has_pending_messages()?;
+                    let stop_held = crate::stop_pause::stop_hold_live(&ctx);
+                    let due = {
+                        let mut monitor = monitor
+                            .lock()
+                            .map_err(|error| ExtensionFailure::new(error.to_string()))?;
+                        if monitor.cancel_lanes_monitor_under_stop(GoalWaitKind::Monitor, stop_held)
+                        {
+                            None
+                        } else {
+                            monitor.take_channel_look(expected, now(), idle, pending)
+                        }
+                    };
+                    if let Some(due) = due {
+                        delivery(due).await?;
+                    }
+                    Ok(())
+                })
+            })
+        };
+        if let Some(previous) = self.channel.take() {
+            previous.abort();
+        }
+        self.channel = channel.map(|timer| Self::spawn(timer, now(), ctx.clone(), channel_fire));
+        let report_fire: GoalTimerDelivery = {
+            let monitor = monitor.clone();
+            let now = now.clone();
+            Arc::new(move |expected| {
+                let monitor = monitor.clone();
+                let now = now.clone();
+                let on_reports_expired = on_reports_expired.clone();
+                Box::pin(async move {
+                    let expired = {
+                        let mut monitor = monitor
+                            .lock()
+                            .map_err(|error| ExtensionFailure::new(error.to_string()))?;
+                        monitor.expire_channel_reports(expected, now())
+                    };
+                    if expired {
+                        // The reconcile re-arms this timer set, so it must not await its own task.
+                        tokio::spawn(async move {
+                            let _ = on_reports_expired().await;
+                        });
+                    }
+                    Ok(())
+                })
+            })
+        };
+        if let Some(previous) = self.report.take() {
+            previous.abort();
+        }
+        self.report = report.map(|timer| Self::spawn(timer, now(), ctx, report_fire));
+        Ok(())
     }
     pub fn running(&self) -> bool {
         // The deadline arm counts: the wait is still covered while either callback is pending.
@@ -82,17 +174,23 @@ impl GoalContinuationTimer {
     pub async fn cancel(&mut self) -> Result<(), ExtensionFailure> {
         let worker = self.worker.take();
         let deadline = self.deadline.take();
-        // Both callbacks are always stopped, so a failure in one can never leave the other armed.
-        if let Some(worker) = &worker {
-            worker.abort();
-        }
-        if let Some(worker) = &deadline {
-            worker.abort();
+        let channel = self.channel.take();
+        let report = self.report.take();
+        // Every callback is always stopped, so a failure in one can never leave another armed.
+        for handle in [&worker, &deadline, &channel, &report]
+            .into_iter()
+            .flatten()
+        {
+            handle.abort();
         }
         let worker = Self::stop(worker).await;
         let deadline = Self::stop(deadline).await;
+        let channel = Self::stop(channel).await;
+        let report = Self::stop(report).await;
         worker?;
-        deadline
+        deadline?;
+        channel?;
+        report
     }
     async fn stop(
         worker: Option<tokio::task::JoinHandle<Result<(), ExtensionFailure>>>,
@@ -159,11 +257,11 @@ impl GoalContinuationTimer {
 }
 impl Drop for GoalContinuationTimer {
     fn drop(&mut self) {
-        if let Some(worker) = &self.worker {
-            worker.abort();
-        }
-        if let Some(worker) = &self.deadline {
-            worker.abort();
+        for handle in [&self.worker, &self.deadline, &self.channel, &self.report]
+            .into_iter()
+            .flatten()
+        {
+            handle.abort();
         }
     }
 }
@@ -188,6 +286,7 @@ mod tests {
                 Arc::new(|| 0.0),
                 crate::test_context::context(),
                 Arc::new(|_| Box::pin(async { panic!("superseded desired-state callback fired") })),
+                Arc::new(|| Box::pin(async { Ok(()) })),
             )
             .await
             .unwrap();
@@ -198,6 +297,7 @@ mod tests {
                 Arc::new(|| 0.0),
                 crate::test_context::context(),
                 Arc::new(|_| Box::pin(async { panic!("canceled monitor delivered") })),
+                Arc::new(|| Box::pin(async { Ok(()) })),
             )
             .await
             .unwrap();
@@ -285,6 +385,7 @@ mod tests {
                         })
                     })
                 },
+                Arc::new(|| Box::pin(async { Ok(()) })),
             )
             .await
             .unwrap();

@@ -54,6 +54,10 @@ pub struct GoalContinuationInput<'a> {
     /// out a limit is not a stall, so it spends neither the continuation cap nor the no-progress
     /// budget (senpi#4085). Only the ProviderRecovery and SessionStart verdict paths honor it.
     pub limit_wait: bool,
+    /// A timed look at a wait with a live channel. Waiting is not a stall either: the looks may go on
+    /// for days, and the delivery that ends the wait must still find the cap unspent (senpi#3877,
+    /// senpi dbe3480ea).
+    pub wait_look: bool,
 }
 impl GoalContinuationInput<'_> {
     /// A limit-wait re-check spends neither budget (senpi#4085); only the provider-recovery and
@@ -235,9 +239,9 @@ pub fn evaluate_goal_continuation(input: &GoalContinuationInput<'_>) -> GoalCont
     if is_unanswered_question_wait(input) {
         return Deny(DenyReason::AwaitingInput);
     }
-    let limit_wait = input.is_limit_wait();
+    let waits = input.is_limit_wait() || input.wait_look;
     // Monitor-delayed deliveries are exempt: armed-wake waiting is rate-limited by the cache-aware timer.
-    if !limit_wait
+    if !waits
         && input.path != GoalContinuationPath::MonitorDelayed
         && input
             .goal
@@ -247,7 +251,7 @@ pub fn evaluate_goal_continuation(input: &GoalContinuationInput<'_>) -> GoalCont
     {
         return Deny(DenyReason::NoProgress);
     }
-    if !limit_wait && input.consecutive_continuations >= GOAL_CONTINUATION_CAP {
+    if !waits && input.consecutive_continuations >= GOAL_CONTINUATION_CAP {
         return Deny(DenyReason::Cap);
     }
     if matches!(
@@ -294,6 +298,74 @@ fn is_idle_reply_loop(input: &GoalContinuationInput<'_>) -> bool {
 fn is_unanswered_question_wait(input: &GoalContinuationInput<'_>) -> bool {
     input.path == GoalContinuationPath::MonitorDelayed
         && input.ask_user_wait_wakes > GOAL_ASK_USER_WAIT_WAKE_LIMIT
+}
+
+/// The watches whose end or pause these messages tell the model about: their summary, not a plain line
+/// (senpi dbe3480ea).
+pub fn paused_monitors_told_in(messages: &[maho_agent::types::AgentMessage]) -> Vec<String> {
+    messages
+        .iter()
+        .filter(|message| is_monitor_notification(message))
+        .flat_map(|message| {
+            let maho_agent::types::AgentMessage::Custom(
+                maho_agent::types::CustomAgentMessage::Custom(custom),
+            ) = message
+            else {
+                return Vec::new();
+            };
+            custom
+                .details
+                .as_ref()
+                .and_then(|details| details.get("monitors"))
+                .and_then(serde_json::Value::as_array)
+                .map_or_else(Vec::new, |monitors| {
+                    monitors
+                        .iter()
+                        .filter(|monitor| {
+                            monitor
+                                .get("kinds")
+                                .and_then(serde_json::Value::as_array)
+                                .is_some_and(|kinds| {
+                                    kinds.iter().any(|kind| kind.as_str() == Some("summary"))
+                                })
+                        })
+                        .filter_map(|monitor| {
+                            monitor
+                                .get("id")
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_owned)
+                        })
+                        .collect()
+                })
+        })
+        .collect()
+}
+
+/// The calls of a turn in which something succeeded, numbers masked as in `tool_effect_fingerprint`;
+/// results are left out. Reading the same thing again is not work, whatever it answers.
+pub fn tool_call_signatures(messages: &[maho_agent::types::AgentMessage]) -> Vec<String> {
+    use maho_ai::types::ContentBlock;
+    if tool_effect_fingerprint(messages).is_none() {
+        return Vec::new();
+    }
+    messages
+        .iter()
+        .filter_map(|message| message.as_assistant())
+        .flat_map(|assistant| {
+            assistant
+                .content
+                .iter()
+                .filter_map(|content| match content {
+                    ContentBlock::ToolCall(call) => Some(format!(
+                        "{}:{}",
+                        call.name,
+                        call_arguments(&call.name, &call.arguments)
+                    )),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }
 
 /// Whether a message is a monitor notification (any source).
@@ -513,6 +585,7 @@ mod tests {
             continuation_pending: false,
             last_turn_stuck_on_context_overflow: false,
             limit_wait: false,
+            wait_look: false,
         }
     }
     /// The streak the delivery owner reads from the monitor is the one the idle-reply guard judges: eight replies in
@@ -1254,5 +1327,66 @@ mod tests {
             tool_effect_fingerprint(&word("abc12345")),
             tool_effect_fingerprint(&word("def67890"))
         );
+    }
+    // senpi dbe3480ea: a timed look at a wait spends neither the continuation cap nor the no-progress budget.
+    #[test]
+    fn a_timed_look_spends_neither_cap_nor_no_progress_budget() {
+        let mut stored = goal();
+        stored.no_progress_continuations = Some(GOAL_NO_PROGRESS_CONTINUATION_LIMIT);
+        let mut input = input(&stored);
+        input.path = GoalContinuationPath::MonitorDelayed;
+        input.consecutive_continuations = GOAL_CONTINUATION_CAP;
+        input.wait_look = true;
+        assert!(matches!(
+            evaluate_goal_continuation(&input),
+            GoalContinuationVerdict::Continue { .. }
+        ));
+        input.wait_look = false;
+        assert_eq!(
+            evaluate_goal_continuation(&input),
+            GoalContinuationVerdict::Deny(DenyReason::Cap)
+        );
+    }
+    #[test]
+    fn tool_call_signatures_mask_numbers_and_leave_results_out() {
+        let turn = tool_turn(
+            "bash",
+            serde_json::json!({"command":"bun test 12"}),
+            "ran 12",
+            false,
+        );
+        assert_eq!(
+            tool_call_signatures(&turn),
+            vec!["bash:{\"command\":\"bun test #\"}".to_owned()]
+        );
+        // A failed turn has no signature: failing is never work.
+        let failed = tool_turn(
+            "bash",
+            serde_json::json!({"command":"bun test 12"}),
+            "1 fail",
+            true,
+        );
+        assert!(tool_call_signatures(&failed).is_empty());
+    }
+    #[test]
+    fn paused_monitors_told_in_reads_only_summary_notifications() {
+        let message = |kinds: serde_json::Value| {
+            maho_agent::types::AgentMessage::Custom(maho_agent::types::CustomAgentMessage::Custom(
+                serde_json::from_value(serde_json::json!({
+                    "role": "custom",
+                    "customType": MONITOR_NOTIFICATION_CUSTOM_TYPE,
+                    "content": "Monitor event",
+                    "display": false,
+                    "details": {"monitors": [{"id": "m1", "kinds": kinds}]},
+                    "timestamp": 0
+                }))
+                .unwrap(),
+            ))
+        };
+        assert_eq!(
+            paused_monitors_told_in(&[message(serde_json::json!(["summary"]))]),
+            vec!["m1".to_owned()]
+        );
+        assert!(paused_monitors_told_in(&[message(serde_json::json!(["line"]))]).is_empty());
     }
 }

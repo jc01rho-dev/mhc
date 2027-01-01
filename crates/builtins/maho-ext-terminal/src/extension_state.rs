@@ -390,7 +390,18 @@ pub fn monitor_wake_state(
     } else {
         0
     };
-    json!({"source":"terminal-monitors","activeCount":snapshot.len(),"awaitedCount":awaited,"restorableCount":restorable,"monitors":snapshot.iter().map(|entry|json!({"id":entry.monitor_id.as_ref().unwrap_or(&entry.id),"description":entry.description,"startedAtMs":entry.started_at_ms})).collect::<Vec<_>>()})
+    let stalled = snapshot
+        .iter()
+        .filter(|entry| entry.paused)
+        .map(|entry| {
+            json!({"id":entry.monitor_id.as_ref().unwrap_or(&entry.id),"description":entry.description,"reason":"the monitor is paused and drops its output"})
+        })
+        .collect::<Vec<_>>();
+    let mut state = json!({"source":"terminal-monitors","activeCount":snapshot.len(),"awaitedCount":awaited,"restorableCount":restorable,"monitors":snapshot.iter().map(|entry|json!({"id":entry.monitor_id.as_ref().unwrap_or(&entry.id),"description":entry.description,"startedAtMs":entry.started_at_ms})).collect::<Vec<_>>()});
+    if !stalled.is_empty() {
+        state["stalled"] = Value::Array(stalled);
+    }
+    state
 }
 
 /// Persistent watches survive an unload only while a manifest writer is bound, holds the lease, and its writes

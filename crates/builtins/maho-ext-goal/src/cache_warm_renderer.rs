@@ -8,6 +8,10 @@ fn entry_data(entry: &maho_ext_api::SessionEntry) -> Option<GoalCacheWarmupEntry
 pub fn render_goal_cache_warmup_entry() -> maho_ext_api::EntryRenderer {
     maho_ext_host::notice::adapters::notice_entry_renderer(|entry| {
         let data = entry_data(entry)?;
+        // A quiet wait is recorded for a restart only: it stands for no card (senpi#3877).
+        if data.quiet == Some(true) {
+            return None;
+        }
         let elapsed = if data.phase == GoalCacheWarmupPhase::Resumed {
             data.waited_ms.unwrap_or(data.delay_ms)
         } else {

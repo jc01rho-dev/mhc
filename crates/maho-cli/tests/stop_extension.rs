@@ -427,8 +427,8 @@ fn stop_test_context(
         fn get_prompt_cache_safe_wait_seconds(&self) -> Option<f64> {
             None
         }
-        fn get_prompt_cache_goal_backstop_max_seconds(&self) -> f64 {
-            0.0
+        fn get_prompt_cache_goal_backstop_max_seconds(&self) -> Option<f64> {
+            None
         }
         fn get_prompt_cache_keep_alive_settings(
             &self,

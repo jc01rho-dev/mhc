@@ -1,6 +1,29 @@
 use maho_ext_api::{BusSubscription, EventBus};
 use serde_json::Value;
 use std::sync::Arc;
+pub const TERMINAL_MONITORS_WAKE_SOURCE: &str = "terminal-monitors";
+/// A paused watch drops its lines, so nothing comes from it until it is re-armed (senpi dbe3480ea).
+/// Upstream keeps this next to `isTerminalMonitorStateEvent` in builtin/monitor-state-event.ts; the
+/// terminal extension builds its own copy for the wake-source state it publishes.
+pub fn paused_monitor_stalls(monitors: &Value) -> Vec<Value> {
+    monitors.as_array().map_or_else(Vec::new, |monitors| {
+        monitors
+            .iter()
+            .filter(|monitor| monitor.get("paused").and_then(Value::as_bool) == Some(true))
+            .filter_map(|monitor| {
+                let id = monitor.get("id").and_then(Value::as_str)?;
+                let mut item = serde_json::json!({
+                    "id": id,
+                    "reason": "the monitor is paused and drops its output"
+                });
+                if let Some(description) = monitor.get("description").and_then(Value::as_str) {
+                    item["description"] = serde_json::json!(description);
+                }
+                Some(item)
+            })
+            .collect()
+    })
+}
 pub type WakeSourceCallback = Arc<dyn Fn(&str, f64, Option<&Value>) + Send + Sync>;
 pub type ContinuationHoldCallback = Arc<dyn Fn(&str, bool) + Send + Sync>;
 pub fn subscribe_goal_channel_state(
@@ -18,7 +41,12 @@ pub fn subscribe_goal_channel_state(
                     .and_then(Value::as_f64)
                     .filter(|count| count.is_finite() && count.fract() == 0.0 && *count >= 0.0)
                 {
-                    monitor("terminal-monitors", count, None);
+                    let source = TERMINAL_MONITORS_WAKE_SOURCE;
+                    let mut event = serde_json::json!({"source": source, "activeCount": count});
+                    event["stalled"] = Value::Array(paused_monitor_stalls(
+                        data.get("monitors").unwrap_or(&Value::Null),
+                    ));
+                    monitor(source, count, Some(&event));
                 }
             }),
         ),
@@ -86,7 +114,7 @@ mod tests {
         );
         assert_eq!(
             *seen.lock().unwrap(),
-            [("terminal-monitors".into(), 2.0, false)]
+            [("terminal-monitors".into(), 2.0, true)]
         );
         drop(subscriptions);
         events.emit(

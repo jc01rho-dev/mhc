@@ -73,7 +73,7 @@ impl ExtensionContextActions for ContinuationOverride {
     fn get_prompt_cache_safe_wait_seconds(&self) -> Option<f64> {
         self.inner.get_prompt_cache_safe_wait_seconds()
     }
-    fn get_prompt_cache_goal_backstop_max_seconds(&self) -> f64 {
+    fn get_prompt_cache_goal_backstop_max_seconds(&self) -> Option<f64> {
         self.inner.get_prompt_cache_goal_backstop_max_seconds()
     }
     fn get_prompt_cache_keep_alive_settings(&self) -> PromptCacheKeepAliveSettings {
@@ -199,7 +199,7 @@ impl ExtensionContextActions for PendingInputOverride {
     fn get_prompt_cache_safe_wait_seconds(&self) -> Option<f64> {
         self.inner.get_prompt_cache_safe_wait_seconds()
     }
-    fn get_prompt_cache_goal_backstop_max_seconds(&self) -> f64 {
+    fn get_prompt_cache_goal_backstop_max_seconds(&self) -> Option<f64> {
         self.inner.get_prompt_cache_goal_backstop_max_seconds()
     }
     fn get_prompt_cache_keep_alive_settings(&self) -> PromptCacheKeepAliveSettings {
