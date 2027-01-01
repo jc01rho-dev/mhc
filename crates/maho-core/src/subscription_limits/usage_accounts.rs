@@ -65,15 +65,22 @@ fn is_valid_account_dir_id(dir_id: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+/// Upstream `if (slot.signInRequired)` is JS truthiness: `false`, `""` and `null` do not mean a sign-in is needed.
+fn sign_in_required(slot: &Value) -> bool {
+    match slot.get("signInRequired") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::String(text)) => !text.is_empty(),
+        Some(Value::Number(number)) => number.as_f64().is_some_and(|value| value != 0.0),
+        Some(_) => true,
+    }
+}
+
 /// A claude CLI slot's account dir, or `None` when it cannot be polled: no agent dir, a sign-in it must redo, or a
 /// dir id that names no directory.
 fn cli_account_dir(slot: &Value, agent_dir: Option<&Path>) -> Option<PathBuf> {
     let dir_id = text(slot, "dirId");
-    if slot
-        .get("signInRequired")
-        .is_some_and(|reason| !reason.is_null())
-        || !is_valid_account_dir_id(&dir_id)
-    {
+    if sign_in_required(slot) || !is_valid_account_dir_id(&dir_id) {
         return None;
     }
     Some(crate::config::claude_cli_account_root(agent_dir?).join(dir_id))
@@ -198,10 +205,7 @@ pub async fn list_unaskable_accounts(
             {
                 continue;
             }
-            if slot
-                .get("signInRequired")
-                .is_some_and(|reason| !reason.is_null())
-            {
+            if sign_in_required(slot) {
                 unaskable.push(UnaskableAccount {
                     provider: UsageProvider::AnthropicSubscription,
                     account: name,
@@ -1103,5 +1107,46 @@ mod tests {
             .await
             .expect_err("a store read error propagates");
         assert!(error.contains("auth.json unreadable"));
+    }
+
+    #[tokio::test]
+    async fn falsy_sign_in_required_marks_are_not_signed_out() {
+        use serde_json::json;
+        let store = Arc::new(maho_ai::auth::credential_store::InMemoryCredentialStore::new());
+        let claude = Credential::OAuth(OAuthCredential::new("", "", 0.0).with_extra(
+            "accounts",
+            json!([
+                {"name": "false-flag", "store": "claude-cli", "signInRequired": false, "dirId": "0123456789abcdef0123456789abcdef"},
+                {"name": "empty-reason", "store": "claude-cli", "signInRequired": "", "dirId": "0123456789abcdef0123456789abcdef"},
+                {"name": "null-reason", "store": "claude-cli", "signInRequired": null, "dirId": "0123456789abcdef0123456789abcdef"},
+                {"name": "signed-out", "store": "claude-cli", "signInRequired": "login_expired"}
+            ]),
+        ));
+        store
+            .modify(
+                "anthropic-subscription",
+                Box::new(move |_| {
+                    let claude = claude.clone();
+                    Box::pin(async move { Ok(Some(claude)) })
+                }),
+                None,
+            )
+            .await
+            .expect("store claude");
+        let sources = AccountSources {
+            store,
+            env: Arc::new(|_| None),
+            now: Arc::new(|| 5_000),
+            agent_dir: Some(std::path::PathBuf::from("/tmp/agent")),
+            read_claude_cli_keychain: None,
+        };
+        assert_eq!(
+            list_unaskable_accounts(&sources).await.expect("list"),
+            vec![UnaskableAccount {
+                provider: UsageProvider::AnthropicSubscription,
+                account: "signed-out".into(),
+                reason: UnreadReason::SignInRequired,
+            }]
+        );
     }
 }

@@ -15,6 +15,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use super::limit_store::AccountLimits;
 use super::limit_windows::LimitWindow;
 use super::usage_accounts::{UnaskableAccount, UnreadReason};
 use super::usage_cache::{
@@ -90,6 +91,7 @@ pub enum UsageReadingsState {
 pub enum UsageReadingsFailure {
     NotPolling,
     AccountsUnreadable,
+    /// Upstream's poller-level failure; this port reports every failure per account, so it is never emitted.
     PollFailed,
 }
 
@@ -191,19 +193,20 @@ impl UsagePoller {
         let Ok(_guard) = self.pass.try_lock() else {
             return;
         };
-        if self.poll_pass(signal, None).await {
-            *self
-                .failure
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        }
+        self.poll_pass(signal, None).await;
     }
 
     /// Answered from the latest pass, without a read of its own (senpi `UsagePoller.readings`).
     pub fn readings(&self) -> UsageReadings {
-        let shown: std::collections::HashSet<String> = super::limit_store::subscription_limits()
-            .snapshot()
-            .into_iter()
+        let shown = super::limit_store::subscription_limits().snapshot();
+        self.readings_for(&shown)
+    }
+
+    /// `readings` against the same store snapshot the caller built `accounts` from, so an account adopted between
+    /// two snapshots is not both missing from `accounts` and missing from `unread`.
+    pub fn readings_for(&self, shown_accounts: &[AccountLimits]) -> UsageReadings {
+        let shown: std::collections::HashSet<String> = shown_accounts
+            .iter()
             .map(|record| usage_key(&record.provider, &record.account))
             .collect();
         let seen = self
@@ -296,6 +299,12 @@ impl UsagePoller {
             },
             None => Vec::new(),
         };
+        // A pass that could list the accounts clears an earlier `accounts_unreadable`, whether it came through
+        // `poll_once` or `fill`.
+        *self
+            .failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         let path = self.deps.cache_path.as_path();
         let before = read_usage_cache(path);
         *self
@@ -676,14 +685,25 @@ pub fn start_subscription_usage_polling(options: UsagePollingOptions) -> UsagePo
 /// `get_subscription_limits`' `readings`; a process that polls nothing (print mode, `--offline`) says so (senpi
 /// `subscriptionUsageReadings`, senpi#9661).
 pub fn subscription_usage_readings() -> UsageReadings {
+    let shown = super::limit_store::subscription_limits().snapshot();
+    subscription_usage_readings_for(&shown)
+}
+
+/// `readings` against the snapshot the caller already turned into `accounts`.
+pub fn subscription_usage_readings_for(shown: &[AccountLimits]) -> UsageReadings {
     let poller = RUNNING.get().and_then(|slot| {
         slot.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .map(|handle| Arc::clone(&handle.poller))
     });
+    readings_from_poller(poller.as_deref(), shown)
+}
+
+/// The pure half of [`subscription_usage_readings_for`], testable without the process-wide poller.
+fn readings_from_poller(poller: Option<&UsagePoller>, shown: &[AccountLimits]) -> UsageReadings {
     match poller {
-        Some(poller) => poller.readings(),
+        Some(poller) => poller.readings_for(shown),
         None => UsageReadings {
             state: UsageReadingsState::Failed,
             reason: Some(UsageReadingsFailure::NotPolling),
@@ -1391,9 +1411,9 @@ mod tests {
             fetch: Arc::new(|_, _| Box::pin(async { Err(UsageError::Other("unused".into())) })),
             now: Arc::new(|| 1_000),
         });
-        assert_eq!(poller.readings().state, UsageReadingsState::Reading);
+        assert_eq!(poller.readings_for(&[]).state, UsageReadingsState::Reading);
         poller.poll_once(fill_signal()).await;
-        let readings = poller.readings();
+        let readings = poller.readings_for(&[]);
         assert_eq!(readings.state, UsageReadingsState::Finished);
         assert_eq!(
             serde_json::to_value(&readings).expect("json"),
@@ -1422,7 +1442,7 @@ mod tests {
             now: Arc::new(|| 1_000),
         });
         poller.poll_once(fill_signal()).await;
-        let readings = poller.readings();
+        let readings = poller.readings_for(&[]);
         assert_eq!(readings.state, UsageReadingsState::Failed);
         assert_eq!(
             readings.reason,
@@ -1432,9 +1452,147 @@ mod tests {
 
     #[test]
     fn a_process_that_polls_nothing_says_so() {
-        let readings = subscription_usage_readings();
+        let readings = readings_from_poller(None, &[]);
         assert_eq!(readings.state, UsageReadingsState::Failed);
         assert_eq!(readings.reason, Some(UsageReadingsFailure::NotPolling));
         assert!(readings.unread.is_empty());
+    }
+
+    #[test]
+    fn unread_reason_classifies_every_look_outcome() {
+        let account = |expired: Option<bool>| PollAccount {
+            provider: UsageProvider::AnthropicSubscription,
+            account: "work".into(),
+            from_env: false,
+            access: Arc::new(|_| Box::pin(async { None::<AccessOutcome> })),
+            expired: expired.map(|expired| -> Arc<dyn Fn() -> bool + Send + Sync> {
+                Arc::new(move || expired)
+            }),
+        };
+        let reading = |pending: bool, keychain_unreadable: bool| CachedReading {
+            windows: Vec::new(),
+            plan: None,
+            codex_plan_allowed: false,
+            error: None,
+            updated_at: 1_000,
+            next_at: 2_000,
+            pending,
+            keychain_unreadable,
+            token_expired_at: None,
+        };
+        assert_eq!(
+            unread_reason(&account(None), Some(&reading(false, false))),
+            UnreadReason::Reading
+        );
+        assert_eq!(unread_reason(&account(None), None), UnreadReason::Reading);
+        assert_eq!(
+            unread_reason(&account(None), Some(&reading(true, true))),
+            UnreadReason::KeychainUnreadable
+        );
+        assert_eq!(
+            unread_reason(&account(None), Some(&reading(true, false))),
+            UnreadReason::NoToken
+        );
+        assert_eq!(
+            unread_reason(&account(Some(true)), Some(&reading(true, false))),
+            UnreadReason::TokenExpired
+        );
+        assert_eq!(
+            unread_reason(&account(Some(false)), Some(&reading(true, false))),
+            UnreadReason::Reading
+        );
+    }
+
+    #[tokio::test]
+    async fn readings_for_omits_accounts_in_the_snapshot() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let unaskable = vec![
+            UnaskableAccount {
+                provider: UsageProvider::AnthropicSubscription,
+                account: "shown".into(),
+                reason: UnreadReason::SignInRequired,
+            },
+            UnaskableAccount {
+                provider: UsageProvider::AnthropicSubscription,
+                account: "hidden".into(),
+                reason: UnreadReason::SignInRequired,
+            },
+        ];
+        let poller = UsagePoller::new(UsagePollerDeps {
+            report: Arc::new(|_, _, _| {}),
+            cache_path: directory.path().join("subscription-usage.json"),
+            list_accounts: Arc::new(|| Box::pin(async { Vec::new() })),
+            list_unaskable: Some(Arc::new(move || {
+                let unaskable = unaskable.clone();
+                Box::pin(async move { Ok(unaskable) })
+            })),
+            fetch: Arc::new(|_, _| Box::pin(async { Err(UsageError::Other("unused".into())) })),
+            now: Arc::new(|| 1_000),
+        });
+        poller.poll_once(fill_signal()).await;
+        let shown = [AccountLimits {
+            provider: "anthropic-subscription".into(),
+            account: "shown".into(),
+            windows: Vec::new(),
+            reported_at: "2026-01-01T00:00:00Z".into(),
+            plan: None,
+            codex_plan_allowed: false,
+            error: None,
+        }];
+        let readings = poller.readings_for(&shown);
+        assert_eq!(readings.state, UsageReadingsState::Finished);
+        assert_eq!(
+            readings.unread,
+            vec![UnreadReading {
+                provider: UsageProvider::AnthropicSubscription,
+                account: "hidden".into(),
+                reason: UnreadReason::SignInRequired,
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_successful_pass_clears_an_unreadable_listing_failure() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let unreadable = Arc::new(Mutex::new(true));
+        let flag = Arc::clone(&unreadable);
+        let poller = UsagePoller::new(UsagePollerDeps {
+            report: Arc::new(|_, _, _| {}),
+            cache_path: directory.path().join("subscription-usage.json"),
+            list_accounts: Arc::new(|| Box::pin(async { Vec::new() })),
+            list_unaskable: Some(Arc::new(move || {
+                let unreadable = *flag.lock().expect("lock");
+                Box::pin(async move {
+                    if unreadable {
+                        Err("unreadable".to_owned())
+                    } else {
+                        Ok(Vec::new())
+                    }
+                })
+            })),
+            fetch: Arc::new(|_, _| Box::pin(async { Err(UsageError::Other("unused".into())) })),
+            now: Arc::new(|| 1_000),
+        });
+        poller.poll_once(fill_signal()).await;
+        assert_eq!(
+            poller.readings_for(&[]).reason,
+            Some(UsageReadingsFailure::AccountsUnreadable)
+        );
+        *unreadable.lock().expect("lock") = false;
+        poller
+            .fill(UsageProvider::AnthropicSubscription, fill_signal())
+            .await;
+        let readings = poller.readings_for(&[]);
+        assert_eq!(readings.state, UsageReadingsState::Finished);
+        assert_eq!(readings.reason, None);
+        *unreadable.lock().expect("lock") = true;
+        poller.poll_once(fill_signal()).await;
+        assert_eq!(
+            poller.readings_for(&[]).reason,
+            Some(UsageReadingsFailure::AccountsUnreadable)
+        );
+        *unreadable.lock().expect("lock") = false;
+        poller.poll_once(fill_signal()).await;
+        assert_eq!(poller.readings_for(&[]).reason, None);
     }
 }

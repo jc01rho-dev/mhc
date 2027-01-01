@@ -443,13 +443,14 @@ mod tests {
             resolve_pid_file_ownership(&unguarded, |_| None),
             PidFileOwnership::Gone
         );
-        let start = crate::host_reservations::read_process_start_time(pid);
+        let start = crate::host_reservations::read_process_start_time(pid)
+            .expect("zombie still reports start time");
         let guarded = DaemonPidFile {
             pid,
-            process_start_time: start.clone(),
+            process_start_time: Some(start.clone()),
         };
         assert_eq!(
-            resolve_pid_file_ownership(&guarded, |_| start.clone()),
+            resolve_pid_file_ownership(&guarded, |_| Some(start.clone())),
             PidFileOwnership::Gone
         );
     }

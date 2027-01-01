@@ -2339,7 +2339,11 @@ async fn handle_session_command_with_sink(
             let root=maho_core::message_path_resolution::message_path_project_root(&cwd);
             ("resolve_path",Ok(Some(resolved_message_path_json(maho_core::message_path_resolution::resolve_message_path(path,&cwd,root.as_deref())))))
         },
-        RpcCommandBody::GetSubscriptionLimits=>("get_subscription_limits",serde_json::to_value(maho_core::subscription_limits::limit_store::subscription_limits().snapshot()).map(|accounts|Some(serde_json::json!({"accounts":accounts,"readings":maho_core::subscription_limits::usage_poller::subscription_usage_readings()}))).map_err(|error|error.to_string())),
+        RpcCommandBody::GetSubscriptionLimits=>{
+            let snapshot=maho_core::subscription_limits::limit_store::subscription_limits().snapshot();
+            let readings=maho_core::subscription_limits::usage_poller::subscription_usage_readings_for(&snapshot);
+            ("get_subscription_limits",serde_json::to_value(&snapshot).map(|accounts|Some(serde_json::json!({"accounts":accounts,"readings":readings}))).map_err(|error|error.to_string()))
+        },
         RpcCommandBody::VerifyApiKey{provider,key,region}=>{
             // senpi#5649: a region moves the probe to the host the region's accounts live on; without one the
             // catalog host is probed, as before.
@@ -5191,6 +5195,7 @@ mod new_session_tests {
         assert_eq!(fallback["command"], "set_retry_fallback");
         let limits = answer(serde_json::json!({"type":"get_subscription_limits"})).await;
         assert!(limits["data"]["accounts"].is_array());
+        assert!(limits["data"]["readings"].is_object());
         // An unknown provider is answered before any probe goes out.
         let verify =
             answer(serde_json::json!({"type":"verify_api_key","provider":"nope","key":"k"})).await;
@@ -7885,6 +7890,78 @@ mod connection_events_tests {
                         .await;
                         assert_eq!(queued["success"], true);
                         assert_eq!(session.get_follow_up_messages(), vec!["later".to_owned()]);
+
+                        // senpi#9594: the text-only fields reach the session through `run_queued_client_input`.
+                        let skill_dir = tempfile::tempdir().expect("skill dir");
+                        let skill_path = skill_dir.path().join("SKILL.md");
+                        std::fs::write(&skill_path, "---\nname: demo\n---\nDEMO BODY\n")
+                            .expect("skill file");
+                        session.set_prompt_resources(
+                            vec![maho_core::prompt_templates::PromptTemplate {
+                                name: "handoff".into(),
+                                description: String::new(),
+                                argument_hint: None,
+                                requires_arguments: false,
+                                content: "hand off".into(),
+                                source_info: maho_core::source_info::create_synthetic_source_info(
+                                    "/tmp/handoff.md",
+                                    Default::default(),
+                                ),
+                                file_path: "/tmp/handoff.md".into(),
+                            }],
+                            vec![maho_core::skills::Skill {
+                                name: "demo".into(),
+                                description: "demo skill".into(),
+                                file_path: skill_path.to_string_lossy().into_owned(),
+                                base_dir: skill_dir.path().to_string_lossy().into_owned(),
+                                source_info: maho_core::source_info::create_synthetic_source_info(
+                                    skill_path.to_string_lossy().as_ref(),
+                                    Default::default(),
+                                ),
+                                disable_model_invocation: false,
+                                provenance: None,
+                                allowed_set: None,
+                            }],
+                        );
+                        let text_only = answer(
+                            &rpc,
+                            serde_json::json!({"id":"w2b","type":"follow_up","message":"/handoff","expandPromptTemplates":false}),
+                        )
+                        .await;
+                        assert_eq!(text_only["success"], true, "{text_only}");
+                        assert_eq!(
+                            session.get_follow_up_messages(),
+                            vec!["later".to_owned(), "/handoff".to_owned()]
+                        );
+                        let expanded = answer(
+                            &rpc,
+                            serde_json::json!({"id":"w2c","type":"follow_up","message":"/handoff"}),
+                        )
+                        .await;
+                        assert_eq!(expanded["success"], true, "{expanded}");
+                        assert_eq!(
+                            session.get_follow_up_messages(),
+                            vec!["later".to_owned(), "/handoff".to_owned(), "hand off".to_owned()]
+                        );
+                        let confirmed = answer(
+                            &rpc,
+                            serde_json::json!({"id":"w2d","type":"steer","message":"/agreement","unknownCommandAsText":true}),
+                        )
+                        .await;
+                        assert_eq!(confirmed["success"], true, "{confirmed}");
+                        let literal_skill = answer(
+                            &rpc,
+                            serde_json::json!({"id":"w2e","type":"follow_up","message":"$demo hi","expandPromptTemplates":false}),
+                        )
+                        .await;
+                        assert_eq!(literal_skill["success"], true, "{literal_skill}");
+                        assert!(
+                            session
+                                .get_follow_up_messages()
+                                .iter()
+                                .any(|text| text == "$demo hi"),
+                            "a text-only message leaves the skill unexpanded"
+                        );
 
                         // `whenIdle: "start"` dispatches through `session.prompt` (not pure queueing); the
                         // connection's sink answers with the disposition as soon as the session admits the

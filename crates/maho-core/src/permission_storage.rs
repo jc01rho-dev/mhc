@@ -101,30 +101,24 @@ fn is_symlink(path: &Path) -> bool {
 
 /// Reads at most [`MAX_STORE_BYTES`] from the end of the store. Recent approvals are the ones a
 /// decision needs, and a bounded read keeps an oversized or corrupt file from stalling startup.
-fn read_bounded(path: &Path) -> Option<String> {
-    let mut file = fs::File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
+fn read_bounded_io(path: &Path) -> io::Result<String> {
+    let mut file = fs::File::open(path)?;
+    let len = file.metadata()?.len();
     let mut bytes = Vec::new();
     if len > MAX_STORE_BYTES {
-        file.seek(SeekFrom::Start(len - MAX_STORE_BYTES)).ok()?;
+        file.seek(SeekFrom::Start(len - MAX_STORE_BYTES))?;
     }
-    file.read_to_end(&mut bytes).ok()?;
+    file.read_to_end(&mut bytes)?;
     let text = String::from_utf8_lossy(&bytes).into_owned();
     if len <= MAX_STORE_BYTES {
-        return Some(text);
+        return Ok(text);
     }
     // The seek landed mid-record: drop the torn first line.
     let start = text.find('\n').map_or(text.len(), |index| index + 1);
-    Some(text[start..].to_owned())
+    Ok(text[start..].to_owned())
 }
 
-fn read_stored(path: &Path, require_source: bool) -> Ruleset {
-    if is_symlink(path) {
-        return Vec::new();
-    }
-    let Some(content) = read_bounded(path) else {
-        return Vec::new();
-    };
+fn parse_stored(content: &str, require_source: bool) -> Ruleset {
     content
         .lines()
         .filter_map(|line| {
@@ -145,6 +139,15 @@ fn read_stored(path: &Path, require_source: bool) -> Ruleset {
             }
         })
         .collect()
+}
+
+fn read_stored(path: &Path, require_source: bool) -> Ruleset {
+    if is_symlink(path) {
+        return Vec::new();
+    }
+    read_bounded_io(path)
+        .map(|content| parse_stored(&content, require_source))
+        .unwrap_or_default()
 }
 
 pub fn load_approved(agent_dir: &Path, project_dir: &Path) -> Ruleset {
@@ -348,19 +351,26 @@ fn remembered_store_present(store: &Path) -> io::Result<bool> {
 
 /// The project's remembered "Always" rules, each once, in store order. Unlike `load_approved`, which drops what it
 /// cannot read because fewer rules only means more questions, this returns an error: a person must not be shown
-/// "none" for a store that could not be read (senpi#8870).
+/// "none" for a store that could not be read (senpi#8870). It reads the store (or the legacy file a store would be
+/// migrated from) without writing, so a read never mutates the project or deletes an unreadable legacy file.
 pub fn list_remembered_permissions(
     agent_dir: &Path,
     project_dir: &Path,
 ) -> io::Result<Vec<RememberedPermission>> {
     let store = approved_store_path(agent_dir, project_dir);
-    if remembered_store_present(&store)? {
-        // Readability is checked like `fs.accessSync(storePath, R_OK)`.
-        fs::File::open(&store)?;
-    }
+    let (content, require_source) = if remembered_store_present(&store)? {
+        (read_bounded_io(&store)?, true)
+    } else {
+        let legacy = project_dir.join(LEGACY_FILE);
+        if remembered_store_present(&legacy)? {
+            (read_bounded_io(&legacy)?, false)
+        } else {
+            (String::new(), true)
+        }
+    };
     let mut unique = Vec::new();
     let mut seen = HashSet::new();
-    for rule in load_approved(agent_dir, project_dir) {
+    for rule in parse_stored(&content, require_source) {
         if seen.insert((rule.permission.clone(), rule.pattern.clone())) {
             unique.push(RememberedPermission {
                 permission: rule.permission,
@@ -381,7 +391,8 @@ pub fn remove_remembered_permissions(
     remove: &RememberedPermissionRemoval,
 ) -> io::Result<usize> {
     let store = approved_store_path(agent_dir, project_dir);
-    if !remembered_store_present(&store)? && !project_dir.join(LEGACY_FILE).exists() {
+    let legacy = project_dir.join(LEGACY_FILE);
+    if !remembered_store_present(&store)? && !remembered_store_present(&legacy)? {
         return Ok(0);
     }
     fs::create_dir_all(store.parent().expect("store parent"))?;
@@ -562,5 +573,46 @@ mod remembered_permission_tests {
         .expect("nothing to remove");
         assert_eq!(removed, 0);
         assert!(!store.parent().expect("store parent").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_or_linked_legacy_file_is_refused_without_creating_a_store() {
+        use std::os::unix::fs::symlink;
+        let agent = tempfile::tempdir().expect("agent dir");
+        let project = tempfile::tempdir().expect("project dir");
+        let store = approved_store_path(agent.path(), project.path());
+        let marker = PathBuf::from(format!("{}.migrated", store.display()));
+        let legacy = project.path().join(LEGACY_FILE);
+        fs::create_dir_all(legacy.parent().expect("legacy parent")).expect("legacy dir");
+        // A directory where the legacy file should be: present, but not readable as a file.
+        fs::create_dir(&legacy).expect("legacy as a directory");
+        let error = list_remembered_permissions(agent.path(), project.path())
+            .expect_err("a non-file legacy path is refused");
+        assert!(error.to_string().contains("not a file"));
+        assert!(!store.exists());
+        assert!(!marker.exists());
+        assert!(legacy.is_dir());
+        fs::remove_dir(&legacy).expect("remove legacy dir");
+        let target = project.path().join("elsewhere.jsonl");
+        fs::write(&target, b"").expect("target");
+        symlink(&target, &legacy).expect("legacy symlink");
+        let error = list_remembered_permissions(agent.path(), project.path())
+            .expect_err("a linked legacy file is refused");
+        assert!(error.to_string().contains("is a link"));
+        assert!(!store.exists());
+        assert!(!marker.exists());
+        assert!(target.exists());
+    }
+
+    #[test]
+    fn a_store_path_that_is_not_a_file_is_refused_by_listing() {
+        let agent = tempfile::tempdir().expect("agent dir");
+        let project = tempfile::tempdir().expect("project dir");
+        let store = approved_store_path(agent.path(), project.path());
+        fs::create_dir_all(&store).expect("directory at store path");
+        let error = list_remembered_permissions(agent.path(), project.path())
+            .expect_err("a non-file store is refused");
+        assert!(error.to_string().contains("not a file"));
     }
 }
