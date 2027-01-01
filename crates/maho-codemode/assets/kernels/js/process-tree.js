@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { spawnAsEngine } from "./engine-spawn.js";
 import { killWindowsTree, listWindowsRows } from "./windows-tree-kill.js";
 
 // Plain JS (with process-tree.d.ts) because the worker runtime imports it and
@@ -184,8 +185,10 @@ async function withoutZombies(pids) {
 // `ps -p` exits non-zero when any listed pid is gone but still prints the rest.
 function ps(args, options = {}) {
 	return new Promise((resolve) => {
-		execFile("ps", args, { maxBuffer: PS_MAX_BUFFER, windowsHide: true, ...options }, (_error, output) =>
-			resolve(typeof output === "string" ? output : String(output ?? "")),
+		spawnAsEngine(() =>
+			execFile("ps", args, { maxBuffer: PS_MAX_BUFFER, windowsHide: true, ...options }, (_error, output) =>
+				resolve(typeof output === "string" ? output : String(output ?? "")),
+			),
 		);
 	});
 }

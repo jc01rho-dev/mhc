@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { spawnAsEngine } from "./engine-spawn.js";
 
 const LISTING_TIMEOUT_MS = 5_000;
 const LISTING_MAX_BUFFER = 16 * 1024 * 1024;
@@ -51,14 +52,14 @@ export function windowsTreeKillArgs(rootPid, rows, selfPid = process.pid) {
 }
 
 export function listWindowsRows() {
-	return new Promise(resolve => execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ROWS_SCRIPT], { timeout: LISTING_TIMEOUT_MS, maxBuffer: LISTING_MAX_BUFFER, windowsHide: true }, (error, stdout) => {
+	return new Promise(resolve => spawnAsEngine(() => execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ROWS_SCRIPT], { timeout: LISTING_TIMEOUT_MS, maxBuffer: LISTING_MAX_BUFFER, windowsHide: true }, (error, stdout) => {
 		const rows = error ? [] : parseWindowsRows(String(stdout ?? ""));
 		resolve(rows.length > 0 ? rows : undefined);
-	}));
+	})));
 }
 
 export async function killWindowsTree(pid, listing = listWindowsRows()) {
 	const args = windowsTreeKillArgs(pid, await listing);
 	if (args.length === 0) return;
-	await new Promise(resolve => execFile("taskkill", args, { timeout: LISTING_TIMEOUT_MS, windowsHide: true }, () => resolve()));
+	await new Promise(resolve => spawnAsEngine(() => execFile("taskkill", args, { timeout: LISTING_TIMEOUT_MS, windowsHide: true }, () => resolve())));
 }
