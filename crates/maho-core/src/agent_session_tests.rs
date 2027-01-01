@@ -22129,16 +22129,27 @@ async fn a_failed_answer_followed_by_a_later_message_is_retired_nowhere() {
         manager.append_message(failed_json.clone());
         manager.append_message(json!({"role": "user", "content": "later", "timestamp": 1}));
     });
+    // The runtime transcript still ends on the failed answer, so the branch's later message is what
+    // refuses the retirement.
     session.agent.set_messages(vec![
         make_user_message("input", None, None, None),
         AgentMessage::from(maho_ai::types::Message::Assistant(std::sync::Arc::new(
             failed.clone(),
         ))),
-        make_user_message("later", None, None, None),
     ]);
+    let revision = session.message_revision();
     session
         .retire_failed_retry_assistant(&failed)
         .expect("a refused retirement is not an error");
+    assert_eq!(
+        session.message_revision(),
+        revision,
+        "a refused retirement revises nothing"
+    );
+    assert!(
+        session.state().retired_failure_generation.is_none(),
+        "a refused retirement retires no failure generation"
+    );
     assert!(
         session
             .messages()
@@ -22152,6 +22163,58 @@ async fn a_failed_answer_followed_by_a_later_message_is_retired_nowhere() {
         branch
             .iter()
             .any(|entry| entry.get("message") == Some(&failed_json))
+    );
+}
+
+// A newer runtime message that is not persisted yet keeps the failed answer in memory too, even
+// when the branch would allow the retirement: neither side moves alone.
+#[tokio::test]
+async fn a_failed_answer_with_a_newer_runtime_message_is_retired_nowhere() {
+    let failed = maho_ai::providers::faux::faux_assistant_message(
+        "",
+        maho_ai::providers::faux::FauxAssistantMessageOptions {
+            stop_reason: Some(StopReason::Error),
+            error_message: Some("overloaded_error".to_owned()),
+            ..Default::default()
+        },
+    );
+    let session = retry_session(vec![], 0);
+    let failed_json = serde_json::to_value(&failed).expect("failed JSON");
+    session.with_session_manager_mut(|manager| {
+        manager.append_message(json!({"role": "user", "content": "input", "timestamp": 0}));
+        manager.append_message(failed_json.clone());
+        manager.append_custom_marked("extension-state", Some(json!({"step": 1})), false);
+    });
+    session.agent.set_messages(vec![
+        make_user_message("input", None, None, None),
+        AgentMessage::from(maho_ai::types::Message::Assistant(std::sync::Arc::new(
+            failed.clone(),
+        ))),
+        make_user_message("later", None, None, None),
+    ]);
+    let revision = session.message_revision();
+    session
+        .retire_failed_retry_assistant(&failed)
+        .expect("a refused retirement is not an error");
+    assert_eq!(
+        session.message_revision(),
+        revision,
+        "the runtime tail guard revises nothing"
+    );
+    assert!(
+        session
+            .messages()
+            .iter()
+            .any(|message| message.as_assistant() == Some(&failed)),
+        "the runtime transcript keeps the failed answer"
+    );
+    let branch = session.with_session_manager(|manager| manager.current_branch());
+    assert_eq!(branch.len(), 3, "the branch is untouched: {branch:?}");
+    assert!(
+        branch
+            .iter()
+            .any(|entry| entry["customType"] == "extension-state"),
+        "the extension state stays on the branch"
     );
 }
 
@@ -27068,6 +27131,61 @@ async fn a_reported_scale_slices_a_korean_transcript_to_its_charged_budget() {
     assert!(
         kept_reported < kept_unreported,
         "a reported scale fits the charged budget, not the guess"
+    );
+}
+
+// senpi#3447/#9737: a held switch admitted without a provider-reported usage stores no scale, so
+// its fallback reduction does not open the search above the budget on a default 1.0.
+#[tokio::test]
+async fn an_unreported_held_switch_does_not_open_the_scale_search() {
+    let session = keyed_test_session();
+    let mut primary = test_model();
+    primary.context_window = 1_000_000;
+    session.agent.set_model(primary);
+    session.with_session_manager_mut(|manager| {
+        for turn in 0..20 {
+            manager.append_message(json!({
+                "role": "user",
+                "content": format!("{turn} {}", "작업 기록 ".repeat(1_000)),
+                "timestamp": (turn * 2) as i64
+            }));
+            manager.append_message(reply_message("stop", (turn * 2 + 1) as i64));
+        }
+    });
+    session.rebuild_session_context().expect("context");
+    let mut target = test_model();
+    target.id = "small".to_owned();
+    target.context_window = 70_000;
+    session
+        .set_model(target.clone())
+        .await
+        .expect("held switch");
+    let pending = session.pending_model_switch().expect("pending");
+    assert_eq!(pending.model.id, "small");
+    assert!(
+        pending.switch_token_scale.is_none(),
+        "no provider usage reported a scale"
+    );
+    let measured = session_context_tokens(&session);
+    session
+        .reduce_for_switch_target(
+            &target,
+            crate::agent_session::SwitchFitCharge {
+                downswitch: true,
+                live_context_tokens: measured,
+                token_scale: pending.switch_token_scale,
+            },
+            true,
+        )
+        .expect("switch reduction");
+    let kept = session
+        .messages()
+        .iter()
+        .filter(|message| message.role() == "user")
+        .count();
+    assert_eq!(
+        kept, 9,
+        "the unreported budget plan stands instead of searching above it"
     );
 }
 

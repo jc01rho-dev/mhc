@@ -349,7 +349,11 @@ pub fn keep_recent_tokens_in_cut_units(
     charged_tokens: f64,
     keep_budget_tokens: f64,
 ) -> i64 {
-    let estimated_per_charged = if charged_tokens > 0.0 {
+    let estimated_per_charged = if charged_tokens.is_finite()
+        && charged_tokens > 0.0
+        && keep_budget_tokens.is_finite()
+        && keep_budget_tokens > 0.0
+    {
         keep_budget_tokens / charged_tokens
     } else {
         1.0
@@ -2421,6 +2425,27 @@ mod tests {
         );
         // A keep budget that rounds below one token still keeps one.
         assert_eq!(keep_recent_tokens_in_cut_units(2.0, 10_000.0, 1.0), 1);
+    }
+
+    #[test]
+    fn keep_recent_tokens_in_cut_units_ignores_an_unusable_ratio() {
+        // A charged figure that is absent, infinite or NaN, or a keep budget that is not a positive
+        // finite number, is no ratio at all: the keep budget stands unconverted.
+        for (charged, keep_budget) in [
+            (0.0, 25_000.0),
+            (f64::NAN, 25_000.0),
+            (f64::INFINITY, 25_000.0),
+            (25_000.0, 0.0),
+            (25_000.0, -1.0),
+            (25_000.0, f64::NAN),
+            (25_000.0, f64::INFINITY),
+        ] {
+            assert_eq!(
+                keep_recent_tokens_in_cut_units(20_000.0, charged, keep_budget),
+                20_000,
+                "charged {charged}, keep budget {keep_budget}"
+            );
+        }
     }
 
     fn assistant_response(stop_reason: &str, error_message: Option<&str>) -> AssistantMessage {

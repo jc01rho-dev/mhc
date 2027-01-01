@@ -696,7 +696,9 @@ pub struct PendingModelSwitch {
     pub persist_default: bool,
     pub requested_thinking_level: Option<ModelThinkingLevel>,
     pub notice: String,
-    pub switch_token_scale: f64,
+    /// Reported tokens per estimated token when a provider usage measured the context the switch
+    /// was admitted on (senpi#3447); `None` when the context is only estimated.
+    pub switch_token_scale: Option<f64>,
     /// The durable effect id of the RPC selection that admitted this held switch, if any (senpi#8714).
     pub effect_id: Option<String>,
 }
@@ -11817,8 +11819,8 @@ impl AgentSession {
                     downswitch: true,
                     live_context_tokens: measured,
                     // The compacted transcript has no reported usage yet: charge it at the ratio
-                    // the switch was admitted on (senpi#3447).
-                    token_scale: Some(pending.switch_token_scale),
+                    // the switch was admitted on (senpi#3447); an unreported admission passes none.
+                    token_scale: pending.switch_token_scale,
                 },
                 true,
             )?;
@@ -14139,7 +14141,8 @@ impl AgentSession {
             // ratio of estimated to charged tokens so a dense transcript is not left too small
             // to compact.
             let context = self.context_message_values()?;
-            let charged_tokens = charge_context_tokens(&context, pending.switch_token_scale) as f64;
+            let charged_tokens =
+                charge_context_tokens(&context, pending.switch_token_scale.unwrap_or(1.0)) as f64;
             let keep_budget_tokens =
                 crate::compaction::compaction::context_keep_budget_tokens(context.as_slice())
                     as f64;
@@ -17873,6 +17876,30 @@ impl AgentSession {
             .unwrap_or_else(|| self.switch_token_scale(charge.live_context_tokens))
     }
 
+    /// The ratio a held switch stores when a provider usage reported the live context
+    /// (senpi#3447); `None` for an estimated context, so a default `1.0` is never taken for a
+    /// reported scale (senpi#9737).
+    fn reported_switch_token_scale(&self, live_context_tokens: u64) -> Option<f64> {
+        if self.compacted_without_post_compaction_usage() {
+            return None;
+        }
+        let messages = self.context_message_values().ok()?;
+        if crate::compaction::compaction::estimate_context_tokens(messages.as_slice()).usage_tokens
+            == 0
+        {
+            return None;
+        }
+        let (summary_tokens, other_tokens) = context_token_parts(&messages);
+        if other_tokens == 0 {
+            return None;
+        }
+        let charged = crate::compaction::resolve_threshold_context_tokens(
+            live_context_tokens as f64,
+            (summary_tokens + other_tokens) as f64,
+        );
+        Some(((charged - summary_tokens as f64) / other_tokens as f64).max(1.0))
+    }
+
     fn switch_token_scale(&self, live_context_tokens: u64) -> f64 {
         let messages = self.context_message_values().unwrap_or_default();
         let (summary_tokens, other_tokens) = context_token_parts(&messages);
@@ -18403,7 +18430,8 @@ impl AgentSession {
                     persist_default,
                     requested_thinking_level,
                     notice: notice.clone(),
-                    switch_token_scale: self.switch_token_scale(charge.live_context_tokens),
+                    switch_token_scale: self
+                        .reported_switch_token_scale(charge.live_context_tokens),
                     effect_id: effect_id.map(str::to_owned),
                 }),
                 effect_id,
@@ -18540,7 +18568,8 @@ impl AgentSession {
                             persist_default,
                             requested_thinking_level,
                             notice: notice.clone(),
-                            switch_token_scale: self.switch_token_scale(charge.live_context_tokens),
+                            switch_token_scale: self
+                                .reported_switch_token_scale(charge.live_context_tokens),
                             effect_id: effect_id.map(str::to_owned),
                         }),
                         effect_id,
@@ -18771,7 +18800,8 @@ impl AgentSession {
                         persist_default: true,
                         requested_thinking_level: None,
                         notice: notice.clone(),
-                        switch_token_scale: self.switch_token_scale(charge.live_context_tokens),
+                        switch_token_scale: self
+                            .reported_switch_token_scale(charge.live_context_tokens),
                         effect_id: None,
                     }),
                     None,
@@ -19062,7 +19092,7 @@ impl AgentSession {
                     persist_default: false,
                     requested_thinking_level: None,
                     notice: "Resume compaction required before the first provider request".into(),
-                    switch_token_scale: 1.0,
+                    switch_token_scale: None,
                     effect_id: None,
                 }),
                 None,
