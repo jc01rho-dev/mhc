@@ -456,12 +456,12 @@ impl RpcChildHandle {
         };
         self.input_effects
             .send_with(command, |identified| {
-                write_command(
-                    self.client.as_ref(),
-                    identified.wire(),
-                    identified.kind.wire(),
-                )
-                .map_err(|error| {
+                let mut wire = identified.wire();
+                if identified.kind == InputCommandType::Steer {
+                    // A steer to a child that runs no turn starts one (omo fa3820adfe).
+                    wire["whenIdle"] = serde_json::json!("start");
+                }
+                write_command(self.client.as_ref(), wire, identified.kind.wire()).map_err(|error| {
                     let classified = input_write_error(error.clone());
                     *refused.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
                     classified

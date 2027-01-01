@@ -247,7 +247,7 @@ impl HostSessionHandle {
     /// `delivery.steer`: a settled turn keeps its outcome until the new run's agent_start
     /// (omo fa3820adfe); an unsettled one publishes the running status again.
     fn open_steer_turn(&self) -> Result<(), HostError> {
-        if !self.turn_settled.load(std::sync::atomic::Ordering::Acquire) {
+        if self.turn_settled.load(std::sync::atomic::Ordering::Acquire) {
             self.settled
                 .store(false, std::sync::atomic::Ordering::Release);
             self.teardown.publish_running()?;
