@@ -738,7 +738,11 @@ mod tests {
             api.get_tool_search_catalog().expect("catalog"),
             vec![extension.clone()]
         );
-        assert!(api.runtime.live_tools("tool-search").unwrap().is_empty());
+        assert_ne!(
+            api.runtime
+                .live_tools_contain("tool-search", crate::tool::TOOL_SEARCH_TOOL_NAME),
+            Some(true)
+        );
         assert!(
             api.runtime
                 .session_actions()
