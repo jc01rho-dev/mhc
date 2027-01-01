@@ -265,6 +265,14 @@ signal!(
     is_gemini4_argon_model,
     r"(?:^|[/@:._-])gemini[._-]?4[._-]argon(?:$|[/@:._-])"
 );
+// Neon id shapes in the generated catalogs (2026-12-29): gemini-4-neon with its -fast and :batch rows, the
+// google/ and chat: prefixed forms, their display names, and OpenRouter's rolling gemini-neon-latest,
+// which serves Gemini 4 Neon.
+signal!(
+    has_gemini4_neon_signal,
+    is_gemini4_neon_model,
+    r"(?:^|[/@:._-])gemini[._-]?(?:4[._-]neon|neon[._-]latest)(?:$|[/@:._-])"
+);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClaudeOpusVersion {
