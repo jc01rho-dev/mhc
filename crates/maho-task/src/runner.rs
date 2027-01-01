@@ -309,14 +309,15 @@ async fn stop(
     child: &mut tokio::process::Child,
     terminate: impl FnOnce(u32) -> std::io::Result<()> + Send + 'static,
 ) -> Option<ExitStatus> {
-    let ended = async {
+    let status = tokio::time::timeout(STOP_GRACE, async {
         if let Some(pid) = child.id() {
             // Off the runtime threads: on Windows this waits until the tree is ended.
             let _ = tokio::task::spawn_blocking(move || terminate(pid)).await;
         }
         child.wait().await.ok()
-    };
-    if let Ok(status) = tokio::time::timeout(STOP_GRACE, ended).await {
+    })
+    .await;
+    if let Ok(status) = status {
         return status;
     }
     let _ = child.start_kill();
