@@ -79,7 +79,7 @@ pub struct MonitorAwareGoalContinuation {
     /// `/goal-wake lanes`: periodic monitor turns are parked while a child lane is live (senpi d5c7a6d8b).
     goal_wake_mode: GoalWakeMode,
     /// A monitor wait this generation requested while the mode paused it.
-    suppressed_monitor_wait: bool,
+    pub(crate) suppressed_monitor_wait: bool,
     /// The next timer look at a channel that stalled, went silent or went away.
     pub channel_timer: Option<ArmedTimer>,
     /// Ends the time the sources of a restored wait have to report.
