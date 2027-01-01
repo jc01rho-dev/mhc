@@ -361,6 +361,14 @@ pub(crate) fn hold_session_file_with_identity(
         None => {
             ensure_dir(&directory)?;
             let mut record_json = serde_json::json!({"pid":identity.pid,"bootAtMs":identity.boot_at_ms,"processStartedAtMs":identity.process_started_at_ms,"cwd":cwd,"token":uuid::Uuid::new_v4().to_string()});
+            if let (Some(boot_id), Some(object)) =
+                (identity.boot_id.as_deref(), record_json.as_object_mut())
+            {
+                object.insert(
+                    "bootId".to_owned(),
+                    serde_json::Value::String(boot_id.to_owned()),
+                );
+            }
             if let (Some(endpoint), Some(object)) = (endpoint, record_json.as_object_mut()) {
                 for (key, value) in [
                     ("host_instance", &endpoint.host_instance),
