@@ -12,7 +12,7 @@ use senpi_desktop_core::keys::KeyName;
 
 use super::cgevent::modifier_flags;
 use super::held::{Held, KeyRoute};
-use super::keys::{key_code, post_key, update_modifier};
+use super::keys::{active_layout, chord_codes, post_key, update_modifier};
 
 pub(super) fn chord(
     source: &CGEventSource,
@@ -21,7 +21,8 @@ pub(super) fn chord(
     route: KeyRoute,
     check_stop: &dyn Fn() -> CoreResult<()>,
 ) -> CoreResult<()> {
-    press_chord(keys, check_stop, |code, down, flags| {
+    let codes = chord_codes(keys, &active_layout(source))?;
+    press_chord(&codes, check_stop, |code, down, flags| {
         post_key(source, held, code, None, down, flags, route)
     })
 }
@@ -31,20 +32,20 @@ pub(super) fn chord(
 /// already down are released in reverse, keeping the running modifier flags
 /// faithful, before the first error is reported.
 fn press_chord(
-    keys: &[KeyName],
+    codes: &[(KeyName, u16)],
     check_stop: &dyn Fn() -> CoreResult<()>,
     mut post: impl FnMut(u16, bool, CGEventFlags) -> CoreResult<()>,
 ) -> CoreResult<()> {
-    if keys.is_empty() {
+    if codes.is_empty() {
         return Err(DesktopError::invalid_key("key chord must not be empty"));
     }
     let mut active = Modifiers::default();
     let mut down = 0;
     let mut pressed = Ok(());
-    for &key in keys {
+    for &(key, code) in codes {
         pressed = check_stop().and_then(|()| {
             update_modifier(&mut active, key, true);
-            post(key_code(key)?, true, modifier_flags(active))
+            post(code, true, modifier_flags(active))
         });
         if pressed.is_err() {
             break;
@@ -53,9 +54,9 @@ fn press_chord(
         thread::sleep(Duration::from_millis(8));
     }
     let mut released = Ok(());
-    for &key in keys[..down].iter().rev() {
+    for &(key, code) in codes[..down].iter().rev() {
         update_modifier(&mut active, key, false);
-        let up = key_code(key).and_then(|code| post(code, false, modifier_flags(active)));
+        let up = post(code, false, modifier_flags(active));
         if released.is_ok() {
             released = up;
         }
@@ -81,10 +82,15 @@ mod tests {
     use senpi_desktop_core::keys::KeyName;
 
     use super::press_chord;
+    use crate::input::keys::chord_codes;
     use crate::skylight::{mark_sent, reporting_partial};
 
     const META: u16 = 55;
     const V: u16 = 9;
+
+    fn codes(keys: &[KeyName]) -> Vec<(KeyName, u16)> {
+        chord_codes(keys, &|_, _| None).expect("US chord codes")
+    }
 
     fn proceed() -> CoreResult<()> {
         Ok(())
@@ -106,7 +112,7 @@ mod tests {
             }
         };
         let error = press_chord(
-            &[KeyName::Meta, KeyName::Char('v')],
+            &codes(&[KeyName::Meta, KeyName::Char('v')]),
             &check_stop,
             |code, down, _| {
                 posted.borrow_mut().push((code, down));
@@ -127,7 +133,7 @@ mod tests {
             Ok(())
         };
         press_chord(
-            &[KeyName::Meta, KeyName::Char('v')],
+            &codes(&[KeyName::Meta, KeyName::Char('v')]),
             &check_stop,
             |code, down, _| {
                 posted.borrow_mut().push((code, down));
@@ -147,17 +153,21 @@ mod tests {
     fn refused_chord(refuse_at: usize) -> DesktopError {
         let events = Cell::new(0);
         reporting_partial(|| {
-            press_chord(&[KeyName::Meta, KeyName::Char('v')], &proceed, |_, _, _| {
-                let index = events.get();
-                events.set(index + 1);
-                if index == refuse_at {
-                    return Err(DesktopError::background_unavailable(
-                        "window 41 did not become its application's key window; nothing was sent",
-                    ));
-                }
-                mark_sent();
-                Ok(())
-            })
+            press_chord(
+                &codes(&[KeyName::Meta, KeyName::Char('v')]),
+                &proceed,
+                |_, _, _| {
+                    let index = events.get();
+                    events.set(index + 1);
+                    if index == refuse_at {
+                        return Err(DesktopError::background_unavailable(
+                            "window 41 did not become its application's key window; nothing was sent",
+                        ));
+                    }
+                    mark_sent();
+                    Ok(())
+                },
+            )
         })
         .unwrap_err()
     }

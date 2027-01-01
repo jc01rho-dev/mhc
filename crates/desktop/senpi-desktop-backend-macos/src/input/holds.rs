@@ -121,10 +121,7 @@ impl MacInput {
         control: &HoldControl<'_>,
         operation: impl FnOnce(&mut Self) -> CoreResult<()>,
     ) -> CoreResult<()> {
-        let codes = held_keys
-            .iter()
-            .map(|&key| keys::key_code(key).map(|code| (key, code)))
-            .collect::<CoreResult<Vec<_>>>()?;
+        let codes = keys::chord_codes(held_keys, &keys::active_layout(&self.source))?;
         with_held(
             &mut (self, Modifiers::default()),
             &codes,

@@ -23,7 +23,7 @@ const GLOBAL_ONLY: StopPolicy = StopPolicy {
 };
 
 fn hotkey(chord: &str) -> Result<Hotkey, StopPathError> {
-    Hotkey::parse(&Chord::parse(chord).unwrap())
+    Hotkey::parse_with(&Chord::parse(chord).unwrap(), &|_, _| None)
 }
 
 fn shared(chord: &str) -> (Shared, Arc<FakeClock>) {
@@ -67,6 +67,19 @@ fn a_chord_with_other_keys_maps_their_macos_keycodes() {
     let chord = hotkey("shift+f12").unwrap();
     assert!(chord.matches_hotkey(111, SHIFT));
     assert!(!chord.matches_hotkey(111, 0));
+}
+
+#[test]
+fn a_letter_chord_follows_the_active_layout() {
+    let azerty = |code: u16, _command: bool| match code {
+        0 => Some('q'),
+        12 => Some('a'),
+        _ => None,
+    };
+    let chord = Chord::parse("cmd+a").unwrap();
+    let hotkey = Hotkey::parse_with(&chord, &azerty).unwrap();
+    assert!(hotkey.matches_hotkey(12, COMMAND));
+    assert!(!hotkey.matches_hotkey(0, COMMAND));
 }
 
 #[test]

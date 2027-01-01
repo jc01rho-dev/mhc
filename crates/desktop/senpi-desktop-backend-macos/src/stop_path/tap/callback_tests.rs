@@ -57,7 +57,7 @@ fn callback(shared: &Shared, kind: u32, enabled: &Cell<u32>) {
 fn shared(supervisor: Arc<Supervisor>) -> Shared {
     Shared::new(
         supervisor,
-        Hotkey::parse(&Chord::parse(DEFAULT_STOP_CHORD).unwrap()).unwrap(),
+        Hotkey::parse_with(&Chord::parse(DEFAULT_STOP_CHORD).unwrap(), &|_, _| None).unwrap(),
     )
     .unwrap()
 }
