@@ -131,7 +131,7 @@ impl SocketEventSinkActor {
                         queue
                             .sole_entry()
                             .filter(|entry| entry.demoted_line.is_some())
-                            .and_then(|_| next_whole_at)
+                            .and(next_whole_at)
                             .map(|at| at.saturating_duration_since(tokio::time::Instant::now()))
                             .filter(|wait| !wait.is_zero())
                     };

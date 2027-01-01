@@ -31,9 +31,7 @@ pub fn queued_input_json(
 /// there.
 fn without_repeated_message(record: &mut serde_json::Value) {
     if record.get("type").and_then(serde_json::Value::as_str) != Some("message_update")
-        || !record
-            .get("message")
-            .is_some_and(|message| !message.is_null())
+        || record.get("message").is_none_or(serde_json::Value::is_null)
     {
         return;
     }
