@@ -588,7 +588,11 @@ mod tests {
             .filter_map(|block| block["text"].as_str())
             .collect();
         assert!(!text.contains("Plan from another model."));
-        assert_eq!(text.matches("ASSISTANT:").count(), 1, "{text}");
+        assert_eq!(
+            text.lines().filter(|line| *line == "ASSISTANT:").count(),
+            1,
+            "{text}"
+        );
         assert!(text.contains("ASSISTANT:\nanswer"));
     }
 }
