@@ -884,6 +884,33 @@ impl PermissionService {
     pub fn get_approved(&self) -> Ruleset {
         self.approved.borrow().clone()
     }
+    /// This run's answers the store has not taken yet (senpi `getSessionApproved`): a reload carries
+    /// them over and the shutdown append retries them.
+    pub fn session_approved(&self) -> Ruleset {
+        let current = self.approved.borrow();
+        current
+            .get(self.persisted_approved_count.get()..)
+            .unwrap_or_default()
+            .to_vec()
+    }
+    /// These answers are in the project's store now, which every decision re-reads. Their copies here
+    /// go, so that a rule a person removes from the store asks again in the session that gave the
+    /// answer, too (senpi#8870).
+    pub fn answers_stored(&mut self, rules: &[Rule]) {
+        if rules.is_empty() {
+            return;
+        }
+        let persisted = self.persisted_approved_count.get();
+        let mut current = self.approved.borrow_mut();
+        let mut local = current.get(persisted..).unwrap_or_default().to_vec();
+        local.retain(|rule| {
+            !rules.iter().any(|stored| {
+                stored.permission == rule.permission && stored.pattern == rule.pattern
+            })
+        });
+        current.truncate(persisted);
+        current.extend(local);
+    }
     /// Takes over the answers the service before this one still holds for the same store; a
     /// re-read of the store leaves them alone and a rule the store already holds is not copied
     /// twice (senpi#8870).
