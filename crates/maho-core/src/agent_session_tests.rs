@@ -34846,6 +34846,49 @@ async fn blocked_by_history_counts_the_same_input_refused_twice_only_once() {
     session.dispose().await;
 }
 
+/// senpi#9847: a wake's refusal records the wake's own text, not the user message that opened the turn before it, so
+/// two refused wakes are two different inputs and the history is held.
+#[tokio::test]
+async fn a_refused_wake_records_its_own_text_not_the_user_message_before_it() {
+    let (session, _provider) = ledger_session(vec![
+        maho_ai::providers::faux::faux_assistant_message("answered", Default::default()).into(),
+        refusal_response().into(),
+        refusal_response().into(),
+    ]);
+    session
+        .prompt("task", PromptOptions::default())
+        .await
+        .expect("task");
+    for (index, wake) in ["job one finished", "job two finished"]
+        .into_iter()
+        .enumerate()
+    {
+        session
+            .send_custom_message(
+                wake_custom_message(wake),
+                maho_ext_api::SendMessageOptions {
+                    trigger_turn: true,
+                    deliver_as: None,
+                },
+            )
+            .await
+            .expect("wake accepted");
+        tokio::time::timeout(std::time::Duration::from_secs(5), session.wait_for_idle())
+            .await
+            .expect("the wake turn settles");
+        if index == 0 {
+            assert_eq!(session.blocked_by_history(), None);
+        } else {
+            assert_eq!(
+                session.blocked_by_history().map(|blocked| blocked.refusals),
+                Some(2)
+            );
+        }
+    }
+    assert!(held_by_history(&session));
+    session.dispose().await;
+}
+
 #[tokio::test]
 async fn blocked_by_history_is_cleared_by_an_answered_turn() {
     let (session, _provider) = ledger_session(vec![

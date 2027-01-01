@@ -456,6 +456,20 @@ fn get_session_context_settings(path: &[&Value]) -> ContextSettings {
     }
 }
 
+/// Whether `message` opens a turn. A person's message always does. A message an extension sent does once the turn before
+/// it has ended: that is a wake, such as a finished job's notice (senpi#9847). Inside a turn it only accompanies the
+/// turn.
+fn opens_turn(role: &str, turn_ended: bool) -> bool {
+    role == "user" || (role == "custom" && turn_ended)
+}
+
+/// One turn of the conversation: `messages[start..end]`, refused when a policy refusal ended it.
+struct RefusalTurn {
+    start: usize,
+    end: usize,
+    refused: bool,
+}
+
 fn message_role(message: &Value) -> &str {
     message
         .get("role")
@@ -488,31 +502,17 @@ fn assistant_answers(message: &Value) -> bool {
     }
 }
 
-/// senpi policy-refusal-exchange.ts `refusedTurnIndexes` (senpi#7989): indexes of every message in a
-/// turn a provider policy refusal ended - from the input that started the turn to the next input,
-/// tool calls with their results. Replaying the refused input makes every later request refused
-/// again, on any model, so no request, compaction or summary may carry it. The refusal is recognized
-/// from the recorded message alone, so a session written before the refusal was marked recovers on
-/// load. Only user/assistant/toolResult roles are exchange messages; a wake (a custom message that
-/// opened a turn, or that followed an unanswered one) is input too (senpi#9847).
-pub fn refused_turn_indexes<M: Borrow<Value>>(messages: &[M]) -> std::collections::HashSet<usize> {
-    struct Turn {
-        start: usize,
-        end: usize,
-        refused: bool,
-    }
-    let mut turns: Vec<Turn> = Vec::new();
+fn turns_of<M: Borrow<Value>>(messages: &[M]) -> Vec<RefusalTurn> {
+    let mut turns = Vec::new();
     let mut start = 0usize;
     let mut refused = false;
-    let mut turn_ended = false;
+    // Nothing has ended a turn before the first message, so a wake at the front opens its own.
+    let mut turn_ended = true;
     for (index, message) in messages.iter().enumerate() {
         let message: &Value = message.borrow();
         let role = message_role(message);
-        // A person's message always opens a turn. A message an extension sent does once the turn before it
-        // has ended: that is a wake, such as a finished job's notice (senpi#9847). Inside a turn it only
-        // accompanies the turn.
-        if role == "user" || (role == "custom" && turn_ended) {
-            turns.push(Turn {
+        if opens_turn(role, turn_ended) {
+            turns.push(RefusalTurn {
                 start,
                 end: index,
                 refused,
@@ -521,20 +521,42 @@ pub fn refused_turn_indexes<M: Borrow<Value>>(messages: &[M]) -> std::collection
             refused = false;
             turn_ended = false;
         } else if role == "assistant" {
-            refused = refused || is_classifier_refusal_json(message);
+            refused |= is_classifier_refusal_json(message);
             turn_ended = assistant_answers(message);
-        } else if role == "compactionSummary" {
+        } else if matches!(role, "compactionSummary" | "branchSummary") {
             // What the summary replaced has ended; a wake kept right behind it is the input of its own turn.
             turn_ended = true;
         }
     }
-    turns.push(Turn {
+    turns.push(RefusalTurn {
         start,
         end: messages.len(),
         refused,
     });
+    turns
+}
+
+/// The wakes that opened the turn at `start`: several can be delivered as one input.
+fn input_end<M: Borrow<Value>>(messages: &[M], start: usize) -> usize {
+    let mut end = start;
+    while messages
+        .get(end)
+        .is_some_and(|message| message_role(message.borrow()) == "custom")
+    {
+        end += 1;
+    }
+    end
+}
+
+/// senpi policy-refusal-exchange.ts `refusedTurnIndexes` (senpi#7989, senpi#9847): indexes of every message in a
+/// turn a provider policy refusal ended - from the input that started the turn to the next input, tool calls with
+/// their results. Replaying the refused input makes every later request refused again, on any model, so no request,
+/// compaction or summary may carry it. The refusal is recognized from the recorded message alone, so a session
+/// written before the refusal was marked recovers on load. Only user/assistant/toolResult roles are exchange messages;
+/// a wake (a custom message that opened a turn, or that followed an unanswered one) is input too (senpi#9847).
+pub fn refused_turn_indexes<M: Borrow<Value>>(messages: &[M]) -> std::collections::HashSet<usize> {
     let mut indexes = std::collections::HashSet::new();
-    for turn in &turns {
+    for turn in turns_of(messages) {
         if !turn.refused {
             continue;
         }
@@ -563,6 +585,39 @@ pub fn refused_turn_indexes<M: Borrow<Value>>(messages: &[M]) -> std::collection
         }
     }
     indexes
+}
+
+/// The text of the input that opened the newest turn, for telling two refused inputs apart (senpi#9847). Wakes
+/// delivered together opened the turn as one input, so their texts are read together.
+pub fn newest_turn_input<M: Borrow<Value>>(messages: &[M]) -> String {
+    let start = turns_of(messages).last().map_or(0, |turn| turn.start);
+    let Some(first) = messages.get(start).map(Borrow::borrow) else {
+        return String::new();
+    };
+    let end = match message_role(first) {
+        "user" => start + 1,
+        "custom" => input_end(messages, start),
+        _ => return String::new(),
+    };
+    let mut text = String::new();
+    for message in messages.iter().take(end).skip(start) {
+        let message: &Value = message.borrow();
+        if !matches!(message_role(message), "user" | "custom") {
+            return String::new();
+        }
+        match message.get("content") {
+            Some(Value::String(part)) => text.push_str(part),
+            Some(Value::Array(parts)) => text.extend(parts.iter().map(|part| {
+                if part.get("type").and_then(Value::as_str) == Some("text") {
+                    part.get("text").and_then(Value::as_str).unwrap_or_default()
+                } else {
+                    ""
+                }
+            })),
+            _ => {}
+        }
+    }
+    text
 }
 
 /// The refusal a recorded assistant message carries, read from its provider fields only: typed
@@ -11259,6 +11314,153 @@ mod policy_refusal_exchange_tests {
             .filter(|index| refused.contains(index))
             .collect::<Vec<_>>();
         assert_eq!(ordered, [2, 3]);
+    }
+
+    /// senpi#9847: a wake an extension sends after the turn before it has ended opens a turn of its own, so a refusal
+    /// that ends that turn takes the wake out, not the task before it.
+    #[test]
+    fn a_refused_wake_leaves_the_turn_before_it_alone() {
+        let messages = [
+            user("task"),
+            assistant("answer"),
+            json!({"role": "custom", "customType": "job", "content": "job finished", "display": true, "timestamp": 3}),
+            refusal(),
+            user("next"),
+        ];
+        let refused = refused_turn_indexes(&messages);
+        let ordered = (0..messages.len())
+            .filter(|index| refused.contains(index))
+            .collect::<Vec<_>>();
+        assert_eq!(ordered, [2, 3]);
+    }
+
+    /// A wake delivered inside a turn only accompanies it: the turn's input is the person's message.
+    #[test]
+    fn a_wake_inside_a_turn_does_not_open_one() {
+        let messages = [
+            user("task"),
+            json!({"role": "custom", "customType": "job", "content": "job finished", "display": true, "timestamp": 2}),
+            refusal(),
+        ];
+        let refused = refused_turn_indexes(&messages);
+        let ordered = (0..messages.len())
+            .filter(|index| refused.contains(index))
+            .collect::<Vec<_>>();
+        assert_eq!(ordered, [0, 2]);
+    }
+
+    /// A wake delivered while a tool call is still running only accompanies the turn: the turn stays open across the
+    /// tool result, so the wake neither opens a turn nor becomes its input.
+    #[test]
+    fn a_wake_while_a_tool_call_runs_does_not_open_a_turn() {
+        let messages = [
+            user("task"),
+            json!({"role": "assistant", "content": [{"type": "toolCall", "id": "t", "name": "read", "arguments": {}}], "stopReason": "toolUse", "timestamp": 1}),
+            json!({"role": "toolResult", "toolCallId": "t", "content": [], "timestamp": 2}),
+            json!({"role": "custom", "customType": "job", "content": "job finished", "timestamp": 3}),
+            refusal(),
+        ];
+        let refused = refused_turn_indexes(&messages);
+        let ordered = (0..messages.len())
+            .filter(|index| refused.contains(index))
+            .collect::<Vec<_>>();
+        assert_eq!(ordered, [0, 1, 2, 4]);
+        assert_eq!(newest_turn_input(&messages), "task");
+    }
+
+    /// Several wakes delivered as one input are marked whole when the turn they opened is refused.
+    #[test]
+    fn the_wakes_that_opened_a_refused_turn_are_marked_whole() {
+        let messages = [
+            user("task"),
+            assistant("answer"),
+            json!({"role": "custom", "customType": "a", "content": "first", "timestamp": 2}),
+            json!({"role": "custom", "customType": "b", "content": "second", "timestamp": 3}),
+            refusal(),
+        ];
+        let refused = refused_turn_indexes(&messages);
+        let ordered = (0..messages.len())
+            .filter(|index| refused.contains(index))
+            .collect::<Vec<_>>();
+        assert_eq!(ordered, [2, 3, 4]);
+    }
+
+    /// What a compaction summary replaced has ended: a wake kept right behind it is the input of its own turn.
+    #[test]
+    fn a_wake_right_after_a_compaction_summary_opens_its_own_turn() {
+        let messages = [
+            user("task"),
+            json!({"role": "compactionSummary", "summary": "s", "tokensBefore": 1, "timestamp": 2}),
+            json!({"role": "custom", "customType": "job", "content": "job finished", "timestamp": 3}),
+            refusal(),
+        ];
+        let refused = refused_turn_indexes(&messages);
+        let ordered = (0..messages.len())
+            .filter(|index| refused.contains(index))
+            .collect::<Vec<_>>();
+        assert_eq!(ordered, [2, 3]);
+    }
+
+    /// A summary message that opens the conversation has ended what it replaced: the wake behind it opens its own
+    /// turn, and a refusal that ends that turn takes the wake out.
+    #[test]
+    fn a_wake_after_a_leading_branch_summary_opens_its_own_turn() {
+        let messages = [
+            json!({"role": "branchSummary", "summary": "s", "fromId": "x", "timestamp": 0}),
+            json!({"role": "custom", "customType": "job", "content": "job finished", "timestamp": 1}),
+            refusal(),
+        ];
+        let refused = refused_turn_indexes(&messages);
+        let ordered = (0..messages.len())
+            .filter(|index| refused.contains(index))
+            .collect::<Vec<_>>();
+        assert_eq!(ordered, [1, 2]);
+        assert_eq!(newest_turn_input(&messages), "job finished");
+    }
+
+    /// A wake at the front of the conversation has no turn before it to join: it opens its own.
+    #[test]
+    fn a_leading_wake_opens_a_turn_and_is_marked_with_its_refusal() {
+        let messages = [
+            json!({"role": "custom", "customType": "job", "content": "job finished", "timestamp": 0}),
+            refusal(),
+        ];
+        let refused = refused_turn_indexes(&messages);
+        assert_eq!(refused, [0, 1].into_iter().collect());
+        assert_eq!(newest_turn_input(&messages), "job finished");
+    }
+
+    /// Several wakes delivered together are one input, so the streak reads all of their texts.
+    #[test]
+    fn newest_turn_input_reads_the_wakes_delivered_as_one_input() {
+        let messages = [
+            user("earlier"),
+            assistant("answer"),
+            json!({"role": "custom", "customType": "a", "content": "first ", "timestamp": 2}),
+            json!({"role": "custom", "customType": "b", "content": "second", "timestamp": 3}),
+            refusal(),
+        ];
+        assert_eq!(newest_turn_input(&messages), "first second");
+    }
+
+    /// The streak tells two refused inputs apart by the input that opened the newest turn, wake included.
+    #[test]
+    fn newest_turn_input_names_the_input_that_opened_the_newest_turn() {
+        let messages = [
+            user("earlier"),
+            assistant("answer"),
+            user("flagged"),
+            refusal(),
+        ];
+        assert_eq!(newest_turn_input(&messages), "flagged");
+        let woke = [
+            user("earlier"),
+            assistant("answer"),
+            json!({"role": "custom", "customType": "job", "content": [{"type": "text", "text": "job "}, {"type": "image", "data": "x", "mimeType": "image/png"}, {"type": "text", "text": "finished"}], "timestamp": 2}),
+            refusal(),
+        ];
+        assert_eq!(newest_turn_input(&woke), "job finished");
+        assert_eq!(newest_turn_input::<Value>(&[]), "");
     }
 
     /// A complete reply that merely mentions the classifier wording is ordinary content.
