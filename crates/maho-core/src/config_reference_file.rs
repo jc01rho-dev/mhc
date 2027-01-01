@@ -175,6 +175,7 @@ mod userns {
         if entries.len() > MAX_ATTESTED {
             return false;
         }
+        let mut seen = std::collections::HashSet::new();
         let mut found = false;
         for entry in &entries {
             let Some(pair) = entry.as_array().filter(|pair| pair.len() == 2) else {
@@ -186,8 +187,11 @@ mod userns {
             if !normalized_absolute(name) || !valid_identity(attested) {
                 return false;
             }
+            if !seen.insert(name) {
+                return false;
+            }
             if name == path {
-                if found || attested != identity {
+                if attested != identity {
                     return false;
                 }
                 found = true;
@@ -213,6 +217,24 @@ mod userns {
         overflow.trim() == uid.to_string()
     }
 
+    /// The attestation, one-user mapping and overflow-uid decision with the procfs values passed in,
+    /// so the ancestor and directory boundaries are testable without a user namespace.
+    pub(super) fn attested_overflow_owner(
+        raw_roots: &str,
+        ancestor: Option<&Path>,
+        stat: &std::fs::Metadata,
+        uid_map: &str,
+        overflow: &str,
+    ) -> bool {
+        let (Some(path), true) = (ancestor.and_then(Path::to_str), stat.is_dir()) else {
+            return false;
+        };
+        let identity = format!("{}:{}", stat.dev(), stat.ino());
+        attests_directory(raw_roots, path, &identity)
+            && maps_one_user(uid_map)
+            && overflow_uid_matches(overflow, stat.uid())
+    }
+
     /// senpi `attestsDirectory` plus the two procfs reads: the launcher attested this directory's host
     /// identity, the namespace maps one user, and the file owner is that namespace's overflow uid.
     pub(super) fn trusted_overflow_owner(
@@ -220,20 +242,13 @@ mod userns {
         path: &Path,
         stat: &std::fs::Metadata,
     ) -> bool {
-        let (Some(path), true) = (path.to_str(), stat.is_dir()) else {
-            return false;
-        };
-        let identity = format!("{}:{}", stat.dev(), stat.ino());
-        if !attests_directory(raw_roots, path, &identity) {
-            return false;
-        }
         let (Ok(uid_map), Ok(overflow)) = (
             std::fs::read_to_string("/proc/self/uid_map"),
             std::fs::read_to_string("/proc/sys/kernel/overflowuid"),
         ) else {
             return false;
         };
-        maps_one_user(&uid_map) && overflow_uid_matches(&overflow, stat.uid())
+        attested_overflow_owner(raw_roots, Some(path), stat, &uid_map, &overflow)
     }
 }
 
@@ -529,6 +544,8 @@ mod tests {
             serde_json::json!([["/other", attested]]).to_string(),
             serde_json::json!([[path, attested], null]).to_string(),
             serde_json::json!([[path, attested], [path, attested]]).to_string(),
+            serde_json::json!([["/other", attested], ["/other", "1:2"], [path, attested]])
+                .to_string(),
             serde_json::json!([["relative", attested]]).to_string(),
             serde_json::json!([["/a//b", attested]]).to_string(),
             serde_json::json!([["/a/", attested]]).to_string(),
@@ -555,6 +572,64 @@ mod tests {
         assert!(!maps_one_user("1000 1000 1 5"));
         assert!(overflow_uid_matches("65534\n", 65534));
         assert!(!overflow_uid_matches("65533\n", 65534));
+    }
+
+    /// senpi#9823: only an attested directory owned by the overflow uid of a one-user namespace is
+    /// trusted; a regular file, a missing ancestor and each unmet condition keep the refusal.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_overflow_owner_is_trusted_only_for_an_attested_directory() {
+        use super::userns::{attested_overflow_owner, trusted_overflow_owner};
+        use std::os::unix::fs::MetadataExt;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("cfg");
+        std::fs::create_dir(&dir).expect("mkdir");
+        let file = dir.join("key");
+        std::fs::write(&file, "value").expect("write");
+        let dir_stat = std::fs::symlink_metadata(&dir).expect("stat");
+        let file_stat = std::fs::symlink_metadata(&file).expect("stat");
+        let dir_path = dir.to_str().expect("utf8 path");
+        let file_path = file.to_str().expect("utf8 path");
+        let dir_identity = format!("{}:{}", dir_stat.dev(), dir_stat.ino());
+        let file_identity = format!("{}:{}", file_stat.dev(), file_stat.ino());
+        let dir_proof = serde_json::json!([[dir_path, dir_identity]]).to_string();
+        let file_proof = serde_json::json!([[file_path, file_identity]]).to_string();
+        let uid_map = "1000 1000 1\n";
+        let overflow = dir_stat.uid().to_string();
+        let other_uid = dir_stat.uid().wrapping_add(1).to_string();
+        assert!(attested_overflow_owner(
+            &dir_proof,
+            Some(&dir),
+            &dir_stat,
+            uid_map,
+            &overflow
+        ));
+        assert!(!attested_overflow_owner(
+            &dir_proof, None, &dir_stat, uid_map, &overflow
+        ));
+        assert!(!attested_overflow_owner(
+            &dir_proof,
+            Some(&dir),
+            &dir_stat,
+            "0 0 4294967295",
+            &overflow
+        ));
+        assert!(!attested_overflow_owner(
+            &dir_proof,
+            Some(&dir),
+            &dir_stat,
+            uid_map,
+            &other_uid
+        ));
+        assert!(!attested_overflow_owner(
+            &file_proof,
+            Some(&file),
+            &file_stat,
+            uid_map,
+            &file_stat.uid().to_string()
+        ));
+        assert!(!trusted_overflow_owner(&file_proof, &file, &file_stat));
+        assert!(!trusted_overflow_owner(&dir_proof, &dir, &file_stat));
     }
 
     #[test]

@@ -89,13 +89,14 @@ pub async fn live_holders(
                 }
                 LockState::Held(Some(holder), unproven) => (holder.pid, unproven),
             };
-            last_held = Some((pid, unproven));
             // A record changed or removed between the identity probe and its read is evaluated again,
             // never reported without the endpoint it carried (a holder without `host_instance` is taken
-            // for a standalone terminal).
+            // for a standalone terminal). A record that is gone on the last attempt is no holder at all.
             let Some(raw) = read_lease_text(&path)? else {
+                last_held = None;
                 continue;
             };
+            last_held = Some((pid, unproven));
             if before.as_deref() != Some(raw.as_str()) {
                 continue;
             }
@@ -249,7 +250,17 @@ mod tests {
     -> Result<()> {
         let dir = tempfile::tempdir()?;
         let file = dir.path().join("session.jsonl");
-        let _hold = hold_session_file(&file, "s", "/work", false)?;
+        let _hold = hold_session_file_with_endpoint(
+            &file,
+            "s",
+            "/work",
+            false,
+            Some(&SessionHolderEndpoint {
+                host_instance: Some("host-before".into()),
+                host_socket: Some("/host.sock".into()),
+                host_daemon_dir: None,
+            }),
+        )?;
         let (record, boot_at_ms) = holder_record(&file)?;
         let original: Value = serde_json::from_str(&std::fs::read_to_string(&record)?)?;
         let changes = Arc::new(AtomicUsize::new(0));
@@ -268,7 +279,52 @@ mod tests {
         assert_eq!(holders.len(), 1);
         assert_eq!(holders[0].pid, std::process::id());
         assert_eq!(holders[0].host_instance, None);
+        assert_eq!(holders[0].host_socket, None);
         assert_eq!(holders[0].cwd, None);
+        Ok(())
+    }
+
+    /// senpi#9943: a record that changes once during the probe is re-read and reported with the
+    /// endpoint labels it settled on, not with the labels read before it changed.
+    #[tokio::test]
+    async fn a_holder_whose_record_changed_once_is_reported_with_its_settled_endpoint() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("session.jsonl");
+        let _hold = hold_session_file_with_endpoint(
+            &file,
+            "s",
+            "/work",
+            false,
+            Some(&SessionHolderEndpoint {
+                host_instance: Some("host-before".into()),
+                host_socket: Some("/before.sock".into()),
+                host_daemon_dir: None,
+            }),
+        )?;
+        let (record, boot_at_ms) = holder_record(&file)?;
+        let original: Value = serde_json::from_str(&std::fs::read_to_string(&record)?)?;
+        let changes = Arc::new(AtomicUsize::new(0));
+        let changes_for_probe = Arc::clone(&changes);
+        let probes = ChangingProbes {
+            boot_at_ms,
+            on_probe: Box::new(move || {
+                if changes_for_probe.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let mut changed = original.clone();
+                    changed["host_instance"] = Value::from("host-after");
+                    changed["host_socket"] = Value::from("/after.sock");
+                    changed["cwd"] = Value::from("/after");
+                    let _ = std::fs::write(&record, changed.to_string());
+                }
+            }),
+        };
+        let holders = live_session_holders(&file, "s", &probes).await?;
+        assert_eq!(changes.load(Ordering::SeqCst), 2);
+        assert_eq!(holders.len(), 1);
+        assert_eq!(holders[0].pid, std::process::id());
+        assert_eq!(holders[0].host_instance.as_deref(), Some("host-after"));
+        assert_eq!(holders[0].host_socket.as_deref(), Some("/after.sock"));
+        assert_eq!(holders[0].cwd.as_deref(), Some("/after"));
         Ok(())
     }
 
@@ -286,6 +342,36 @@ mod tests {
             }),
         };
         assert!(live_session_holders(&file, "s", &probes).await?.is_empty());
+        Ok(())
+    }
+
+    /// senpi#9943: a record that changes for the first two attempts and is released during the last
+    /// probe is gone, not a holder reported without its endpoint labels.
+    #[tokio::test]
+    async fn a_holder_whose_record_is_released_on_the_last_probe_is_not_reported() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("session.jsonl");
+        let _hold = hold_session_file(&file, "s", "/work", false)?;
+        let (record, boot_at_ms) = holder_record(&file)?;
+        let original: Value = serde_json::from_str(&std::fs::read_to_string(&record)?)?;
+        let changes = Arc::new(AtomicUsize::new(0));
+        let changes_for_probe = Arc::clone(&changes);
+        let probes = ChangingProbes {
+            boot_at_ms,
+            on_probe: Box::new(move || {
+                let count = changes_for_probe.fetch_add(1, Ordering::SeqCst) + 1;
+                if count < HOLDER_READ_ATTEMPTS {
+                    let mut changed = original.clone();
+                    changed["changingRead"] = Value::from(count);
+                    let _ = std::fs::write(&record, changed.to_string());
+                } else {
+                    let _ = std::fs::remove_file(&record);
+                }
+            }),
+        };
+        let holders = live_session_holders(&file, "s", &probes).await?;
+        assert_eq!(changes.load(Ordering::SeqCst), HOLDER_READ_ATTEMPTS);
+        assert!(holders.is_empty());
         Ok(())
     }
 

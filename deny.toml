@@ -66,9 +66,6 @@ ignore = [
 
     # RUSTSEC-2026-0620 (curve25519-dalek 4.1.3 via ed25519-dalek 2.2.0): AVX-512 backend scalar multiplication bug.
     { id = "RUSTSEC-2026-0620", reason = "on 4.0.0-4.1.3 the AVX-512 backend needs a nightly compiler plus avx512ifma/avx512vl at runtime; mhc builds on the stable toolchain pinned in rust-toolchain.toml, so the backend is never compiled in. The fix exists only in 5.1.0, which ed25519-dalek 2.x (requires ^4) cannot use; remove this entry when ed25519-dalek moves to curve25519-dalek 5" },
-
-    # RUSTSEC-2026-0752 (zbus 5.19.2 pinned by the desktop backends): only a D-Bus service that registers or looks up objects while answering calls can deadlock; mhc uses zbus only as a client (proxies and portal calls) and never registers objects on the bus. Tracked for the next workspace pin bump (patched 5.19.3).
-    { id = "RUSTSEC-2026-0752", reason = "mhc's desktop backends use zbus only as a D-Bus client (proxies and portal calls), never as a service that registers or looks up objects while answering calls; tracked for the next workspace pin bump (patched 5.19.3)" },
 ]
 
 [licenses]
