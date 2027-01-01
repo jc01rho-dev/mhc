@@ -321,7 +321,7 @@ pub fn send_completion_notice(
 /// senpi#9454: an aborted foreground command whose programs may still be running tells the next
 /// turn, because the turn that was stopped has already answered.
 pub fn notice_aborted_programs(
-    details: Option<&Value>,
+    details: Option<&serde_json::Map<String, Value>>,
     delivery_active: bool,
     sender: &Arc<ExtensionApi>,
 ) {
@@ -1773,7 +1773,7 @@ mod tests {
             "bash_id": "term-7",
             "aborted_programs_may_remain": "programs the command started may still be running",
         });
-        notice_aborted_programs(Some(&details), true, &api);
+        notice_aborted_programs(details.as_object(), true, &api);
         let sent = sent.lock().unwrap();
         assert_eq!(sent.len(), 1);
         let (message, options) = &sent[0];
@@ -1802,9 +1802,9 @@ mod tests {
             "bash_id": "term-7",
             "aborted_programs_may_remain": "programs the command started may still be running",
         });
-        notice_aborted_programs(Some(&details), false, &api);
+        notice_aborted_programs(details.as_object(), false, &api);
         notice_aborted_programs(None, true, &api);
-        notice_aborted_programs(Some(&json!({"bash_id": "term-7"})), true, &api);
+        notice_aborted_programs(json!({"bash_id": "term-7"}).as_object(), true, &api);
         assert!(sent.lock().unwrap().is_empty());
     }
 }
