@@ -1,13 +1,12 @@
 //! How a child runs. [`TaskRunner`] is the interface; [`ProcessRunner`] runs the child as a
 //! non-interactive `mhc -p` process of the current executable, with its own session (so a later run
-//! of the same task resumes it), its final answer on stdout redirected to the task's output file
-//! and stderr to its log. Behavior spec: `docs/cleanroom/specs/task.md` §3.
+//! of the same task resumes it), the prompt on stdin, its final answer on stdout redirected to the
+//! task's output file and stderr to its log. Behavior spec: `docs/cleanroom/specs/task.md` §3.
 use crate::manager::terminate;
 use crate::settings::{DEPTH_ENV, PARENT_SESSION_ENV, ROOT_SESSION_ENV, TASK_ID_ENV};
 use maho_config::allowed_providers::ALLOWED_PROVIDERS_SETTING;
 use std::ffi::{OsStr, OsString};
 use std::future::Future;
-use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{ExitStatus, Stdio};
@@ -85,6 +84,8 @@ pub struct RunSpec {
     pub exclude_tools: Vec<String>,
     /// Depth of the child (parent depth + 1).
     pub depth: u32,
+    /// Where `prompt` is written for the child to read as its stdin.
+    pub input_path: PathBuf,
     pub output_path: PathBuf,
     pub log_path: PathBuf,
     pub sessions_dir: PathBuf,
@@ -201,8 +202,8 @@ impl ProcessRunner {
         ))
     }
 
-    /// The child's command-line arguments (after `leading_args`); the last two are `--` and the
-    /// prompt, which a run replaces with `-` (stdin) when the line would be too long.
+    /// The child's command-line arguments (after `leading_args`). The prompt is not one of them:
+    /// it reaches the child on stdin, which has no length limit and other users cannot list.
     pub fn args(spec: &RunSpec) -> Vec<OsString> {
         let mut args: Vec<OsString> = vec![
             "-p".into(),
@@ -253,8 +254,6 @@ impl ProcessRunner {
             args.push("--permission".into());
             args.push(rules.into());
         }
-        args.push("--".into());
-        args.push(spec.prompt.clone().into());
         args
     }
 }
@@ -316,13 +315,13 @@ async fn stop(child: &mut tokio::process::Child) -> Option<ExitStatus> {
     child.wait().await.ok()
 }
 
-/// `prompt` in an unnamed temporary file, ready to be read. Unlike a pipe it is complete before the
-/// child starts, so a parent that exits cannot cut it short.
-fn prompt_file(prompt: &str) -> std::io::Result<std::fs::File> {
-    let mut file = tempfile::tempfile()?;
-    file.write_all(prompt.as_bytes())?;
-    file.rewind()?;
-    Ok(file)
+/// Writes `prompt` to `path` and opens it for the child to read.
+fn prompt_input(path: &Path, prompt: &str) -> std::io::Result<std::fs::File> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, prompt)?;
+    std::fs::File::open(path)
 }
 
 impl TaskRunner for ProcessRunner {
@@ -337,16 +336,15 @@ impl TaskRunner for ProcessRunner {
                 error: Some(error),
                 ..RunOutcome::default()
             };
-            let mut args = Self::args(spec);
-            let long_prompt = self.command_line_use(&args).1 > MAX_COMMAND_LINE;
-            if long_prompt {
-                // `-` makes the child read its prompt from stdin, which has no size limit.
-                args.truncate(args.len() - 2);
-                args.push("-".into());
-            }
+            let args = Self::args(spec);
             if let Err(error) = self.check_command_line(spec, &args) {
                 return failed(error);
             }
+            // Not an argument: those are limited in length, and other users can list them.
+            let stdin = match prompt_input(&spec.input_path, &spec.prompt) {
+                Ok(stdin) => stdin,
+                Err(error) => return failed(format!("cannot write the task input: {error}")),
+            };
             let (stdout, stderr) = match (open(&spec.output_path), open(&spec.log_path)) {
                 (Ok(out), Ok(err)) => (out, err),
                 (Err(error), _) | (_, Err(error)) => {
@@ -356,16 +354,6 @@ impl TaskRunner for ProcessRunner {
             if let Err(error) = std::fs::create_dir_all(&spec.sessions_dir) {
                 return failed(format!("cannot create the task session directory: {error}"));
             }
-            let stdin = if long_prompt {
-                match prompt_file(&spec.prompt) {
-                    Ok(file) => Stdio::from(file),
-                    Err(error) => {
-                        return failed(format!("cannot hand the prompt to the child: {error}"));
-                    }
-                }
-            } else {
-                Stdio::null()
-            };
             let mut command = tokio::process::Command::new(&self.exe);
             command
                 .args(&self.leading_args)
@@ -416,6 +404,7 @@ mod tests {
             tools: Some(vec!["read".into(), "grep".into()]),
             exclude_tools: vec!["bash".into()],
             depth: 1,
+            input_path: dir.join("T.input.md"),
             output_path: dir.join("T.md"),
             log_path: dir.join("T.log"),
             sessions_dir: dir.join("sessions"),
@@ -441,7 +430,6 @@ mod tests {
         let args = args(&run);
         let at = args.iter().position(|a| a == "--models").expect("--models");
         assert_eq!(args[at + 1], "a/b,a/c");
-        assert!(at < args.iter().position(|a| a == "--").expect("--"));
     }
 
     /// The scope is part of the command line, which an operating system caps (the whole line on
@@ -477,34 +465,21 @@ mod tests {
         );
     }
 
-    /// Issue #35: a prompt the command line cannot hold reaches the child whole, through stdin.
-    #[cfg(unix)]
+    /// Issue #35: a long prompt reaches the child whole, on stdin and not on the command line.
     #[tokio::test]
-    async fn a_prompt_too_long_for_the_command_line_goes_through_stdin() {
+    async fn a_long_prompt_reaches_the_child() {
         let dir = tempfile::tempdir().expect("tmp");
-        let mut runner = ProcessRunner::new("/bin/sh");
-        runner.leading_args = ["-c", "for last; do :; done; echo \"$last\"; cat", "sh"]
-            .map(OsString::from)
-            .to_vec();
         let mut run = spec(dir.path());
-        for (len, by_stdin) in [
-            (MAX_COMMAND_LINE, false),
-            (MAX_COMMAND_LINE + 1, true),
-            (3 * MAX_COMMAND_LINE, true),
-        ] {
-            run.prompt = "p".repeat(len);
-            let outcome = runner
-                .run(&run, CancelToken::default(), Box::new(|_| {}))
-                .await;
-            assert!(outcome.succeeded(), "{len}: {outcome:?}");
-            let output = std::fs::read_to_string(&run.output_path).expect("output");
-            let expected = if by_stdin {
-                format!("-\n{}", run.prompt)
-            } else {
-                format!("{}\n", run.prompt)
-            };
-            assert!(output == expected, "{len}: got {} bytes", output.len());
-        }
+        run.task_id = STDIN_PROBE.into();
+        run.prompt = "/skill:x \u{d55c} \"%PATH%\"\n".repeat(200 * 1024 / 20);
+        assert!(run.prompt.len() > 200 * 1024);
+        let outcome = probe_runner()
+            .run(&run, CancelToken::default(), Box::new(|_| {}))
+            .await;
+        let log = std::fs::read_to_string(&run.log_path).expect("log");
+        assert!(outcome.succeeded(), "{outcome:?}: {log}");
+        let received = std::fs::read_to_string(dir.path().join("received.md")).expect("received");
+        assert!(received == run.prompt, "{} bytes", received.len());
     }
 
     /// The Windows line is counted as `std::process::Command` builds it, so a launch is refused
@@ -582,8 +557,6 @@ mod tests {
                 "read,grep",
                 "--exclude-tools",
                 "bash",
-                "--",
-                "-starts with a dash"
             ]
         );
     }
@@ -603,16 +576,13 @@ mod tests {
             .into_iter()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        let end = args.iter().position(|a| a == "--").expect("--");
         assert_eq!(
-            &args[end - 4..],
+            &args[args.len() - 4..],
             [
                 "--permission-preset",
                 "read-only",
                 "--permission",
-                "bash=deny,edit:src/*=ask",
-                "--",
-                "-starts with a dash"
+                "bash=deny,edit:src/*=ask"
             ]
         );
     }
@@ -642,7 +612,7 @@ mod tests {
         let script = dir.path().join("child.sh");
         std::fs::write(
             &script,
-            "#!/bin/sh\nfor last; do :; done\nif [ \"$last\" = sleep ]; then sleep 30; fi\necho \"depth=$MHC_TASK_DEPTH id=$MHC_TASK_ID parent=$MAHO_TASK_PARENT_SESSION last=$last\"\necho log >&2\n",
+            "#!/bin/sh\nprompt=$(cat)\nif [ \"$prompt\" = sleep ]; then sleep 30; fi\necho \"depth=$MHC_TASK_DEPTH id=$MHC_TASK_ID parent=$MAHO_TASK_PARENT_SESSION prompt=$prompt\"\necho log >&2\n",
         )
         .expect("script");
         let mut perms = std::fs::metadata(&script).expect("meta").permissions();
@@ -661,7 +631,7 @@ mod tests {
             .await;
         assert!(outcome.succeeded(), "{outcome:?}");
         let out = std::fs::read_to_string(&run.output_path).expect("out");
-        assert_eq!(out.trim(), "depth=1 id=T parent=P last=hello");
+        assert_eq!(out.trim(), "depth=1 id=T parent=P prompt=hello");
         assert_eq!(
             std::fs::read_to_string(&run.log_path).expect("log").trim(),
             "log"
@@ -678,6 +648,28 @@ mod tests {
         let outcome = runner.run(&run, cancel, Box::new(|_| {})).await;
         assert!(outcome.cancelled);
         assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    /// A runner whose child is this test program, running only [`probe_child`]. The generated
+    /// arguments follow `--`, where the test harness takes them for names of further tests.
+    fn probe_runner() -> ProcessRunner {
+        ProcessRunner {
+            exe: std::env::current_exe().expect("exe"),
+            leading_args: ["--exact", "--nocapture", "runner::tests::probe_child", "--"]
+                .map(OsString::from)
+                .into(),
+        }
+    }
+
+    const STDIN_PROBE: &str = "runner-stdin-probe";
+
+    /// The child side of the tests below; does nothing in a normal test run.
+    #[test]
+    fn probe_child() {
+        if std::env::var(TASK_ID_ENV).as_deref() == Ok(STDIN_PROBE) {
+            let mut received = std::fs::File::create("received.md").expect("file");
+            std::io::copy(&mut std::io::stdin(), &mut received).expect("copy");
+        }
     }
 
     #[cfg(unix)]
