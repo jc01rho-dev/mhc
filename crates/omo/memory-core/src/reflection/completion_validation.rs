@@ -340,13 +340,6 @@ fn screen_entries(
         let secrets = find_secret_like_failures(exec, dir, recorded_base, &tip_sha)?;
         let mut invalid =
             find_frontmatter_failures(exec, dir, recorded_base, &tip_sha, &changed_paths)?;
-        // Checked on the notes that will land: an entry about to be dropped is out of the branch in
-        // the next round.
-        if !options.may_condense && secrets.is_empty() && invalid.is_empty() {
-            for (path, reason) in find_shrunk_notes(exec, dir, recorded_base, &tip_sha)? {
-                invalid.push((path, reason));
-            }
-        }
         let protected =
             find_protected_notes(exec, dir, recorded_base, &tip_sha, options.may_condense)?;
         for (path, reason) in protected {
@@ -356,6 +349,13 @@ fn screen_entries(
             {
                 Some(entry) => entry.1 = reason,
                 None => invalid.push((path, reason)),
+            }
+        }
+        // Checked on the notes that will land: an entry about to be dropped is out of the branch in
+        // the next round.
+        if !options.may_condense && secrets.is_empty() && invalid.is_empty() {
+            for (path, reason) in find_shrunk_notes(exec, dir, recorded_base, &tip_sha)? {
+                invalid.push((path, reason));
             }
         }
         if secrets.is_empty() && invalid.is_empty() && changed_paths.is_empty() {
