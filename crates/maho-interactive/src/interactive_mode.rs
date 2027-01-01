@@ -16633,7 +16633,6 @@ impl InteractiveMode {
             }
             true
         });
-        self.chat.warm_next_chunk();
     }
 
     pub fn working_frame(&self, now_ms: f64) -> Option<String> {

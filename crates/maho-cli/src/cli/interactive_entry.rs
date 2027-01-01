@@ -2373,10 +2373,17 @@ mod tests {
         assert!(input_has_content(&chunks(&["\x1b[200~paste\x1b[201~"])));
     }
 
+    /// `SIGWINCH` is process-wide: every `Signal` stream in the test binary receives it. `cargo
+    /// test` runs these two tests on parallel threads, so they take this lock for their whole body
+    /// and each consumes its own signal before the next one starts.
+    #[cfg(unix)]
+    static SIGWINCH_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[cfg(unix)]
     #[tokio::test]
     async fn sigwinch_wakes_idle_input_wait() {
         use std::os::fd::AsRawFd;
+        let _sigwinch = SIGWINCH_TEST_LOCK.lock().await;
         let (read_end, _write_end) =
             std::os::unix::net::UnixStream::pair().expect("unix socket pair");
         read_end.set_nonblocking(true).expect("nonblocking");
@@ -2403,12 +2410,16 @@ mod tests {
             elapsed < std::time::Duration::from_millis(150),
             "SIGWINCH should wake idle wait before the 250 ms poll timeout, got {elapsed:?}"
         );
+        // The wake above consumed the broadcast. Should this wait have ended on its timeout
+        // instead, the signal would still be pending for the next test, so drain it here.
+        input.wait_inner(50).await;
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn sigwinch_burst_coalesces_and_idle_wait_does_not_spin() {
         use std::os::fd::AsRawFd;
+        let _sigwinch = SIGWINCH_TEST_LOCK.lock().await;
         let (read_end, _write_end) =
             std::os::unix::net::UnixStream::pair().expect("unix socket pair");
         read_end.set_nonblocking(true).expect("nonblocking");

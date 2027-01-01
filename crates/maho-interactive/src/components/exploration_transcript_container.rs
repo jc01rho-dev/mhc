@@ -155,13 +155,10 @@ impl ExplorationTranscriptContainer {
 
     /// One bounded hydration step of the progressive display (senpi's `setImmediate` warm chunk).
     ///
-    /// The host calls this from the paint tick. Moving the watermark by the full `warm_chunk_size`
-    /// (100) would make that paint lay out 100 extra rows, so the paint path advances at most
-    /// [`PAINT_PATH_WARM_CAP`] children into their width caches.
-    pub fn warm_next_chunk(&mut self) {
-        let _ = self.display.warm_next_chunk_limited(PAINT_PATH_WARM_CAP);
-    }
-
+    /// The host loop drives hydration with this and it is the only caller: moving the watermark by
+    /// the full `warm_chunk_size` (100) would lay out 100 extra rows in one step, so a step
+    /// advances at most [`PAINT_PATH_WARM_CAP`] children into their width caches. Returns `true`
+    /// when this step published the full transcript.
     pub fn warm_next_chunk_completed(&mut self) -> bool {
         self.display.warm_next_chunk_limited(PAINT_PATH_WARM_CAP)
     }
@@ -468,8 +465,8 @@ mod tests {
         assert!(hits.get() > 40, "second paint did not render the children");
     }
 
-    /// R3: `warm_next_chunk` runs on the paint tick. It must not lay out the full warm chunk (100)
-    /// before the frame returns. On a8ac6196 that call renders 100 children.
+    /// R3: one host warm step must not lay out the full warm chunk (100) at once. On a8ac6196 that
+    /// call renders 100 children.
     #[test]
     fn unchanged_paint_does_not_warm_the_full_chunk() {
         let hits = Rc::new(Cell::new(0usize));
@@ -485,7 +482,7 @@ mod tests {
         let after_paint = hits.get();
         assert_eq!(after_paint, 60, "the first paint is the tail only");
         let walks = transcript.projection_walks;
-        transcript.warm_next_chunk();
+        transcript.warm_next_chunk_completed();
         let warmed = hits.get().saturating_sub(after_paint);
         assert!(
             warmed <= PAINT_PATH_WARM_CAP,
@@ -499,7 +496,7 @@ mod tests {
             "intermediate warm ticks must keep the published tail stable to avoid scrollback replay storms"
         );
         while !transcript.is_fully_hydrated() {
-            transcript.warm_next_chunk();
+            transcript.warm_next_chunk_completed();
         }
         let settled = transcript.render(48);
         assert_eq!(settled.len(), 200, "full transcript publishes once warmed");
