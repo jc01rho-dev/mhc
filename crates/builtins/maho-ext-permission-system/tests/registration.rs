@@ -997,7 +997,8 @@ async fn a_warning_only_file_does_not_block_tool_calls() {
 }
 
 /// senpi#8870: an "Always" answer the store does not hold carries over a reload of the same
-/// session, and another session starting on the same extension does not inherit it.
+/// session, and another session starting on the same extension does not inherit it. An answer the store
+/// takes is persisted at reply time (senpi#2465), so the store is made unable to hold it here.
 #[tokio::test]
 async fn a_session_answer_carries_over_a_reload_of_the_same_session_only() {
     let project = tempfile::tempdir().expect("project");
@@ -1005,6 +1006,8 @@ async fn a_session_answer_carries_over_a_reload_of_the_same_session_only() {
     *ui.answer.lock().expect("answer") = Some("Allow always".into());
     let session = Arc::new(TestSession("reload-session".into()));
     let ctx = context_with_ui(ui.clone(), session, project.path());
+    let store = maho_core::permission_storage::approved_store_path(&ctx.agent_dir, &ctx.cwd);
+    std::fs::create_dir_all(&store).expect("a directory where the approved store file would be");
     let (api, ui, ctx) = start_in(ctx, ui, &[("permission-preset", "ask")]).await;
     let allowed = tool_call(&api, &ctx, "bash", json!({"command": "git commit"})).await;
     assert_eq!(block_reason(allowed), None);
