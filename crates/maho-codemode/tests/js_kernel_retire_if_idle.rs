@@ -232,7 +232,7 @@ async fn a_message_held_during_an_offer_is_flushed_when_the_offer_declines() {
         value(
             &kernel,
             "block",
-            "setTimeout(() => { const end = Date.now() + 800; while (Date.now() < end) {} }, 0); 0"
+            "globalThis.keep = setInterval(() => {}, 60000); setTimeout(() => { const end = Date.now() + 800; while (Date.now() < end) {} }, 0); 0"
         )
         .await,
         json!(0)

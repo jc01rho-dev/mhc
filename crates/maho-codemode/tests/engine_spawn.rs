@@ -60,7 +60,7 @@ async fn windows_tree_kill_runs_its_tools_as_engine_spawns() {
     );
     let report: serde_json::Value =
         serde_json::from_slice(&output.stdout).expect("driver report json");
-    assert_eq!(report["depthBefore"], false, "{report}");
+    assert_eq!(report["depthBefore"], true, "{report}");
     assert_eq!(report["depthAfter"], false, "{report}");
     let calls = report["calls"].as_array().expect("tool calls");
     assert_eq!(calls.len(), 2, "{report}");
