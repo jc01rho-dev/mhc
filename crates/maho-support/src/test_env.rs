@@ -12,8 +12,8 @@ const MARK: &str = "MAHO_TEST_NOT_UTF8_ENV";
 /// child that has them, checks that it passed and answers `false`. `path` starts with the crate:
 /// `concat!(module_path!(), "::name")`.
 ///
-/// `DATA` and `FORCE_COLOR` hold `/d/caf\xe9`, `DB_PASSWORD` and `ANTHROPIC_API_KEY` hold `p\xff`, and one
-/// more variable has a name that is not UTF-8.
+/// `DATA` and `FORCE_COLOR` hold `/d/caf\xe9`, `DB_PASSWORD` and `ANTHROPIC_API_KEY` hold `p\xff`, `LC_X` holds `x`
+/// (an allowed name), and one more variable has a name that is not UTF-8.
 pub fn has_not_utf8_variables(path: &str) -> bool {
     if std::env::var_os(MARK).is_some() {
         return true;
@@ -28,6 +28,7 @@ pub fn has_not_utf8_variables(path: &str) -> bool {
         .env("FORCE_COLOR", data)
         .env("DB_PASSWORD", secret)
         .env("ANTHROPIC_API_KEY", secret)
+        .env("LC_X", "x")
         .env(OsStr::from_bytes(b"NAME_\xff"), "x")
         .stdin(Stdio::null())
         .output()
