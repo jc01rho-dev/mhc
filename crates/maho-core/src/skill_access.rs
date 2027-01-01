@@ -248,16 +248,23 @@ fn blocked_failure(path: &Path, target: &Path) -> SkillAccessError {
 /// and has no symlink, `.`, or `..` components. Any exact or strict component prefix of `canonical`
 /// spelled in canonical form therefore also exists on disk with no symlinks and canonicalizes to
 /// itself. Non-canonical spellings (relative paths, trailing separators, duplicate separators, `.`)
-/// return `false` so callers fall back to `std::fs::canonicalize`.
+/// return `false` so callers fall back to `std::fs::canonicalize`; both Unix and Windows separators
+/// are rejected so the fast path is platform-independent.
 fn inside_canonical_root_fast(canonical: &Path, root: &str) -> bool {
     let root_path = Path::new(root);
     if !root_path.is_absolute() {
         return false;
     }
-    if root.len() > 1 && root.ends_with(std::path::MAIN_SEPARATOR) {
+    if root.len() > 1 && (root.ends_with('/') || root.ends_with('\\')) {
         return false;
     }
-    if root.contains("//") || root.ends_with("/.") || root.contains("/./") {
+    if root.contains("//")
+        || root.contains("\\\\")
+        || root.ends_with("/.")
+        || root.ends_with("\\.")
+        || root.contains("/./")
+        || root.contains("\\.\\")
+    {
         return false;
     }
     inside_skill_root(canonical, root_path)
@@ -780,13 +787,25 @@ mod tests {
             );
         }
 
-        // Edge cases: empty root, trailing slash on a regular file, and `/./` spelling.
+        // Edge cases: empty root, trailing separators on a regular file, and `/.`/`\.` spellings.
         let canonical_ext_skill = std::fs::canonicalize(&ext_skill).expect("canonical ext_skill");
         let weird_allowed = SkillAllowedSet {
             roots: vec![
                 String::new(),
                 format!("{}/", canonical_ext_skill.display()),
                 format!("{}/.", canonical_ext_skill.display()),
+                format!(
+                    "{}{}",
+                    canonical_ext_skill.display(),
+                    std::path::MAIN_SEPARATOR
+                ),
+                format!(
+                    "{}{}.",
+                    canonical_ext_skill.display(),
+                    std::path::MAIN_SEPARATOR
+                ),
+                format!("{}\\", canonical_ext_skill.display()),
+                format!("{}\\.", canonical_ext_skill.display()),
             ],
             files: Vec::new(),
             digest: String::new(),

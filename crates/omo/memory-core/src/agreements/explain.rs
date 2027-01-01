@@ -125,5 +125,19 @@ mod tests {
         let missing = explain_agreement(Some(&content), "0000000000", Some(&source));
         assert!(missing.item.is_none());
         assert_eq!(missing.source_match, Some(false));
+
+        let dropped = render_agreements_file_with_receipts(
+            Some(&content),
+            &[],
+            Some(changed.receipts.as_slice()),
+        )
+        .expect("render dropped");
+        let gone = explain_agreement(Some(&dropped), &id, Some(&source));
+        assert!(gone.item.is_none(), "the dropped item is no longer listed");
+        assert_eq!(
+            gone.source_match,
+            Some(true),
+            "its receipt survives the drop"
+        );
     }
 }

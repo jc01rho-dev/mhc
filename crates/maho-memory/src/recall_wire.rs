@@ -274,4 +274,55 @@ mod tests {
         assert!(recall.hits.is_empty());
         assert!(recall.unreadable.is_empty());
     }
+
+    #[test]
+    fn prepared_recall_matches_direct_recall_across_turns_and_edits() {
+        let mut direct_ledger = SessionLedger::new();
+        let mut prepared_ledger = SessionLedger::new();
+        let corpus = PreparedRecallCorpus::new(documents(), Some("head-1".to_owned()));
+
+        let first_direct =
+            recall_for_session(&mut direct_ledger, &documents(), &query("rust"), 5, "t1");
+        let first_prepared =
+            recall_for_session_prepared(&mut prepared_ledger, &corpus, &query("rust"), 5, "t1");
+        assert_eq!(first_prepared, first_direct);
+        assert_eq!(first_prepared.hits.len(), 1);
+        assert_eq!(prepared_ledger.surfaced_at("notes/rust.md"), Some("t1"));
+        assert_eq!(prepared_ledger.render(), direct_ledger.render());
+
+        let second_direct =
+            recall_for_session(&mut direct_ledger, &documents(), &query("rust"), 5, "t2");
+        let second_prepared =
+            recall_for_session_prepared(&mut prepared_ledger, &corpus, &query("rust"), 5, "t2");
+        assert_eq!(second_prepared, second_direct);
+        assert!(
+            second_prepared.hits.is_empty(),
+            "an unchanged memory is suppressed on the next turn"
+        );
+        assert_eq!(
+            prepared_ledger.surfaced_at("notes/rust.md"),
+            Some("t1"),
+            "suppression does not rewrite the ledger timestamp"
+        );
+        assert_eq!(prepared_ledger.render(), direct_ledger.render());
+
+        let edited = vec![document("notes/rust.md", "Rust ownership rules, revised")];
+        let edited_corpus = PreparedRecallCorpus::new(edited.clone(), Some("head-2".to_owned()));
+        let third_direct = recall_for_session(&mut direct_ledger, &edited, &query("rust"), 5, "t3");
+        let third_prepared = recall_for_session_prepared(
+            &mut prepared_ledger,
+            &edited_corpus,
+            &query("rust"),
+            5,
+            "t3",
+        );
+        assert_eq!(third_prepared, third_direct);
+        assert_eq!(
+            third_prepared.hits.len(),
+            1,
+            "an edited memory is surfaced again"
+        );
+        assert_eq!(prepared_ledger.surfaced_at("notes/rust.md"), Some("t3"));
+        assert_eq!(prepared_ledger.render(), direct_ledger.render());
+    }
 }

@@ -261,9 +261,7 @@ fn session_model_for(
         return Ok(None);
     }
     let own = &input.config["categories"][category];
-    if own.get("model").is_some()
-        || own.get("models").is_some()
-        || own.get("disable").and_then(Value::as_bool) == Some(true)
+    if category_has_explicit_model(own) || own.get("disable").and_then(Value::as_bool) == Some(true)
     {
         return Ok(None);
     }
@@ -284,6 +282,20 @@ fn session_model_for(
     let available =
         senpi_task::host::parse_available_models(&registry.get_available()?).unwrap_or_default();
     Ok(available.contains(&model).then_some(model))
+}
+
+/// Whether the user actually configured a model for the category; JSON `null`, an empty string
+/// and an empty list are absence, not a decision to block the session-model fallback.
+fn category_has_explicit_model(own: &Value) -> bool {
+    let model = own
+        .get("model")
+        .and_then(Value::as_str)
+        .is_some_and(|model| !model.trim().is_empty());
+    let models = own
+        .get("models")
+        .and_then(Value::as_array)
+        .is_some_and(|models| !models.is_empty());
+    model || models
 }
 
 fn resolve_in_category(
@@ -590,6 +602,38 @@ mod tests {
                 assert_eq!(reason.category, "quick");
             }
             other => panic!("expected a resolution, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn given_an_empty_category_model_value_when_resolved_then_the_session_model_answers() {
+        let registry = endpoint();
+        let session = own_model();
+        for config in [
+            serde_json::json!({"categories":{"quick":{"model":null}}}),
+            serde_json::json!({"categories":{"quick":{"model":""}}}),
+            serde_json::json!({"categories":{"quick":{"model":"   "}}}),
+            serde_json::json!({"categories":{"quick":{"models":null}}}),
+            serde_json::json!({"categories":{"quick":{"models":[]}}}),
+        ] {
+            let resolution = resolve_kibitzer_sidecar_model(&KibitzerSidecarModelInput {
+                category: None,
+                config: &config,
+                registry: Some(&registry),
+                session_model: Some(&session),
+            })
+            .expect("resolve");
+            match resolution {
+                KibitzerSidecarModelResolution::Resolved {
+                    model,
+                    session_model_for,
+                    ..
+                } => {
+                    assert_eq!(model, "my-endpoint/house-model", "config {config}");
+                    assert!(session_model_for.is_some(), "config {config}");
+                }
+                other => panic!("expected the session-model fallback for {config}, got {other:?}"),
+            }
         }
     }
 

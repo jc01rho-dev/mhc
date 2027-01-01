@@ -144,8 +144,6 @@ pub struct CliRecallWiringPorts {
     pub project_trusted_for: super::kibitzer_child::SessionProjectTrusted,
     /// The per-session own model: the resolver's fallback when the recall category has none.
     pub session_model_for: super::kibitzer_child::SessionModelFor,
-    /// Told once when a child runs on the session's own model because the recall category has none.
-    pub session_model_notice_for: super::kibitzer_child::SessionModelNoticeSink,
     /// The per-session resources factory: called once per child, so each session binds its own
     /// workspace/session-entries/budget rather than sharing the mount's tool set.
     pub resources: KibitzerChildResourcesFactory,
@@ -183,7 +181,6 @@ pub fn create_memory_recall_wiring(
         registry_for,
         project_trusted_for,
         session_model_for,
-        session_model_notice_for,
         resources,
         session_resources_for,
         actions,
@@ -226,6 +223,28 @@ pub fn create_memory_recall_wiring(
     // reactor, and a dropped waiting future never cancels the worker (`CliBlockingExecutor`).
     let blocking_executor: Arc<dyn KibitzerBlockingExecutor> =
         CliBlockingExecutor::new(executor.clone());
+    let append_entry: RecallEntryAppender = {
+        let actions = Arc::clone(&actions);
+        let warn = Arc::clone(&warn);
+        Arc::new(move |kind: &str, data: Value| {
+            if let Err(error) = actions.append_entry(kind, Some(data)) {
+                warn(&error.to_string());
+            }
+        })
+    };
+    // One reporter owns the once-per-session notice slot shared by the unavailable notice (sidecar
+    // on_wake) and the session-model notice emitted at child start; session shutdown forgets it.
+    let wake_reporter = Arc::new(maho_omo_memory::sidecar_wake_log::WakeReporter::new());
+    let session_model_notice_for: super::kibitzer_child::SessionModelNoticeSink = {
+        let reporter = Arc::clone(&wake_reporter);
+        let append_entry = Arc::clone(&append_entry);
+        Arc::new(
+            move |session_id: &str,
+                  notice: maho_omo_memory::kibitzer_sidecar_model::KibitzerSessionModelNotice| {
+                reporter.on_session_model(session_id, &notice, &append_entry);
+            },
+        )
+    };
     let spawner: Arc<dyn KibitzerChildSpawner> = {
         let resolve_context = resolve_context.clone();
         let recall_dir_for: super::kibitzer_child::SessionRecallDir =
@@ -247,16 +266,6 @@ pub fn create_memory_recall_wiring(
             ),
             resources,
         )?
-    };
-
-    let append_entry: RecallEntryAppender = {
-        let actions = Arc::clone(&actions);
-        let warn = Arc::clone(&warn);
-        Arc::new(move |kind: &str, data: Value| {
-            if let Err(error) = actions.append_entry(kind, Some(data)) {
-                warn(&error.to_string());
-            }
-        })
     };
     let ledger_for: Arc<dyn Fn(&MemoryIdentityContext) -> RecallLedger + Send + Sync> =
         Arc::new(|identity: &MemoryIdentityContext| {
@@ -282,33 +291,36 @@ pub fn create_memory_recall_wiring(
         Arc::new(move || resolve_settings().unwrap_or(Value::Null))
     };
 
-    Ok(MemoryRecallWiring::new(MemoryRecallWiringOptions {
-        resolve_context,
-        resolve_settings,
-        env,
-        create_repo,
-        ledger_for,
-        pending_for,
-        coordinator,
-        send_message,
-        append_entry,
-        spawn,
-        offload_blocking,
-        timers,
-        now_ms,
-        random,
-        warn,
-        spawner,
-        executor: blocking_executor,
-        event_caps: Some(caps),
-        tool_budget,
-        max_concurrent_wakes,
-        sidecar_max_tokens,
-        drain_resolve_settings,
-        drain_pending_for,
-        drain_queued,
-        session_resources_for,
-    }))
+    Ok(MemoryRecallWiring::with_wake_reporter(
+        MemoryRecallWiringOptions {
+            resolve_context,
+            resolve_settings,
+            env,
+            create_repo,
+            ledger_for,
+            pending_for,
+            coordinator,
+            send_message,
+            append_entry,
+            spawn,
+            offload_blocking,
+            timers,
+            now_ms,
+            random,
+            warn,
+            spawner,
+            executor: blocking_executor,
+            event_caps: Some(caps),
+            tool_budget,
+            max_concurrent_wakes,
+            sidecar_max_tokens,
+            drain_resolve_settings,
+            drain_pending_for,
+            drain_queued,
+            session_resources_for,
+        },
+        wake_reporter,
+    ))
 }
 
 #[cfg(test)]

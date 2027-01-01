@@ -1450,8 +1450,17 @@ mod project_trust_tests {
         }
     }
 
-    /// The trust of the child session the spawner really builds while the parent's port answers `decision`.
-    async fn spawned_child_is_trusted(decision: Option<bool>) -> bool {
+    struct SpawnedChild {
+        spawner: Arc<CliKibitzerChildSpawner>,
+        notices: Arc<Mutex<Vec<KibitzerSessionModelNotice>>>,
+    }
+
+    /// Spawn the real child the spawner builds for `config` and the per-session ports.
+    async fn spawn_child(
+        config: serde_json::Value,
+        decision: Option<bool>,
+        session_model: Option<maho_omo_memory::worker::resolve_model::ReflectionSessionModel>,
+    ) -> SpawnedChild {
         let root = tempfile::tempdir().expect("temp dir");
         let agent_dir = root.path().join("agent");
         let provider = faux_provider(RegisterFauxProviderOptions {
@@ -1486,35 +1495,38 @@ mod project_trust_tests {
         let recall = root.path().join("recall");
         let recall_dir_for: SessionRecallDir = Arc::new(move |_: &str| Some(recall.clone()));
         let project_trusted_for: SessionProjectTrusted = Arc::new(move |_: &str| decision);
-        let spawner =
-            CliKibitzerChildSpawner::new(
-                tokio::runtime::Handle::current(),
-                maho_core::sdk::HostRuntimeFactory {
-                    model_runtime,
-                    model_registry,
-                    extension_factories: Vec::new(),
-                },
-                (
-                    root.path().to_string_lossy().into_owned(),
-                    agent_dir.to_string_lossy().into_owned(),
-                ),
-                Arc::new(|| {
-                    Ok(serde_json::json!({"categories":{"quick":{"model":"faux/faux-1"}}}))
-                }),
-                None,
-                (
-                    registry_for,
-                    recall_dir_for,
-                    project_trusted_for,
-                    Arc::new(
-                        |_: &str| -> Option<
-                            maho_omo_memory::worker::resolve_model::ReflectionSessionModel,
-                        > { None },
-                    ),
-                    Arc::new(|_: &str, _: KibitzerSessionModelNotice| {}),
-                ),
-                Arc::new(|_: &KibitzerChildSpawnInput| KibitzerChildResources::default()),
-            );
+        let notices: Arc<Mutex<Vec<KibitzerSessionModelNotice>>> = Arc::new(Mutex::new(Vec::new()));
+        let notices_sink = Arc::clone(&notices);
+        let session_model_for: SessionModelFor = Arc::new(move |_: &str| session_model.clone());
+        let notice_sink: SessionModelNoticeSink =
+            Arc::new(move |_: &str, notice: KibitzerSessionModelNotice| {
+                notices_sink
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(notice);
+            });
+        let spawner = CliKibitzerChildSpawner::new(
+            tokio::runtime::Handle::current(),
+            maho_core::sdk::HostRuntimeFactory {
+                model_runtime,
+                model_registry,
+                extension_factories: Vec::new(),
+            },
+            (
+                root.path().to_string_lossy().into_owned(),
+                agent_dir.to_string_lossy().into_owned(),
+            ),
+            Arc::new(move || Ok(config.clone())),
+            None,
+            (
+                registry_for,
+                recall_dir_for,
+                project_trusted_for,
+                session_model_for,
+                notice_sink,
+            ),
+            Arc::new(|_: &KibitzerChildSpawnInput| KibitzerChildResources::default()),
+        );
         spawner
             .spawn(KibitzerChildSpawnInput {
                 session_id: "parent".into(),
@@ -1524,7 +1536,18 @@ mod project_trust_tests {
             })
             .await
             .expect("the child spawns");
-        spawner
+        SpawnedChild { spawner, notices }
+    }
+
+    async fn spawned_child_is_trusted(decision: Option<bool>) -> bool {
+        let spawned = spawn_child(
+            serde_json::json!({"categories":{"quick":{"model":"faux/faux-1"}}}),
+            decision,
+            None,
+        )
+        .await;
+        spawned
+            .spawner
             .resident("parent")
             .expect("resident child")
             .session
@@ -1540,5 +1563,37 @@ mod project_trust_tests {
                 "parent decision {decision:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn the_session_model_answers_an_empty_recall_category_and_notices_once() {
+        let spawned = spawn_child(
+            serde_json::json!({"categories": {}}),
+            None,
+            Some(
+                maho_omo_memory::worker::resolve_model::ReflectionSessionModel {
+                    provider: "faux".into(),
+                    id: "faux-1".into(),
+                    thinking: None,
+                },
+            ),
+        )
+        .await;
+        assert!(
+            spawned.spawner.resident("parent").is_some(),
+            "the session model lets the child spawn without a category model"
+        );
+        let notices = spawned
+            .notices
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(
+            notices.len(),
+            1,
+            "the notice is emitted once at child start"
+        );
+        assert_eq!(notices[0].category, "quick");
+        assert_eq!(notices[0].model, "faux/faux-1");
     }
 }

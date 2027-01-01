@@ -431,26 +431,6 @@ fn memory_for_parent(
                 let this = runtime.clone();
                 Arc::new(move |session_id: &str| this.session_model_for(session_id))
             },
-            session_model_notice_for: {
-                let actions = Arc::clone(&recall_actions);
-                let sent: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>> =
-                    Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
-                Arc::new(move |session_id: &str, notice: maho_omo_memory::kibitzer_sidecar_model::KibitzerSessionModelNotice| {
-                    if !sent
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .insert(session_id.to_owned())
-                    {
-                        return;
-                    }
-                    let _ = actions.append_entry(
-                        maho_omo_memory::sidecar_wake_log::UNAVAILABLE_ENTRY_TYPE,
-                        Some(maho_omo_memory::sidecar_wake_log::session_model_entry(
-                            &notice,
-                        )),
-                    );
-                })
-            },
             resources,
             session_resources_for,
             actions: Arc::clone(&recall_actions),

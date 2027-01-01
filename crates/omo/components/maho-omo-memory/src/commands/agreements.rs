@@ -174,10 +174,7 @@ fn source_evidence(matched: Option<bool>) -> String {
 }
 
 fn format_iso_millis(ms: i64) -> String {
-    chrono::DateTime::from_timestamp_millis(ms).map_or_else(
-        || "none".to_owned(),
-        |at| at.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
-    )
+    memory_core::support::time::format_rfc3339_millis(ms)
 }
 
 fn add(
@@ -686,6 +683,27 @@ mod tests {
             missing.text.contains("source: not checked"),
             "{}",
             missing.text
+        );
+        let dropped = handle_agreements(&fake.deps, &context.ctx, &format!("drop {id}")).await;
+        assert!(!dropped.is_error(), "{}", dropped.text);
+        let after_drop = handle_agreements(
+            &fake.deps,
+            &context.ctx,
+            &format!("explain {id} {} {}", source.0, source.1),
+        )
+        .await;
+        assert!(after_drop.is_error(), "{}", after_drop.text);
+        assert!(
+            after_drop
+                .text
+                .contains("No current agreement with that id at HEAD"),
+            "{}",
+            after_drop.text
+        );
+        assert!(
+            after_drop.text.contains("source: matching receipt"),
+            "{}",
+            after_drop.text
         );
     }
 }
