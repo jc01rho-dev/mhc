@@ -724,10 +724,11 @@ mod tests {
             .expect("the failed check is reported")
             .expect("the error sink is alive");
         assert!(!error.is_empty());
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(1200), errors_rx.recv())
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(3), errors_rx.recv())
                 .await
-                .is_err(),
+                .expect("the poll task exits after reporting once"),
+            None,
             "the poll ends after reporting the failure once"
         );
         assert!(changes.lock().unwrap().is_empty());
@@ -752,10 +753,11 @@ mod tests {
         .unwrap();
         stopped.store(true, std::sync::atomic::Ordering::SeqCst);
         std::fs::write(inbox.path().join("d-late"), "message").unwrap();
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(1200), changed_rx.recv())
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(3), changed_rx.recv())
                 .await
-                .is_err(),
+                .expect("the stopped poll task exits"),
+            None,
             "a stopped poll reports nothing"
         );
         handle.abort();
