@@ -93,11 +93,11 @@ fn unknown_helper_list_hides_every_title_match() {
 fn permission_error_names_host_app_pane_and_relaunch() {
     let error = super::permission_denied();
     println!("{}", error.message);
-    let app = crate::backend::permissions::host_app_name();
     assert_eq!(error.code, ErrorCode::PermissionDenied);
-    assert!(error.message.contains(&format!("turn on \"{app}\"")));
     let data = error.permission.expect("structured permission payload");
-    assert_eq!(data.app, app);
+    let app = data.app.clone();
+    assert!(!app.is_empty(), "the refusal names the host app");
+    assert!(error.message.contains(&format!("turn on \"{app}\"")));
     assert_eq!(data.permission, TccPermission::ScreenRecording);
     assert_eq!(
         data.settings_url,

@@ -153,3 +153,25 @@ fn an_unfocused_text_field_is_not_written_when_the_way_to_its_window_is_unread()
     assert_eq!(ax.set_value(quantity, "3"), failed);
     assert_eq!(ax.server().writes, []);
 }
+
+/// A failed answer from a web page's write is one the app took without answering in time: the field
+/// shows the text and still has the focus, so the write landed.
+#[test]
+fn a_failed_write_to_a_focused_web_field_that_shows_the_text_lands() {
+    let (mut ax, quantity) = form("", Some(QUANTITY));
+    ax.server_mut().failing.push(QUANTITY);
+    assert_eq!(ax.set_value(quantity, "3"), Ok(ONE));
+    assert_eq!(ax.server().writes, one_write());
+    assert_eq!(shown(&ax, QUANTITY), Some("3"));
+}
+
+/// When the way up to the window cannot be read, a focused text field is held to the page's rule:
+/// a write whose focus moved afterwards is unconfirmed.
+#[test]
+fn a_focused_text_field_whose_focus_moves_is_unconfirmed_when_the_chain_is_unread() {
+    let (mut ax, quantity) = form("3", Some(QUANTITY));
+    ax.server_mut().is_chain_unread = true;
+    ax.server_mut().focus_moves_to = Some(NAME);
+    assert_eq!(ax.set_value(quantity, "3"), UNCONFIRMED);
+    assert_eq!(ax.server().writes, one_write());
+}

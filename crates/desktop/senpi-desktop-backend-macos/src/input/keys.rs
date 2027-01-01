@@ -11,7 +11,7 @@ use senpi_desktop_core::error::{CoreResult, DesktopError};
 use senpi_desktop_core::intervention::check_press;
 use senpi_desktop_core::keys::KeyName;
 
-use super::cgevent::{keyboard_event, layout_char, modifier_flags};
+use super::cgevent::{keyboard_event, layout_char};
 use super::held::{Held, HeldKey, KeyRoute};
 
 /// The character a layout puts on a key code, with Command held or with no
