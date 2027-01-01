@@ -552,7 +552,14 @@ pub fn refused_turn_indexes<M: Borrow<Value>>(messages: &[M]) -> std::collection
 /// delivered together opened the turn as one input, so their texts are read together.
 pub fn newest_turn_input<M: Borrow<Value>>(messages: &[M]) -> String {
     let start = turns_of(messages).last().map_or(0, |turn| turn.start);
-    let end = input_end(messages, start);
+    let Some(first) = messages.get(start).map(Borrow::borrow) else {
+        return String::new();
+    };
+    let end = match message_role(first) {
+        "user" => start + 1,
+        "custom" => input_end(messages, start),
+        _ => return String::new(),
+    };
     let mut text = String::new();
     for message in messages.iter().take(end).skip(start) {
         let message: &Value = message.borrow();
