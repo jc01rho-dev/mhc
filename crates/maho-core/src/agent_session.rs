@@ -9259,15 +9259,14 @@ impl AgentSession {
 
     /// Records a turn a policy refusal ended. Once the history is the likely cause, automatic turns are held so the
     /// engine does not send the same refused history again by itself; a person's input, Stop and a model switch stay
-    /// open (senpi#8003).
+    /// open (senpi#8003). The refused input is the one that opened the newest turn, a wake included (senpi#9847).
     fn note_policy_refusal(&self, message: &maho_ai::types::AssistantMessage) {
-        let text = self
+        let messages: Vec<Value> = self
             .messages()
             .iter()
-            .rev()
-            .find(|entry| entry.role() == "user")
-            .map(user_message_text)
-            .unwrap_or_default();
+            .filter_map(|message| serde_json::to_value(message).ok())
+            .collect();
+        let text = crate::session_manager::newest_turn_input(&messages);
         let blocked = {
             let mut streak = lock(&self.policy_refusals);
             let scope = streak.refused(crate::policy_refusal_streak::RefusedTurn {
