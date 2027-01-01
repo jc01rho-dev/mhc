@@ -351,6 +351,7 @@ fn acquired_journal_lock_contains_the_complete_owner_payload() {
     assert!(!path.exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn release_keeps_a_replacement_owner_that_took_the_lock_path() {
     let dir = tempfile::tempdir().unwrap();
@@ -390,6 +391,7 @@ fn reclaiming_an_old_empty_lock_publishes_a_new_owner_before_running_the_task() 
     assert!(!path.exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn journal_lock_release_preserves_a_replacement_owner() {
     let dir = tempfile::tempdir().unwrap();
@@ -658,8 +660,11 @@ fn test_reused_pid_lock_is_reclaimed_when_stale_lock_whose_live_pid_belongs_to_d
     };
     std::fs::write(&lock_path, format!("{current_pid}\n{recorded_identity}\n")).unwrap();
 
-    if own_identity.is_none() {
-        // when: the platform offers no start identity, so the owner stays unverifiable
+    let unverifiable = own_identity
+        .as_deref()
+        .is_none_or(|identity| identity.is_empty() || identity == "unavailable");
+    if unverifiable {
+        // when: the platform offers no usable start identity, so the owner stays unverifiable
         let err =
             with_local_journal_lock(&lock_path, || Ok::<(), JournalError>(()), None).unwrap_err();
         assert!(matches!(err, JournalError::LockTimeout(_)));

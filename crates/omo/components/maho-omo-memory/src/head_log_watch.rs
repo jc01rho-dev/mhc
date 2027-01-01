@@ -45,6 +45,7 @@ impl HeadLogWatch {
         if self.rearms_without_event <= MAX_REARMS_WITHOUT_EVENT {
             return true;
         }
+        self.reset();
         (self.warn)(&format!(
             "memory sync: cannot watch {} for local commits (the HEAD reflog kept changing while its watch was armed); local edits sync on the next stream event or restart",
             self.log.display()

@@ -163,11 +163,30 @@ impl Drop for AcquiredOwner<'_> {
             return;
         };
         let still_linked = link_count(&file) > 0;
+        let ours = same_file_identity(&file, self.path);
         drop(file);
-        if still_linked {
+        if still_linked && ours {
             let _ = unlink_if_present(self.path);
         }
     }
+}
+
+/// True when `path` still names the open file, so a replacement owner is never unlinked.
+#[cfg(unix)]
+fn same_file_identity(file: &File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(opened) = file.metadata() else {
+        return false;
+    };
+    let Ok(current) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    opened.dev() == current.dev() && opened.ino() == current.ino()
+}
+
+#[cfg(not(unix))]
+fn same_file_identity(_file: &File, _path: &Path) -> bool {
+    true
 }
 
 enum DirectoryGuard {
@@ -239,12 +258,7 @@ fn link_count(file: &File) -> u64 {
         use std::os::unix::fs::MetadataExt;
         metadata.nlink()
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        metadata.number_of_links().unwrap_or(1) as u64
-    }
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(not(unix))]
     {
         let _ = metadata;
         1
@@ -262,19 +276,10 @@ fn create_exclusive(lock_path: &Path) -> io::Result<File> {
     options.open(lock_path)
 }
 
-fn write_owner(lock_path: &Path, file: &mut File, start_identity: &str) -> io::Result<()> {
+fn write_owner(file: &mut File, start_identity: &str) -> io::Result<()> {
     let payload = format!("{}\n{start_identity}\n", std::process::id());
-    let written = file
-        .write_all(payload.as_bytes())
-        .and_then(|()| file.flush());
-    if let Err(error) = written {
-        let linked = link_count(file) > 0;
-        if linked {
-            let _ = unlink_if_present(lock_path);
-        }
-        return Err(error);
-    }
-    Ok(())
+    file.write_all(payload.as_bytes())
+        .and_then(|()| file.flush())
 }
 
 /// Attempt to reclaim a stale lock file left by a dead process or abandoned mid-acquisition.
@@ -364,6 +369,10 @@ fn acquire_and_run<T>(
                 if cancel.is_some_and(|c| c()) {
                     return Err(JournalError::Aborted);
                 }
+                if !lock_path.exists() {
+                    // The stale lock is gone; retry at once instead of sleeping out the wait.
+                    continue;
+                }
                 if (crate::support::time::now_millis() as u64) >= deadline {
                     if wait_ms == 0 && !reclaimed_once {
                         reclaimed_once = true;
@@ -373,12 +382,18 @@ fn acquire_and_run<T>(
                         lock_path,
                     )));
                 }
+                drop(guard);
                 std::thread::sleep(std::time::Duration::from_millis(RETRY_DELAY_MS));
                 continue;
             }
             Err(error) => return Err(JournalError::Io(error)),
         };
-        if let Err(error) = write_owner(lock_path, &mut file, &start_identity) {
+        if let Err(error) = write_owner(&mut file, &start_identity) {
+            let linked = link_count(&file) > 0;
+            drop(file);
+            if linked {
+                let _ = unlink_if_present(lock_path);
+            }
             drop(guard);
             return Err(JournalError::Io(error));
         }

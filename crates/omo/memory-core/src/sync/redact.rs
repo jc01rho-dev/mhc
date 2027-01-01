@@ -143,7 +143,7 @@ struct SecretShadow {
 impl SecretShadow {
     fn original_index(&self, unit: usize) -> Option<usize> {
         match &self.index {
-            ShadowIndex::Identity => Some(unit),
+            ShadowIndex::Identity => (unit < self.units.len()).then_some(unit),
             ShadowIndex::Mapped(map) => map.get(unit).copied(),
         }
     }
@@ -163,7 +163,8 @@ impl SecretShadow {
 }
 
 /// The characters a scan shadow does not copy as they are: C0 controls other than LF/TAB, NBSP, and
-/// Unicode format characters. The fast-path check and the walk read the same predicate.
+/// Unicode format characters. The fast-path check reads this predicate; the walk below applies the
+/// same test to each character.
 fn is_normalized_character(character: char) -> bool {
     let code = u32::from(character);
     (code < 0x20 && character != '\n' && character != '\t')

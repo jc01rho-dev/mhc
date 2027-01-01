@@ -11,6 +11,7 @@ use crate::memfs::split_frontmatter;
 
 const FACTS_DIR: &str = "notes/facts/";
 const BOUNDARIES_PATH: &str = "system/boundaries.md";
+const AGREEMENTS_PATH: &str = "system/agreements.md";
 
 fn is_blob_mode(mode: &str) -> bool {
     mode.starts_with("100") || mode.starts_with("120")
@@ -63,17 +64,18 @@ pub fn find_protected_notes(
         let new_mode = parts.next().unwrap_or_default();
         let old_id = parts.next().unwrap_or_default();
         let new_id = parts.next().unwrap_or_default();
-        if !dream && path.starts_with(FACTS_DIR) {
+        let lowered = path.to_lowercase();
+        if !dream && lowered.starts_with(FACTS_DIR) {
             found.insert(
                 path.to_string(),
                 format!("only the facts writer and dreams change {FACTS_DIR}"),
             );
             continue;
         }
-        if path == BOUNDARIES_PATH && is_blob_mode(old_mode) && !is_blob_mode(new_mode) {
+        if lowered == BOUNDARIES_PATH || lowered == AGREEMENTS_PATH {
             found.insert(
                 path.to_string(),
-                format!("{BOUNDARIES_PATH} may not be deleted or moved"),
+                format!("{path} may not be changed, deleted, or moved"),
             );
             continue;
         }
@@ -101,7 +103,15 @@ pub fn find_protected_notes(
             let size = exec
                 .run_in(dir, &["cat-file", "-s", new_id])
                 .map_err(|error| error.to_string())?;
-            if size.code == 0 && size.stdout.trim() == "0" {
+            if size.code != 0 {
+                let stderr = size.stderr.trim();
+                return Err(if stderr.is_empty() {
+                    format!("git cat-file -s {new_id} failed")
+                } else {
+                    stderr.to_string()
+                });
+            }
+            if size.stdout.trim() == "0" {
                 found.insert(
                     path.to_string(),
                     "the change would leave the note empty; a note is deleted, not emptied"

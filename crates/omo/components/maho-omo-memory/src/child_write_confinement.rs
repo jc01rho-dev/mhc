@@ -125,13 +125,14 @@ fn child_write_policy(read: impl Fn(&str) -> Option<String>) -> Option<Filesyste
             } else if let Some(roots) = roots.as_ref()
                 && roots.allows(&request.canonical_path)
             {
-                if roots.commit_message.as_deref() == Some(request.canonical_path.as_path())
-                    && request.tool_name != "write"
-                    && request.tool_name != "edit"
-                {
-                    FilesystemPolicyDecision::Deny {
-                        reason: "The commit message file cannot be deleted or moved; overwrite it with `write`."
-                            .to_string(),
+                if roots.commit_message.as_deref() == Some(request.canonical_path.as_path()) {
+                    if request.tool_name == "write" || request.tool_name == "edit" {
+                        FilesystemPolicyDecision::Allow
+                    } else {
+                        FilesystemPolicyDecision::Deny {
+                            reason: "The commit message file cannot be deleted or moved; overwrite it with `write`."
+                                .to_string(),
+                        }
                     }
                 } else if NEVER_CHANGED.contains(
                     &roots
@@ -402,5 +403,38 @@ mod tests {
     #[test]
     fn other_processes_get_no_policy() {
         assert!(child_write_policy(|_| None).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_reflection_child_may_overwrite_an_existing_commit_message() {
+        let root = tempfile::tempdir().unwrap();
+        let worktree = root.path().join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let commit_message = root.path().join("commit-message.txt");
+        std::fs::write(&commit_message, "earlier\n").unwrap();
+        let policy = policy_for(&worktree, &commit_message);
+
+        let allowed = check_filesystem_policy(
+            Some(&policy.check),
+            &canonicalize_filesystem_path(&commit_message).await.unwrap(),
+            FilesystemOperation::Write,
+            "write",
+        )
+        .await;
+        assert!(
+            allowed.is_ok(),
+            "write may overwrite an existing commit message"
+        );
+        let denied = check_filesystem_policy(
+            Some(&policy.check),
+            &canonicalize_filesystem_path(&commit_message).await.unwrap(),
+            FilesystemOperation::Write,
+            "apply_patch",
+        )
+        .await;
+        assert!(
+            denied.is_err(),
+            "apply_patch may not delete or move the commit message"
+        );
     }
 }
