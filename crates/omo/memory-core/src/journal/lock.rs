@@ -7,9 +7,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::journal::store::JournalError;
-use crate::locks::os_file_lock::OsLockAttempt;
-#[cfg(unix)]
-use crate::locks::os_file_lock::try_lock_exclusive;
 use crate::locks::process_identity::start_identities_conflict;
 
 /// Maximum duration in milliseconds to retry acquiring a lock before timing out.
@@ -174,83 +171,16 @@ impl Drop for AcquiredOwner<'_> {
 }
 
 enum DirectoryGuard {
+    /// Held for the whole acquisition and task; dropping it releases the guard.
     Held(File),
-    HeldDir { dir: PathBuf, owner: String },
     Busy,
     Unavailable,
 }
 
-impl Drop for DirectoryGuard {
-    fn drop(&mut self) {
-        if let DirectoryGuard::HeldDir { dir, owner } = self {
-            let owner_path = dir.join("owner");
-            let ours = fs::read_to_string(&owner_path)
-                .map(|recorded| recorded == *owner)
-                .unwrap_or(false);
-            if ours {
-                let _ = fs::remove_file(&owner_path);
-                let _ = fs::remove_dir(dir);
-            }
-        }
-    }
-}
-
-fn guard_dir_path(lock_path: &Path) -> PathBuf {
-    let mut name = lock_path.as_os_str().to_owned();
-    name.push(".guard");
-    PathBuf::from(name)
-}
-
-/// Cross-process guard for filesystems without a directory flock: an exclusive directory create
-/// with an owner record; a stale directory is renamed aside atomically before any contender retries.
-fn try_lock_guard_dir(lock_path: &Path) -> DirectoryGuard {
-    let dir = guard_dir_path(lock_path);
-    let owner = format!(
-        "{}\n{}\n",
-        std::process::id(),
-        get_process_start_identity(std::process::id()).unwrap_or_default()
-    );
-    for _ in 0..3 {
-        match fs::create_dir(&dir) {
-            Ok(()) => {
-                let owner_path = dir.join("owner");
-                if fs::write(&owner_path, &owner).is_err() {
-                    let _ = fs::remove_file(&owner_path);
-                    let _ = fs::remove_dir(&dir);
-                    return DirectoryGuard::Unavailable;
-                }
-                return DirectoryGuard::HeldDir { dir, owner };
-            }
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                let owner_path = dir.join("owner");
-                let stale = match read_raw_if_present(&owner_path) {
-                    Ok(Some(raw)) => parse_owner(&raw).is_some_and(|owner| is_owner_dead(&owner)),
-                    Ok(None) => fs::metadata(&dir)
-                        .ok()
-                        .and_then(|metadata| metadata.modified().ok())
-                        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                        .is_some_and(|age| {
-                            (crate::support::time::now_millis() as u64)
-                                .saturating_sub(age.as_millis() as u64)
-                                > ACQUISITION_WAIT_MS
-                        }),
-                    Err(_) => false,
-                };
-                if !stale {
-                    return DirectoryGuard::Busy;
-                }
-                let tombstone = sibling(&dir, "reaping");
-                if fs::rename(&dir, &tombstone).is_ok() {
-                    let _ = fs::remove_dir_all(&tombstone);
-                }
-            }
-            Err(_) => return DirectoryGuard::Unavailable,
-        }
-    }
-    DirectoryGuard::Busy
-}
-
+#[cfg(unix)]
 fn try_lock_directory(lock_path: &Path) -> DirectoryGuard {
+    use crate::locks::os_file_lock::{OsLockAttempt, try_lock_exclusive};
+    use std::os::fd::AsRawFd;
     let Some(parent) = lock_path.parent() else {
         return DirectoryGuard::Unavailable;
     };
@@ -262,23 +192,40 @@ fn try_lock_directory(lock_path: &Path) -> DirectoryGuard {
     let Ok(file) = File::open(directory) else {
         return DirectoryGuard::Unavailable;
     };
-    #[cfg(unix)]
-    let outcome = {
-        use std::os::fd::AsRawFd;
-        try_lock_exclusive(file.as_raw_fd())
-    };
-    #[cfg(not(unix))]
-    let outcome = {
-        let _ = &file;
-        OsLockAttempt::Unavailable { errno: None }
-    };
-    match outcome {
+    match try_lock_exclusive(file.as_raw_fd()) {
         OsLockAttempt::Acquired => DirectoryGuard::Held(file),
         OsLockAttempt::Busy => DirectoryGuard::Busy,
         OsLockAttempt::Unavailable { .. } | OsLockAttempt::Failed { .. } => {
             DirectoryGuard::Unavailable
         }
     }
+}
+
+/// Windows has no directory flock: an exclusive open (share mode 0) of a dedicated guard file is
+/// held for the whole acquisition and released by the OS when the handle closes or the process dies,
+/// so there is no stale guard to reclaim. The guard file itself is never removed.
+#[cfg(windows)]
+fn try_lock_directory(lock_path: &Path) -> DirectoryGuard {
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut name = lock_path.as_os_str().to_owned();
+    name.push(".guard");
+    let guard_path = PathBuf::from(name);
+    match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .share_mode(0)
+        .open(&guard_path)
+    {
+        Ok(file) => DirectoryGuard::Held(file),
+        Err(error) if matches!(error.raw_os_error(), Some(5 | 32 | 33)) => DirectoryGuard::Busy,
+        Err(_) => DirectoryGuard::Unavailable,
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn try_lock_directory(_lock_path: &Path) -> DirectoryGuard {
+    DirectoryGuard::Unavailable
 }
 
 fn link_count(file: &File) -> u64 {
@@ -380,10 +327,12 @@ fn acquire_and_run<T>(
         if cancel.is_some_and(|c| c()) {
             return Err(JournalError::Aborted);
         }
-        let guard = match try_lock_directory(lock_path) {
-            DirectoryGuard::Unavailable => try_lock_guard_dir(lock_path),
-            guard => guard,
-        };
+        let guard = try_lock_directory(lock_path);
+        if matches!(&guard, DirectoryGuard::Unavailable) {
+            return Err(JournalError::Io(io::Error::other(
+                "no safe journal lock guard is available on this filesystem",
+            )));
+        }
         if matches!(&guard, DirectoryGuard::Busy) {
             if wait_ms == 0 || (crate::support::time::now_millis() as u64) >= deadline {
                 return Err(JournalError::LockTimeout(JournalLockTimeoutError::new(
@@ -430,12 +379,6 @@ fn acquire_and_run<T>(
         if let Err(error) = write_owner(lock_path, &mut file, &start_identity) {
             drop(guard);
             return Err(JournalError::Io(error));
-        }
-        if matches!(&guard, DirectoryGuard::Unavailable) {
-            drop(file);
-            return Err(JournalError::Io(io::Error::other(
-                "no safe journal lock guard is available on this filesystem",
-            )));
         }
         let owner = AcquiredOwner {
             path: lock_path,
