@@ -8,12 +8,19 @@
 //! decides it: no git command runs against a tampered worktree.
 
 use memory_core::git::exec::{GitExecOptions, GitExecResult};
+use memory_core::memfs::quote_unsafe_description;
 use memory_core::reflection::worktree::ReflectionWorktree;
 use std::io::Read;
 use std::path::Path;
 
 /// Name of the file the child writes its commit message into, under the run directory.
 pub const CHILD_COMMIT_MESSAGE_FILENAME: &str = "commit-message.txt";
+/// Where a child writes the message when it takes the variable, or the file's name, for a path in its worktree.
+const MISPLACED_MESSAGE_FILENAMES: [&str; 3] = [
+    CHILD_COMMIT_MESSAGE_FILENAME,
+    "COMMIT_MESSAGE_PATH",
+    "$COMMIT_MESSAGE_PATH",
+];
 const GIT_TIMEOUT_MS: u64 = 30_000;
 const MAX_MESSAGE_CHARS: usize = 16 * 1024;
 /// Enough bytes for `MAX_MESSAGE_CHARS` characters of any width.
@@ -37,9 +44,22 @@ pub fn commit_reflection_child_edits(
     run_dir: &Path,
     agent_id: &str,
     kind: &str,
+    target_doc: Option<&str>,
 ) -> Result<ChildEditsCommit, String> {
     if git_administration_changed(worktree) {
         return Ok(ChildEditsCommit::Untouched);
+    }
+    match std::fs::read(
+        run_dir.join(crate::child_write_confinement::CHILD_CONFINEMENT_LOADED_FILENAME),
+    ) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(failed(
+                "the child's guard",
+                "it was not in force, so none of this run's edits are kept",
+            ));
+        }
+        Err(error) => return Err(error.to_string()),
     }
     let status = git(
         worktree,
@@ -53,8 +73,17 @@ pub fn commit_reflection_child_edits(
     if paths.is_empty() {
         return Ok(ChildEditsCommit::Untouched);
     }
-    for path in &paths {
-        remove_if_emptied(&worktree.dir.join(path))?;
+    let misplaced = take_misplaced_message(&worktree.dir, &paths, target_doc.is_some())?;
+    for entry in &paths {
+        settle_edit(&worktree.dir.join(&entry.path), &entry.path)?;
+    }
+    if !misplaced.1.is_empty() {
+        let mut args = vec!["--literal-pathspecs", "checkout", "-q", "HEAD", "--"];
+        args.extend(misplaced.1.iter().map(String::as_str));
+        let restored = git(worktree, &args, None)?;
+        if restored.code != 0 {
+            return Ok(failed("git checkout", &restored.stderr));
+        }
     }
     let added = git(worktree, &["add", "-A", "--", "."], None)?;
     if added.code != 0 {
@@ -64,7 +93,7 @@ pub fn commit_reflection_child_edits(
     if staged.code == 0 {
         return Ok(ChildEditsCommit::Untouched);
     }
-    let message = match child_message(run_dir, kind) {
+    let message = match child_message(run_dir, kind, &misplaced.0) {
         Ok(message) => message,
         Err(error) => return Ok(failed("reading commit-message.txt", &error)),
     };
@@ -131,16 +160,25 @@ fn holds(path: &Path, expected: Option<&str>) -> bool {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PorcelainPath {
+    path: String,
+    is_new: bool,
+}
+
 /// The paths a porcelain v1 `-z` status reports; a rename or copy entry carries its source path as
 /// the next field, which is skipped.
-fn porcelain_paths(stdout: &str) -> Vec<String> {
+fn porcelain_paths(stdout: &str) -> Vec<PorcelainPath> {
     let fields: Vec<&str> = stdout.split('\0').collect();
     let mut paths = Vec::new();
     let mut index = 0usize;
     while index < fields.len() {
         let field = fields[index];
         if field.len() >= 4 {
-            paths.push(field[3..].to_owned());
+            paths.push(PorcelainPath {
+                path: field[3..].to_owned(),
+                is_new: field.starts_with("??"),
+            });
             if field.starts_with('R') || field.starts_with('C') {
                 index += 1;
             }
@@ -150,30 +188,93 @@ fn porcelain_paths(stdout: &str) -> Vec<String> {
     paths
 }
 
-fn remove_if_emptied(path: &Path) -> Result<(), String> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_file() && metadata.len() == 0 => {
-            std::fs::remove_file(path).map_err(|error| format!("{}: {error}", path.display()))
-        }
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(format!("{}: {error}", path.display())),
+fn settle_edit(file: &Path, path: &str) -> Result<(), String> {
+    let metadata = match std::fs::symlink_metadata(file) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("{}: {error}", file.display())),
+    };
+    if !metadata.is_file() {
+        return Ok(());
     }
+    if metadata.len() == 0 {
+        return std::fs::remove_file(file).map_err(|error| format!("{}: {error}", file.display()));
+    }
+    if !path.ends_with(".md") {
+        return Ok(());
+    }
+    let bytes = std::fs::read(file).map_err(|error| format!("{}: {error}", file.display()))?;
+    let text = String::from_utf8_lossy(&bytes);
+    if let Some(quoted) = quote_unsafe_description(&text) {
+        std::fs::write(file, quoted).map_err(|error| format!("{}: {error}", file.display()))?;
+    }
+    Ok(())
 }
 
-fn child_message(run_dir: &Path, kind: &str) -> Result<String, String> {
+/// Takes message files out of the worktree root. Answers the text this run wrote; one an earlier
+/// run committed is stale. With `keep_committed` a committed one stays, and `restore` names it
+/// when this run changed it.
+fn take_misplaced_message(
+    dir: &Path,
+    edits: &[PorcelainPath],
+    keep_committed: bool,
+) -> Result<(String, Vec<String>), String> {
+    let mut message = String::new();
+    let mut restore = Vec::new();
+    for name in MISPLACED_MESSAGE_FILENAMES {
+        let file = dir.join(name);
+        let edit = edits.iter().find(|entry| entry.path == name);
+        let metadata = match std::fs::symlink_metadata(&file) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if keep_committed && edit.is_some_and(|entry| !entry.is_new) {
+                    restore.push(name.to_owned());
+                }
+                continue;
+            }
+            Err(error) => return Err(format!("{}: {error}", file.display())),
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        if edit.is_some() && message.is_empty() {
+            let mut bytes = Vec::new();
+            read_bounded(&file, &mut bytes)
+                .map_err(|error| format!("{}: {error}", file.display()))?;
+            message = String::from_utf8_lossy(&bytes).into_owned();
+        }
+        if !keep_committed || edit.is_some_and(|entry| entry.is_new) {
+            std::fs::remove_file(&file).map_err(|error| format!("{}: {error}", file.display()))?;
+        } else if edit.is_some() {
+            restore.push(name.to_owned());
+        }
+    }
+    Ok((message, restore))
+}
+
+fn read_bounded(path: &Path, bytes: &mut Vec<u8>) -> std::io::Result<()> {
+    std::fs::File::open(path)?
+        .take(MAX_MESSAGE_BYTES)
+        .read_to_end(bytes)
+        .map(|_| ())
+}
+
+fn child_message(run_dir: &Path, kind: &str, misplaced: &str) -> Result<String, String> {
     let path = run_dir.join(CHILD_COMMIT_MESSAGE_FILENAME);
     let mut written = Vec::new();
     match std::fs::symlink_metadata(&path) {
         Ok(metadata) if metadata.is_file() => {
-            std::fs::File::open(&path)
-                .and_then(|file| file.take(MAX_MESSAGE_BYTES).read_to_end(&mut written))
-                .map_err(|error| error.to_string())?;
+            read_bounded(&path, &mut written).map_err(|error| error.to_string())?;
         }
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.to_string()),
     }
+    let written = if written.is_empty() {
+        misplaced.as_bytes().to_vec()
+    } else {
+        written
+    };
     let written = String::from_utf8_lossy(&written);
     let truncated: String = written.chars().take(MAX_MESSAGE_CHARS).collect();
     let normalized = truncated.replace("\r\n", "\n").replace('\r', "\n");
@@ -207,9 +308,18 @@ mod tests {
         assert_eq!(
             porcelain_paths(stdout),
             vec![
-                "system/a.md".to_owned(),
-                "notes/new.md".to_owned(),
-                "system/b.md".to_owned(),
+                PorcelainPath {
+                    path: "system/a.md".to_owned(),
+                    is_new: false,
+                },
+                PorcelainPath {
+                    path: "notes/new.md".to_owned(),
+                    is_new: false,
+                },
+                PorcelainPath {
+                    path: "system/b.md".to_owned(),
+                    is_new: true,
+                },
             ]
         );
     }
@@ -218,7 +328,7 @@ mod tests {
     fn a_missing_commit_message_falls_back_to_a_chore_subject() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(
-            child_message(dir.path(), "dream").unwrap(),
+            child_message(dir.path(), "dream", "").unwrap(),
             "chore(dream): update memory\n"
         );
     }
@@ -229,13 +339,13 @@ mod tests {
         let path = dir.path().join(CHILD_COMMIT_MESSAGE_FILENAME);
         std::fs::create_dir(&path).unwrap();
         assert_eq!(
-            child_message(dir.path(), "dream").unwrap(),
+            child_message(dir.path(), "dream", "").unwrap(),
             "chore(dream): update memory\n"
         );
         std::fs::remove_dir(&path).unwrap();
         std::fs::write(&path, b"feat: add \xff fact\n").unwrap();
         assert_eq!(
-            child_message(dir.path(), "dream").unwrap(),
+            child_message(dir.path(), "dream", "").unwrap(),
             "feat: add \u{fffd} fact\n"
         );
     }
@@ -249,14 +359,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            child_message(dir.path(), "reflection").unwrap(),
+            child_message(dir.path(), "reflection", "").unwrap(),
             "feat(reflection): record the stub fact\n\nUpdates:\n- add the fact\n"
         );
     }
 
     #[cfg(unix)]
-    fn init_repo_with_worktree(
+    fn init_repo_with_seed(
         root: &Path,
+        seed: &[(&str, &str)],
     ) -> (memory_core::git::GitMemoryRepo, ReflectionWorktree) {
         use memory_core::git::repo_types::GitMemoryRepoOptions;
         use std::process::Command;
@@ -269,6 +380,11 @@ mod tests {
         repo.init(None).expect("init repo");
         std::fs::create_dir_all(repo_dir.join("system")).expect("mkdir system");
         std::fs::write(repo_dir.join("system/base.md"), "base\n").expect("write base");
+        for (path, content) in seed {
+            let file = repo_dir.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).expect("mkdir seed parent");
+            std::fs::write(file, content).expect("write seed");
+        }
         assert!(
             Command::new("git")
                 .args(["add", "-A"])
@@ -306,6 +422,40 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn init_repo_with_worktree(
+        root: &Path,
+    ) -> (memory_core::git::GitMemoryRepo, ReflectionWorktree) {
+        init_repo_with_seed(root, &[])
+    }
+
+    #[cfg(unix)]
+    fn guarded_run_dir(root: &Path) -> std::path::PathBuf {
+        let run_dir = root.join("run");
+        std::fs::create_dir_all(&run_dir).expect("mkdir run");
+        std::fs::write(
+            run_dir.join(crate::child_write_confinement::CHILD_CONFINEMENT_LOADED_FILENAME),
+            "",
+        )
+        .expect("guard marker");
+        run_dir
+    }
+
+    #[cfg(unix)]
+    fn git_output(dir: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("git");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    #[cfg(unix)]
     #[test]
     fn commit_reflection_child_edits_stages_commits_and_attaches_parent_agent_id() {
         use std::process::Command;
@@ -313,6 +463,11 @@ mod tests {
         let (_repo, worktree) = init_repo_with_worktree(root.path());
         let run_dir = root.path().join("run");
         std::fs::create_dir_all(&run_dir).expect("mkdir run");
+        std::fs::write(
+            run_dir.join(crate::child_write_confinement::CHILD_CONFINEMENT_LOADED_FILENAME),
+            "",
+        )
+        .expect("guard marker");
         std::fs::write(
             run_dir.join(CHILD_COMMIT_MESSAGE_FILENAME),
             "feat(reflection): add fact\n\nAgent-ID: forged-child\n",
@@ -330,7 +485,7 @@ mod tests {
         std::os::unix::fs::symlink(&empty_target, &symlink_path).expect("symlink");
 
         let result =
-            commit_reflection_child_edits(&worktree, &run_dir, "agent-parent", "reflection")
+            commit_reflection_child_edits(&worktree, &run_dir, "agent-parent", "reflection", None)
                 .expect("commit");
         assert_eq!(result, ChildEditsCommit::Committed);
         assert!(edited.exists());
@@ -358,12 +513,17 @@ mod tests {
         let (_repo, worktree) = init_repo_with_worktree(root.path());
         let run_dir = root.path().join("run-default");
         std::fs::create_dir_all(&run_dir).expect("mkdir run");
+        std::fs::write(
+            run_dir.join(crate::child_write_confinement::CHILD_CONFINEMENT_LOADED_FILENAME),
+            "",
+        )
+        .expect("guard marker");
 
         // An untracked empty file alone is removed and leaves nothing staged -> Untouched.
         let untracked_empty = worktree.dir.join("untracked-empty.md");
         std::fs::write(&untracked_empty, "").expect("write untracked empty");
         assert_eq!(
-            commit_reflection_child_edits(&worktree, &run_dir, "agent-parent", "dream")
+            commit_reflection_child_edits(&worktree, &run_dir, "agent-parent", "dream", None)
                 .expect("untracked empty"),
             ChildEditsCommit::Untouched
         );
@@ -372,7 +532,7 @@ mod tests {
         // Missing commit-message.txt falls back to `chore(<kind>): update memory`.
         std::fs::write(worktree.dir.join("system/default.md"), "new\n").expect("write default");
         assert_eq!(
-            commit_reflection_child_edits(&worktree, &run_dir, "agent-parent", "dream")
+            commit_reflection_child_edits(&worktree, &run_dir, "agent-parent", "dream", None)
                 .expect("default commit"),
             ChildEditsCommit::Committed
         );
@@ -390,7 +550,7 @@ mod tests {
 
         // Clean worktree -> Untouched.
         assert_eq!(
-            commit_reflection_child_edits(&worktree, &run_dir, "agent-parent", "dream")
+            commit_reflection_child_edits(&worktree, &run_dir, "agent-parent", "dream", None)
                 .expect("clean"),
             ChildEditsCommit::Untouched
         );
@@ -401,7 +561,7 @@ mod tests {
         std::fs::write(&worktree.common_config_path, "[core]\n\ttampered = true\n")
             .expect("tamper common config");
         assert_eq!(
-            commit_reflection_child_edits(&worktree, &run_dir, "agent-parent", "dream")
+            commit_reflection_child_edits(&worktree, &run_dir, "agent-parent", "dream", None)
                 .expect("tampered common config"),
             ChildEditsCommit::Untouched
         );
@@ -412,7 +572,7 @@ mod tests {
         // Tampering `.git` file -> Untouched without running git.
         std::fs::write(&worktree.git_file_path, "gitdir: /nonexistent\n").expect("tamper git file");
         assert_eq!(
-            commit_reflection_child_edits(&worktree, &run_dir, "agent-parent", "dream")
+            commit_reflection_child_edits(&worktree, &run_dir, "agent-parent", "dream", None)
                 .expect("tampered git file"),
             ChildEditsCommit::Untouched
         );
@@ -420,16 +580,161 @@ mod tests {
         // A `.git` that is no longer a file, or not UTF-8, is tampering too, never an error.
         std::fs::write(&worktree.git_file_path, b"gitdir: \xff\n").expect("binary git file");
         assert_eq!(
-            commit_reflection_child_edits(&worktree, &run_dir, "agent-parent", "dream")
+            commit_reflection_child_edits(&worktree, &run_dir, "agent-parent", "dream", None)
                 .expect("binary git file"),
             ChildEditsCommit::Untouched
         );
         std::fs::remove_file(&worktree.git_file_path).expect("remove git file");
         std::fs::create_dir(&worktree.git_file_path).expect("git directory");
         assert_eq!(
-            commit_reflection_child_edits(&worktree, &run_dir, "agent-parent", "dream")
+            commit_reflection_child_edits(&worktree, &run_dir, "agent-parent", "dream", None)
                 .expect("git directory"),
             ChildEditsCommit::Untouched
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_description_strict_yaml_would_misread_is_quoted_before_commit() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let (_repo, worktree) = init_repo_with_worktree(root.path());
+        let run_dir = guarded_run_dir(root.path());
+        std::fs::write(
+            worktree.dir.join("system/brief.md"),
+            "---\ndescription: Release work - brief: step-1 objective\n---\nlearned\n",
+        )
+        .expect("write brief");
+        assert_eq!(
+            commit_reflection_child_edits(&worktree, &run_dir, "agent-test", "reflection", None)
+                .expect("commit"),
+            ChildEditsCommit::Committed
+        );
+        assert_eq!(
+            git_output(&worktree.dir, &["show", "HEAD:system/brief.md"]),
+            "---\ndescription: \"Release work - brief: step-1 objective\"\n---\nlearned\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_without_a_guard_marker_keeps_no_edits() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let (_repo, worktree) = init_repo_with_worktree(root.path());
+        let run_dir = root.path().join("unguarded");
+        std::fs::create_dir_all(&run_dir).expect("mkdir run");
+        std::fs::write(worktree.dir.join("system/brief.md"), "learned\n").expect("write brief");
+        let result =
+            commit_reflection_child_edits(&worktree, &run_dir, "agent-test", "reflection", None)
+                .expect("commit");
+        assert!(matches!(result, ChildEditsCommit::Failed(_)));
+        assert_eq!(
+            git_output(&worktree.dir, &["rev-parse", "HEAD"]).trim(),
+            worktree.base_commit_sha
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_message_written_into_the_worktree_is_the_commit_message_and_never_committed() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let (_repo, worktree) = init_repo_with_worktree(root.path());
+        let run_dir = guarded_run_dir(root.path());
+        std::fs::write(worktree.dir.join("system/brief.md"), "learned\n").expect("write brief");
+        std::fs::write(
+            worktree.dir.join("commit-message.txt"),
+            "feat(reflection): add the brief\n",
+        )
+        .expect("write message");
+        assert_eq!(
+            commit_reflection_child_edits(&worktree, &run_dir, "agent-test", "reflection", None)
+                .expect("commit"),
+            ChildEditsCommit::Committed
+        );
+        assert_eq!(
+            git_output(&worktree.dir, &["log", "-1", "--format=%s"]).trim(),
+            "feat(reflection): add the brief"
+        );
+        assert_eq!(
+            git_output(&worktree.dir, &["diff", "--name-status", "HEAD~1", "HEAD"]).trim(),
+            "A\tsystem/brief.md"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_targeted_dream_restores_a_deleted_committed_message_file() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let (_repo, worktree) = init_repo_with_seed(
+            root.path(),
+            &[("commit-message.txt", "fix(dream): an older run\n")],
+        );
+        let run_dir = guarded_run_dir(root.path());
+        std::fs::remove_file(worktree.dir.join("commit-message.txt")).expect("delete message");
+        std::fs::write(
+            run_dir.join(CHILD_COMMIT_MESSAGE_FILENAME),
+            "chore(dream): maintain the target\n",
+        )
+        .expect("write run message");
+        std::fs::write(worktree.dir.join("system/target.md"), "changed\n").expect("write target");
+        assert_eq!(
+            commit_reflection_child_edits(
+                &worktree,
+                &run_dir,
+                "agent-test",
+                "dream",
+                Some("system/target.md")
+            )
+            .expect("commit"),
+            ChildEditsCommit::Committed
+        );
+        assert_eq!(
+            git_output(&worktree.dir, &["show", "HEAD:commit-message.txt"]),
+            "fix(dream): an older run\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(worktree.dir.join("commit-message.txt"))
+                .expect("restored message"),
+            "fix(dream): an older run\n"
+        );
+        assert_eq!(
+            git_output(&worktree.dir, &["diff", "--name-status", "HEAD~1", "HEAD"]).trim(),
+            "A\tsystem/target.md"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_targeted_dream_keeps_a_committed_message_file_but_uses_its_new_text() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let (_repo, worktree) = init_repo_with_seed(
+            root.path(),
+            &[("commit-message.txt", "fix(dream): an older run\n")],
+        );
+        let run_dir = guarded_run_dir(root.path());
+        std::fs::write(
+            worktree.dir.join("commit-message.txt"),
+            "chore(dream): maintain the target\n",
+        )
+        .expect("write message");
+        std::fs::write(worktree.dir.join("system/target.md"), "changed\n").expect("write target");
+        assert_eq!(
+            commit_reflection_child_edits(
+                &worktree,
+                &run_dir,
+                "agent-test",
+                "dream",
+                Some("system/target.md")
+            )
+            .expect("commit"),
+            ChildEditsCommit::Committed
+        );
+        assert_eq!(
+            git_output(&worktree.dir, &["log", "-1", "--format=%s"]).trim(),
+            "chore(dream): maintain the target"
+        );
+        assert_eq!(
+            git_output(&worktree.dir, &["show", "HEAD:commit-message.txt"]),
+            "fix(dream): an older run\n"
         );
     }
 }

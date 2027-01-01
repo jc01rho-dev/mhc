@@ -146,7 +146,7 @@ fn owned_state_or_dirty(
     match capture_owned_facts_state(repo, recovery) {
         Ok(Some(state)) => Ok(Ok(state)),
         Ok(None) => Ok(Err(FactsRecoveryResult::ParentDirty { detail: None })),
-        Err(GitError::StrandedWorktreeSwap(stranded)) => {
+        Err(GitError::StrandedWorktreeSwap(stranded)) if !stranded.waiting => {
             Ok(Err(FactsRecoveryResult::ParentDirty {
                 detail: Some(stranded.to_string()),
             }))

@@ -9,8 +9,8 @@ use super::super::exec::GitExecResult;
 use super::super::repo::GitMemoryRepo;
 use super::super::repo_types::{GitSeedFile, InitializeGitRepoOptions};
 use super::{
-    KeptWorktreeSwapReason, WorktreeSwapRecovery, recover_stranded_worktree_swaps,
-    unquote_porcelain_path,
+    KeptWorktreeSwapArtifact, KeptWorktreeSwapReason, StrandedWorktreeSwapError,
+    WorktreeSwapRecovery, recover_stranded_worktree_swaps, unquote_porcelain_path,
 };
 
 /// Above every real pid limit, so no process ever answers for it.
@@ -306,6 +306,37 @@ fn a_name_whose_target_is_no_memory_file_is_not_debris() {
             assert_eq!(recovery, WorktreeSwapRecovery::default(), "{name}");
         }
     }
+}
+
+#[test]
+fn only_debris_waiting_on_a_process_is_waiting() {
+    let artifact = |reason: KeptWorktreeSwapReason| KeptWorktreeSwapArtifact {
+        path: ".note.md.omo-moved-1-x".into(),
+        reason,
+        pids: Vec::new(),
+    };
+    assert!(
+        StrandedWorktreeSwapError::from_kept(vec![artifact(KeptWorktreeSwapReason::OwnerAlive)])
+            .waiting
+    );
+    assert!(
+        StrandedWorktreeSwapError::from_kept(vec![artifact(KeptWorktreeSwapReason::RepoInUse)])
+            .waiting
+    );
+    assert!(
+        !StrandedWorktreeSwapError::from_kept(vec![artifact(
+            KeptWorktreeSwapReason::ContentNotInGit
+        )])
+        .waiting
+    );
+    assert!(
+        !StrandedWorktreeSwapError::from_kept(vec![
+            artifact(KeptWorktreeSwapReason::OwnerAlive),
+            artifact(KeptWorktreeSwapReason::ContentNotInGit),
+        ])
+        .waiting
+    );
+    assert!(!StrandedWorktreeSwapError::from_kept(Vec::new()).waiting);
 }
 
 #[test]

@@ -1,14 +1,14 @@
 use pretty_assertions::assert_eq;
 use tempfile::tempdir;
 
-use crate::git::GitCommitAuthor;
 use crate::git::path_state::{GitIndexIdentity, GitWorktreeIdentity};
+use crate::git::{GitCommitAuthor, errors::GitError};
 
 use crate::facts::extraction::{
     ApplyFactsBatchOptions, FactsBatch, FactsExtractionRecord, apply_facts_batch,
 };
 use crate::facts::mutation_plan::{FactsApplyRecovery, plan_facts_mutation};
-use crate::facts::recovery::{FactsRecoveryResult, apply_facts_recovery, find_facts_batch_receipt};
+use crate::facts::recovery::{FactsRecoveryError, apply_facts_recovery, find_facts_batch_receipt};
 
 fn author() -> GitCommitAuthor {
     GitCommitAuthor {
@@ -57,7 +57,66 @@ fn test_find_facts_batch_receipt_matches_the_batch_trailer_and_ignores_unknown_b
 }
 
 #[test]
-fn swap_debris_a_live_writer_may_own_refuses_the_recovery_as_dirty() {
+fn swap_debris_waiting_on_a_live_process_fails_planning_instead_of_reporting_parent_dirty() {
+    let dir = tempdir().expect("tempdir");
+    let repo = crate::support::test_repo::init_test_repo(dir.path());
+    let debris = dir.path().join(format!(
+        ".note.md.omo-moved-{}-0f8fad5b-d9cb-469f-a165-70867728950e",
+        std::process::id()
+    ));
+    std::fs::write(&debris, "a write in progress\n").expect("debris");
+    let error = plan_facts_mutation(
+        &repo,
+        &sample_batch(),
+        None,
+        None,
+        &Default::default(),
+        None,
+    )
+    .expect_err("waiting debris must not read as parent dirty");
+    let crate::facts::mutation_plan::MutationPlanError::Git(GitError::StrandedWorktreeSwap(
+        stranded,
+    )) = error
+    else {
+        panic!("unexpected error: {error}");
+    };
+    assert!(stranded.waiting);
+    assert!(debris.exists());
+}
+
+#[test]
+fn swap_debris_that_needs_a_person_still_reads_as_parent_dirty() {
+    let dir = tempdir().expect("tempdir");
+    let repo = crate::support::test_repo::init_test_repo(dir.path());
+    for (id, content) in [
+        ("0f8fad5b-d9cb-469f-a165-708677289501", "first\n"),
+        ("0f8fad5b-d9cb-469f-a165-708677289502", "second\n"),
+    ] {
+        let debris = dir
+            .path()
+            .join(format!(".note.md.omo-moved-2147483646-{id}"));
+        std::fs::write(&debris, content).expect("debris");
+    }
+    let error = plan_facts_mutation(
+        &repo,
+        &sample_batch(),
+        None,
+        None,
+        &Default::default(),
+        None,
+    )
+    .expect_err("ambiguous debris is parent dirty");
+    assert!(
+        matches!(
+            error,
+            crate::facts::mutation_plan::MutationPlanError::ParentDirty(_)
+        ),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn swap_debris_a_live_writer_may_own_is_left_for_the_next_attempt() {
     let dir = tempdir().expect("tempdir");
     let repo = crate::support::test_repo::init_test_repo(dir.path());
     let recovery = plan_facts_mutation(
@@ -75,15 +134,13 @@ fn swap_debris_a_live_writer_may_own_refuses_the_recovery_as_dirty() {
     ));
     std::fs::write(&debris, "a write in progress\n").expect("debris");
 
-    let result = apply_facts_recovery(&repo, &recovery, 1, &author()).expect("apply recovery");
+    let error = apply_facts_recovery(&repo, &recovery, 1, &author()).expect_err("waiting debris");
 
-    let FactsRecoveryResult::ParentDirty {
-        detail: Some(detail),
-    } = result
-    else {
-        panic!("the debris names why the repository is dirty");
+    let FactsRecoveryError::Git(GitError::StrandedWorktreeSwap(stranded)) = error else {
+        panic!("unexpected error: {error}");
     };
-    assert!(detail.contains(".note.md.omo-moved-"), "{detail}");
+    assert!(stranded.waiting);
+    assert!(stranded.to_string().contains(".note.md.omo-moved-"));
     assert!(debris.exists());
 }
 
