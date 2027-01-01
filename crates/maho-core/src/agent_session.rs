@@ -21772,11 +21772,13 @@ impl AgentSession {
         }
         // A run that stopped for a compaction looks idle until its continuation starts, and the extension that
         // sends it forgets it on a reload (senpi#9998). Under a hold it has become a notice, which a reload keeps.
-        if lock(&self.lifecycle).compacting == Some(crate::lifecycle_ledger::CompactingKind::Paused)
-            && (self.state().pending_compaction_admission.is_some()
-                || !self.engine_turn_hold.lock().is_held())
-        {
-            return Some("A compacted turn is about to continue.");
+        let compacting_paused = lock(&self.lifecycle).compacting
+            == Some(crate::lifecycle_ledger::CompactingKind::Paused);
+        if compacting_paused {
+            let has_pending_admission = self.state().pending_compaction_admission.is_some();
+            if has_pending_admission || !self.engine_turn_hold.lock().is_held() {
+                return Some("A compacted turn is about to continue.");
+            }
         }
         None
     }

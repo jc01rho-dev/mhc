@@ -11329,6 +11329,59 @@ mod policy_refusal_exchange_tests {
         assert_eq!(refused, [0, 1, 3, 4].into_iter().collect());
     }
 
+    /// senpi#9847: a compaction summary ends the turn before it, so a wake kept right behind the summary
+    /// opens its own turn even while that earlier turn is unanswered.
+    #[test]
+    fn a_summary_ends_an_unanswered_turn_and_the_wake_behind_it_opens_a_refused_one() {
+        let messages = [
+            user("task"),
+            json!({"role": "assistant", "content": [], "stopReason": "error", "errorMessage": "529 overloaded", "timestamp": 1}),
+            json!({"role": "compactionSummary", "summary": "before", "tokensBefore": 9, "timestamp": 2}),
+            custom_wake("kept right behind the summary"),
+            refusal(),
+        ];
+        let refused = refused_turn_indexes(&messages);
+        assert_eq!(refused, [3, 4].into_iter().collect());
+
+        let messages = [
+            json!({"role": "compactionSummary", "summary": "before", "tokensBefore": 9, "timestamp": 0}),
+            custom_wake("kept right behind the summary"),
+            refusal(),
+        ];
+        let refused = refused_turn_indexes(&messages);
+        assert_eq!(refused, [1, 2].into_iter().collect());
+    }
+
+    /// senpi#9847: a wake inside a turn only accompanies it, so a refused turn leaves it out.
+    #[test]
+    fn a_wake_inside_a_refused_turn_is_not_marked() {
+        let messages = [
+            user("flagged task"),
+            custom_wake("accompanied the turn"),
+            refusal(),
+        ];
+        let refused = refused_turn_indexes(&messages);
+        assert_eq!(refused, [0, 2].into_iter().collect());
+    }
+
+    /// senpi#7989: an error or an abort that carries content answered, so the wake behind it opens its own
+    /// turn instead of joining the failed one.
+    #[test]
+    fn an_error_or_abort_with_content_ends_its_turn() {
+        let aborted = json!({"role": "assistant", "content": [{"type": "text", "text": "partial"}], "stopReason": "aborted", "timestamp": 1});
+        let error = json!({"role": "assistant", "content": [{"type": "text", "text": "partial"}], "stopReason": "error", "errorMessage": "529 overloaded", "timestamp": 1});
+        for failure in [aborted, error] {
+            let messages = [
+                user("flagged task"),
+                failure,
+                custom_wake("after the failure"),
+                refusal(),
+            ];
+            let refused = refused_turn_indexes(&messages);
+            assert_eq!(refused, [2, 3].into_iter().collect());
+        }
+    }
+
     /// senpi#9570: a session written before its route marked the refusal holds only the provider's stop reason.
     #[test]
     fn a_recorded_policy_stop_reason_marks_its_turn() {
