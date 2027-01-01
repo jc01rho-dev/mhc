@@ -1,8 +1,14 @@
 use crate::session_input::PtyInput;
-use crate::session_threads::{spawn_reader, spawn_timeout, TimeoutGuard, TimeoutKillHook};
+#[cfg(unix)]
+use crate::session_reader_unix::{spawn_reader, ReaderThread};
+#[cfg(windows)]
+use crate::session_reader_windows::{spawn_reader, ReaderThread};
+use crate::session_threads::{spawn_timeout, TimeoutGuard, TimeoutKillHook};
 use crate::signals::{kill_signal, process_group, send_signal, signal_signal, StopDoubt};
 use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use std::fmt::{Display, Formatter};
+#[cfg(unix)]
+use std::os::fd::{BorrowedFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -127,7 +133,7 @@ pub struct PtySession {
     /// Recorded at spawn: `child` is moved into the waiter by `wait_in_background`.
     pid: Option<u32>,
     killer: Box<dyn ChildKiller + Send + Sync>,
-    reader_thread: Arc<Mutex<Option<JoinHandle<()>>>>,
+    reader_thread: Arc<Mutex<Option<ReaderThread>>>,
     timeout: Option<TimeoutGuard>,
     finished: Arc<AtomicBool>,
     cancelled: Arc<AtomicBool>,
@@ -145,7 +151,7 @@ impl PtySession {
 
     pub fn start_with_timeout_hook(
         opts: PtySessionOptions,
-        mut on_chunk: impl FnMut(&[u8]) + Send + 'static,
+        on_chunk: impl FnMut(&[u8]) + Send + 'static,
         on_timeout_kill: Option<TimeoutKillHook>,
     ) -> PtyResult<Self> {
         if let Some(cwd) = opts.cwd.as_ref().filter(|cwd| !cwd.is_dir()) {
@@ -187,14 +193,21 @@ impl PtySession {
             .master
             .take_writer()
             .map_err(|error| PtyError::new(error.to_string()))?;
+        // Before the command starts, so that a failure leaves no command behind. `pair.slave` keeps the terminal open.
+        #[cfg(unix)]
+        let reader_thread = spawn_reader(reader, clone_terminal(&*pair.master)?, on_chunk)
+            .map_err(|error| PtyError::new(error.to_string()))?;
         let child = pair
             .slave
             .spawn_command(command)
             .map_err(|error| PtyError::new(error.to_string()))?;
         let pid = child.process_id();
         crate::oom_score::prefer_as_oom_victim(pid);
+        #[cfg(windows)]
+        let killer = crate::windows_job::tree_killer(&*child);
+        #[cfg(not(windows))]
         let killer = child.clone_killer();
-        let timeout_killer = child.clone_killer();
+        let timeout_killer = killer.clone_killer();
         #[cfg(unix)]
         let process_group = process_group(&*pair.master)
             .filter(|process_group| *process_group != unsafe { libc::getpgrp() })
@@ -223,8 +236,10 @@ impl PtySession {
         let mut dsr_answered_initial = false;
         #[cfg(windows)]
         let mut conpty_filter = ConPtyFilter::new();
+        #[cfg(windows)]
+        let mut on_chunk = on_chunk;
+        #[cfg(windows)]
         let reader_thread = spawn_reader(reader, move |chunk| {
-            #[cfg(windows)]
             answer_conpty_cursor_query(
                 chunk,
                 &mut dsr_tail,
@@ -232,20 +247,13 @@ impl PtySession {
                 &reader_input,
                 &reader_user_wrote,
             );
-            #[cfg(windows)]
-            {
-                let filtered = if chunk.is_empty() {
-                    conpty_filter.flush()
-                } else {
-                    conpty_filter.process(chunk)
-                };
-                if !filtered.is_empty() {
-                    on_chunk(&filtered);
-                }
-            }
-            #[cfg(not(windows))]
-            if !chunk.is_empty() {
-                on_chunk(chunk);
+            let filtered = if chunk.is_empty() {
+                conpty_filter.flush()
+            } else {
+                conpty_filter.process(chunk)
+            };
+            if !filtered.is_empty() {
+                on_chunk(&filtered);
             }
         });
 
@@ -381,7 +389,7 @@ impl PtySession {
         let status = child.wait()?;
         self.finished.store(true, Ordering::SeqCst);
         self.timeout = None;
-        drain_output(&self.input, &self.master, &self.reader_thread);
+        drain_output(&self.input, &self.master, &self.reader_thread, &mut *self.killer);
         let exit = PtyExit {
             exit_code: Some(status.exit_code() as i32),
             cancelled: self.cancelled.load(Ordering::SeqCst) || self.timed_out.load(Ordering::SeqCst),
@@ -407,6 +415,7 @@ impl PtySession {
         let master = Arc::clone(&self.master);
         let reader_thread = Arc::clone(&self.reader_thread);
         let timeout = self.timeout.take();
+        let mut programs = self.killer.clone_killer();
 
         Ok(std::thread::spawn(move || {
             let status = match child.wait() {
@@ -420,7 +429,7 @@ impl PtySession {
             };
             finished.store(true, Ordering::SeqCst);
             drop(timeout);
-            drain_output(&input, &master, &reader_thread);
+            drain_output(&input, &master, &reader_thread, &mut *programs);
             Ok(PtyExit {
                 exit_code: Some(status.exit_code() as i32),
                 cancelled: cancelled.load(Ordering::SeqCst) || timed_out.load(Ordering::SeqCst),
@@ -506,20 +515,19 @@ mod timeout_lifecycle_tests {
 fn drain_output(
     input: &PtyInput,
     master: &Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
-    reader_thread: &Arc<Mutex<Option<JoinHandle<()>>>>,
+    reader_thread: &Arc<Mutex<Option<ReaderThread>>>,
+    programs: &mut dyn ChildKiller,
 ) {
-    // POSIX reaches EOF/EIO when the child closes the slave. Drain before dropping
-    // portable-pty's writer: its Drop writes newline/EOT, which must not be echoed
+    // portable-pty's writer writes newline/EOT when it drops; disable that first so nothing is echoed
     // into the raw output stream after the child has exited.
     #[cfg(unix)]
-    {
-        let reader_thread = reader_thread.lock().ok().and_then(|mut guard| guard.take());
-        if let Some(reader_thread) = reader_thread {
-            let _ = reader_thread.join();
+    if let Ok(guard) = master.lock() {
+        if let Some(master) = guard.as_deref() {
+            disable_eof_injection(master);
         }
     }
     input.close();
-    // Drop the PTY master before joining the reader thread. On Windows the ConPTY output pipe
+    // Drop the PTY master before the reader finishes. On Windows the ConPTY output pipe
     // never reaches EOF just because the child exited; only closing the pseudo console unblocks the
     // pending read. On POSIX closing the master here is harmless early cleanup.
     if let Ok(mut guard) = master.lock() {
@@ -527,7 +535,39 @@ fn drain_output(
     }
     let reader_thread = reader_thread.lock().ok().and_then(|mut guard| guard.take());
     if let Some(reader_thread) = reader_thread {
-        let _ = reader_thread.join();
+        reader_thread.finish(programs);
+    }
+}
+
+#[cfg(unix)]
+fn clone_terminal(master: &dyn MasterPty) -> PtyResult<OwnedFd> {
+    let fd = master
+        .as_raw_fd()
+        .ok_or_else(|| PtyError::new("the pty master has no descriptor"))?;
+    // SAFETY: `master` keeps `fd` open for the duration of this call.
+    unsafe { BorrowedFd::borrow_raw(fd) }
+        .try_clone_to_owned()
+        .map_err(|error| PtyError::new(error.to_string()))
+}
+
+/// portable-pty's Unix writer writes `\n` + VEOF into the master when dropped, to hand a live child
+/// an EOF. The child has already exited when a session drains, and while another thread's freshly
+/// forked child still holds this terminal's slave (between its fork and exec), the line discipline
+/// echoes that `\n` back as `\r\n` into this session's output (senpi#2161). Disabling VEOF first
+/// makes the drop write nothing.
+#[cfg(unix)]
+fn disable_eof_injection(master: &dyn MasterPty) {
+    let Some(fd) = master.as_raw_fd() else {
+        return;
+    };
+    // SAFETY: `fd` is the live master descriptor owned by `master`, which the caller keeps locked
+    // for the duration; `termios` is a plain C struct that tcgetattr fully initializes on success.
+    unsafe {
+        let mut termios: libc::termios = std::mem::zeroed();
+        if libc::tcgetattr(fd, &mut termios) == 0 {
+            termios.c_cc[libc::VEOF] = 0;
+            libc::tcsetattr(fd, libc::TCSANOW, &termios);
+        }
     }
 }
 
