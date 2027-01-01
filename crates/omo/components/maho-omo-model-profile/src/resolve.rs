@@ -149,13 +149,7 @@ fn user_rung(
     let (selector, suffix_reasoning) = if is_listed_name(&raw, available) {
         (raw.clone(), None)
     } else {
-        let split = split_reasoning_suffix(
-            &raw,
-            SplitReasoningSuffixOptions {
-                allow_max_suffix: Some(true),
-            },
-        );
-        (split.base, split.level)
+        split_decorators(&raw)
     };
     let reasoning = object_reasoning.or(suffix_reasoning);
 
@@ -176,6 +170,22 @@ fn user_rung(
         model,
         reasoning: reasoning.filter(|reasoning| !reasoning.is_empty()),
     })
+}
+
+/// A service tier (`:priority`) is no part of the name either; a session's profile does not set
+/// one, so the rung keeps the base and the thinking level (omo 921e8122e0).
+fn split_decorators(name: &str) -> (String, Option<String>) {
+    let decorators = senpi_task::senpi::split_model_decorators(name, false);
+    if decorators.service_tier.is_some() {
+        return (decorators.base, decorators.thinking_level);
+    }
+    let split = split_reasoning_suffix(
+        name,
+        SplitReasoningSuffixOptions {
+            allow_max_suffix: Some(true),
+        },
+    );
+    (split.base, split.level)
 }
 
 fn is_listed_name(name: &str, available: &indexmap::IndexSet<String>) -> bool {

@@ -6155,6 +6155,7 @@ dependencies = [
  "maho-model-core",
  "maho-omo-config-core",
  "maho-omo-config-resolution",
+ "maho-senpi-task",
  "maho-utils",
  "serde_json",
  "tempfile",

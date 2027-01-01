@@ -833,3 +833,24 @@ fn resolves_geeky_normal_past_gpt_6_astra_to_the_sol_tier_when_both_are_served()
     assert_eq!(resolved.model_id, "gpt-6.1-sol");
     assert_eq!(resolved.reasoning, Some("medium"));
 }
+
+#[test]
+fn runs_the_listed_model_for_a_service_tier_or_level_decorator_in_a_pin_and_in_a_profile_entry() {
+    // omo 921e8122e0: a service tier is no part of a model's name, and a listed name stays whole.
+    let available = ["ollama/deepseek-v4.1-flash"];
+    for (name, reasoning) in [
+        ("ollama/deepseek-v4.1-flash:priority", None),
+        ("ollama/deepseek-v4.1-flash:high:priority", Some("high")),
+        ("ollama/deepseek-v4.1-flash:High", Some("high")),
+    ] {
+        let profiles = Some(json!({"mine": {"models": [name]}}));
+        for result in [
+            resolve(name, &available, None),
+            resolve("mine", &available, profiles),
+        ] {
+            let resolved = resolved(&result);
+            assert_eq!(resolved.model_id, "deepseek-v4.1-flash", "{name}");
+            assert_eq!(resolved.reasoning, reasoning, "{name}");
+        }
+    }
+}

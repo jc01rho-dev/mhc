@@ -134,9 +134,3 @@ pub fn channel_pointer_key(channel: Channel) -> String {
 pub fn github_asset_url(version: &str, asset: &str) -> String {
     format!("https://github.com/{GITHUB_REPOSITORY}/releases/download/v{version}/{asset}")
 }
-
-/// npm publishes pre-releases as `X.Y.Z-0.beta.N`; the GitHub tag drops the `0.`.
-#[must_use]
-pub fn release_version_of_npm_version(npm_version: &str) -> String {
-    npm_version.replacen("-0.", "-", 1)
-}
