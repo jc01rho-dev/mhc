@@ -6,6 +6,7 @@
 use crate::prompt_cache_ttl::PromptCacheTtl;
 use maho_ai::utils::abort::AbortSignal;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
@@ -16,6 +17,43 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
 const REMEMBER: Duration = Duration::from_secs(60 * 60);
 
 static REMEMBERED: Mutex<BTreeMap<String, (Instant, PromptCacheTtl)>> = Mutex::new(BTreeMap::new());
+
+/// Environment variables that choose which login or endpoint Claude Code uses. Any change to them can change the
+/// account Claude Code reports, so a remembered answer is only reused for the same values.
+const LOGIN_KEY_VARIABLES: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_CUSTOM_HEADERS",
+    "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_SIMPLE",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_GATEWAY",
+    "CLAUDE_CODE_USE_VERTEX",
+];
+
+/// A digest of the login and endpoint variables in `environment` (never their values), so the cache key separates
+/// logins without keeping credentials in memory.
+fn login_environment_digest(environment: &BTreeMap<String, String>) -> String {
+    let mut digest = Sha256::new();
+    for (name, value) in environment {
+        let upper = name.to_ascii_uppercase();
+        let numbered_token = upper
+            .strip_prefix("CLAUDE_CODE_OAUTH_TOKEN_")
+            .is_some_and(|suffix| {
+                !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
+            });
+        if LOGIN_KEY_VARIABLES.contains(&upper.as_str()) || numbered_token {
+            digest.update(upper.as_bytes());
+            digest.update(b"=");
+            digest.update(value.as_bytes());
+            digest.update(b"\0");
+        }
+    }
+    format!("{:x}", digest.finalize())
+}
 
 /// The cache lifetime for Claude Code's own login (senpi#2988). No answer, or anything but a subscription, means five
 /// minutes.
@@ -31,6 +69,7 @@ pub async fn ambient_cache_ttl(
             .get("HOME")
             .or_else(|| environment.get("USERPROFILE")),
         environment.get("CLAUDE_CONFIG_DIR"),
+        login_environment_digest(environment),
     ])
     .to_string();
     if let Some((at, ttl)) = REMEMBERED
@@ -84,14 +123,16 @@ async fn has_subscription(
     };
     let handle = asked.ok()?;
     let answer = handle.initialization.clone();
-    let _ = handle.close().await;
+    // A child that does not exit on its own must not hold the turn open: the answer is already in hand.
+    let _ = tokio::time::timeout(ANSWER_TIMEOUT, handle.close()).await;
     let account = answer
         .get("account")
         .filter(|account| account.is_object())?;
     Some(
         account
             .get("subscriptionType")
-            .is_some_and(Value::is_string)
+            .and_then(Value::as_str)
+            .is_some_and(|kind| !kind.trim().is_empty())
             && account.get("apiProvider").and_then(Value::as_str) == Some("firstParty"),
     )
 }
@@ -158,6 +199,11 @@ mod tests {
                 Some(r#"{"subscriptionType":"Claude Max","apiProvider":"bedrock"}"#),
                 PromptCacheTtl::FiveMinutes,
             ),
+            (
+                "empty-subscription",
+                Some(r#"{"subscriptionType":"  ","apiProvider":"firstParty"}"#),
+                PromptCacheTtl::FiveMinutes,
+            ),
             ("no-answer", None, PromptCacheTtl::FiveMinutes),
         ] {
             let directory = tempfile::tempdir().expect("directory");
@@ -186,5 +232,74 @@ mod tests {
         );
         let spawned = std::fs::read_to_string(&spawns).expect("spawns");
         assert_eq!(spawned.lines().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_probe_is_asked_again() {
+        let directory = tempfile::tempdir().expect("directory");
+        let spawns = directory.path().join("spawns");
+        let silent = executable(&directory, None, &spawns);
+        let environment = home("unanswered");
+        for _ in 0..2 {
+            assert_eq!(
+                ambient_cache_ttl(&silent, &environment, directory.path(), None).await,
+                PromptCacheTtl::FiveMinutes
+            );
+        }
+        let spawned = std::fs::read_to_string(&spawns).expect("spawns");
+        assert_eq!(
+            spawned.lines().count(),
+            2,
+            "a login that did not answer is not remembered"
+        );
+    }
+
+    /// A fake Claude Code that reports a subscription unless `ANTHROPIC_API_KEY` is set in its own environment.
+    fn login_environment_executable(directory: &tempfile::TempDir, spawns: &Path) -> PathBuf {
+        let path = directory.path().join("claude");
+        let script = format!(
+            "#!/usr/bin/python3\nimport json,sys,os\nf=json.loads(sys.stdin.readline())\nassert f['request']['subtype']=='initialize'\nwith open({},'a') as log: log.write('spawn\\n')\naccount={{'apiProvider':'firstParty'}}\nif not os.environ.get('ANTHROPIC_API_KEY'): account['subscriptionType']='Claude Max'\nprint(json.dumps({{'type':'control_response','response':{{'subtype':'success','request_id':f['request_id'],'response':{{'account':account}}}}}}),flush=True)\nfor line in sys.stdin: pass\n",
+            serde_json::to_string(spawns.to_str().expect("path")).expect("literal"),
+        );
+        std::fs::write(&path, script).expect("script");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+            .expect("permissions");
+        path
+    }
+
+    #[tokio::test]
+    async fn a_different_login_environment_is_not_answered_from_the_cache() {
+        let directory = tempfile::tempdir().expect("directory");
+        let spawns = directory.path().join("spawns");
+        let executable = login_environment_executable(&directory, &spawns);
+        let environment = home("separate-login");
+        assert_eq!(
+            ambient_cache_ttl(&executable, &environment, directory.path(), None).await,
+            PromptCacheTtl::OneHour
+        );
+        let mut with_api_key = environment.clone();
+        with_api_key.insert("ANTHROPIC_API_KEY".into(), "sk-test".into());
+        assert_eq!(
+            ambient_cache_ttl(&executable, &with_api_key, directory.path(), None).await,
+            PromptCacheTtl::FiveMinutes
+        );
+        let mut with_provider = environment.clone();
+        with_provider.insert("CLAUDE_CODE_USE_BEDROCK".into(), "1".into());
+        assert_eq!(
+            ambient_cache_ttl(&executable, &with_provider, directory.path(), None).await,
+            PromptCacheTtl::OneHour
+        );
+        let mut with_config_dir = environment.clone();
+        with_config_dir.insert("CLAUDE_CONFIG_DIR".into(), "/tmp/other-claude".into());
+        assert_eq!(
+            ambient_cache_ttl(&executable, &with_config_dir, directory.path(), None).await,
+            PromptCacheTtl::OneHour
+        );
+        let spawned = std::fs::read_to_string(&spawns).expect("spawns");
+        assert_eq!(
+            spawned.lines().count(),
+            4,
+            "each distinct login environment is asked once"
+        );
     }
 }

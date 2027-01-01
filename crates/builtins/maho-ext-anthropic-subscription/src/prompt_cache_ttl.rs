@@ -284,4 +284,53 @@ mod tests {
             Some(PromptCacheTtl::OneHour)
         );
     }
+
+    fn pin_ambient_case(
+        query_env: &[(&str, &str)],
+        process_env: &[(&str, &str)],
+        settings_env: &[(&str, &str)],
+        ambient_ttl: PromptCacheTtl,
+        expected: &str,
+    ) {
+        let mut options = Map::new();
+        options.insert(
+            "env".into(),
+            Value::Object(
+                query_env
+                    .iter()
+                    .map(|(key, value)| ((*key).to_owned(), json!(value)))
+                    .collect(),
+            ),
+        );
+        let ttl = pin_one_shot_prompt_cache_ttl(
+            &mut options,
+            TokenInjection::Ambient,
+            &env(process_env),
+            Some(&env(settings_env)),
+            Some(ambient_ttl),
+        );
+        assert_eq!(ttl.map(PromptCacheTtl::as_str), Some(expected));
+        assert_eq!(options["env"][PROMPT_CACHE_TTL_ENV], expected);
+    }
+
+    #[test]
+    fn a_manual_lifetime_wins_over_the_ambient_lane_answer() {
+        let one_hour = (PROMPT_CACHE_TTL_ENV, "1h");
+        let five_minutes = (PROMPT_CACHE_TTL_ENV, "5m");
+        let force = (FORCE_PROMPT_CACHING_5M_ENV, "1");
+        let hour = PromptCacheTtl::OneHour;
+        let five = PromptCacheTtl::FiveMinutes;
+        pin_ambient_case(&[], &[], &[], hour, "1h");
+        pin_ambient_case(&[], &[], &[], five, "5m");
+        // A lifetime from a loaded settings file beats the login's answer in both directions.
+        pin_ambient_case(&[], &[], &[five_minutes], hour, "5m");
+        pin_ambient_case(&[], &[], &[one_hour], five, "1h");
+        pin_ambient_case(&[], &[], &[force], hour, "5m");
+        // So do a lifetime from the query env and one from the process env.
+        pin_ambient_case(&[five_minutes], &[], &[], hour, "5m");
+        pin_ambient_case(&[], &[five_minutes], &[], hour, "5m");
+        pin_ambient_case(&[force], &[], &[], hour, "5m");
+        pin_ambient_case(&[], &[force], &[], hour, "5m");
+        pin_ambient_case(&[], &[one_hour], &[five_minutes], five, "5m");
+    }
 }
