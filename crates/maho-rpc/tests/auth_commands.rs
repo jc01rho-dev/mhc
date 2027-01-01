@@ -155,7 +155,11 @@ async fn api_key_login_logout_and_unmatched_cancel_follow_rpc_contract() {
     )
     .await;
     assert_eq!(response["success"], true);
-    assert!(event_rx.try_recv().is_err());
+    let event = event_rx
+        .try_recv()
+        .expect("logout emits auth_accounts_changed");
+    assert_eq!(event["type"], "auth_accounts_changed");
+    assert_eq!(event["provider"], "faux");
     handler.dispose().await;
 }
 
