@@ -1694,6 +1694,9 @@ async fn end_response_leaves_a_response_that_holds_a_tool_call_alone() {
     assert_eq!(replies, vec![StopReason::ToolUse, StopReason::Stop]);
 }
 
+/// `(response id, id known, verdict)` recorded by the end-response lifecycle test.
+type SeenResponseEnd = (Option<u64>, bool, bool);
+
 /// senpi#10148: the response is no longer open once its stream ends, so a `MessageEnd` subscriber
 /// cannot end it.
 #[tokio::test(flavor = "multi_thread")]
@@ -1721,7 +1724,7 @@ async fn end_response_is_closed_before_message_end_is_dispatched() {
         stream
     });
     let agent = agent_with(stream_fn);
-    let seen: Arc<Mutex<Vec<(Option<u64>, bool, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen: Arc<Mutex<Vec<SeenResponseEnd>>> = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&seen);
     let subscriber = agent.clone();
     agent.subscribe(Arc::new(move |event, _signal| {

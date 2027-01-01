@@ -40621,7 +40621,8 @@ async fn extension_end_response_ends_the_streamed_reply_from_message_update() {
         stream
     }));
     let agent = session.agent.clone();
-    let results: Arc<Mutex<Vec<(&'static str, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    type SeenResponseEnd = (&'static str, bool);
+    let results: Arc<Mutex<Vec<SeenResponseEnd>>> = Arc::new(Mutex::new(Vec::new()));
     let mut extension = maho_ext_api::LoadedExtension::new(
         "<inline:end-response>",
         session.cwd().into(),

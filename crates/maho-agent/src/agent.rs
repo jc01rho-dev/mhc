@@ -1477,9 +1477,7 @@ impl Agent {
             // Weak: the loop config must not keep the agent alive through its own callback.
             let agent = Arc::downgrade(&self.inner);
             config.on_response_open = Some(Arc::new(move |end| {
-                let Some(inner) = agent.upgrade() else {
-                    return None;
-                };
+                let inner = agent.upgrade()?;
                 let mut open = lock(&inner.open_response);
                 match end {
                     Some(end) => {
