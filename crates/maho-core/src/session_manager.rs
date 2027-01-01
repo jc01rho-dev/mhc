@@ -535,8 +535,8 @@ pub fn refused_turn_indexes<M: Borrow<Value>>(messages: &[M]) -> std::collection
             continue;
         }
         let answered = input_end(messages, turn.start);
-        for index in turn.start..turn.end {
-            let message: &Value = messages[index].borrow();
+        for (index, message) in messages.iter().enumerate().take(turn.end).skip(turn.start) {
+            let message: &Value = message.borrow();
             if index < answered
                 || matches!(message_role(message), "user" | "assistant" | "toolResult")
             {

@@ -3,7 +3,7 @@ use maho_ai::types::{ContentBlock, ImageContent};
 /// Whether `data` is the base64 text its own bytes encode to: decoding and encoding it again gives the same string.
 fn is_canonical_base64(data: &str) -> bool {
     use base64::Engine as _;
-    if data.is_empty() || data.len() % 4 != 0 {
+    if data.is_empty() || !data.len().is_multiple_of(4) {
         return false;
     }
     if let Some(end) = data.find(|c: char| !(c.is_ascii_alphanumeric() || c == '+' || c == '/')) {
@@ -243,10 +243,8 @@ mod tests {
             mime_type: "image/bmp".to_owned(),
         };
         assert!(!stays_as_it_is(&bmp, false));
-        let unpadded = ImageContent {
-            data: format!("{}!", small.data),
-            mime_type: "image/png".to_owned(),
-        };
+        let mut unpadded = small.clone();
+        unpadded.data.push('!');
         assert!(!stays_as_it_is(&unpadded, true));
     }
 
