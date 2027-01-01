@@ -2420,7 +2420,10 @@ async fn a_working_tip_yields_the_last_reply_rows_in_a_short_pane() {
     )
     .expect("theme");
     let mount = |mode: &mut maho_interactive::interactive_mode::InteractiveMode,
-                 tui_mode: TuiMode| {
+                 tui_mode: TuiMode|
+     -> std::rc::Rc<
+        std::cell::RefCell<maho_interactive::tui_renderer::InteractiveTui>,
+    > {
         let renderer = std::rc::Rc::new(std::cell::RefCell::new(create_interactive_tui(
             InteractiveTuiOptions {
                 tui_mode,
@@ -2429,10 +2432,12 @@ async fn a_working_tip_yields_the_last_reply_rows_in_a_short_pane() {
             },
             theme.clone(),
         )));
-        mode.set_mounted_renderer(renderer);
+        mode.set_mounted_renderer(renderer.clone());
+        renderer
     };
     mode.handle_event(&maho_agent::types::AgentEvent::AgentStart);
-    mount(&mut mode, TuiMode::Regular);
+    // The mode keeps only a weak handle, so the test holds the renderer for as long as it is mounted.
+    let _regular = mount(&mut mode, TuiMode::Regular);
     mode.set_terminal_dimensions(120, 40);
     let tall = strip_terminal_sequences(&mode.render(120).join("\n"));
     assert!(
@@ -2458,7 +2463,7 @@ async fn a_working_tip_yields_the_last_reply_rows_in_a_short_pane() {
         "the tip returns when the pane grows: {tall_again}"
     );
 
-    mount(&mut mode, TuiMode::Fullscreen);
+    let _fullscreen = mount(&mut mode, TuiMode::Fullscreen);
     mode.set_terminal_dimensions(120, 8);
     let fullscreen_short = strip_terminal_sequences(&mode.render(120).join("\n"));
     assert!(

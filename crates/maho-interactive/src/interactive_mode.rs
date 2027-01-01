@@ -1312,7 +1312,8 @@ pub struct InteractiveMode {
     >,
     mounted_renderer: Option<std::rc::Weak<RefCell<crate::tui_renderer::InteractiveTui>>>,
     /// The mounted renderer's last reported mode: it borrows itself for the frame it renders, so
-    /// `is_regular_tui` cannot ask it while a frame is being laid out.
+    /// `is_regular_tui` cannot ask it while a frame is being laid out. A mode switch replaces the
+    /// renderer in place and calls `set_mounted_renderer` again, so mount time is the mode.
     mounted_regular: std::cell::Cell<bool>,
     side_column: Option<maho_ext_api::ExtensionSideColumn>,
     detach_mcp_grant_presentation: Option<Box<dyn FnOnce() + Send + 'static>>,
