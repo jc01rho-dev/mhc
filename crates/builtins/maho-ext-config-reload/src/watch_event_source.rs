@@ -456,22 +456,27 @@ fn subscribe_in(
                             interval,
                         ) {
                             Ok((stop, join)) => {
-                                let poller = EntryPoller {
+                                let mut poller = Some(EntryPoller {
                                     stop: Some(stop),
                                     join: Some(join),
+                                });
+                                let notify = {
+                                    let mut state = callback_state
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    if state.closed
+                                        || !callback_subscription.active.load(Ordering::SeqCst)
+                                    {
+                                        false
+                                    } else {
+                                        state.poller = poller.take();
+                                        true
+                                    }
                                 };
-                                let mut state = callback_state
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                if state.closed
-                                    || !callback_subscription.active.load(Ordering::SeqCst)
-                                {
-                                    drop(state);
-                                    drop(poller);
-                                    return;
+                                drop(poller);
+                                if notify && callback_subscription.active.load(Ordering::SeqCst) {
+                                    (callback_subscription.listener)("change", None);
                                 }
-                                state.poller = Some(poller);
-                                (callback_subscription.listener)("change", None);
                             }
                             Err(error) => (callback_subscription.on_error)(WatchError::new(
                                 error,
@@ -530,66 +535,103 @@ fn subscribe_in(
                     && (failure.code.as_deref() == Some("ENOENT")
                         || failure.code.is_none() && !path.exists());
                 if stat_fallback && (failure.is_watch_limit() || missing) {
-                    match spawn_directory_poller(
-                        path.clone(),
-                        entries,
-                        recursive,
-                        Arc::clone(&subscription.listener),
-                        Arc::clone(&active),
-                        interval,
-                    ) {
-                        Ok((stop, join)) => {
-                            let poller = EntryPoller {
-                                stop: Some(stop),
-                                join: Some(join),
-                            };
-                            {
-                                let mut state = direct_state
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                if state.closed || state.fallback {
-                                    drop(state);
-                                    drop(poller);
-                                } else {
-                                    state.fallback = true;
-                                    state.poller = Some(poller);
+                    let start_poller = {
+                        let mut state = direct_state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if state.closed || !active.load(Ordering::SeqCst) {
+                            drop(state);
+                            return Err(failure.message);
+                        }
+                        let start_poller = !state.fallback;
+                        if start_poller {
+                            state.fallback = true;
+                        }
+                    };
+                    if start_poller {
+                        match spawn_directory_poller(
+                            path.clone(),
+                            entries,
+                            recursive,
+                            Arc::clone(&subscription.listener),
+                            Arc::clone(&active),
+                            interval,
+                        ) {
+                            Ok((stop, join)) => {
+                                let mut poller = Some(EntryPoller {
+                                    stop: Some(stop),
+                                    join: Some(join),
+                                });
+                                let notify = {
+                                    let mut state = direct_state
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    if state.closed || !active.load(Ordering::SeqCst) {
+                                        false
+                                    } else {
+                                        state.poller = poller.take();
+                                        true
+                                    }
+                                };
+                                drop(poller);
+                                if notify && active.load(Ordering::SeqCst) {
                                     (subscription.listener)("change", None);
                                 }
                             }
-                            return Ok(WatchSubscription {
-                                id: 0,
-                                active,
-                                closed: false,
-                                registry: owner,
-                                close_completion: None,
-                                direct: Some(Box::new(DirectWatch {
-                                    state: Arc::clone(&direct_state),
-                                })),
-                            });
-                        }
-                        Err(error) => {
-                            let failure = WatchError::new(error, path);
-                            (subscription.on_error)(failure.clone());
-                            return Err(failure.message);
+                            Err(error) => {
+                                active.store(false, Ordering::SeqCst);
+                                let poller = {
+                                    let mut state = direct_state
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    state.closed = true;
+                                    state.poller.take()
+                                };
+                                drop(poller);
+                                let failure = WatchError::new(error, path);
+                                (subscription.on_error)(failure.clone());
+                                return Err(failure.message);
+                            }
                         }
                     }
+                    return Ok(WatchSubscription {
+                        id: 0,
+                        active,
+                        closed: false,
+                        registry: owner,
+                        close_completion: None,
+                        direct: Some(Box::new(DirectWatch {
+                            state: Arc::clone(&direct_state),
+                        })),
+                    });
                 }
+                active.store(false, Ordering::SeqCst);
+                let poller = {
+                    let mut state = direct_state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state.closed = true;
+                    state.poller.take()
+                };
+                drop(poller);
                 return Err(failure.message);
             }
         };
-        {
+        let mut watcher = Some(watcher);
+        let notify = {
             let mut state = direct_state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if state.closed || state.fallback {
-                drop(state);
-                drop(watcher);
+                false
             } else {
-                state.watcher = Some(watcher);
-                if catch_up {
-                    (subscription.listener)("change", None);
-                }
+                state.watcher = watcher.take();
+                catch_up && active.load(Ordering::SeqCst)
             }
+        };
+        drop(watcher);
+        if notify {
+            (subscription.listener)("change", None);
         }
         return Ok(WatchSubscription {
             id: 0,

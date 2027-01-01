@@ -89,8 +89,13 @@ fn link_directories_skip_ancestor_links_root_and_normalized_duplicates() {
     let canonical_outside = fs::canonicalize(outside.path()).unwrap();
     assert_eq!(
         linked,
-        std::collections::BTreeSet::from([canonical_outside])
+        std::collections::BTreeSet::from([canonical_outside.clone()])
     );
+    let link = alias.join("settings.json");
+    let canonical_target = canonical_outside.join("settings.json");
+    assert!(engine.event_paths(&real_file).contains(&link));
+    assert!(engine.event_paths(&canonical_target).contains(&link));
+    assert!(engine.event_paths(&link).contains(&link));
     assert!(
         engine
             .watched_directories()

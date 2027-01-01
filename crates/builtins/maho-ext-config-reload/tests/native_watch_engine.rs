@@ -1073,9 +1073,11 @@ fn missing_target_created_later_is_promoted_to_a_native_watch_on_macos_and_windo
         )
         .unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1, "{platform}");
-        fs::create_dir_all(&target_path).unwrap();
+        let staging = root.path().join("skills-staging");
+        fs::create_dir_all(&staging).unwrap();
         let file = target_path.join("one.md");
-        fs::write(&file, "first").unwrap();
+        fs::write(staging.join("one.md"), "first").unwrap();
+        fs::rename(&staging, &target_path).unwrap();
         let change = engine.next_change(Duration::from_secs(15)).unwrap();
         assert_eq!(change.created, [file], "{platform}");
         assert_eq!(

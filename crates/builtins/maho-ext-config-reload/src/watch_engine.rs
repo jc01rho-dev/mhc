@@ -168,20 +168,20 @@ impl NativeWatchEngine {
             // senpi#9524: on macOS a target that names its entries is stat-polled on those entries
             // instead of opening a directory watch that FSEvents makes recursive anyway.
             let entries = if self.source.polls_entries() {
-                self.engine.named_entries(&path)
+                self.engine.named_entries_with_links(&path)
             } else {
                 None
             };
             // Platforms that do not tell two directories apart still track whether the path exists,
             // so a directory missing at start is subscribed natively once it appears instead of
             // staying on the stat poller for the life of the engine.
-            let identity = if tracks_identity {
-                std::fs::metadata(&path)
-                    .ok()
-                    .and_then(|metadata| directory_identity(&metadata))
-            } else {
-                std::fs::metadata(&path).ok().map(|_| "present".to_owned())
-            };
+            let identity = std::fs::metadata(&path).ok().map(|metadata| {
+                if tracks_identity {
+                    directory_identity(&metadata).unwrap_or_else(|| "present".to_owned())
+                } else {
+                    "present".to_owned()
+                }
+            });
             let needs_resubscribe = match self.subscriptions.get(&path) {
                 Some(current) => current.entries != entries || current.identity != identity,
                 None => true,
@@ -503,6 +503,12 @@ impl ConfigReloadWatchEngine {
                             continue;
                         }
                         let normalized = normalized_path(&directory);
+                        if normalized.parent().is_none() {
+                            continue;
+                        }
+                        // Watched directories are skipped only because `named_entries` adds the
+                        // link target and hop names to their entry filter; otherwise a link into a
+                        // directory whose `allow_list` names another file would go unwatched there.
                         if watched.contains(&normalized) || !seen.insert(normalized) {
                             continue;
                         }
@@ -567,6 +573,41 @@ impl ConfigReloadWatchEngine {
             }
         }
         (named && !entries.is_empty()).then_some(entries)
+    }
+    /// Adds the target and hop names of followed links to the entry filter of a watched directory
+    /// so a link into a directory watched with an `allow_list` still sees its target change.
+    fn named_entries_with_links(&self, directory: &Path) -> Option<Vec<PathBuf>> {
+        let mut entries = self.named_entries(directory)?;
+        let normalized = normalized_path(directory);
+        for state in &self.states {
+            for link in state.links.keys() {
+                let Some((final_path, hops)) = resolve_with_links(link) else {
+                    continue;
+                };
+                let mut candidates = Vec::new();
+                if let Some(parent) = final_path.parent() {
+                    candidates.push((parent.to_path_buf(), final_path.clone()));
+                }
+                for hop in hops {
+                    if let Some(parent) = hop.parent() {
+                        candidates.push((parent.to_path_buf(), hop.clone()));
+                    }
+                }
+                for (parent, path) in candidates {
+                    if normalized_path(&parent) != normalized {
+                        continue;
+                    }
+                    let Some(name) = path.file_name() else {
+                        continue;
+                    };
+                    let name = PathBuf::from(name);
+                    if !entries.contains(&name) {
+                        entries.push(name);
+                    }
+                }
+            }
+        }
+        Some(entries)
     }
     pub fn evaluate(&mut self) -> Result<RealChange, std::io::Error> {
         self.evaluate_paths(None)
@@ -1029,5 +1070,73 @@ pub(crate) fn directory_identity(metadata: &std::fs::Metadata) -> Option<String>
     {
         let _ = metadata;
         None
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn named_entries_cover_cross_target_links_into_an_allow_listed_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let watched = root.path().join("watched");
+        let links = root.path().join("links");
+        std::fs::create_dir_all(&watched).unwrap();
+        std::fs::create_dir_all(&links).unwrap();
+        std::fs::write(watched.join("allowed.json"), "one").unwrap();
+        std::fs::write(watched.join("other.json"), "one").unwrap();
+        std::os::unix::fs::symlink(watched.join("other.json"), links.join("link.json")).unwrap();
+        let engine = ConfigReloadWatchEngine::new(vec![
+            WatchTarget {
+                id: "watched".into(),
+                kind: WatchKind::Dir,
+                path: watched.clone(),
+                allow_list: Some(vec!["allowed.json".into()]),
+                filter: None,
+                directory_filter: None,
+            },
+            WatchTarget {
+                id: "links".into(),
+                kind: WatchKind::Dir,
+                path: links,
+                allow_list: None,
+                filter: None,
+                directory_filter: None,
+            },
+        ])
+        .unwrap();
+        let entries = engine
+            .named_entries_with_links(&watched)
+            .expect("allow-listed directory keeps an entry filter");
+        assert!(entries.contains(&PathBuf::from("allowed.json")));
+        assert!(entries.contains(&PathBuf::from("other.json")));
+    }
+
+    #[test]
+    fn named_entries_cover_same_directory_link_targets() {
+        let root = tempfile::tempdir().unwrap();
+        let watched = root.path().join("watched");
+        std::fs::create_dir(&watched).unwrap();
+        std::fs::write(watched.join("settings.local.json"), "one").unwrap();
+        std::os::unix::fs::symlink(
+            watched.join("settings.local.json"),
+            watched.join("settings.json"),
+        )
+        .unwrap();
+        let engine = ConfigReloadWatchEngine::new(vec![WatchTarget {
+            id: "watched".into(),
+            kind: WatchKind::Dir,
+            path: watched.clone(),
+            allow_list: Some(vec!["settings.json".into()]),
+            filter: None,
+            directory_filter: None,
+        }])
+        .unwrap();
+        let entries = engine
+            .named_entries_with_links(&watched)
+            .expect("allow-listed directory keeps an entry filter");
+        assert!(entries.contains(&PathBuf::from("settings.json")));
+        assert!(entries.contains(&PathBuf::from("settings.local.json")));
     }
 }
