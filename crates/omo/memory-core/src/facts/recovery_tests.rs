@@ -8,9 +8,7 @@ use crate::facts::extraction::{
     ApplyFactsBatchOptions, FactsBatch, FactsExtractionRecord, apply_facts_batch,
 };
 use crate::facts::mutation_plan::{FactsApplyRecovery, plan_facts_mutation};
-use crate::facts::recovery::{
-    FactsRecoveryError, FactsRecoveryResult, apply_facts_recovery, find_facts_batch_receipt,
-};
+use crate::facts::recovery::{FactsRecoveryError, apply_facts_recovery, find_facts_batch_receipt};
 
 fn author() -> GitCommitAuthor {
     GitCommitAuthor {

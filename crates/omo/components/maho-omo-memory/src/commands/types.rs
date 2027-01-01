@@ -204,7 +204,7 @@ pub fn plain_text(text: &str) -> String {
 
 /// A stored field as plain text on one line.
 pub fn display_line(line: &str) -> String {
-    plain_text(line).replace('\t', " ").replace('\n', " ")
+    plain_text(line).replace(['\t', '\n'], " ")
 }
 
 /// Notify (when a UI is present) and return the same text for headless consumers.
