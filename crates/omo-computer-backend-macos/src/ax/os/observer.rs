@@ -6,7 +6,7 @@
 //! thread blocks on the next registration; otherwise it runs the run loop in short slices only
 //! so a new registration request is picked up. A registration is settled through
 //! [`Registration`]: the caller's answer and the kept set always agree, each AX IPC it makes is
-//! bounded by the time the caller still waits, and an already-kept pid is not registered again.
+//! bounded by the time the caller still waits, and an already-kept process is not registered again.
 
 use std::ffi::{c_void, CString};
 use std::sync::mpsc::{
@@ -15,10 +15,10 @@ use std::sync::mpsc::{
 use std::time::{Duration, Instant};
 
 use super::ffi;
-use crate::ax::registration::{Kept, Registration};
+use crate::ax::registration::{settle_registration, AxSeam, Kept, Registration};
 use crate::ax::seam::NOTIFICATIONS;
 use crate::capture::os::cf::{self, cf_string, CfRef, Owned};
-use crate::capture::os::symbols;
+use crate::capture::os::{process, symbols};
 
 /// Run-loop slice between registration checks.
 const RUN_LOOP_SLICE_S: f64 = 0.05;
@@ -110,20 +110,53 @@ pub(super) fn run_slice() -> i32 {
     unsafe { ffi::CFRunLoopRunInMode(ffi::kCFRunLoopDefaultMode, RUN_LOOP_SLICE_S, false) }
 }
 
-fn register(kept: &mut Kept<Observer>, (pid, registration): Request, sink: &SyncSender<Raw>) {
-    let Some((observer, _, _)) = kept.register(pid, &registration, |r| add(pid, r, sink)) else {
-        return;
-    };
-    // SAFETY: this thread's run loop and the kept observer's source; only a kept observer's
-    // source is added, so a discarded one never fires.
-    unsafe {
-        let source = ffi::AXObserverGetRunLoopSource(observer.get());
-        ffi::CFRunLoopAddSource(
-            ffi::CFRunLoopGetCurrent(),
-            source,
-            ffi::kCFRunLoopDefaultMode,
-        );
+/// The live seam: the process table, `AXObserverCreate`, and the AX thread's run loop.
+struct LiveSeam<'a> {
+    sink: &'a SyncSender<Raw>,
+}
+
+impl AxSeam for LiveSeam<'_> {
+    type KeptObserver = Observer;
+
+    fn process_start(&mut self, pid: u32) -> Option<u64> {
+        process::start(pid)
     }
+
+    fn make_observer(&mut self, pid: u32, registration: &Registration) -> Option<Observer> {
+        add(pid, registration, self.sink)
+    }
+
+    fn remove_source(&mut self, observer: &Observer) {
+        let (observer, _, _) = observer;
+        // SAFETY: this thread's run loop and a live observer's source.
+        unsafe {
+            let source = ffi::AXObserverGetRunLoopSource(observer.get());
+            ffi::CFRunLoopRemoveSource(
+                ffi::CFRunLoopGetCurrent(),
+                source,
+                ffi::kCFRunLoopDefaultMode,
+            );
+        }
+    }
+
+    fn add_source(&mut self, observer: &Observer) {
+        let (observer, _, _) = observer;
+        // SAFETY: this thread's run loop and the kept observer's source; only a kept observer's
+        // source is added, so a discarded one never fires.
+        unsafe {
+            let source = ffi::AXObserverGetRunLoopSource(observer.get());
+            ffi::CFRunLoopAddSource(
+                ffi::CFRunLoopGetCurrent(),
+                source,
+                ffi::kCFRunLoopDefaultMode,
+            );
+        }
+    }
+}
+
+fn register(kept: &mut Kept<Observer>, request: Request, sink: &SyncSender<Raw>) {
+    let mut seam = LiveSeam { sink };
+    settle_registration(kept, request, &mut seam);
 }
 
 /// The observer of `pid` on the eleven notifications; `None` when none took or the caller
@@ -195,10 +228,14 @@ fn copy(element: CfRef, name: &std::ffi::CStr) -> Option<Owned> {
     }
 }
 
-/// The window number of the `AXWindow` above `element`, within [`ATTRIBUTION_BUDGET`].
-pub fn window_of(element: CfRef) -> Option<u32> {
-    let get = symbols::lookup::<GetWindow>(c"_AXUIElementGetWindow")?;
-    let until = Instant::now() + ATTRIBUTION_BUDGET;
+pub struct Ancestor {
+    element: Owned,
+    pub role: String,
+}
+
+/// `element` or the nearest one above it whose role is one of `roles`, within `budget`.
+pub fn ancestor(element: CfRef, roles: &[&str], budget: Duration) -> Option<Ancestor> {
+    let until = Instant::now() + budget;
     // SAFETY: retained so the walk owns every step.
     let mut current = Owned::new(unsafe { ffi::CFRetain(element) })?;
     for _ in 0..MAX_PARENT_HOPS {
@@ -207,17 +244,23 @@ pub fn window_of(element: CfRef) -> Option<u32> {
         unsafe {
             ffi::AXUIElementSetMessagingTimeout(current.get(), left.as_secs_f32().max(0.001))
         };
-        if copy(current.get(), c"AXRole")
-            .and_then(|r| cf::string(r.get()))
-            .as_deref()
-            == Some("AXWindow")
-        {
-            let mut number = 0u32;
-            // SAFETY: the resolved symbol's signature; `current` is an AXUIElement.
-            return (unsafe { get(current.get(), &raw mut number) } == ffi::AX_SUCCESS)
-                .then_some(number);
+        let role = copy(current.get(), c"AXRole").and_then(|role| cf::string(role.get()));
+        if let Some(role) = role.filter(|role| roles.contains(&role.as_str())) {
+            return Some(Ancestor {
+                element: current,
+                role,
+            });
         }
         current = copy(current.get(), c"AXParent")?;
     }
     None
+}
+
+/// The window number of the `AXWindow` above `element`, within [`ATTRIBUTION_BUDGET`].
+pub fn window_of(element: CfRef) -> Option<u32> {
+    let get = symbols::lookup::<GetWindow>(c"_AXUIElementGetWindow")?;
+    let window = ancestor(element, &["AXWindow"], ATTRIBUTION_BUDGET)?.element;
+    let mut number = 0u32;
+    // SAFETY: the resolved symbol's signature; `window` is an AXUIElement.
+    (unsafe { get(window.get(), &raw mut number) } == ffi::AX_SUCCESS).then_some(number)
 }

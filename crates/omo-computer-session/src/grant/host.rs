@@ -77,7 +77,8 @@ impl Session {
     ///
     /// # Errors
     /// [`NOT_OPEN`]; `ControlRequired` with no grant; `InputBusy{holder}` while any session (this
-    /// one included) holds the slot; `PresenceUnavailable` with no presence surface.
+    /// one included) holds the slot; `PresenceUnavailable` with no presence surface, said before
+    /// the grant is asked for.
     pub fn control_acquire(&mut self) -> Result<ControlState, Refused> {
         if self.opened.is_none() {
             return Err(NOT_OPEN.into());
@@ -96,9 +97,13 @@ impl Session {
             .consent
             .admit_exec(None)
             .map_err(|denial| Refused::from(denial.refusal.refusal()))?;
+        // As for a foreground call: the user is not asked for what cannot happen here.
+        let control = &self.funnel.control;
+        if let Some(refusal) = control.no_lease_here(self.backend.as_mut()) {
+            return Err(refusal.refusal().into());
+        }
         // The grant's own checks, as a foreground call runs them: `foreground: never`, a remote
         // hand (`headless_host`), then a live grant.
-        let control = &self.funnel.control;
         control
             .grant
             .admit(
@@ -375,8 +380,7 @@ impl Session {
     /// left to the read's own `WindowNotFound`; a listing that cannot be read refuses (fail closed).
     ///
     /// # Errors
-    /// The backend's window-listing refusal, or the consent refusal (`app_scope`, `denied_app`,
-    /// `user_stopped`, ...).
+    /// The backend's window-listing refusal, or the consent refusal (`app_scope`, `denied_app`).
     pub(crate) fn admit_window_read(&mut self, window: &str) -> Result<(), Refusal> {
         let list = self
             .backend
@@ -395,7 +399,6 @@ impl Session {
             .control
             .consent
             .admit_read(Some(&app))
-            .map(|_| ())
             .map_err(|denial| denial.refusal.refusal())
     }
 

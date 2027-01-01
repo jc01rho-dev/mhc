@@ -54,6 +54,8 @@ pub struct FakeAx {
     pub action_reads: u32,
     /// Observer registrations that fail before one succeeds.
     pub refuse_observe: u32,
+    /// Whether the elements sit in a web area.
+    pub in_page: bool,
     pub token: Option<FakeToken>,
     /// `AXWindows` answers this instead of the window it was asked for.
     pub listed: Option<Listed>,
