@@ -227,7 +227,7 @@ fn reason(status: u16) -> &'static str {
 mod tests {
     use super::Driver;
     use crate::fakes::{Harness, StaticFetcher};
-    use get_worker::{INSTALL_SH, NPM_DIST_TAGS};
+    use get_worker::INSTALL_SH;
 
     const MIGRATION: &str = include_str!("../../migrations/0001_downloads.sql");
     const ANALYTICS_SQL: &str =
@@ -462,28 +462,23 @@ mod tests {
     }
 
     #[test]
-    fn a_channel_with_no_pointer_and_a_failing_registry_is_unavailable() {
-        let driver = driver(
-            StaticFetcher::new().with(NPM_DIST_TAGS, get_worker::FetchResponse::new(503, "")),
-        );
+    fn a_channel_with_no_pointer_is_unavailable() {
+        let driver = driver(StaticFetcher::new());
 
         let response = driver.exchange("GET", "/channels/beta", &[]);
         assert_eq!(response.status, 503);
         assert_eq!(response.body_text(), "channel unavailable\n");
+        assert!(driver.harness().fetcher.calls().is_empty());
     }
 
     #[test]
-    fn a_channel_falls_back_to_the_npm_dist_tag_over_http() {
-        let fetcher = StaticFetcher::new().with(
-            NPM_DIST_TAGS,
-            get_worker::FetchResponse::new(200, r#"{"latest":"5.1.1","beta":"5.2.0-0.beta.3"}"#),
-        );
-        let driver = driver(fetcher);
+    fn a_channel_without_a_pointer_asks_no_other_source_over_http() {
+        let driver = driver(StaticFetcher::new());
 
-        let response = driver.exchange("GET", "/channels/beta", &[]);
-        assert_eq!(response.status, 200);
-        assert_eq!(response.body_text(), "5.2.0-beta.3\n");
-        assert_eq!(response.header("X-Omo-Source"), Some("npm"));
+        let response = driver.exchange("GET", "/channels/latest", &[]);
+        assert_eq!(response.status, 503);
+        assert_eq!(response.header("Cache-Control"), Some("no-store"));
+        assert!(driver.harness().fetcher.calls().is_empty());
     }
 
     #[test]

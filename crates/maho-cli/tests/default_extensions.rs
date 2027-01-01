@@ -536,7 +536,10 @@ async fn omo_cpa_factory_count(case: NativePackageCase<'_>) -> usize {
         &cwd,
         &agent,
         &[],
-        case.no_extensions,
+        maho_cli::cli::default_extensions::ExtensionSwitches {
+            no_extensions: case.no_extensions,
+            ..Default::default()
+        },
     )
     .await
     .expect("resolve native package extension");

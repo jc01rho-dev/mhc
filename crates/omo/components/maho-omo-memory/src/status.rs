@@ -224,13 +224,19 @@ pub fn refresh_memory_status(
             footer_shown,
         });
     }
-    let paths = repo.ls_tree(Some(&head), None)?;
-    let mut total_bytes = 0;
-    for path in paths
+    let entries = repo.ls_tree_blobs(Some(&head))?;
+    let oids: Vec<String> = entries
         .iter()
-        .filter(|path| path.starts_with("system/") && path.ends_with(".md"))
-    {
-        total_bytes += repo.show(&head, path)?.len();
+        .filter(|entry| entry.path.starts_with("system/") && entry.path.ends_with(".md"))
+        .map(|entry| entry.oid.clone())
+        .collect();
+    let contents = repo.read_blobs(&oids)?;
+    let mut total_bytes = 0;
+    for oid in &oids {
+        let Some(content) = contents.get(oid) else {
+            return Err(GitError::Other(format!("memory blob {oid} is missing")));
+        };
+        total_bytes += content.len();
     }
     let estimate = total_bytes / 4;
     if estimate < input.compile_warn_tokens {
