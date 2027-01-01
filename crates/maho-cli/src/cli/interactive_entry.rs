@@ -876,9 +876,13 @@ pub async fn run(
             let resized = size != last_size;
             last_size = size;
             mode.set_terminal_dimensions(size.0, size.1);
-            if let maho_interactive::tui_renderer::InteractiveTui::Fullscreen(alt) = &screen {
-                let scrolled_up = !alt.is_following_output();
-                let searching = alt.is_search_active();
+            let fullscreen_view = match &*screen.borrow() {
+                maho_interactive::tui_renderer::InteractiveTui::Fullscreen(alt) => {
+                    Some((!alt.is_following_output(), alt.is_search_active()))
+                }
+                _ => None,
+            };
+            if let Some((scrolled_up, searching)) = fullscreen_view {
                 mode.set_transcript_rearm_on_resize_suppressed(scrolled_up || searching);
                 if (searching || scrolled_up)
                     && mode.is_transcript_hydrating()
