@@ -329,18 +329,37 @@ fn git_root(dir: &str) -> Option<&str> {
     (name.eq_ignore_ascii_case("cmd") || name.eq_ignore_ascii_case("bin")).then_some(root)
 }
 
-/// The `bash.exe` files Windows ships to start WSL: its own launcher (`System32`, `Sysnative`)
+/// The `bash` files Windows ships to start WSL: its own launcher (`System32`, `Sysnative`)
 /// or the Store WSL app execution alias (`Microsoft\WindowsApps`), which runs the same legacy
-/// entry point (senpi f25589123a, senpi#9822).
+/// entry point (senpi f25589123a, senpi#9822). The extension is optional, like
+/// [`is_cygwin_shell_on`], so an extensionless `bash` in those directories is not taken for a
+/// Cygwin shell.
 pub fn is_wsl_launcher(path: &str) -> bool {
-    let normalized = path
+    let normalized = path.replace('/', "\\").to_ascii_lowercase();
+    let normalized = normalized
         .strip_prefix(r"\\?\")
-        .unwrap_or(path)
-        .replace('/', "\\")
-        .to_ascii_lowercase();
-    normalized.contains(r"\windows\system32\bash.exe")
-        || normalized.contains(r"\windows\sysnative\bash.exe")
-        || normalized.ends_with(r"\microsoft\windowsapps\bash.exe")
+        .unwrap_or(normalized.as_str());
+    let (dir, file) = match normalized.rsplit_once('\\') {
+        Some(parts) => parts,
+        None => return false,
+    };
+    if file != "bash" && file != "bash.exe" {
+        return false;
+    }
+    let dir = dir.trim_end_matches('\\');
+    if dir.ends_with(r"\microsoft\windowsapps") {
+        return true;
+    }
+    let mut parts = dir.split('\\');
+    matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(drive), Some(windows), Some(sub), None)
+            if drive.len() == 2
+                && drive.as_bytes()[0].is_ascii_alphabetic()
+                && drive.as_bytes()[1] == b':'
+                && windows == "windows"
+                && (sub == "system32" || sub == "sysnative")
+    )
 }
 
 #[cfg(test)]
@@ -603,8 +622,11 @@ mod tests {
         for shell in [
             r"C:\Program Files\WindowsApps\Ubuntu\bash.exe",
             r"C:\Users\u\AppData\Local\Microsoft\WindowsApps\bash.exe",
+            r"C:\Users\u\AppData\Local\Microsoft\WindowsApps\bash",
             r"C:\tools\zsh.exe",
             r"C:\Windows\System32\bash.exe",
+            r"C:\Windows\System32\bash",
+            r"C:\Windows\Sysnative\bash",
         ] {
             assert!(!is_cygwin_shell_on(shell, true), "{shell}");
         }
@@ -616,10 +638,14 @@ mod tests {
     fn the_store_wsl_alias_is_a_wsl_launcher() {
         for launcher in [
             r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\bash.exe",
+            r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\bash",
             r"C:/Users/me/AppData/Local/Microsoft/WindowsApps/bash.exe",
             r"\\?\C:\Users\me\AppData\Local\Microsoft\WindowsApps\bash.exe",
             SYSTEM32_BASH,
+            r"C:\Windows\System32\bash",
+            r"\\?\C:\Windows\System32\bash.exe",
             r"c:/windows/sysnative/bash.exe",
+            r"C:\Windows\Sysnative\bash",
         ] {
             assert!(is_wsl_launcher(launcher), "{launcher}");
         }
@@ -627,6 +653,9 @@ mod tests {
             r"C:\Program Files\Git\bin\bash.exe",
             r"/bin/bash",
             r"C:\Users\me\AppData\Local\Programs\Git\bin\bash.exe",
+            r"C:\Windows\System32\bash.exe.bak",
+            r"C:\fake\windows\system32\bash.exe\wrapper",
+            r"C:\fake\windows\system32\bash.exe",
         ] {
             assert!(!is_wsl_launcher(real), "{real}");
         }
