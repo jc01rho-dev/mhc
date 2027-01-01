@@ -1369,13 +1369,18 @@ mod tests {
             stopped_rx.await.expect("the first call dropped");
             let pending = lock_state(&state).as_ref().expect("policy").service.list();
             assert_eq!(pending.len(), 1, "the other call's request stays");
-            let (second_title, second_answer) = asked.recv().await.expect("second prompt");
-            assert!(second_title.contains("echo kept"), "{second_title}");
-            second_answer
-                .send(Some("Allow once".into()))
-                .expect("answer");
+            // Poll the second call together with the answer: it only asks once it takes the
+            // dialog turn, so awaiting the prompt before polling `kept` would deadlock.
+            let answer_second = async {
+                let (second_title, second_answer) = asked.recv().await.expect("second prompt");
+                assert!(second_title.contains("echo kept"), "{second_title}");
+                second_answer
+                    .send(Some("Allow once".into()))
+                    .expect("answer");
+            };
+            let (kept_result, ()) = tokio::join!(kept, answer_second);
             drop(first_answer);
-            kept.await
+            kept_result
         };
         let ((), kept_result) = tokio::join!(stopped, driver);
         assert!(
