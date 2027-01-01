@@ -82,3 +82,31 @@ fn a_pathological_line_is_bounded() {
     assert_eq!(cause.chars().count(), FAILURE_CAUSE_MAX_CHARS);
     assert!(cause.ends_with('…'));
 }
+
+#[test]
+fn strict_supervisor_cause_picks_only_the_actual_error() {
+    let detail = "Warning: diagnostic mode enabled\nconst source = true\n\u{1b}[31mError: supervisor startup failed\u{1b}[0m\n    at startup (entry.ts:1:2)";
+    assert_eq!(
+        supervisor_failure_cause(Some(detail)).as_deref(),
+        Some("Error: supervisor startup failed")
+    );
+}
+
+#[test]
+fn strict_supervisor_cause_invents_nothing_from_warnings_or_source() {
+    for detail in [
+        "Warning: diagnostic mode enabled",
+        "const source = \"private code\"",
+        "Error was logged earlier",
+    ] {
+        assert_eq!(supervisor_failure_cause(Some(detail)), None, "{detail}");
+    }
+}
+
+#[test]
+fn default_cause_keeps_its_unstructured_fallback() {
+    assert_eq!(
+        child_failure_cause(Some("plain child failure")).as_deref(),
+        Some("plain child failure")
+    );
+}

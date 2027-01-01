@@ -93,8 +93,8 @@ fn scan_reports_bad_path_and_continues_other_targets() {
     let invalid = file.join("child");
     let engine = ConfigReloadWatchEngine::with_error_listener(
         vec![target(&invalid), target(root.path())],
-        std::sync::Arc::new(move |error, path| {
-            sender.send((error, path)).unwrap();
+        std::sync::Arc::new(move |error| {
+            sender.send((error.message, error.path)).unwrap();
         }),
     )
     .unwrap();
@@ -179,7 +179,7 @@ fn failing_error_reporter_does_not_abort_scan() {
     fs::write(&file, "fixture").unwrap();
     let engine = ConfigReloadWatchEngine::with_error_listener(
         vec![target(&file.join("child")), target(root.path())],
-        std::sync::Arc::new(|_, _| panic!("fixture reporter failure")),
+        std::sync::Arc::new(|_| panic!("fixture reporter failure")),
     )
     .unwrap();
     assert_eq!(engine.get_baseline_snapshot().len(), 1);

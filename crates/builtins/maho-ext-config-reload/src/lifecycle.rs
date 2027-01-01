@@ -36,6 +36,17 @@ struct ReloadHandoff {
 }
 static HANDOFFS: std::sync::OnceLock<Mutex<ConfigReloadHandoffRegistry<ReloadHandoff>>> =
     std::sync::OnceLock::new();
+/// Sessions already told that the system has no file watch left. Outlives the extension instance a
+/// reload replaces (senpi config-reload/index.ts `watchLimitNoticed`).
+static WATCH_LIMIT_NOTICED: std::sync::OnceLock<Mutex<std::collections::BTreeSet<String>>> =
+    std::sync::OnceLock::new();
+fn notice_watch_limit_once(session_key: &str) -> bool {
+    WATCH_LIMIT_NOTICED
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(session_key.to_owned())
+}
 struct WatchRun {
     cancel: tokio::sync::watch::Sender<bool>,
     task: tokio::task::JoinHandle<Result<(), String>>,
@@ -361,21 +372,38 @@ async fn start(
             .map_err(|error| ExtensionFailure::new(error.to_string()))?,
     ));
     let errors = Arc::clone(&logger);
+    let session_key: String = ctx.session_manager.session_id().into();
+    let notice_ui = Arc::clone(&ctx.ui);
     let scoped_errors = crate::session_scoped_callback::bind_session_scoped_callback(
-        move |(message, path): (String, PathBuf)| {
+        move |failure: crate::watch_event_source::WatchError| {
             if let Ok(mut logger) = errors.lock() {
                 logger.log(
                     LogLevel::Error,
                     LogEvent::WatcherError {
-                        path: &path.to_string_lossy(),
-                        message: &message,
+                        path: &failure.path.to_string_lossy(),
+                        message: &failure.message,
                     },
+                );
+            }
+            if failure.is_watch_limit() && notice_watch_limit_once(&session_key) {
+                if let Ok(mut logger) = errors.lock() {
+                    logger.log(
+                        LogLevel::Warn,
+                        LogEvent::WatchLimitReached {
+                            path: &failure.path.to_string_lossy(),
+                            message: &failure.message,
+                        },
+                    );
+                }
+                notice_ui.notify(
+                    "This system has no file watch left, so config files are checked once a second instead. On Linux, raise fs.inotify.max_user_watches and fs.inotify.max_user_instances.",
+                    NotificationType::Warning,
                 );
             }
         },
     );
-    let on_error: crate::watch_event_source::WatchErrorListener = Arc::new(move |message, path| {
-        let _ = scoped_errors((message, path));
+    let on_error: crate::watch_event_source::WatchErrorListener = Arc::new(move |failure| {
+        let _ = scoped_errors(failure);
     });
     let debounce = Duration::from_secs_f64(resolved.debounce_ms / 1000.0);
     let mut engine = build_watch_engine(watched, Arc::clone(&on_error), debounce)
@@ -1079,5 +1107,16 @@ fn format_paths<'a>(paths: impl IntoIterator<Item = &'a PathBuf>) -> String {
         "configuration".into()
     } else {
         paths.join(", ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn watch_limit_notice_is_reported_once_per_session() {
+        assert!(notice_watch_limit_once("watch-limit-test-session"));
+        assert!(!notice_watch_limit_once("watch-limit-test-session"));
+        assert!(notice_watch_limit_once("watch-limit-test-other-session"));
     }
 }

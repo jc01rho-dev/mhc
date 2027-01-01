@@ -151,8 +151,25 @@ fn file_version(path: &Path) -> Option<FileVersion> {
     })
 }
 
-/// Every readable completion record in `completions_dir`, unordered; none when the directory cannot be listed.
-fn cached_records(completions_dir: &Path) -> Vec<Arc<HealthRecord>> {
+fn record_is_pending(record: &HealthRecord) -> bool {
+    record
+        .delivery
+        .as_ref()
+        .and_then(|value| value.get("status"))
+        .and_then(serde_json::Value::as_str)
+        == Some("pending")
+}
+
+/// Whether each completion record health could read is still pending delivery, by file name.
+pub(super) fn cached_pending_by_name(completions_dir: &Path) -> BTreeMap<String, bool> {
+    cached_records_by_name(completions_dir)
+        .into_iter()
+        .map(|(name, record)| (name, record_is_pending(&record)))
+        .collect()
+}
+
+/// Every readable completion record in `completions_dir` by file name; none when the directory cannot be listed.
+fn cached_records_by_name(completions_dir: &Path) -> BTreeMap<String, Arc<HealthRecord>> {
     let cache = || {
         RECORDS_BY_DIR
             .lock()
@@ -160,7 +177,7 @@ fn cached_records(completions_dir: &Path) -> Vec<Arc<HealthRecord>> {
     };
     let Ok(entries) = std::fs::read_dir(completions_dir) else {
         cache().remove(completions_dir);
-        return Vec::new();
+        return BTreeMap::new();
     };
     let paths: Vec<(String, PathBuf)> = entries
         .filter_map(Result::ok)
@@ -194,9 +211,9 @@ fn cached_records(completions_dir: &Path) -> Vec<Arc<HealthRecord>> {
             current.insert(name, CachedRecord { version, record });
         }
     }
-    let records: Vec<Arc<HealthRecord>> = current
-        .values()
-        .map(|cached| cached.record.clone())
+    let records: BTreeMap<String, Arc<HealthRecord>> = current
+        .iter()
+        .map(|(name, cached)| (name.clone(), cached.record.clone()))
         .collect();
     if current.is_empty() {
         cache().remove(completions_dir);
@@ -204,6 +221,13 @@ fn cached_records(completions_dir: &Path) -> Vec<Arc<HealthRecord>> {
         cache().insert(completions_dir.to_path_buf(), current);
     }
     records
+}
+
+/// Every readable completion record in `completions_dir`, unordered; none when the directory cannot be listed.
+fn cached_records(completions_dir: &Path) -> Vec<Arc<HealthRecord>> {
+    cached_records_by_name(completions_dir)
+        .into_values()
+        .collect()
 }
 
 /// The `finishedAt` of the newest `merged` completion, read through the same cache.
@@ -236,13 +260,7 @@ pub fn read_reflection_health(completions_dir: &Path, limit: usize, now: i64) ->
             | ReflectionOutcome::MergeConflict
             | ReflectionOutcome::DirtyUncommitted => {}
         }
-        if record
-            .delivery
-            .as_ref()
-            .and_then(|value| value.get("status"))
-            .and_then(serde_json::Value::as_str)
-            == Some("pending")
-        {
+        if record_is_pending(record) {
             health.pending_count += 1;
         }
     }

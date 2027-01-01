@@ -15,7 +15,7 @@ use std::io::{BufRead, Write};
 use memory_core::sync::{
     account::{
         enable::{EnableOutcome, enable_sync},
-        http::PhraseKeyBlocker,
+        http::{PhraseKeyBlocker, PhraseKeyBlockerReason},
     },
     crypto::{
         parse::{Principal, RecoveryKey, Survivable},
@@ -754,8 +754,65 @@ const ENABLE_USAGE: &str = "usage: mhc sync enable\n\n  Turns memory sync on for
 /// The line naming a device the service says must update before a phrase key is accepted (#14433).
 pub fn update_device_first(label: &str) -> String {
     format!(
-        "Update OmO on {label} first (it is older than 5.1.74), then run `mhc sync enable` again."
+        "{label} is blocking recovery phrase setup. Update OmO there and let it sync, or revoke a stale record in `mhc remote devices`, then run `mhc sync enable` again."
     )
+}
+
+fn kind_label(kind: &str) -> &str {
+    match kind {
+        "desktop" => "desktop app",
+        "cli" => "CLI",
+        other => other,
+    }
+}
+
+fn device_tag(blocker: &PhraseKeyBlocker) -> String {
+    let kind = kind_label(blocker.kind.trim());
+    if kind.is_empty() {
+        blocker.label.clone()
+    } else {
+        format!("{} ({kind})", blocker.label)
+    }
+}
+
+fn date_part(iso: &str) -> &str {
+    let trimmed = iso.trim();
+    if let Some(date) = trimmed.get(0..10)
+        && date.as_bytes().iter().enumerate().all(|(index, byte)| {
+            if matches!(index, 4 | 7) {
+                *byte == b'-'
+            } else {
+                byte.is_ascii_digit()
+            }
+        })
+    {
+        date
+    } else if trimmed.is_empty() {
+        "an unknown date"
+    } else {
+        trimmed
+    }
+}
+
+/// Renders a per-device phrase-setup blocker (#16125): names the device kind and exact reason,
+/// never claiming "older than 5.1.74" unless the service positively reported `older_client`.
+pub fn describe_phrase_blocker(blocker: &PhraseKeyBlocker) -> String {
+    let tag = device_tag(blocker);
+    let seen = date_part(&blocker.last_sync_at);
+    match blocker.reason {
+        Some(PhraseKeyBlockerReason::OlderClient) => format!(
+            "Update OmO on {tag} first (its last sync request came from an omo older than 5.1.74), then run `mhc sync enable` again."
+        ),
+        Some(PhraseKeyBlockerReason::NeverSynced) => format!(
+            "{tag} has sync on but hasn't synced since {seen}. Open OmO there so it syncs, or remove it in `mhc remote devices`, then run `mhc sync enable` again."
+        ),
+        Some(PhraseKeyBlockerReason::DuplicateRecord) => format!(
+            "{tag} is a second record with this name, last seen {seen}. Revoke the stale record in `mhc remote devices`, then run `mhc sync enable` again."
+        ),
+        None => format!(
+            "{tag} is blocking recovery phrase setup (last seen {seen}). Update OmO there and let it sync, or revoke it in `mhc remote devices`, then run `mhc sync enable` again."
+        ),
+    }
 }
 
 /// The lines one enable answer prints and its exit code. `surface` says whether a phrase could
@@ -788,10 +845,7 @@ pub fn enable_report(
         ),
         EnableVerbOutcome::PhraseUnavailable { reason, devices } => {
             let errors = if !devices.is_empty() {
-                devices
-                    .iter()
-                    .map(|device| update_device_first(&device.label))
-                    .collect()
+                devices.iter().map(describe_phrase_blocker).collect()
             } else if !surface {
                 vec![RUN_IT_YOURSELF.to_owned()]
             } else {
@@ -913,7 +967,69 @@ mod tests {
             kind: "device".into(),
             platform: "linux".into(),
             last_sync_at: String::new(),
+            reason: None,
         }
+    }
+
+    fn blocker_with(
+        label: &str,
+        kind: &str,
+        last_sync_at: &str,
+        reason: Option<PhraseKeyBlockerReason>,
+    ) -> PhraseKeyBlocker {
+        PhraseKeyBlocker {
+            label: label.into(),
+            kind: kind.into(),
+            platform: "windows".into(),
+            last_sync_at: last_sync_at.into(),
+            reason,
+        }
+    }
+
+    #[test]
+    fn phrase_blockers_name_the_device_kind_and_exact_reason() {
+        let older = describe_phrase_blocker(&blocker_with(
+            "WorkPC",
+            "desktop",
+            "2026-11-20T12:00:00.000Z",
+            Some(PhraseKeyBlockerReason::OlderClient),
+        ));
+        assert!(older.contains("WorkPC (desktop app)"));
+        assert!(older.contains("older than 5.1.74"));
+
+        let never = describe_phrase_blocker(&blocker_with(
+            "WorkPC",
+            "cli",
+            "2026-11-20T12:00:00.000Z",
+            Some(PhraseKeyBlockerReason::NeverSynced),
+        ));
+        assert!(never.contains("WorkPC (CLI)"));
+        assert!(never.contains("hasn't synced since 2026-11-20"));
+        assert!(never.contains("mhc remote devices"));
+        assert!(!never.contains("5.1.74"));
+
+        let duplicate = describe_phrase_blocker(&blocker_with(
+            "WorkPC",
+            "cli",
+            "2026-11-18T00:00:00.000Z",
+            Some(PhraseKeyBlockerReason::DuplicateRecord),
+        ));
+        assert!(duplicate.contains("WorkPC (CLI)"));
+        assert!(duplicate.contains("second record with this name"));
+        assert!(duplicate.contains("2026-11-18"));
+        assert!(duplicate.contains("mhc remote devices"));
+        assert!(!duplicate.contains("5.1.74"));
+
+        let legacy = describe_phrase_blocker(&blocker_with(
+            "LegacyPC",
+            "desktop",
+            "2026-11-15T00:00:00.000Z",
+            None,
+        ));
+        assert!(legacy.contains("LegacyPC (desktop app)"));
+        assert!(legacy.contains("mhc remote devices"));
+        assert!(!legacy.contains("5.1.74"));
+        assert!(!update_device_first("LegacyPC").contains("5.1.74"));
     }
 
     #[test]
@@ -926,7 +1042,10 @@ mod tests {
         assert!(lines.is_empty());
         assert_eq!(
             errors,
-            vec![update_device_first("laptop"), update_device_first("desk")]
+            vec![
+                describe_phrase_blocker(&blocker("laptop")),
+                describe_phrase_blocker(&blocker("desk"))
+            ]
         );
         assert_eq!(code, crate::exit::RemoteExit::Unavailable.code());
     }

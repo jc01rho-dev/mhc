@@ -3,6 +3,7 @@
 pub mod agreements;
 pub mod audit;
 pub mod compile;
+pub mod display_text;
 pub mod facts;
 pub mod fs;
 pub mod git;

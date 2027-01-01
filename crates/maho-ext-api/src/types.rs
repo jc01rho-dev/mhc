@@ -850,6 +850,8 @@ pub struct ExtensionFailure {
     /// The user-facing contract (senpi `userFacing`): what happened and what to do, shown instead of the raw message. Boxed: most failures carry none, and this is the `Err` type of the API.
     pub user_facing: Option<Box<crate::user_facing_error::UserFacingErrorInfo>>,
 }
+/// `code` of the failure `CompactOptions::on_error` gets when the user cancelled the compaction.
+pub const COMPACTION_USER_ABORT_CODE: &str = "compaction_user_abort";
 impl ExtensionFailure {
     pub fn from_abort_reason(reason: maho_ai::utils::abort::AbortReason) -> Self {
         Self {
