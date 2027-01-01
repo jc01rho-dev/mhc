@@ -675,9 +675,67 @@ fn shell_config_rejects_missing_custom_path_and_classifies_kinds() {
         maho_tools::shell::shell_config_for_path("C:/Windows/System32/bash.exe").command_transport,
         Some("stdin")
     );
+    // senpi#9822: the Store WSL alias takes its command on stdin like Windows' own launcher.
+    assert_eq!(
+        maho_tools::shell::shell_config_for_path(
+            "C:/Users/me/AppData/Local/Microsoft/WindowsApps/bash.exe"
+        )
+        .command_transport,
+        Some("stdin")
+    );
     assert_eq!(
         maho_tools::shell::shell_config_for_path("/usr/bin/pwsh").args,
         ["-NoProfile", "-Command"]
+    );
+}
+/// senpi#9822: Git Bash and MSYS2 parse their command line again, so the command rides in
+/// `SENPI_SHELL_COMMAND` and is unset before it runs.
+#[cfg(unix)]
+#[tokio::test]
+async fn local_bash_runs_an_env_transport_command_from_the_environment() {
+    use maho_tools::shell::{RUN_COMMAND_FROM_ENV, ShellConfig, ShellKind};
+    let operations = maho_tools::bash::create_local_shell_operations(
+        "bash",
+        std::sync::Arc::new(
+            || -> Result<ShellConfig, maho_tools::definition::ToolError> {
+                Ok(ShellConfig {
+                    shell: "/bin/bash".to_owned(),
+                    args: vec!["-c".to_owned(), RUN_COMMAND_FROM_ENV.to_owned()],
+                    command_transport: Some("env"),
+                    kind: Some(ShellKind::Bash),
+                })
+            },
+        ),
+    );
+    let mut env: std::collections::BTreeMap<String, String> = maho_support::env_vars().collect();
+    env.insert("senpi_shell_command".to_owned(), "stale".to_owned());
+    let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = std::sync::Arc::clone(&output);
+    let exit = operations
+        .exec(
+            "printf 'env-ok'; printf '|%s|%s|' \"${SENPI_SHELL_COMMAND-unset}\" \"${senpi_shell_command-unset}\"",
+            std::path::Path::new("."),
+            BashExecOptions {
+                on_data: std::sync::Arc::new(move |data, _| {
+                    captured
+                        .lock()
+                        .expect("output lock")
+                        .extend_from_slice(data);
+                    Ok(())
+                }),
+                redact_secrets_in_output: false,
+                signal: AbortSignal::default(),
+                timeout: None,
+                env,
+                session_id: None,
+            },
+        )
+        .await
+        .expect("the env transport runs the command");
+    assert_eq!(exit.exit_code, Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&output.lock().expect("output lock")),
+        "env-ok|unset|unset|"
     );
 }
 #[test]

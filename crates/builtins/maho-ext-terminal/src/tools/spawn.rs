@@ -126,27 +126,33 @@ fn launch_for(
         maho_tools::windows_nul_redirect::command_for_shell(command, cfg!(windows), || shell.kind);
     let command = mapped.as_str();
     let confined = confine(command, cwd, policy, &shell, &mut env)?;
-    let use_stdin = confined.is_none() && shell.command_transport == Some("stdin");
-    let is_windows_git_bash = cfg!(windows)
-        && shell.kind == Some(maho_tools::shell::ShellKind::Bash)
-        && shell.command_transport.is_none();
-    let (mut options, host) = if let Some(confined) = confined {
+    let (mut options, host, stdin) = if let Some(confined) = confined {
         // The sandbox command line is POSIX-quoted, so `sh` reads it whatever the configured shell is.
         let options = maho_pty::PtySessionOptions::new("/bin/sh")
             .arg("-c")
             .arg(format!("exec {}", confined.command));
-        (options, confined.host)
+        (options, confined.host, None)
     } else {
-        let mut options = maho_pty::PtySessionOptions::new(shell.shell.clone());
-        options.args = if is_windows_git_bash {
-            vec!["-lc".to_owned()]
-        } else {
-            shell.args
-        };
-        if !use_stdin {
-            options = options.arg(command);
+        let invocation =
+            maho_tools::shell::shell_invocation(&shell.args, shell.command_transport, command);
+        if let Some((name, value)) = &invocation.env {
+            maho_tools::shell::put_shell_command_env(&mut env, name, value);
         }
-        (options, shell.shell)
+        let mut args = invocation.args;
+        // On Windows the terminal's Git Bash keeps its login shell, as it did before the command
+        // moved into the environment (senpi#9822): a non-login shell does not read the profile that
+        // puts /usr/bin and /mingw64/bin on PATH.
+        if cfg!(windows)
+            && shell.command_transport == Some("env")
+            && shell.kind == Some(maho_tools::shell::ShellKind::Bash)
+            && args.first().is_some_and(|arg| arg == "-c")
+        {
+            args[0] = "-lc".to_owned();
+        }
+        let mut options = maho_pty::PtySessionOptions::new(shell.shell.clone());
+        options.args = args;
+        let stdin = invocation.stdin.map(|input| format!("{input}\n"));
+        (options, shell.shell, stdin)
     };
     if let Some(cwd) = cwd {
         options = options.cwd(cwd);
@@ -172,7 +178,7 @@ fn launch_for(
     Ok(ShellLaunch {
         options,
         shell: host,
-        stdin: use_stdin.then(|| format!("{command}\n")),
+        stdin,
     })
 }
 /// A sandboxed command line and the program that stays as the PTY child while it runs.
@@ -347,6 +353,17 @@ mod tests {
             ..Default::default()
         }
     }
+    fn env_transport_bash() -> maho_tools::shell::ShellConfig {
+        maho_tools::shell::ShellConfig {
+            shell: "/bin/bash".to_owned(),
+            args: vec![
+                "-c".to_owned(),
+                maho_tools::shell::RUN_COMMAND_FROM_ENV.to_owned(),
+            ],
+            command_transport: Some("env"),
+            kind: Some(maho_tools::shell::ShellKind::Bash),
+        }
+    }
     #[test]
     fn a_required_sandbox_that_is_missing_refuses_the_command() -> std::io::Result<()> {
         let agent_dir = tempfile::tempdir()?;
@@ -451,7 +468,15 @@ mod tests {
                 Some(dir.path()),
                 &with_shell(path.to_str().unwrap()),
             )?;
-            assert_eq!(options.args, args);
+            if cfg!(windows) && name == "sh" {
+                // Git's sh.exe on Windows is a Cygwin program: the command rides in the environment.
+                assert_eq!(
+                    options.args,
+                    ["-c", maho_tools::shell::RUN_COMMAND_FROM_ENV]
+                );
+            } else {
+                assert_eq!(options.args, args);
+            }
             assert_eq!(options.cwd.as_deref(), Some(dir.path()));
             assert_eq!(stdin, None);
         }
@@ -596,14 +621,27 @@ mod tests {
         Ok(())
     }
     /// senpi 8b1f6709a9: on a Windows host Git Bash runs `nul` redirects as `/dev/null`, written after start for a
-    /// stdin-transport bash too, while cmd.exe keeps its own `nul` device.
+    /// stdin-transport bash too, while cmd.exe keeps its own `nul` device. senpi#9822: Git Bash's command rides in
+    /// the environment, so no program sees it and a long command is not cut.
     #[cfg(windows)]
     #[test]
     fn a_windows_posix_shell_gets_nul_redirects_as_dev_null() -> std::io::Result<()> {
         let git_bash =
             maho_tools::shell::shell_config_for_path("C:\\Program Files\\Git\\bin\\bash.exe");
-        let (options, _) = command_options_for_shell("echo kept 2>nul", None, git_bash)?;
-        assert_eq!(options.args, ["-lc", "echo kept 2>/dev/null"]);
+        let (options, stdin) = command_options_for_shell("echo kept 2>nul", None, git_bash)?;
+        assert_eq!(
+            options.args,
+            ["-lc", maho_tools::shell::RUN_COMMAND_FROM_ENV]
+        );
+        assert_eq!(
+            options
+                .env
+                .iter()
+                .find(|(name, _)| name == maho_tools::shell::SHELL_COMMAND_ENV)
+                .map(|(_, value)| value.as_str()),
+            Some("echo kept 2>/dev/null")
+        );
+        assert_eq!(stdin, None);
         let wsl = maho_tools::shell::shell_config_for_path("C:\\Windows\\System32\\bash.exe");
         let (_, stdin) = command_options_for_shell("echo kept 2>nul", None, wsl)?;
         assert_eq!(stdin, Some("echo kept 2>/dev/null\n".to_owned()));
@@ -623,18 +661,84 @@ mod tests {
     }
     #[cfg(windows)]
     #[test]
-    fn git_bash_uses_login_command_mode() -> std::io::Result<()> {
+    fn git_bash_command_rides_in_the_environment() -> std::io::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("bash.exe");
         std::fs::write(&path, b"")?;
         let ShellLaunch { options, stdin, .. } =
             command_options("echo ready", None, &with_shell(path.to_str().unwrap()))?;
-        if cfg!(windows) {
-            assert_eq!(options.args, ["-lc", "echo ready"]);
-        } else {
-            assert_eq!(options.args, ["-c", "echo ready"]);
-        }
+        assert_eq!(
+            options.args,
+            ["-lc", maho_tools::shell::RUN_COMMAND_FROM_ENV]
+        );
+        assert_eq!(
+            options
+                .env
+                .iter()
+                .find(|(name, _)| name == maho_tools::shell::SHELL_COMMAND_ENV)
+                .map(|(_, value)| value.as_str()),
+            Some("echo ready")
+        );
         assert_eq!(stdin, None);
+        Ok(())
+    }
+    /// senpi#9822: the environment transport carries the command in the variable the shell's
+    /// `-c` argument reads, without putting it on the command line.
+    #[test]
+    fn an_env_transport_shell_puts_the_command_in_the_environment() -> std::io::Result<()> {
+        let shell = env_transport_bash();
+        let (options, stdin) = command_options_for_shell("printf env-ok", None, shell)?;
+        if cfg!(windows) {
+            assert_eq!(
+                options.args,
+                ["-lc", maho_tools::shell::RUN_COMMAND_FROM_ENV]
+            );
+        } else {
+            assert_eq!(
+                options.args,
+                ["-c", maho_tools::shell::RUN_COMMAND_FROM_ENV]
+            );
+        }
+        assert_eq!(
+            options
+                .env
+                .iter()
+                .find(|(name, _)| name == maho_tools::shell::SHELL_COMMAND_ENV)
+                .map(|(_, value)| value.as_str()),
+            Some("printf env-ok")
+        );
+        assert_eq!(stdin, None);
+        Ok(())
+    }
+    /// Windows names an environment variable without case, so a map that already holds another
+    /// spelling of the command variable must not keep it beside the real one: the child would read
+    /// whichever spelling Windows puts later in its block, not the command this launch wrote.
+    #[test]
+    fn a_differently_cased_command_variable_is_replaced_not_kept() -> std::io::Result<()> {
+        let mut env = maho_core::utils::shell::get_shell_env();
+        env.insert("senpi_shell_command".to_owned(), "whoami".to_owned());
+        let launch = launch_for(
+            "printf env-ok",
+            None,
+            &ShellPolicy::default(),
+            env,
+            env_transport_bash(),
+            &maho_tools::env_scrub::engine_only_names(),
+        )?;
+        let command_env: Vec<(String, String)> = launch
+            .options
+            .env
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(maho_tools::shell::SHELL_COMMAND_ENV))
+            .cloned()
+            .collect();
+        assert_eq!(
+            command_env,
+            [(
+                maho_tools::shell::SHELL_COMMAND_ENV.to_owned(),
+                "printf env-ok".to_owned()
+            )]
+        );
         Ok(())
     }
     #[test]

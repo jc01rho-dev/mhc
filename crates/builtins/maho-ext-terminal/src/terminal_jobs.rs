@@ -195,7 +195,7 @@ fn exit_summary(id: &str, runtime: &TerminalExitView) -> Value {
     } else {
         output.to_owned()
     };
-    json!({
+    let mut value = json!({
         "event": "background_exit",
         "id": id,
         "exit": runtime.exit_result.as_ref().map_or(Value::Null, |exit| json!({
@@ -205,7 +205,13 @@ fn exit_summary(id: &str, runtime: &TerminalExitView) -> Value {
             "timedOut": exit.timed_out,
         })),
         "output": output,
-    })
+    });
+    if let Some(warning) = &runtime.programs_warning
+        && let Some(object) = value.as_object_mut()
+    {
+        object.insert("programsWarning".to_owned(), json!(warning));
+    }
+    value
 }
 
 fn wake_value(wake: &TerminalBackgroundWake) -> Value {
@@ -227,8 +233,15 @@ fn wake_value(wake: &TerminalBackgroundWake) -> Value {
             }
             value
         }
-        TerminalBackgroundWake::BackgroundExit { id, exit, output } => {
-            exit_summary(id, &TerminalExitView::new(exit.clone(), output.clone()))
+        TerminalBackgroundWake::BackgroundExit {
+            id,
+            exit,
+            output,
+            programs_warning,
+        } => {
+            let mut view = TerminalExitView::new(exit.clone(), output.clone());
+            view.programs_warning = programs_warning.clone();
+            exit_summary(id, &view)
         }
     }
 }
@@ -722,6 +735,7 @@ mod tests {
         );
         assert_eq!(summary["exit"]["exitCode"], 3);
         assert_eq!(summary["exit"]["signal"], Value::Null);
+        assert_eq!(summary.get("programsWarning"), None);
         assert_eq!(
             summary["output"]
                 .as_str()
@@ -734,6 +748,27 @@ mod tests {
         );
         assert_eq!(none["exit"], Value::Null);
         assert_eq!(none["output"], "done");
+    }
+    /// senpi#9454: the child's exit summary carries the programs-may-remain warning to the server.
+    #[test]
+    fn exit_summary_carries_the_programs_warning_through_the_wake() {
+        let mut view = TerminalExitView::new(None, "out".to_owned());
+        view.programs_warning = Some("Programs it started may still be running".to_owned());
+        let summary = exit_summary("bash_c1_1", &view);
+        assert_eq!(
+            summary["programsWarning"],
+            "Programs it started may still be running"
+        );
+        match crate::tools::child_placement::parse_background_wake(&summary) {
+            Some(crate::tools::child_placement::TerminalBackgroundWake::BackgroundExit {
+                programs_warning,
+                ..
+            }) => assert_eq!(
+                programs_warning.as_deref(),
+                Some("Programs it started may still be running")
+            ),
+            other => panic!("expected a background exit wake: {other:?}"),
+        }
     }
 
     #[test]

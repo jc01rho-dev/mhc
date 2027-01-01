@@ -7,7 +7,19 @@ fn classifies_shells_and_legacy_wsl_transport() {
         shell_config_for_path("C:/Windows/System32/bash.exe").command_transport,
         Some("stdin")
     );
-    assert_eq!(shell_config_for_path("/bin/bash").args, ["-c"]);
+    assert_eq!(
+        shell_config_for_path("C:/Users/me/AppData/Local/Microsoft/WindowsApps/bash.exe")
+            .command_transport,
+        Some("stdin")
+    );
+    if cfg!(windows) {
+        assert_eq!(
+            shell_config_for_path("/bin/bash").args,
+            ["-c", maho_cli::utils::shell::RUN_COMMAND_FROM_ENV]
+        );
+    } else {
+        assert_eq!(shell_config_for_path("/bin/bash").args, ["-c"]);
+    }
 }
 #[test]
 fn sanitization_keeps_allowed_controls_and_unicode() {
@@ -91,12 +103,23 @@ fn upstream_explicit_shell_paths_resolve_by_kind() {
             &["-NoProfile", "-Command"],
         ),
         ("bash.exe", ShellKind::Bash, &["-c"]),
+        ("sh.exe", ShellKind::Sh, &["-c"]),
     ] {
         let path = directory.path().join(name);
         std::fs::write(&path, b"").unwrap();
         let config = get_shell_config(Some(path.to_str().unwrap())).unwrap();
         assert_eq!(config.kind, Some(kind), "{name}");
-        assert_eq!(config.args, args, "{name}");
-        assert_eq!(config.command_transport.unwrap_or("argv"), "argv", "{name}");
+        if cfg!(windows) && matches!(kind, ShellKind::Bash | ShellKind::Sh) {
+            // senpi#9822: Git Bash on Windows reads its command from the environment.
+            assert_eq!(
+                config.args,
+                ["-c", maho_cli::utils::shell::RUN_COMMAND_FROM_ENV],
+                "{name}"
+            );
+            assert_eq!(config.command_transport, Some("env"), "{name}");
+        } else {
+            assert_eq!(config.args, args, "{name}");
+            assert_eq!(config.command_transport.unwrap_or("argv"), "argv", "{name}");
+        }
     }
 }

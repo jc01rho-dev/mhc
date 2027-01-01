@@ -1149,6 +1149,9 @@ impl MonitorRegistry {
         let rpc_slot = self.rpc_slot.clone();
         let transitions = self.transitions.clone();
         let ended = self.ended.clone();
+        let programs = runtime.programs_doubt_handle();
+        let pid = runtime.pid();
+        let command = runtime.command.clone();
         self.tasks.retain(|task| !task.is_finished());
         self.tasks.push(tokio::spawn(async move {
             loop {
@@ -1161,12 +1164,32 @@ impl MonitorRegistry {
                     // A stream watch (`tail -F | grep`) that already delivered matches never exits on its own, so
                     // reaching its deadline is the expected end, not a failure: settle it without a wake-up summary.
                     // The ended event below still reports the timeout. A watch that matched nothing keeps the summary.
-                    let quiet=matches!(&result,Ok(exit) if exit.timed_out) && record.snapshot.fire_count.unwrap_or(0)>0;
+                    // senpi#9454: a stop that lost track of programs always reports it, so that warning keeps the summary.
+                    let doubt = programs();
+                    let quiet = matches!(&result, Ok(exit) if exit.timed_out)
+                        && record.snapshot.fire_count.unwrap_or(0) > 0
+                        && doubt.is_none();
                     if quiet {record.dispose();} else {
                         // A timed-out watch was KILLED by its own timeout_ms deadline; say so instead of a
                         // passive "timed_out". The exit code is deliberately omitted in this branch: a
                         // killed child's code is noise, and "killed at deadline" names the cause instead.
                         let summary=match result {Ok(result)=>{let status=crate::tools::spawn::describe_exit(Some(&result)).unwrap_or_else(||"exited".to_owned());if result.timed_out {format!("watcher killed at deadline ({status})")} else {format!("watcher {status}{}",result.exit_code.map_or(String::new(),|code|format!(" (exit code {code})")))}},Err(error)=>format!("watcher error: {error}")};
+                        // senpi#9454: a watch stopped at its deadline says when programs it started may still be running.
+                        let summary = match doubt {
+                            Some(reason) => format!(
+                                "{summary}. {}",
+                                crate::tools::kill_bash::programs_may_remain_text(
+                                    &crate::manager::ProgramsMayRemain {
+                                        id: id.clone(),
+                                        pid,
+                                        command: command.clone(),
+                                        reason,
+                                    },
+                                    "was ended",
+                                )
+                            ),
+                            None => summary,
+                        };
                         if let Some(event)=record.settle(summary,now_ms()) {emit(event);}
                     }
                     emit_ended(&ended,&record.snapshot,reason,exit_code,now_ms());
@@ -1719,6 +1742,108 @@ mod registry_tests {
             timeouts += usize::from(event.reason == MonitorEndedReason::Timeout);
         }
         assert_eq!(timeouts, 1);
+        runtime.dispose().unwrap();
+    }
+    /// senpi#9454: a watch stopped at its deadline says when programs may still be running.
+    #[tokio::test]
+    async fn a_watch_whose_stop_lost_track_of_programs_says_so_at_its_deadline() {
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let mut registry = MonitorRegistry::new(move |event| {
+            sender.send(event).unwrap();
+        });
+        let runtime = crate::runtime_session::TerminalRuntimeSession::start(
+            "sleep",
+            crate::shared::test_sh_options("stty -echo; sleep 30")
+                .timeout(std::time::Duration::from_millis(200)),
+        )
+        .unwrap();
+        runtime.doubt_stop_for_test("listing the running programs failed");
+        let pid = runtime.pid().expect("the shell pid");
+        registry
+            .register(
+                &runtime,
+                CommandMonitor::new(
+                    MonitorSnapshotEntry {
+                        id: "bash_1".to_owned(),
+                        description: "deadline".to_owned(),
+                        ..Default::default()
+                    },
+                    None,
+                ),
+            )
+            .unwrap();
+        let summary = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match events.recv().await {
+                    Some(MonitorEvent::Summary { summary, .. }) => return summary,
+                    // A closed channel would otherwise leave this loop waiting for the timeout.
+                    None => panic!("the monitor event channel closed before a summary arrived"),
+                    Some(MonitorEvent::Line { .. }) => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            summary,
+            format!(
+                "watcher killed at deadline (timed_out). Programs it started may still be running: its shell (process id {pid}) was ended, but senpi could not look for the programs that shell started, or could not end them (listing the running programs failed). The command was: sleep"
+            )
+        );
+        registry.dispose();
+        runtime.dispose().unwrap();
+    }
+    /// senpi#9454: a watch that already delivered lines still reports lost programs at its deadline.
+    #[tokio::test]
+    async fn a_watch_with_delivered_lines_still_reports_lost_programs_at_its_deadline() {
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let mut registry = MonitorRegistry::new(move |event| {
+            sender.send(event).unwrap();
+        });
+        let runtime = crate::runtime_session::TerminalRuntimeSession::start(
+            "stream",
+            crate::shared::test_sh_options("stty -echo; printf 'ready\\n'; sleep 30")
+                .timeout(std::time::Duration::from_secs(1)),
+        )
+        .unwrap();
+        runtime.doubt_stop_for_test("listing the running programs failed");
+        registry
+            .register(
+                &runtime,
+                CommandMonitor::new(
+                    MonitorSnapshotEntry {
+                        id: "bash_1".to_owned(),
+                        description: "stream".to_owned(),
+                        ..Default::default()
+                    },
+                    None,
+                ),
+            )
+            .unwrap();
+        let (summary, lines) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut lines = 0;
+            loop {
+                match events.recv().await {
+                    Some(MonitorEvent::Line { .. }) => lines += 1,
+                    Some(MonitorEvent::Summary { summary, .. }) => return (summary, lines),
+                    // A closed channel would otherwise leave this loop waiting for the timeout.
+                    None => panic!("the monitor event channel closed before a summary arrived"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            lines > 0,
+            "the watch must deliver the line before its deadline summary"
+        );
+        assert!(
+            summary.starts_with(
+                "watcher killed at deadline (timed_out). Programs it started may still be running:"
+            ),
+            "{summary}"
+        );
+        registry.dispose();
         runtime.dispose().unwrap();
     }
     #[tokio::test]
