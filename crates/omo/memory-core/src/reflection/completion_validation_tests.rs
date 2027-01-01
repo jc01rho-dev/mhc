@@ -975,7 +975,9 @@ fn given_a_tip_equal_to_the_base_when_validated_then_it_reports_no_changes() {
     }
 }
 
-const SHRINK_LEDGER: &str = "notes/facts/2026-12.md";
+// A reflection may not edit `notes/facts/` (#16207), so the shrink tests use a ledger a reflection
+// is allowed to change; otherwise the protected-note rule would drop it before the shrink check.
+const SHRINK_LEDGER: &str = "reference/journal/2026-12.md";
 const SHRINK_OTHER: &str = "notes/topic.md";
 
 /// One cleanup case: its name, the ledger lines before the run, and the notes it wrote.
