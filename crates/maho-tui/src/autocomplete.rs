@@ -1080,13 +1080,13 @@ impl CombinedAutocompleteProvider {
     /// Matches at any depth, shallow ones first. When the walks take long, `on_partial` gets what
     /// they found so far, and again with each further find until it returns true: it had something
     /// to show. Typing on after a complete walk narrows its entries instead of walking again.
-    fn get_recursive_entries(
+    fn get_recursive_entries<'a>(
         fd_path: &str,
         base_dir: &str,
         query: &str,
-        signal: &AutocompleteSignal,
+        signal: &'a AutocompleteSignal,
         last_complete_walk: &Mutex<Option<LastCompleteWalk>>,
-        on_partial: Option<&mut dyn FnMut(&[WalkEntry]) -> bool>,
+        on_partial: Option<&'a mut dyn FnMut(&[WalkEntry]) -> bool>,
     ) -> Vec<WalkEntry> {
         let reusable = is_reusable_query(query);
         if reusable {
@@ -1345,18 +1345,15 @@ impl AutocompleteProvider for CombinedAutocompleteProvider {
             let (sender, receiver) = mpsc::channel();
             let partial_prefix = at_prefix.clone();
             std::thread::spawn(move || {
-                let mut emit: Option<Box<dyn FnMut(&[AutocompleteItem])>> =
-                    on_partial.map(|sink| {
-                        let prefix = partial_prefix;
-                        let callback: Box<dyn FnMut(&[AutocompleteItem])> =
-                            Box::new(move |items: &[AutocompleteItem]| {
-                                sink(AutocompleteSuggestions {
-                                    items: items.to_vec(),
-                                    prefix: prefix.clone(),
-                                });
-                            });
-                        callback
-                    });
+                let mut emit = on_partial.map(|sink| {
+                    let prefix = partial_prefix;
+                    move |items: &[AutocompleteItem]| {
+                        sink(AutocompleteSuggestions {
+                            items: items.to_vec(),
+                            prefix: prefix.clone(),
+                        });
+                    }
+                });
                 let items = Self::get_fuzzy_file_suggestions(
                     &base_path,
                     &fd_path,
@@ -1364,7 +1361,8 @@ impl AutocompleteProvider for CombinedAutocompleteProvider {
                     parsed.is_quoted_prefix,
                     &signal,
                     &last_complete_walk,
-                    emit.as_deref_mut(),
+                    emit.as_mut()
+                        .map(|callback| callback as &mut dyn FnMut(&[AutocompleteItem])),
                 );
                 let suggestions = (!items.is_empty()).then_some(AutocompleteSuggestions {
                     items,
