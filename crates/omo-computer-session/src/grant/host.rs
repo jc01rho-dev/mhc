@@ -77,7 +77,8 @@ impl Session {
     ///
     /// # Errors
     /// [`NOT_OPEN`]; `ControlRequired` with no grant; `InputBusy{holder}` while any session (this
-    /// one included) holds the slot; `PresenceUnavailable` with no presence surface.
+    /// one included) holds the slot; `PresenceUnavailable` with no presence surface, said before
+    /// the grant is asked for.
     pub fn control_acquire(&mut self) -> Result<ControlState, Refused> {
         if self.opened.is_none() {
             return Err(NOT_OPEN.into());
@@ -96,9 +97,13 @@ impl Session {
             .consent
             .admit_exec(None)
             .map_err(|denial| Refused::from(denial.refusal.refusal()))?;
+        // As for a foreground call: the user is not asked for what cannot happen here.
+        let control = &self.funnel.control;
+        if let Some(refusal) = control.no_lease_here(self.backend.as_mut()) {
+            return Err(refusal.refusal().into());
+        }
         // The grant's own checks, as a foreground call runs them: `foreground: never`, a remote
         // hand (`headless_host`), then a live grant.
-        let control = &self.funnel.control;
         control
             .grant
             .admit(
