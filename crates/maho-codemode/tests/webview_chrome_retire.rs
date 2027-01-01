@@ -3,6 +3,8 @@
 //! Windows cannot be asked, Chrome is closed without a check and the reason goes to the session log
 //! instead of replacing a view's own launch error.
 
+#![cfg(unix)]
+
 use std::path::Path;
 use std::time::Duration;
 
@@ -23,6 +25,8 @@ const tasklist = join(root, "System32", "tasklist.exe");
 const taskkill = join(root, "System32", "taskkill.exe");
 const CHROME_PID = 2 ** 31 - 2;
 const CHROME_ROWS = `${process.pid} 1 100 0 bun.exe\t\n${CHROME_PID} ${process.pid} 200 1 chrome.exe\t--remote-debugging-pipe`;
+// A live process on this host: the kill plan keeps pids `alive()` still reports, so this one is ended by taskkill.
+const child = Bun.spawn(["sleep", "300"], { stdio: ["ignore", "ignore", "ignore"] });
 
 function script(file, body) {
 	mkdirSync(dirname(file), { recursive: true });
@@ -114,6 +118,22 @@ try {
 	await asset.retireBunChrome(noTree.webViewClass);
 	const withoutTree = { closed: noTree.closed, log: sessionLog() };
 
+	// A Chrome still alive is ended: taskkill /F gets its pid, the list shows it gone, nothing is logged.
+	const liveRows = `${process.pid} 1 100 0 bun.exe\t\n${child.pid} ${process.pid} 200 1 chrome.exe\t--remote-debugging-pipe\n`;
+	const killArgs = join(root, "taskkill-args");
+	writeFileSync(rowsFile, `${liveRows}\n`);
+	script(powershell, `cat '${rowsFile}'`);
+	script(taskkill, `printf '%s\\n' "$@" > '${killArgs}'`);
+	script(tasklist, `echo '"bun.exe","${process.pid}","Console","1","1 K"'`);
+	resetLog();
+	const liveTree = viewClass();
+	await asset.retireBunChrome(liveTree.webViewClass);
+	const liveKill = {
+		closed: liveTree.closed,
+		args: existsSync(killArgs) ? readFileSync(killArgs, "utf8").split("\n") : null,
+		log: sessionLog(),
+	};
+
 	// A tree that adopted a protected image is not killed and the refusal goes to the readiness log.
 	const protectedRows = `${process.pid} 1 100 0 bun.exe\t\n70 ${process.pid} 200 1 chrome.exe\t--remote-debugging-pipe\n71 70 300 0 csrss.exe\t\n`;
 	const parsed = asset.parseWindowsProcessRows(protectedRows);
@@ -139,10 +159,12 @@ try {
 			tasklistEmpty,
 			launchError,
 			withoutTree,
+			liveKill,
 			protectedPlan,
 		}),
 	);
 } finally {
+	child.kill();
 	if (platform) Object.defineProperty(process, "platform", platform);
 	rmSync(root, { recursive: true, force: true });
 }
@@ -190,6 +212,19 @@ async fn retiring_chrome_on_windows_reports_a_failed_check_without_hiding_a_laun
 
     assert_eq!(value["withoutTree"]["closed"], serde_json::json!([1]));
     assert!(value["withoutTree"]["log"].is_null());
+    for failed in ["powershellFails", "tasklistFails", "tasklistEmpty"] {
+        assert_eq!(value[failed]["closed"], serde_json::json!([1]), "{failed}");
+    }
+    let live = &value["liveKill"];
+    assert_eq!(live["closed"], serde_json::json!([1]));
+    let args = live["args"].as_array().expect("taskkill args");
+    assert_eq!(args[0], "/F");
+    assert!(
+        args.iter()
+            .any(|arg| arg.as_str().is_some_and(|pid| pid.parse::<u32>().is_ok())),
+        "{args:?}"
+    );
+    assert!(live["log"].is_null(), "{live}");
 
     let plan = &value["protectedPlan"];
     assert_eq!(

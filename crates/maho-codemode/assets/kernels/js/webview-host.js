@@ -178,21 +178,21 @@ const AGENT_DIR_VARIABLES = [
 function agentDirFromEnvironment(env = process.env) {
 	let configured;
 	for (const name of AGENT_DIR_VARIABLES) {
-		if (Object.hasOwn(env, name)) {
+		if (Object.hasOwn(env, name) && typeof env[name] === "string" && env[name].length > 0) {
 			configured = env[name];
 			break;
 		}
 	}
 	const home = env.HOME || env.USERPROFILE;
 	if (typeof configured === "string" && configured.length > 0) {
-		if (configured === "~") return home;
-		if (configured.startsWith("~/") && home) return join(home, configured.slice(2));
-		if (configured.startsWith("~\\") && home) return join(home, configured.slice(2));
+		if (configured === "~" || configured.startsWith("~/") || configured.startsWith("~\\")) {
+			return home ? join(home, configured.slice(2)) : undefined;
+		}
 		return configured;
 	}
-	if (!home) return undefined;
 	const relocated = env.MAHO_HOME || env.OMO_HOME;
-	return relocated ? join(relocated, "agent") : join(home, ".omo", "agent");
+	if (relocated) return join(relocated, "agent");
+	return home ? join(home, ".omo", "agent") : undefined;
 }
 
 /** Appends a `warn` line to `<agentDir>/logs/session.log` (senpi core/session-log.ts, the one line this host writes). */
@@ -241,8 +241,7 @@ function runWindowsTool(name, args, timeoutMs) {
 // CreationDate is local time plus its UTC offset in minutes; ManagementDateTimeConverter was off by the time zone.
 const CHROME_PROCESS_COLUMNS = "ProcessId, ParentProcessId, CreationDate, Name, CommandLine";
 const CHROME_PRINT_ROW = `$flag = if ($_['CommandLine'] -like '*--remote-debugging-pipe*') { 1 } else { 0 }
-$command = if ($flag) { $_['CommandLine'] } else { '' }
-"{0} {1} {2} {3} {4}\`t{5}" -f $_['ProcessId'], $_['ParentProcessId'], $created, $flag, $_['Name'], $command`;
+"{0} {1} {2} {3} {4}" -f $_['ProcessId'], $_['ParentProcessId'], $created, $flag, $_['Name']`;
 
 function windowsProcessQueryArgs(columns, printRow) {
 	const script = `([wmisearcher]'SELECT ${columns} FROM Win32_Process').Get() |
@@ -295,7 +294,7 @@ export function bunChromeTree(rows, ownerPid) {
 	const byPid = new Map(rows.map((row) => [row.pid, row]));
 	const startedAfter = (child, parentPid) => {
 		const parent = byPid.get(parentPid);
-		return parent !== undefined && child.createdAt >= parent.createdAt;
+		return parent !== undefined && parent.createdAt > 0n && child.createdAt >= parent.createdAt;
 	};
 	const tree = new Set();
 	for (const row of rows) {
@@ -344,10 +343,16 @@ async function windowsBunChromeKillPlan() {
 
 // A refused kill is written to the CI readiness log, so a wrong adoption shows up as a line instead of a dead runner.
 function logSkippedKills(plan) {
+	if (plan.skipped.length === 0) return;
 	const log = process.env.SENPI_WEBVIEW_READINESS_LOG;
 	if (log === undefined || log.length === 0) return;
-	for (const skip of plan.skipped) {
-		appendFileSync(log, `${new Date().toISOString()} pid=${process.pid} chrome-retire skipped ${skip.name} (${skip.pid}): ${skip.reason}\n`);
+	try {
+		mkdirSync(dirname(log), { recursive: true });
+		for (const skip of plan.skipped) {
+			appendFileSync(log, `${new Date().toISOString()} pid=${process.pid} chrome-retire skipped ${skip.name} (${skip.pid}): ${skip.reason}\n`);
+		}
+	} catch {
+		// A readiness log that cannot be written must not break the retirement.
 	}
 }
 
@@ -377,9 +382,11 @@ async function waitForWindowsRemoval(pids) {
 // helpers still run, and a Chrome launched meanwhile finds the profile locked ("Chrome process closed the pipe").
 // So the tree is listed first, ended as a whole, and awaited. Resolves true once it is gone; a plan that refused to
 // kill (it adopted a protected process) never counts as gone. Rejects when Windows could not be asked.
-async function killWindowsBunChromeTree(webViewClass) {
+async function killWindowsBunChromeTree(closeAll) {
 	const plan = await windowsBunChromeKillPlan();
-	webViewClass.closeAll();
+	closeAll();
+	logSkippedKills(plan);
+	if (plan.kill.length === 0) return plan.skipped.length === 0;
 	const running = plan.kill.filter(alive);
 	let refusal;
 	if (running.length > 0) {
@@ -390,7 +397,6 @@ async function killWindowsBunChromeTree(webViewClass) {
 		});
 	}
 	const gone = await waitForWindowsRemoval(plan.kill);
-	logSkippedKills(plan);
 	if (!gone && refusal !== undefined) throw refusal;
 	return gone && plan.skipped.length === 0;
 }
@@ -464,10 +470,20 @@ export async function settleDeadBunChrome() {
  */
 export async function retireBunChrome(webViewClass) {
 	if (process.platform === "win32") {
+		let closed = false;
+		const closeAll = () => {
+			if (closed) return;
+			closed = true;
+			try {
+				webViewClass.closeAll();
+			} catch {
+				// A close that failed must not take the error the caller is reporting.
+			}
+		};
 		try {
-			await killWindowsBunChromeTree(webViewClass);
+			await killWindowsBunChromeTree(closeAll);
 		} catch (error) {
-			webViewClass.closeAll();
+			closeAll();
 			logSessionWarning("webview_chrome_retire_failed", {
 				reason: error instanceof Error ? error.message : String(error),
 			});
