@@ -1,6 +1,6 @@
 //! Port of `test/routes.test.ts`.
 
-use get_worker::{INSTALL_PS1, INSTALL_SH, Method, NPM_DIST_TAGS, Request, route};
+use get_worker::{INSTALL_PS1, INSTALL_SH, Method, Request, route};
 
 use crate::fakes::{Harness, StaticFetcher};
 
@@ -92,17 +92,14 @@ fn reads_the_mirrored_channel_pointer_and_caches_it_for_a_minute() {
 }
 
 #[test]
-fn falls_back_to_the_npm_dist_tag_and_maps_the_npm_pre_release_form() {
-    let fetcher = StaticFetcher::new().with(
-        NPM_DIST_TAGS,
-        get_worker::FetchResponse::new(200, r#"{"latest":"5.1.1","beta":"5.2.0-0.beta.3"}"#),
-    );
-    let h = Harness::new("", fetcher);
+fn answers_503_without_a_pointer_and_asks_no_other_source_which_could_name_an_older_release() {
+    let h = Harness::new("", StaticFetcher::new());
     let ctx = h.context();
 
-    let response = route(&get("/channels/beta"), &ctx).expect("route");
-    assert_eq!(response.body_text(), "5.2.0-beta.3\n");
-    assert_eq!(response.headers.get("X-Omo-Source"), Some("npm"));
+    let response = route(&get("/channels/latest"), &ctx).expect("route");
+    assert_eq!(response.status, 503);
+    assert_eq!(response.headers.get("Cache-Control"), Some("no-store"));
+    assert!(h.fetcher.calls().is_empty());
 }
 
 #[test]
