@@ -71,6 +71,10 @@ pub fn reconcile_applied_facts_batches(
             Ok(Some(Applied::Committed { .. })) => "committed".to_owned(),
             Ok(Some(Applied::ParentDirty { .. })) => "parent_dirty".to_owned(),
             Ok(Some(Applied::Unchanged)) => "unchanged".to_owned(),
+            Err(error) if crate::facts_batch_apply::is_stranded_waiting(&error) => {
+                active = true;
+                continue;
+            }
             Err(error) => format!("failed: {error}"),
         };
         if outcome != "committed" {

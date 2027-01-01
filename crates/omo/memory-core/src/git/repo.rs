@@ -280,9 +280,9 @@ impl GitMemoryRepo {
             &|dir| ProductionLockScans.find_repo_users(dir),
         )?;
         if !recovery.kept.is_empty() {
-            return Err(GitError::StrandedWorktreeSwap(StrandedWorktreeSwapError {
-                kept: recovery.kept,
-            }));
+            return Err(GitError::StrandedWorktreeSwap(
+                StrandedWorktreeSwapError::from_kept(recovery.kept),
+            ));
         }
         if recovery.restored.is_empty() && recovery.removed.is_empty() {
             return Ok(porcelain);

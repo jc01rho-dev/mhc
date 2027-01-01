@@ -20,6 +20,7 @@ pub enum FactsFinalizeError {
     Git(GitError),
     Artifact(ArtifactError),
     Terminal(FactsTerminalError),
+    Stranded(String),
 }
 pub fn finalize_claimed_facts_run(
     run_dir: &Path,
@@ -157,6 +158,9 @@ pub fn finalize_claimed_facts_run(
     }
     let applied = match apply(&records, &agreements) {
         Ok(applied) => applied,
+        Err(error) if crate::facts_batch_apply::is_stranded_waiting(&error) => {
+            return Err(FactsFinalizeError::Stranded(error));
+        }
         Err(error) => {
             match crate::facts_batch_apply::secret_rejection_reason(&error) {
                 Some(reason) => fail(

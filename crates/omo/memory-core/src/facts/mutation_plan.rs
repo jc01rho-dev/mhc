@@ -295,7 +295,7 @@ pub fn plan_facts_mutation(
     // the capture runs.
     match repo.status_after_swap_recovery() {
         Ok(_) => {}
-        Err(GitError::StrandedWorktreeSwap(stranded)) => {
+        Err(GitError::StrandedWorktreeSwap(stranded)) if !stranded.waiting => {
             return Err(MutationPlanError::ParentDirty(
                 FactsPlanParentDirtyError::new(stranded.to_string()),
             ));
