@@ -11777,6 +11777,16 @@ impl AgentSession {
             }
             return Ok(PromptDisposition::Queued);
         }
+        // senpi#6511: a person's prompt acts on the sign-ins as they are saved now. The engine's
+        // own turns keep their admission order; their request reads the credential itself.
+        if options
+            .input_origin
+            .unwrap_or_else(|| input_origin_of(options.source))
+            == InputOrigin::Person
+        {
+            let mut runtime = self.model_runtime().clone();
+            runtime.refresh_if_credentials_changed().await;
+        }
         // senpi `prompt()`: refuse before any provider work when the model's provider has no auth.
         let model = self.model();
         if model.id.is_empty() && model.provider.is_empty() {

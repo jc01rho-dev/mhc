@@ -727,6 +727,8 @@ struct ModelRuntimeSnapshot {
     configured_providers: HashSet<String>,
     stored_providers: HashSet<String>,
     auth: HashMap<String, AuthCheck>,
+    /// The credential store's revision before the last full pass read it (senpi#6511).
+    credentials_revision: Option<String>,
 }
 
 /// Snapshot plus the availability sequence counters and last availability error. Shared by
@@ -736,6 +738,8 @@ struct AvailabilityState {
     snapshot: ModelRuntimeSnapshot,
     initialized: bool,
     refresh_seq: u64,
+    /// The sequence of the last pass that published its snapshot (senpi#6511).
+    published_seq: u64,
     error_seq: u64,
     provider_seq: HashMap<String, u64>,
     error: Option<ModelsError>,
@@ -1147,6 +1151,9 @@ impl ModelRuntime {
     ) -> Result<(), ModelsError> {
         // PERF-DIVERGENCE(packages/coding-agent/src/core/model-runtime.ts): upstream runs `checkAuth`
         // for every provider after `getAvailable`; the checks come from the same pass instead.
+        // senpi `credentials.revision()` reads the store again first (senpi#6511).
+        self.credentials.read_latest();
+        let credentials_revision = self.credentials.revision();
         let (available, checks) = self
             .models
             .get_available_with_auth(None, Some(signal.clone()))
@@ -1164,9 +1171,12 @@ impl ModelRuntime {
         }
         let all = self.models.get_models(None);
         let mut guard = self.availability_state();
-        if seq != guard.refresh_seq {
+        // A newer pass that has only started has published nothing its caller could read
+        // instead (senpi#6511).
+        if seq < guard.published_seq {
             return Ok(());
         }
+        guard.published_seq = seq;
         guard.snapshot = ModelRuntimeSnapshot {
             all,
             available,
@@ -1176,6 +1186,7 @@ impl ModelRuntime {
                 .map(|entry| entry.provider_id)
                 .collect(),
             auth,
+            credentials_revision,
         };
         guard.initialized = true;
         guard.busy_retries = 0;
@@ -1242,16 +1253,17 @@ impl ModelRuntime {
         provider_id: &str,
         signal: AbortSignal,
     ) -> Result<(), ModelsError> {
-        // Invalidate any full availability pass that started before this credential change.
-        let (provider_seq, error_seq) = {
+        // Publishing at this sequence invalidates any full pass that started before this credential change.
+        let (seq, provider_seq, error_seq) = {
             let mut guard = self.availability_state();
             guard.refresh_seq += 1;
+            let seq = guard.refresh_seq;
             let provider_seq = guard.provider_seq.get(provider_id).copied().unwrap_or(0) + 1;
             guard
                 .provider_seq
                 .insert(provider_id.to_owned(), provider_seq);
             guard.error_seq += 1;
-            (provider_seq, guard.error_seq)
+            (seq, provider_seq, guard.error_seq)
         };
         let result = async {
             let mut available = self
@@ -1279,6 +1291,7 @@ impl ModelRuntime {
                 return Ok(());
             }
             let state = &mut *guard;
+            state.published_seq = state.published_seq.max(seq);
             let snapshot = &mut state.snapshot;
             match auth {
                 Some(auth) => {
@@ -2286,6 +2299,24 @@ impl ModelRuntime {
         }
         result.aborted = result.aborted || signal.as_ref().is_some_and(AbortSignal::aborted);
         result
+    }
+    /// senpi `refreshIfCredentialsChanged` (senpi#6511): rebuilds providers and availability when the credential store
+    /// changed since the last pass read it. Before a first pass, callers answer from the live store within its lock
+    /// budget, so there is nothing to wait for.
+    pub async fn refresh_if_credentials_changed(&mut self) {
+        if !self.has_availability_snapshot() {
+            return;
+        }
+        self.credentials.read_latest();
+        if self.credentials.revision() == self.availability_state().snapshot.credentials_revision {
+            return;
+        }
+        let _ = self
+            .refresh(ModelsRefreshOptions {
+                allow_network: Some(false),
+                ..Default::default()
+            })
+            .await;
     }
     /// senpi `refreshIfConfigChanged` (senpi#7645): rebuilds every provider when models.json changed since this runtime
     /// last read it; answers whether it did.
@@ -4256,6 +4287,51 @@ mod tests {
             auth.auth.headers.expect("gateway headers")["cf-aig-authorization"].as_deref(),
             Some("Bearer cf-key")
         );
+    }
+
+    #[tokio::test]
+    async fn refresh_if_credentials_changed_takes_a_sign_in_another_process_saved() {
+        // senpi#6511: an open session sees a sign-in another process saved, and its removal, on
+        // its next person-driven turn or model switch.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let auth_path = dir.path().join("auth.json");
+        std::fs::write(&auth_path, "{}").expect("auth.json");
+        let openai = maho_ai::providers::all::builtin_providers()
+            .expect("builtin providers")
+            .into_iter()
+            .find(|provider| provider.id() == "openai")
+            .expect("openai provider");
+        let mut runtime = ModelRuntime::create_sync(CreateModelRuntimeOptions {
+            auth_path: Some(auth_path.clone()),
+            providers: Some(vec![openai]),
+            refresh_on_create: Some(false),
+            ..Default::default()
+        })
+        .expect("runtime");
+        runtime.get_available(None).await.expect("first pass");
+        let openai_available = |runtime: &ModelRuntime| {
+            runtime
+                .get_available_snapshot()
+                .iter()
+                .any(|model| model.provider == "openai")
+        };
+        assert!(!openai_available(&runtime));
+
+        // When another process saves a sign-in, the last pass's snapshot is stale until the
+        // credential change is noticed.
+        std::fs::write(
+            &auth_path,
+            r#"{"openai":{"type":"api_key","key":"late-key"}}"#,
+        )
+        .expect("save");
+        assert!(!openai_available(&runtime));
+        runtime.refresh_if_credentials_changed().await;
+        assert!(openai_available(&runtime));
+
+        // And once that sign-in is removed, the next check sees it gone.
+        std::fs::write(&auth_path, "{}").expect("remove");
+        runtime.refresh_if_credentials_changed().await;
+        assert!(!openai_available(&runtime));
     }
 
     #[tokio::test]

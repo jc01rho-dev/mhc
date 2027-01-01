@@ -1168,6 +1168,8 @@ pub struct AuthStorage {
     seen_notices: crate::auth_notices::SeenCredentialNotices,
     taken_notices: std::sync::Mutex<std::collections::HashSet<String>>,
     replacements: std::sync::Mutex<HashMap<String, CredentialReplacement>>,
+    /// The auth.json content revision the in-memory snapshot was last read from (senpi#6511).
+    read_revision: std::sync::Mutex<Option<String>>,
     pub(crate) account_mutation: tokio::sync::Mutex<()>,
     refresh_locks: RefreshLocks,
 }
@@ -1180,7 +1182,7 @@ enum AuthStorageBackend {
 impl AuthStorage {
     pub fn create(auth_path: &str) -> Self {
         let normalized = normalize_path(auth_path, &crate::paths::PathInputOptions::default());
-        let mut storage = Self {
+        let storage = Self {
             storage: AuthStorageBackend::File(FileAuthStorageBackend::new(&normalized)),
             seen_notices: crate::auth_notices::SeenCredentialNotices::new(Some(
                 Path::new(&normalized)
@@ -1196,6 +1198,7 @@ impl AuthStorage {
             notices: std::sync::Mutex::new(Vec::new()),
             taken_notices: std::sync::Mutex::new(std::collections::HashSet::new()),
             replacements: std::sync::Mutex::new(HashMap::new()),
+            read_revision: std::sync::Mutex::new(None),
             account_mutation: tokio::sync::Mutex::new(()),
             refresh_locks: std::sync::Mutex::new(HashMap::new()),
         };
@@ -1222,7 +1225,7 @@ impl AuthStorage {
     pub fn in_memory(data: AuthStorageData) -> Self {
         let backend = InMemoryAuthStorageBackend::default();
         let _ = backend.with_lock(|_| Ok(((), Some(serialize_auth_data(&data)))));
-        let mut storage = Self {
+        let storage = Self {
             storage: AuthStorageBackend::InMemory(backend),
             seen_notices: crate::auth_notices::SeenCredentialNotices::new(None),
             auth_path: None,
@@ -1233,6 +1236,7 @@ impl AuthStorage {
             notices: std::sync::Mutex::new(Vec::new()),
             taken_notices: std::sync::Mutex::new(std::collections::HashSet::new()),
             replacements: std::sync::Mutex::new(HashMap::new()),
+            read_revision: std::sync::Mutex::new(None),
             account_mutation: tokio::sync::Mutex::new(()),
             refresh_locks: std::sync::Mutex::new(HashMap::new()),
         };
@@ -1408,7 +1412,7 @@ impl AuthStorage {
 
     /// A load writes nothing back; a `linked_signin` refusal is recorded but never overwrites the parsed
     /// snapshot. senpi#7815.
-    pub fn reload(&mut self) {
+    pub fn reload(&self) {
         let linked = self.refuse_linked().is_err();
         let mut skipped = None;
         let result: Result<(AuthStorageData, bool, bool), String> = match &self.storage {
@@ -1452,6 +1456,14 @@ impl AuthStorage {
                     .data
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = data;
+                // A load that failed leaves the revision unset, so the next reader tries again.
+                *self
+                    .read_revision
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = self
+                    .auth_path
+                    .as_deref()
+                    .and_then(get_file_content_revision);
             }
             Err(error) => self
                 .errors
@@ -1459,6 +1471,25 @@ impl AuthStorage {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(error),
         }
+    }
+
+    /// senpi `readLatestData` (senpi#6511): loads auth.json again when another process saved a new
+    /// one since this store last read it, so a sign-in saved or removed elsewhere is what this
+    /// store answers.
+    pub fn read_latest(&self) {
+        let Some(path) = self.auth_path.as_deref() else {
+            return;
+        };
+        let revision = get_file_content_revision(path);
+        let known = self
+            .read_revision
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if revision.is_some() && revision == known {
+            return;
+        }
+        self.reload();
     }
 
     pub fn set_runtime_api_key(&self, provider: &str, api_key: &str) {
