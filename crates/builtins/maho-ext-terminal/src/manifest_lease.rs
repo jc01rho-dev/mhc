@@ -42,6 +42,10 @@ pub struct LeaseRecord {
     pub process_started_at_ms: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acquired_at_ms: Option<f64>,
+    /// The kernel's per-boot identifier (`/proc/sys/kernel/random/boot_id` on Linux), which a
+    /// wall-clock step does not move (senpi#9680); absent in records of older builds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<String>,
 }
 impl LeaseRecord {
     /// A legacy v1 record `{pid, startedAtMs}`.
@@ -182,6 +186,10 @@ pub fn read_lease_record(raw: &[u8]) -> Option<LeaseRecord> {
         boot_at_ms: finite("bootAtMs"),
         process_started_at_ms: finite("processStartedAtMs"),
         acquired_at_ms: finite("acquiredAtMs"),
+        boot_id: object
+            .get("bootId")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
     })
 }
 
@@ -269,6 +277,10 @@ pub struct ReclaimLockHolder {
     pub pid: f64,
     pub boot_at_ms: f64,
     pub process_started_at_ms: f64,
+    /// The kernel's per-boot identifier (`/proc/sys/kernel/random/boot_id` on Linux), which a
+    /// wall-clock step does not move (senpi#9680); absent in records of older builds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -316,7 +328,13 @@ pub fn reclaim_lock_state(lock: &Path, probes: &mut LeaseProbes<'_>) -> std::io:
             LockState::Held(None)
         });
     };
-    let this_boot = same_boot_as_own(Some(holder.boot_at_ms));
+    // A matching per-boot identifier proves the same boot across a wall-clock step; a legacy
+    // record without one keeps the boot-instant rule, so a real reboot can never be read as the
+    // same boot (senpi#9680).
+    let same_boot_id = holder.boot_id.as_deref().is_some_and(|recorded| {
+        maho_support::process_probe::boot_id().as_deref() == Some(recorded)
+    });
+    let this_boot = same_boot_as_own(Some(holder.boot_at_ms)) || same_boot_id;
     if holder.pid == f64::from(std::process::id()) {
         // Our own pid: held only by this very process, never by a crashed earlier one wearing it.
         return Ok(
@@ -342,14 +360,14 @@ pub fn reclaim_lock_state(lock: &Path, probes: &mut LeaseProbes<'_>) -> std::io:
             // (senpi#9680).
             let same = if this_boot {
                 !started_after_record(observed, holder.process_started_at_ms)
-            } else {
-                cfg!(target_os = "linux")
-                    && same_start_since_boot(
+                    || same_start_since_boot(
                         holder.process_started_at_ms,
                         holder.boot_at_ms,
                         observed,
                         own_boot_at_ms(true),
                     )
+            } else {
+                false
             };
             Ok(if same {
                 LockState::Held(Some(holder))
@@ -395,6 +413,7 @@ fn take_reclaim_lock(lock: &Path, probes: &mut LeaseProbes<'_>) -> std::io::Resu
         pid: f64::from(std::process::id()),
         boot_at_ms: process_boot_at_ms(None),
         process_started_at_ms: own_process_started_at_ms(None),
+        boot_id: maho_support::process_probe::boot_id(),
     })
     .map_err(std::io::Error::other)?;
     for _ in 0..3 {
@@ -481,11 +500,16 @@ pub fn classify_lease(
         .unwrap_or(existing.started_at_ms);
     if started_after_record(observed, recorded) {
         // Setting the clock on Linux moves an observed start and the boot instant alike: a live
-        // holder's start measured from its boot stays where the record has it (senpi#9680).
-        let stepped = existing.boot_at_ms.is_some_and(|boot| {
-            cfg!(target_os = "linux")
-                && same_start_since_boot(recorded, boot, observed, own_boot_at_ms(true))
+        // holder's start measured from its boot stays where the record has it (senpi#9680). Only a
+        // matching per-boot identifier proves the same boot; a legacy record without one keeps the
+        // one-sided rule so a real reboot is still read as reuse.
+        let same_boot = existing.boot_id.as_deref().is_some_and(|recorded_boot| {
+            maho_support::process_probe::boot_id().as_deref() == Some(recorded_boot)
         });
+        let stepped = same_boot
+            && existing.boot_at_ms.is_some_and(|boot| {
+                same_start_since_boot(recorded, boot, observed, own_boot_at_ms(true))
+            });
         return Ok(if stepped {
             LeaseClassification::LiveForeign
         } else {
@@ -554,6 +578,7 @@ pub fn acquire_terminal_lease_as(
         boot_at_ms: Some(identity.boot_at_ms),
         process_started_at_ms: Some(identity.process_started_at_ms),
         acquired_at_ms: Some(now),
+        boot_id: maho_support::process_probe::boot_id(),
     })
     .map_err(std::io::Error::other)?;
     let acquired = |path: PathBuf| {
@@ -863,6 +888,7 @@ mod tests {
             pid: f64::from(std::process::id()),
             boot_at_ms: process_boot_at_ms(None),
             process_started_at_ms: own_process_started_at_ms(None),
+            boot_id: None,
         };
         std::fs::write(
             dir.path().join("s.lease.lock"),
@@ -901,6 +927,7 @@ mod tests {
             pid: 999_999.0,
             boot_at_ms: process_boot_at_ms(None),
             process_started_at_ms: 1.0,
+            boot_id: None,
         };
         let raw = serde_json::to_vec(&dead).map_err(std::io::Error::other)?;
         std::fs::write(&lock, &raw)?;
@@ -1068,6 +1095,7 @@ mod tests {
                 boot_at_ms: Some(BOOT),
                 process_started_at_ms: Some(HOLDER_START),
                 acquired_at_ms: Some(HOLDER_START),
+                boot_id: None,
             })
         );
     }
@@ -1121,6 +1149,7 @@ mod tests {
             pid: 3_100_001.0,
             boot_at_ms: process_boot_at_ms(None),
             process_started_at_ms: NOW - 60_000.0,
+            boot_id: None,
         };
         let reclaimer_raw = serde_json::to_vec(&reclaimer).unwrap();
         let acquire = |reclaimer_start: f64, reclaimer_alive: bool| {
@@ -1182,6 +1211,7 @@ mod tests {
                 pid: own_pid(),
                 boot_at_ms: process_boot_at_ms(None),
                 process_started_at_ms: own_process_started_at_ms(None) - 3_600_000.0,
+                boot_id: None,
             })
             .unwrap(),
         )
@@ -1542,6 +1572,7 @@ mod tests {
             pid: f64::from(u32::MAX),
             boot_at_ms: process_boot_at_ms(None),
             process_started_at_ms: HOLDER_START,
+            boot_id: None,
         };
         let dir = tempfile::tempdir().unwrap();
         let lock_path = dir.path().join("s.lease.lock");
@@ -1630,6 +1661,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_clock_step_that_moves_boot_and_start_alike_keeps_the_holder() {
+        let Some(boot_id) = maho_support::process_probe::boot_id() else {
+            return;
+        };
         let boot = process_boot_at_ms(None);
         let step = 300_000.0;
         let recorded_start = boot + 600_000.0;
@@ -1638,6 +1672,7 @@ mod tests {
             pid: 424_242.0,
             boot_at_ms: boot - step,
             process_started_at_ms: recorded_start,
+            boot_id: Some(boot_id.clone()),
         };
         let dir = tempfile::tempdir().unwrap();
         let lock_path = dir.path().join("s.lease.lock");
@@ -1661,10 +1696,55 @@ mod tests {
             boot_at_ms: Some(holder.boot_at_ms),
             process_started_at_ms: Some(recorded_start),
             acquired_at_ms: Some(recorded_start),
+            boot_id: Some(boot_id),
         };
         assert_eq!(
             classify_lease(&lease, own_pid(), &mut probes).unwrap(),
             LeaseClassification::LiveForeign
+        );
+    }
+
+    /// senpi#9680: a record from another boot whose relative start happens to match must not be
+    /// confirmed as the live holder; only a matching per-boot identifier bridges a clock step.
+    #[test]
+    fn a_record_from_another_boot_with_the_same_start_since_boot_is_not_the_holder() {
+        let boot = process_boot_at_ms(None);
+        let step = 300_000.0;
+        let recorded_start = boot + 600_000.0;
+        let observed = recorded_start + step;
+        let holder = ReclaimLockHolder {
+            pid: 424_242.0,
+            boot_at_ms: boot - step,
+            process_started_at_ms: recorded_start,
+            boot_id: Some("previous-boot".into()),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join("s.lease.lock");
+        let raw = serde_json::to_vec(&holder).unwrap();
+        std::fs::write(&lock_path, &raw).unwrap();
+        let mut is_process_alive = |_: f64| Ok::<_, std::io::Error>(true);
+        let mut read_process_start_ms = |_: f64| Some(observed);
+        let mut probes = LeaseProbes {
+            is_process_alive: &mut is_process_alive,
+            read_process_start_ms: &mut read_process_start_ms,
+        };
+        assert_eq!(
+            reclaim_lock_state(&lock_path, &mut probes).unwrap(),
+            LockState::Stale(raw)
+        );
+        let lease = LeaseRecord {
+            v: Some(LEASE_RECORD_VERSION),
+            token: Some("holder-token".into()),
+            pid: holder.pid,
+            started_at_ms: recorded_start,
+            boot_at_ms: Some(holder.boot_at_ms),
+            process_started_at_ms: Some(recorded_start),
+            acquired_at_ms: Some(recorded_start),
+            boot_id: holder.boot_id.clone(),
+        };
+        assert_eq!(
+            classify_lease(&lease, own_pid(), &mut probes).unwrap(),
+            LeaseClassification::Reused
         );
     }
 

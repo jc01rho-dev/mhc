@@ -72,6 +72,10 @@ pub(crate) struct Holder {
     pub(crate) pid: u32,
     pub(crate) boot_at_ms: u64,
     pub(crate) process_started_at_ms: u64,
+    /// The kernel's per-boot identifier (`/proc/sys/kernel/random/boot_id` on Linux), which a
+    /// wall-clock step does not move (senpi#9680); absent in records of older builds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) boot_id: Option<String>,
 }
 
 fn read_native_boot_at_ms() -> std::result::Result<u64, String> {
@@ -320,6 +324,7 @@ pub(crate) fn hold_session_file_with_endpoint(
             pid: std::process::id(),
             boot_at_ms: boot,
             process_started_at_ms: start,
+            boot_id: maho_support::process_probe::boot_id(),
         },
         now,
         endpoint,
@@ -525,7 +530,13 @@ pub(crate) async fn reclaim_lock_state(
             });
         }
     };
-    let this_boot = same_boot_as_own(holder.boot_at_ms, probes);
+    // A matching per-boot identifier proves the same boot across a wall-clock step; a legacy
+    // record without one keeps the boot-instant rule, so a real reboot can never be read as the
+    // same boot (senpi#9680).
+    let same_boot_id = holder.boot_id.as_deref().is_some_and(|recorded| {
+        maho_support::process_probe::boot_id().as_deref() == Some(recorded)
+    });
+    let this_boot = same_boot_as_own(holder.boot_at_ms, probes) || same_boot_id;
     let own = probes.own_identity();
     if holder.pid == own.pid {
         return Ok(
@@ -560,13 +571,7 @@ pub(crate) async fn reclaim_lock_state(
                         probes.own_boot_at_ms(true),
                     )
             } else {
-                cfg!(target_os = "linux")
-                    && same_start_since_boot(
-                        holder.process_started_at_ms,
-                        holder.boot_at_ms,
-                        observed,
-                        probes.own_boot_at_ms(true),
-                    )
+                false
             };
             Ok(if same {
                 LockState::Held(Some(holder), false)
@@ -776,7 +781,8 @@ pub async fn acquire_session_delivery_lock(
         .join(format!("{}.lock", encode_session_id(session_id)));
     let owner = probes.own_identity();
     let identity = serde_json::json!({"pid":owner.pid,"bootAtMs":probes.boot_at_ms(),
-        "processStartedAtMs":owner.process_started_at_ms,"gated":gated,"maxDeliveryMs":max_delivery_ms});
+        "processStartedAtMs":owner.process_started_at_ms,"bootId":maho_support::process_probe::boot_id(),
+        "gated":gated,"maxDeliveryMs":max_delivery_ms});
     let mine = serde_json::to_string(&identity)?;
     for _ in 0..3 {
         match publish_exclusive(&path, &mine) {
@@ -909,6 +915,7 @@ mod holder_tests {
             pid: 101,
             boot_at_ms: 100_000,
             process_started_at_ms: 1_000_000,
+            boot_id: None,
         }
     }
 
@@ -981,6 +988,7 @@ mod holder_tests {
             pid: 101,
             boot_at_ms: 400_000,
             process_started_at_ms: 1_000_000,
+            boot_id: None,
         };
         let _hold = hold_session_file_with_identity(
             &file,
@@ -1047,12 +1055,16 @@ mod holder_tests {
             }
         }
 
+        let Some(boot_id) = maho_support::process_probe::boot_id() else {
+            return Ok(());
+        };
         let dir = tempfile::tempdir()?;
         let file = dir.path().join("session.jsonl");
         let before_step = Holder {
             pid: 101,
             boot_at_ms: 100_000,
             process_started_at_ms: 1_000_000,
+            boot_id: Some(boot_id),
         };
         let _hold = hold_session_file_with_identity(
             &file,
@@ -1066,6 +1078,64 @@ mod holder_tests {
         assert_eq!(
             live_session_holder_pids(&file, "session", &SteppedClockProbes).await?,
             vec![101]
+        );
+        Ok(())
+    }
+
+    /// senpi#9680: a record from another boot whose relative start happens to match must not hold
+    /// the lock; only a matching per-boot identifier bridges a clock step.
+    #[tokio::test]
+    async fn holder_from_another_boot_with_the_same_start_since_boot_is_stale() -> Result<()> {
+        struct SameRelativeStartProbes;
+        #[async_trait::async_trait]
+        impl ProcessProbes for SameRelativeStartProbes {
+            fn own_identity(&self) -> RunnerIdentity {
+                RunnerIdentity {
+                    pid: 202,
+                    process_started_at_ms: 2_300_000,
+                }
+            }
+            fn boot_at_ms(&self) -> u64 {
+                400_000
+            }
+            fn own_boot_at_ms(&self, _fresh: bool) -> u64 {
+                400_000
+            }
+            fn now(&self) -> u64 {
+                2_300_000
+            }
+            fn pid_alive(&self, pid: u32) -> Result<bool> {
+                Ok(pid == 101)
+            }
+            fn delivery_group_alive(&self, _: u32) -> Result<bool> {
+                Ok(false)
+            }
+            async fn process_start_ms(&self, pid: u32) -> Result<Option<u64>> {
+                Ok((pid == 101).then_some(1_300_000))
+            }
+        }
+
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("session.jsonl");
+        let previous_boot = Holder {
+            pid: 101,
+            boot_at_ms: 100_000,
+            process_started_at_ms: 1_000_000,
+            boot_id: Some("previous-boot".into()),
+        };
+        let _hold = hold_session_file_with_identity(
+            &file,
+            "session",
+            "/work",
+            false,
+            previous_boot,
+            0,
+            None,
+        )?;
+        assert!(
+            live_session_holder_pids(&file, "session", &SameRelativeStartProbes)
+                .await?
+                .is_empty()
         );
         Ok(())
     }
@@ -1107,6 +1177,7 @@ mod holder_tests {
             pid: 101,
             boot_at_ms: 100_000,
             process_started_at_ms: 1_000_000,
+            boot_id: None,
         };
         let _hold = hold_session_file_with_identity(
             &file,
