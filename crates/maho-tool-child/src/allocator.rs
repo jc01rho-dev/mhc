@@ -242,10 +242,21 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    fn resident_kb() -> usize {
+        let status = std::fs::read_to_string("/proc/self/status").expect("proc status");
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix("RssAnon:"))
+            .and_then(|value| value.trim().trim_end_matches("kB").trim().parse().ok())
+            .expect("RssAnon")
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn freed_transcript_strings_interleaved_with_small_survivors_return_to_the_os() {
         use std::time::{Duration, Instant};
 
+        let before_kb = resident_kb();
         let before = heap_stats().expect("jemalloc stats");
         let mut survivors: Vec<Box<[u8; 48]>> = Vec::with_capacity(32 * 1024);
         let mut transient: Vec<Vec<u8>> = Vec::with_capacity(32 * 1024);
@@ -260,6 +271,11 @@ mod tests {
             before.active,
             grown.active
         );
+        let grown_kb = resident_kb();
+        assert!(
+            grown_kb >= before_kb + 48 * 1024,
+            "RssAnon {before_kb} -> {grown_kb} kB with the transient strings live"
+        );
         drop(transient);
         // One-page slabs mean a surviving 48-byte object pins only its own 4 KiB page, so the
         // freed 2 KiB strings leave the active set as soon as they are freed, with no purge
@@ -272,29 +288,44 @@ mod tests {
             before.active,
             survivors.len()
         );
-        // Those pages then leave the allocator's resident set and move to `retained`, which on
-        // Linux means decommitted and handed back to the OS (`retain` stays at its default
-        // there). Decay runs on the background thread, and an explicit purge can meet an
-        // in-flight background purge and return without purging, so retry the purge and read
-        // the allocator's own counters until the release lands. Process RssAnon is not used as
-        // the oracle: it also counts lazily purged pages until the kernel reclaims them, so the
-        // same release can read as a failure depending on kernel and allocator timing.
+        // Those pages then leave the allocator's resident set and are handed back to the OS.
+        // Two oracles are needed, because neither one proves the release on its own:
+        //
+        // - `stats.resident` drops when the extent leaves the dirty/muzzy cache, whether jemalloc
+        //   then keeps the purged mapping in `retained` (`retain:true`, the 64-bit Linux default)
+        //   or `munmap`s it (`retain:false`, the 32-bit Linux default and `MALLOC_CONF=retain:false`).
+        //   The released extent shows up as a drop in `stats.mapped` in both configurations
+        //   (retained mappings are excluded from `mapped`), while `stats.retained` grows only when
+        //   the mapping is kept, so accept either one alongside the resident drop.
+        // - `RssAnon` is the only check that the kernel actually took the physical pages back:
+        //   jemalloc records the extent as purged even when the underlying `madvise`/`munmap` did
+        //   not release the process's pages, so the allocator's own counters can report a release
+        //   that never reached the OS.
+        //
+        // Decay runs on the background thread, and an explicit purge can meet an in-flight
+        // background purge and return without purging, so retry the purge and read both oracles
+        // until the release lands.
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             reclaim_unused_heap();
             let after = heap_stats().expect("jemalloc stats");
-            if after.resident + (48 << 20) <= grown.resident
-                && after.retained >= grown.retained + (48 << 20)
-            {
+            let after_kb = resident_kb();
+            let allocator_released = after.resident + (48 << 20) <= grown.resident
+                && (after.mapped + (48 << 20) <= grown.mapped
+                    || after.retained >= grown.retained + (48 << 20));
+            if allocator_released && after_kb < before_kb + 16 * 1024 {
                 break;
             }
             assert!(
                 Instant::now() < deadline,
-                "resident {} -> {} bytes, retained {} -> {} bytes with {} small survivors",
+                "resident {} -> {} bytes (retained {} -> {}, mapped {} -> {}), RssAnon \
+                 {before_kb} -> {after_kb} kB (peak {grown_kb}) with {} small survivors",
                 grown.resident,
                 after.resident,
                 grown.retained,
                 after.retained,
+                grown.mapped,
+                after.mapped,
                 survivors.len()
             );
             std::thread::park_timeout(Duration::from_millis(10));
