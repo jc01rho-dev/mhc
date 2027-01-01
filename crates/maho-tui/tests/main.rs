@@ -48,3 +48,5 @@ pub mod write_backpressure_tests;
 // Helpers several test modules share, declared once so each file compiles once.
 #[path = "common/mod.rs"]
 pub mod common;
+#[path = "cursor_marker_output_tests.rs"]
+pub mod cursor_marker_output_tests;

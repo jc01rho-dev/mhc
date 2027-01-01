@@ -4003,10 +4003,22 @@ impl TuiBase {
         None
     }
 
-    /// Whether `normalize_terminal_output` can change `line` (TAB or Thai/Lao AM vowel);
-    /// otherwise the normalized form is just `line` + `SEGMENT_RESET` and needs no memo.
+    /// Whether the normalized form of `line` differs from the row itself: a TAB, a Thai/Lao AM
+    /// vowel, or a cursor marker that must never reach the terminal. Rows answered `false` need no
+    /// memo: their normalized form is just `line` + `SEGMENT_RESET`.
     fn needs_terminal_normalization(line: &str) -> bool {
-        line.contains(['\t', '\u{0e33}', '\u{0eb3}'])
+        line.contains(['\t', '\u{0e33}', '\u{0eb3}']) || line.contains(CURSOR_MARKER)
+    }
+
+    /// A row as the terminal should see it: cursor extraction consumed only the winning marker, so
+    /// any other marker still in a row (scrollback included) is removed here before normalization.
+    fn normalize_text_row(line: &str) -> String {
+        let text = if line.contains(CURSOR_MARKER) {
+            line.replace(CURSOR_MARKER, "")
+        } else {
+            line.to_owned()
+        };
+        format!("{}{}", normalize_terminal_output(&text), SEGMENT_RESET)
     }
 
     fn normalize_line(state: &mut TuiBaseState, line: &str) -> (String, bool) {
@@ -4019,7 +4031,7 @@ impl TuiBase {
         if let Some(cached) = state.normalize_memo.get(line) {
             return (cached.clone(), false);
         }
-        let normalized = format!("{}{}", normalize_terminal_output(line), SEGMENT_RESET);
+        let normalized = Self::normalize_text_row(line);
         state
             .normalize_memo
             .insert(line.to_string(), normalized.clone());
@@ -4046,7 +4058,7 @@ impl TuiBase {
                 .get(line)
                 .cloned()
                 .or_else(|| previous_memo.remove(line))
-                .unwrap_or_else(|| format!("{}{}", normalize_terminal_output(line), SEGMENT_RESET));
+                .unwrap_or_else(|| Self::normalize_text_row(line));
             next_memo.insert(line.clone(), normalized.clone());
             normalized_lines.push(normalized);
         }
@@ -4186,8 +4198,7 @@ impl TuiBase {
                 match state.normalize_memo.get(raw.as_str()) {
                     Some(existing) => existing.clone(),
                     None => {
-                        let normalized =
-                            format!("{}{}", normalize_terminal_output(raw), SEGMENT_RESET);
+                        let normalized = Self::normalize_text_row(raw);
                         state.normalize_memo.insert(raw.clone(), normalized.clone());
                         normalized
                     }
