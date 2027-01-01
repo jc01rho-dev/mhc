@@ -2515,7 +2515,7 @@ async fn handle_session_command_with_sink(
                 None=>storage.logout(provider),
             };
             match signed_out {
-                Ok(())=>{let registry=session.model_registry();let mut runtime=registry.model_runtime.clone();tokio::spawn(async move{let _=runtime.refresh(Default::default()).await;});("logout",Ok(None))}
+                Ok(())=>{maho_core::emit_provider_accounts_changed(provider);let registry=session.model_registry();let mut runtime=registry.model_runtime.clone();tokio::spawn(async move{let _=runtime.refresh(Default::default()).await;});("logout",Ok(None))}
                 Err(error) if maho_core::linked_sign_in::is_linked_sign_in_refusal(&error)=>return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:"logout".into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error,error_code:Some(maho_core::linked_sign_in::LINKED_SIGN_IN_CODE.into()),error_data:default_error_data(session,"logout")}}),
                 Err(error)=>("logout",Err(error)),
             }

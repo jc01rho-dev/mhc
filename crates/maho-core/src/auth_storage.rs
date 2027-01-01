@@ -761,6 +761,14 @@ fn provider_key_spellings(provider_id: &str) -> Vec<String> {
     keys
 }
 
+/// The key a provider's credential is stored under: canonical first, then legacy spellings
+/// (senpi `storedProviderKey`).
+fn stored_provider_key(data: &AuthStorageData, provider_id: &str) -> Option<String> {
+    provider_key_spellings(provider_id)
+        .into_iter()
+        .find(|key| data.contains_key(key))
+}
+
 /// Removes every stored spelling of a provider, so a legacy copy can neither survive a sign-out
 /// nor reappear once the canonical entry is gone (senpi#6644).
 fn remove_provider_keys(data: &mut AuthStorageData, provider_id: &str) {
@@ -883,6 +891,7 @@ fn signed_out_duplicate(credential: &Value, accounts: Option<&[String]>) -> Opti
 fn clear_shadowed_provider_keys(
     data: &mut AuthStorageData,
     provider_id: &str,
+    key: &str,
     current: Option<&Value>,
     next: &Value,
 ) {
@@ -896,7 +905,7 @@ fn clear_shadowed_provider_keys(
         Some(signed_out)
     };
     for spelling in provider_key_spellings(provider_id) {
-        if spelling == provider_id {
+        if spelling == key {
             continue;
         }
         let Some(shadow) = data.get(&spelling).cloned() else {
@@ -1613,7 +1622,13 @@ impl AuthStorage {
                     let previous = read_by_provider_id(&data, provider_id);
                     replacement =
                         self.note_replacement(provider_id, data.get(provider_id), value, current);
-                    clear_shadowed_provider_keys(&mut data, provider_id, previous.as_ref(), value);
+                    clear_shadowed_provider_keys(
+                        &mut data,
+                        provider_id,
+                        provider_id,
+                        previous.as_ref(),
+                        value,
+                    );
                     data.insert(provider_id.to_owned(), value.clone());
                 }
                 None => {
@@ -1655,15 +1670,20 @@ impl AuthStorage {
         type Applied = ((AuthStorageData, bool), Option<String>);
         let apply = |current: Option<&str>| -> Result<Applied, String> {
             let (mut data, _, _) = Self::parse_storage_content(current)?;
+            // The stored sign-in may live under a legacy spelling (senpi#6644): compare there, and a
+            // match removes every spelling so no readable copy survives the sign-out.
+            let Some(key) = stored_provider_key(&data, provider_id) else {
+                return Ok(((data, false), None));
+            };
             if data
-                .get(provider_id)
+                .get(&key)
                 .and_then(|credential| credential.get("loginId"))
                 .and_then(Value::as_str)
                 != Some(login_id)
             {
                 return Ok(((data, false), None));
             }
-            data.remove(provider_id);
+            remove_provider_keys(&mut data, provider_id);
             let serialized = serialize_auth_data(&data);
             Ok(((data, true), Some(serialized)))
         };
@@ -1854,7 +1874,12 @@ impl AuthStorage {
                 backend
                     .with_lock_async(async move |current| {
                         let (mut data, _, _) = Self::parse_storage_content(current)?;
-                        let existing = read_by_provider_id(&data, provider_id);
+                        // The write acts on the credential as reads find it and is written back under
+                        // the key it was found under, so the load seam's key migration stays the only
+                        // place a legacy key moves (senpi#6644).
+                        let key = stored_provider_key(&data, provider_id)
+                            .unwrap_or_else(|| provider_id.to_owned());
+                        let existing = data.get(&key).cloned();
                         let Some(next) = f(existing.clone()).await? else {
                             if delete_on_none {
                                 remove_provider_keys(&mut data, provider_id);
@@ -1867,10 +1892,11 @@ impl AuthStorage {
                         clear_shadowed_provider_keys(
                             &mut data,
                             provider_id,
+                            &key,
                             existing.as_ref(),
                             &next,
                         );
-                        data.insert(provider_id.to_owned(), next.clone());
+                        data.insert(key, next.clone());
                         let serialized = serialize_auth_data(&data);
                         Ok(((data, Some(next)), Some(serialized)))
                     })
@@ -1881,7 +1907,9 @@ impl AuthStorage {
                 match Self::parse_storage_content(content.as_deref()) {
                     Err(error) => Err(error),
                     Ok((mut data, _, _)) => {
-                        let existing = read_by_provider_id(&data, provider_id);
+                        let key = stored_provider_key(&data, provider_id)
+                            .unwrap_or_else(|| provider_id.to_owned());
+                        let existing = data.get(&key).cloned();
                         match f(existing.clone()).await {
                             Err(error) => Err(error),
                             Ok(None) if delete_on_none => {
@@ -1902,10 +1930,11 @@ impl AuthStorage {
                                 clear_shadowed_provider_keys(
                                     &mut data,
                                     provider_id,
+                                    &key,
                                     existing.as_ref(),
                                     &next,
                                 );
-                                data.insert(provider_id.to_owned(), next.clone());
+                                data.insert(key, next.clone());
                                 let serialized = serialize_auth_data(&data);
                                 backend
                                     .with_lock(|_| Ok(((), Some(serialized))))
@@ -2394,7 +2423,13 @@ mod tests {
 
         // When: one account is signed out.
         let current = data["chatgpt-subscription"].clone();
-        clear_shadowed_provider_keys(&mut data, "chatgpt-subscription", Some(&current), &next);
+        clear_shadowed_provider_keys(
+            &mut data,
+            "chatgpt-subscription",
+            "chatgpt-subscription",
+            Some(&current),
+            &next,
+        );
 
         // Then: the same account is signed out under the legacy id and no token survives for it,
         // while the sibling account and the provider itself stay signed in.
@@ -2412,7 +2447,13 @@ mod tests {
             {"name": "personal", "access": "", "refresh": "", "signedOut": true}
         ]});
         let current = data["chatgpt-subscription"].clone();
-        clear_shadowed_provider_keys(&mut data, "chatgpt-subscription", Some(&current), &full);
+        clear_shadowed_provider_keys(
+            &mut data,
+            "chatgpt-subscription",
+            "chatgpt-subscription",
+            Some(&current),
+            &full,
+        );
 
         // Then: the whole duplicate is signed out, flat fields and every account.
         let shadow = &data["openai-codex"];
@@ -3290,6 +3331,84 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err, "Unknown OAuth provider: unknown-provider-xyz");
+    }
+
+    #[test]
+    fn delete_login_removes_a_credential_stored_only_under_the_legacy_id() {
+        // senpi#6644: the conditional delete compares and removes the spelling reads find.
+        let mut data = AuthStorageData::new();
+        data.insert(
+            "openai-codex".to_owned(),
+            json!({"type":"api_key","key":"legacy","loginId":"login-1"}),
+        );
+        let storage = AuthStorage::in_memory(data);
+
+        assert!(
+            storage
+                .delete_login("chatgpt-subscription", "login-1")
+                .expect("delete")
+        );
+        let raw = storage
+            .data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(raw.get("openai-codex").is_none());
+        assert!(raw.get("chatgpt-subscription").is_none());
+    }
+
+    #[test]
+    fn delete_login_removes_both_spellings_when_canonical_and_legacy_coexist() {
+        let mut data = AuthStorageData::new();
+        data.insert(
+            "chatgpt-subscription".to_owned(),
+            json!({"type":"api_key","key":"canonical","loginId":"login-1"}),
+        );
+        data.insert(
+            "openai-codex".to_owned(),
+            json!({"type":"api_key","key":"legacy","loginId":"login-1"}),
+        );
+        let storage = AuthStorage::in_memory(data);
+
+        assert!(
+            storage
+                .delete_login("chatgpt-subscription", "login-1")
+                .expect("delete")
+        );
+        let raw = storage
+            .data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(raw.get("chatgpt-subscription").is_none());
+        assert!(raw.get("openai-codex").is_none());
+    }
+
+    #[tokio::test]
+    async fn modify_acts_on_a_credential_stored_only_under_the_legacy_id_and_keeps_it_under_that_key()
+     {
+        // Given: a legacy-keyed entry the load seam's key migration leaves alone (it is not an
+        // object), written behind the load like an older build leaves it.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("auth.json");
+        std::fs::write(&path, json!({"openai-codex": "legacy-value"}).to_string())
+            .expect("auth.json");
+        let storage = AuthStorage::create(&path.to_string_lossy());
+
+        // When: the write acts on the provider.
+        let next = storage
+            .modify_credential("chatgpt-subscription", |current| async move {
+                assert_eq!(current, Some(json!("legacy-value")));
+                Ok(Some(api_key("rotated")))
+            })
+            .await
+            .expect("modify");
+
+        // Then: it is written back under the key it was found under, as the closure saw it.
+        assert_eq!(next, Some(api_key("rotated")));
+        let stored: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read auth.json"))
+                .expect("json");
+        assert!(stored.get("chatgpt-subscription").is_none());
+        assert_eq!(stored.get("openai-codex"), Some(&api_key("rotated")));
     }
 
     #[test]

@@ -1793,6 +1793,9 @@ impl ModelRuntime {
             .await?;
             self.retire_signed_out_slot_health(&id, before.as_ref())
                 .await;
+            // senpi#6644: the sign-out is committed, so account pickers refresh before the sync
+            // below, which a failure cannot turn into a stale signed-in view.
+            crate::provider_account_events::emit_provider_accounts_changed(&id);
             self.synchronize_credential_state(&id, "logout", &signal)
                 .await
         })
@@ -1842,6 +1845,8 @@ impl ModelRuntime {
             };
             self.retire_signed_out_slot_health(&id, before.as_ref())
                 .await;
+            // senpi#6644: account pickers refresh once the sign-out is committed.
+            crate::provider_account_events::emit_provider_accounts_changed(&id);
             self.synchronize_credential_state(&id, "logout", &signal)
                 .await?;
             Ok(result)
