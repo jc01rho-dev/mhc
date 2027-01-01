@@ -100,7 +100,11 @@ impl ChildJob {
 
 /// Ends the child's tree. `Ok(Some(reason))` when programs it started may still be running (senpi#9454).
 #[cfg(unix)]
-fn stop_child_tree(tree: &ChildTree, signal: &str) -> PtyResult<Option<String>> {
+fn stop_child_tree(
+    tree: &ChildTree,
+    signal: &str,
+    _doubt: Option<&Mutex<Option<String>>>,
+) -> PtyResult<Option<String>> {
     terminate_child_tree(tree.pid, signal).map(|_| None)
 }
 
@@ -112,11 +116,22 @@ fn stop_child_tree(tree: &ChildTree, signal: &str) -> PtyResult<Option<String>> 
 /// The job comes first: nothing can leave it, so it also ends what the walk from parent to child cannot find, a program
 /// whose own parent has ended.
 #[cfg(windows)]
-fn stop_child_tree(tree: &ChildTree, _signal: &str) -> PtyResult<Option<String>> {
+fn stop_child_tree(
+    tree: &ChildTree,
+    _signal: &str,
+    doubt: Option<&Mutex<Option<String>>>,
+) -> PtyResult<Option<String>> {
     let missing = match &tree.job {
         Some(job) => match job.0.terminate(1) {
             Ok(()) => return Ok(None),
-            Err(error) => format!("Windows did not end the job of the command: {error}"),
+            Err(error) => {
+                let reason = format!("Windows did not end the job of the command: {error}");
+                // Recorded before the walk so a waiter that settles meanwhile cannot miss it.
+                if let Some(doubt) = doubt {
+                    note_stop_doubt(doubt, reason.clone());
+                }
+                reason
+            }
         },
         None => "the command runs without a job object, so a program whose parent has ended is not found"
             .to_owned(),
@@ -130,7 +145,11 @@ fn stop_child_tree(tree: &ChildTree, _signal: &str) -> PtyResult<Option<String>>
 /// No signal reaches another process here, so a stop fails the way the upstream `taskkill.exe`
 /// fallback did when it could not be spawned.
 #[cfg(not(any(unix, windows)))]
-fn stop_child_tree(_tree: &ChildTree, _signal: &str) -> PtyResult<Option<String>> {
+fn stop_child_tree(
+    _tree: &ChildTree,
+    _signal: &str,
+    _doubt: Option<&Mutex<Option<String>>>,
+) -> PtyResult<Option<String>> {
     Err(PtyError::from(std::io::Error::other(
         "process signals are unsupported on this platform",
     )))
@@ -239,7 +258,9 @@ impl PipeFallbackSession {
         #[cfg(windows)]
         if let Err(error) = resume_process(pid) {
             // Closing the job would leave it suspended for good.
-            if let Err(stuck) = stop_child_tree(&tree, "SIGKILL").and_then(|_| Ok(child.kill()?)) {
+            if let Err(stuck) =
+                stop_child_tree(&tree, "SIGKILL", None).and_then(|_| Ok(child.kill()?))
+            {
                 maho_ext_api::diagnostic(&format!(
                     "pipe fallback: process {pid} could not be started or ended: {stuck}"
                 ));
@@ -305,7 +326,7 @@ impl PipeFallbackSession {
                                 .to_owned(),
                         );
                     }
-                    match stop_child_tree(&tree, "SIGTERM") {
+                    match stop_child_tree(&tree, "SIGTERM", Some(&stop_doubt)) {
                         Ok(None) => {}
                         Ok(Some(reason)) => note_stop_doubt(&stop_doubt, reason),
                         Err(error) => maho_ext_api::diagnostic(&format!(
@@ -377,7 +398,16 @@ impl PipeFallbackSession {
             return Ok(());
         }
         self.kill_requested.store(true, Ordering::SeqCst);
-        if let Some(reason) = stop_child_tree(&self.tree, signal)? {
+        // Recorded before the stop so a waiter that settles during the walk cannot miss it.
+        #[cfg(windows)]
+        if self.tree.job.is_none() {
+            note_stop_doubt(
+                &self.stop_doubt,
+                "the command runs without a job object, so a program whose parent has ended is not found"
+                    .to_owned(),
+            );
+        }
+        if let Some(reason) = stop_child_tree(&self.tree, signal, Some(&self.stop_doubt))? {
             note_stop_doubt(&self.stop_doubt, reason);
         }
         Ok(())

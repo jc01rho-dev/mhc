@@ -752,10 +752,25 @@ impl TerminalRuntimeSession {
         self.exit_signal.clone()
     }
     pub fn completion_handle(&self) -> TerminalCompletionHandle {
+        let doubt = self.programs_doubt_handle();
+        let pid = self.pid();
+        let command = self.command.clone();
         TerminalCompletionHandle {
             exit: self.exit_signal.clone(),
             output: Arc::clone(&self.output),
-            programs: self.programs_doubt_handle(),
+            programs: Arc::new(move || {
+                doubt().map(|reason| {
+                    crate::tools::kill_bash::programs_may_remain_text(
+                        &crate::manager::ProgramsMayRemain {
+                            id: String::new(),
+                            pid,
+                            command: command.clone(),
+                            reason,
+                        },
+                        "was ended",
+                    )
+                })
+            }),
         }
     }
     pub fn subscribe_output(
@@ -2033,5 +2048,32 @@ mod tests {
         assert_eq!(view.exit_result.as_ref().and_then(|e| e.exit_code), Some(0));
         assert!(view.full_output().contains("handle_output"));
         Ok(())
+    }
+    /// senpi#9454: the notice view carries the whole programs-may-remain sentence, not only the reason.
+    #[test]
+    fn a_stopped_runtime_builds_the_programs_warning_sentence_for_notices()
+    -> Result<(), RuntimeError> {
+        let runtime =
+            TerminalRuntimeSession::start("sleep", crate::shared::test_sh_options("sleep 5"))?;
+        runtime.doubt_stop_for_test("listing the running programs failed");
+        let pid = runtime.pid().expect("the shell pid");
+        let expected = format!(
+            "Programs it started may still be running: its shell (process id {pid}) was ended, but senpi could not look for the programs that shell started, or could not end them (listing the running programs failed). The command was: sleep"
+        );
+        assert_eq!(
+            crate::tools::context::TerminalExitView::of_runtime(&runtime)
+                .programs_warning
+                .as_deref(),
+            Some(expected.as_str())
+        );
+        assert_eq!(
+            runtime
+                .completion_handle()
+                .exit_view()
+                .programs_warning
+                .as_deref(),
+            Some(expected.as_str())
+        );
+        runtime.dispose()
     }
 }

@@ -138,8 +138,19 @@ fn launch_for(
         if let Some((name, value)) = &invocation.env {
             env.insert((*name).to_owned(), value.clone());
         }
+        let mut args = invocation.args;
+        // On Windows the terminal's Git Bash keeps its login shell, as it did before the command
+        // moved into the environment (senpi#9822): a non-login shell does not read the profile that
+        // puts /usr/bin and /mingw64/bin on PATH.
+        if cfg!(windows)
+            && shell.command_transport == Some("env")
+            && shell.kind == Some(maho_tools::shell::ShellKind::Bash)
+            && args.first().is_some_and(|arg| arg == "-c")
+        {
+            args[0] = "-lc".to_owned();
+        }
         let mut options = maho_pty::PtySessionOptions::new(shell.shell.clone());
-        options.args = invocation.args;
+        options.args = args;
         let stdin = invocation.stdin.map(|input| format!("{input}\n"));
         (options, shell.shell, stdin)
     };
@@ -609,7 +620,7 @@ mod tests {
         let (options, stdin) = command_options_for_shell("echo kept 2>nul", None, git_bash)?;
         assert_eq!(
             options.args,
-            ["-c", maho_tools::shell::RUN_COMMAND_FROM_ENV]
+            ["-lc", maho_tools::shell::RUN_COMMAND_FROM_ENV]
         );
         assert_eq!(
             options
@@ -647,7 +658,7 @@ mod tests {
             command_options("echo ready", None, &with_shell(path.to_str().unwrap()))?;
         assert_eq!(
             options.args,
-            ["-c", maho_tools::shell::RUN_COMMAND_FROM_ENV]
+            ["-lc", maho_tools::shell::RUN_COMMAND_FROM_ENV]
         );
         assert_eq!(
             options
@@ -674,10 +685,17 @@ mod tests {
             kind: Some(maho_tools::shell::ShellKind::Bash),
         };
         let (options, stdin) = command_options_for_shell("printf env-ok", None, shell)?;
-        assert_eq!(
-            options.args,
-            ["-c", maho_tools::shell::RUN_COMMAND_FROM_ENV]
-        );
+        if cfg!(windows) {
+            assert_eq!(
+                options.args,
+                ["-lc", maho_tools::shell::RUN_COMMAND_FROM_ENV]
+            );
+        } else {
+            assert_eq!(
+                options.args,
+                ["-c", maho_tools::shell::RUN_COMMAND_FROM_ENV]
+            );
+        }
         assert_eq!(
             options
                 .env

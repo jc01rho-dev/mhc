@@ -74,7 +74,7 @@ pub fn is_cygwin_shell(shell: &str) -> bool {
 
 /// [`is_cygwin_shell`] for a caller that says whether the host is Windows, so tests run everywhere.
 pub fn is_cygwin_shell_on(shell: &str, windows: bool) -> bool {
-    if !windows {
+    if !windows || is_wsl_launcher(shell) {
         return false;
     }
     let path = shell.replace('/', "\\").to_lowercase();

@@ -71,14 +71,14 @@ pub async fn run_command_hook(
     // Hooks run agent-triggered commands: declared credentials are withheld as for the bash tool (senpi#6820).
     let inherited: BTreeMap<String, String> =
         maho_tools::credential_proxy_holds::with_credential_proxy(maho_support::env_vars());
-    let env = build_hook_environment(
+    let mut env = build_hook_environment(
         handler,
         event,
         options.source_env.unwrap_or(&inherited),
         options.env_passthrough,
     );
     let (mut process, without_bash) =
-        shell_process(command, handler.config.command_windows.is_some());
+        shell_process(command, handler.config.command_windows.is_some(), &mut env);
     process
         .current_dir(options.cwd)
         .env_clear()
@@ -116,7 +116,11 @@ pub async fn run_command_hook(
 /// `commandWindows` does; a plain `command` is POSIX text for most hooks, so it runs in bash when
 /// there is one and in cmd.exe otherwise.
 #[cfg(windows)]
-fn shell_process(command: &str, is_windows_command: bool) -> (tokio::process::Command, bool) {
+fn shell_process(
+    command: &str,
+    is_windows_command: bool,
+    env: &mut std::collections::BTreeMap<String, String>,
+) -> (tokio::process::Command, bool) {
     use maho_tools::shell::{find_system_windows_bash, get_shell_config};
     if !is_windows_command
         && let Some(bash) = bash_for_hook(get_shell_config(None), || {
@@ -125,10 +129,12 @@ fn shell_process(command: &str, is_windows_command: bool) -> (tokio::process::Co
     {
         let invocation =
             maho_tools::shell::shell_invocation(&bash.args, bash.command_transport, command);
+        // `bash_for_hook` refuses stdin-transport shells (WSL), so the command is in argv or the environment.
         let mut process = tokio::process::Command::new(bash.shell);
         process.args(invocation.args);
         if let Some((name, value)) = invocation.env {
-            process.env(name, value);
+            // The caller clears the process environment and lays `env` over it, so the command variable goes there.
+            env.insert(name.to_owned(), value);
         }
         return (process, false);
     }
@@ -140,7 +146,11 @@ fn shell_process(command: &str, is_windows_command: bool) -> (tokio::process::Co
 }
 
 #[cfg(not(windows))]
-fn shell_process(command: &str, _is_windows_command: bool) -> (tokio::process::Command, bool) {
+fn shell_process(
+    command: &str,
+    _is_windows_command: bool,
+    _env: &mut std::collections::BTreeMap<String, String>,
+) -> (tokio::process::Command, bool) {
     let mut process = tokio::process::Command::new("/bin/sh");
     process.args(["-c", command]);
     (process, false)
@@ -160,6 +170,7 @@ fn bash_for_hook(
     let is_usable = |config: &ShellConfig| {
         matches!(config.kind, Some(ShellKind::Bash | ShellKind::Sh))
             && !is_wsl_launcher(&config.shell)
+            && config.command_transport != Some("stdin")
     };
     default_shell.ok().filter(is_usable).or_else(|| {
         installed_bash()

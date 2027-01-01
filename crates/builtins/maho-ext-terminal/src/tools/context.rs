@@ -36,7 +36,17 @@ impl TerminalExitView {
             runtime.exit_result().ok().flatten(),
             runtime.full_output().unwrap_or_default(),
         );
-        view.programs_warning = runtime.programs_may_remain();
+        view.programs_warning = runtime.programs_may_remain().map(|reason| {
+            crate::tools::kill_bash::programs_may_remain_text(
+                &crate::manager::ProgramsMayRemain {
+                    id: String::new(),
+                    pid: runtime.pid(),
+                    command: runtime.command.clone(),
+                    reason,
+                },
+                "was ended",
+            )
+        });
         view
     }
 }
