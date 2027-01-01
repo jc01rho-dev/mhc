@@ -48,6 +48,10 @@ fn stays_as_it_is(image: &ImageContent, auto_resize_images: bool) -> bool {
     if !auto_resize_images {
         return true;
     }
+    // Only a PNG's header says its size without decoding it; any other declared type takes the decoding path.
+    if image.mime_type != "image/png" {
+        return false;
+    }
     let head = &image.data[..image.data.len().min(32)];
     let Ok(header) = base64::engine::general_purpose::STANDARD.decode(head) else {
         return false;
@@ -243,6 +247,20 @@ mod tests {
             mime_type: "image/bmp".to_owned(),
         };
         assert!(!stays_as_it_is(&bmp, false));
+        let mislabeled = ImageContent {
+            data: base64::engine::general_purpose::STANDARD.encode(create_png(100, 100)),
+            mime_type: "image/jpeg".to_owned(),
+        };
+        assert!(!stays_as_it_is(&mislabeled, true));
+        assert!(stays_as_it_is(&mislabeled, false));
+        let mut over_budget =
+            base64::engine::general_purpose::STANDARD.encode(create_png(100, 100));
+        over_budget.push_str(&"A".repeat(4_718_592));
+        let huge = ImageContent {
+            data: over_budget,
+            mime_type: "image/png".to_owned(),
+        };
+        assert!(!stays_as_it_is(&huge, true));
         let mut unpadded = small.clone();
         unpadded.data.push('!');
         assert!(!stays_as_it_is(&unpadded, true));

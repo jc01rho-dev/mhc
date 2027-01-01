@@ -481,7 +481,8 @@ fn turns_of<M: Borrow<Value>>(messages: &[M]) -> Vec<RefusalTurn> {
     let mut turns = Vec::new();
     let mut start = 0usize;
     let mut refused = false;
-    let mut turn_ended = false;
+    // Nothing has ended a turn before the first message, so a wake at the front opens its own.
+    let mut turn_ended = true;
     for (index, message) in messages.iter().enumerate() {
         let message: &Value = message.borrow();
         let role = message_role(message);
@@ -497,7 +498,7 @@ fn turns_of<M: Borrow<Value>>(messages: &[M]) -> Vec<RefusalTurn> {
         } else if role == "assistant" {
             refused |= is_classifier_refusal_json(message);
             turn_ended = message.get("stopReason").and_then(Value::as_str) != Some("toolUse");
-        } else if role == "compactionSummary" {
+        } else if matches!(role, "compactionSummary" | "branchSummary") {
             // What the summary replaced has ended; a wake kept right behind it is the input of its own turn.
             turn_ended = true;
         }
@@ -547,29 +548,30 @@ pub fn refused_turn_indexes<M: Borrow<Value>>(messages: &[M]) -> std::collection
     indexes
 }
 
-/// The text of the input that opened the newest turn, for telling two refused inputs apart (senpi#9847).
+/// The text of the input that opened the newest turn, for telling two refused inputs apart (senpi#9847). Wakes
+/// delivered together opened the turn as one input, so their texts are read together.
 pub fn newest_turn_input<M: Borrow<Value>>(messages: &[M]) -> String {
     let start = turns_of(messages).last().map_or(0, |turn| turn.start);
-    let Some(input) = messages.get(start).map(Borrow::borrow) else {
-        return String::new();
-    };
-    if !matches!(message_role(input), "user" | "custom") {
-        return String::new();
-    }
-    match input.get("content") {
-        Some(Value::String(text)) => text.clone(),
-        Some(Value::Array(parts)) => parts
-            .iter()
-            .map(|part| {
+    let end = input_end(messages, start);
+    let mut text = String::new();
+    for message in messages.iter().take(end).skip(start) {
+        let message: &Value = message.borrow();
+        if !matches!(message_role(message), "user" | "custom") {
+            return String::new();
+        }
+        match message.get("content") {
+            Some(Value::String(part)) => text.push_str(part),
+            Some(Value::Array(parts)) => text.extend(parts.iter().map(|part| {
                 if part.get("type").and_then(Value::as_str) == Some("text") {
                     part.get("text").and_then(Value::as_str).unwrap_or_default()
                 } else {
                     ""
                 }
-            })
-            .collect(),
-        _ => String::new(),
+            })),
+            _ => {}
+        }
     }
+    text
 }
 
 /// The refusal a recorded assistant message carries, read from its provider fields only: typed
@@ -11332,6 +11334,48 @@ mod policy_refusal_exchange_tests {
             .filter(|index| refused.contains(index))
             .collect::<Vec<_>>();
         assert_eq!(ordered, [2, 3]);
+    }
+
+    /// A summary message that opens the conversation has ended what it replaced: the wake behind it opens its own
+    /// turn, and a refusal that ends that turn takes the wake out.
+    #[test]
+    fn a_wake_after_a_leading_branch_summary_opens_its_own_turn() {
+        let messages = [
+            json!({"role": "branchSummary", "summary": "s", "fromId": "x", "timestamp": 0}),
+            json!({"role": "custom", "customType": "job", "content": "job finished", "timestamp": 1}),
+            refusal(),
+        ];
+        let refused = refused_turn_indexes(&messages);
+        let ordered = (0..messages.len())
+            .filter(|index| refused.contains(index))
+            .collect::<Vec<_>>();
+        assert_eq!(ordered, [1, 2]);
+        assert_eq!(newest_turn_input(&messages), "job finished");
+    }
+
+    /// A wake at the front of the conversation has no turn before it to join: it opens its own.
+    #[test]
+    fn a_leading_wake_opens_a_turn_and_is_marked_with_its_refusal() {
+        let messages = [
+            json!({"role": "custom", "customType": "job", "content": "job finished", "timestamp": 0}),
+            refusal(),
+        ];
+        let refused = refused_turn_indexes(&messages);
+        assert_eq!(refused, [0, 1].into_iter().collect());
+        assert_eq!(newest_turn_input(&messages), "job finished");
+    }
+
+    /// Several wakes delivered together are one input, so the streak reads all of their texts.
+    #[test]
+    fn newest_turn_input_reads_the_wakes_delivered_as_one_input() {
+        let messages = [
+            user("earlier"),
+            assistant("answer"),
+            json!({"role": "custom", "customType": "a", "content": "first ", "timestamp": 2}),
+            json!({"role": "custom", "customType": "b", "content": "second", "timestamp": 3}),
+            refusal(),
+        ];
+        assert_eq!(newest_turn_input(&messages), "first second");
     }
 
     /// The streak tells two refused inputs apart by the input that opened the newest turn, wake included.

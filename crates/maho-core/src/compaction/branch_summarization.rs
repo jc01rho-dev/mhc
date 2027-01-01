@@ -420,7 +420,7 @@ mod tests {
         let entries = vec![
             json!({"id":"u1","parentId":null,"timestamp":timestamp,"type":"message","message":{"role":"user","content":"task","timestamp":0}}),
             json!({"id":"a1","parentId":"u1","timestamp":timestamp,"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"done"}],"stopReason":"stop","timestamp":1}}),
-            json!({"id":"w1","parentId":"a1","timestamp":timestamp,"type":"custom_message","customType":"job","content":"job finished","display":true,"timestamp":2}),
+            json!({"id":"w1","parentId":"a1","timestamp":timestamp,"type":"custom_message","customType":"job","content":"job finished","display":true}),
             json!({"id":"r1","parentId":"w1","timestamp":timestamp,"type":"message","message":{"role":"assistant","content":[],"stopReason":"error","stopDetails":{"type":"refusal"},"timestamp":3}}),
         ];
         let result = prepare_branch_entries(&entries, 0);

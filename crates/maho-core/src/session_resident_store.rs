@@ -1156,8 +1156,8 @@ mod tests {
         let content = std::fs::read_to_string(&blob).expect("blob");
         assert_eq!(content, format!("{BLOB_HEAD}{base64}{BLOB_TAIL}"));
         assert_eq!(
-            content,
-            serde_json::json!({ "v": 1, "text": &base64 }).to_string()
+            serde_json::from_str::<Value>(&content).expect("the blob is JSON"),
+            serde_json::json!({ "v": 1, "text": &base64 })
         );
         assert_eq!(store.materialize_string(&token, None), base64);
 
@@ -1167,8 +1167,8 @@ mod tests {
         let id = token.trim_start_matches(RESIDENT_STRING_PREFIX).to_owned();
         let content = std::fs::read_to_string(dir.join(format!("{id}.blob"))).expect("blob");
         assert_eq!(
-            content,
-            serde_json::json!({ "v": 1, "text": &quoted }).to_string()
+            serde_json::from_str::<Value>(&content).expect("the blob is JSON"),
+            serde_json::json!({ "v": 1, "text": &quoted })
         );
         assert_eq!(store.materialize_string(&token, None), quoted);
         assert_eq!(blob_text("garbage"), None);

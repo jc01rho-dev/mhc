@@ -855,7 +855,7 @@ mod tests {
     #[test]
     fn a_zombie_has_ended_only_with_its_last_thread() {
         let stat = |state: &str, threads: u32| {
-            // Fields 3..18 follow the state; field 20, the thread count, is index 17 after the state.
+            // Fields 4..=19 follow the state (field 3); field 20, the thread count, is index 17 after the state.
             format!(
                 "1234 (node) {state} {} {threads} 0 0",
                 "S ".repeat(16).trim_end()
