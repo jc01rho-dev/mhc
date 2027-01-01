@@ -170,12 +170,18 @@ pub struct SpanOptions {
     pub root: bool,
 }
 
-fn is_attribute_value(value: &Value) -> bool {
+fn is_scalar(value: &Value) -> bool {
     match value {
         Value::String(_) | Value::Bool(_) => true,
         Value::Number(number) => number.as_f64().is_some_and(f64::is_finite),
-        Value::Array(_) => true,
-        Value::Null | Value::Object(_) => false,
+        Value::Array(_) | Value::Null | Value::Object(_) => false,
+    }
+}
+
+fn is_attribute_value(value: &Value) -> bool {
+    match value {
+        Value::Array(items) => items.iter().all(|item| item.is_null() || is_scalar(item)),
+        other => is_scalar(other),
     }
 }
 
@@ -373,5 +379,78 @@ impl MinimalTracerProvider {
             return;
         }
         self.processor.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use serde_json::json;
+
+    use super::*;
+
+    struct Recorder(Mutex<Vec<ReadableSpan>>);
+
+    impl SpanProcessor for Recorder {
+        fn on_end(&self, span: &ReadableSpan) {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(span.clone());
+        }
+
+        fn shutdown(&self) {}
+    }
+
+    fn recorded(set: impl FnOnce(&MinimalSpan)) -> ReadableSpan {
+        let recorder = Arc::new(Recorder(Mutex::new(Vec::new())));
+        let provider = MinimalTracerProvider::new(recorder.clone(), None);
+        let span = provider.start_span("test", &SpanOptions::default(), None);
+        set(&span);
+        span.end();
+        let mut spans = recorder.0.lock().unwrap_or_else(PoisonError::into_inner);
+        spans.pop().expect("one span ended")
+    }
+
+    #[test]
+    fn scalar_attributes_are_kept() {
+        let span = recorded(|span| {
+            span.set_attribute("text", json!("value"));
+            span.set_attribute("flag", json!(true));
+            span.set_attribute("count", json!(3));
+            span.set_attribute("fraction", json!(0.5));
+        });
+        assert_eq!(span.attributes.get("text"), Some(&json!("value")));
+        assert_eq!(span.attributes.get("flag"), Some(&json!(true)));
+        assert_eq!(span.attributes.get("count"), Some(&json!(3)));
+        assert_eq!(span.attributes.get("fraction"), Some(&json!(0.5)));
+    }
+
+    #[test]
+    fn array_attributes_keep_scalars_and_nulls_and_refuse_other_elements() {
+        let span = recorded(|span| {
+            span.set_attribute("tags", json!(["a", 1, true, null]));
+            span.set_attribute("objects", json!([{"a": 1}]));
+            span.set_attribute("nested", json!([["a"]]));
+            span.set_attribute("mixed", json!(["a", [1]]));
+        });
+        assert_eq!(
+            span.attributes.get("tags"),
+            Some(&json!(["a", 1, true, null]))
+        );
+        for key in ["objects", "nested", "mixed"] {
+            assert!(!span.attributes.contains_key(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn objects_and_null_are_refused_at_top_level() {
+        let span = recorded(|span| {
+            span.set_attribute("object", json!({"a": 1}));
+            span.set_attribute("nothing", Value::Null);
+            span.set_attribute("nested", json!(["a", [1]]));
+        });
+        assert!(span.attributes.is_empty(), "{:?}", span.attributes);
     }
 }
