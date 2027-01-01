@@ -132,19 +132,18 @@ pub fn filter_result_domains(
             let url_host = url::Url::parse(&item.url)
                 .ok()
                 .and_then(|url| url.host_str().map(str::to_owned));
-            let filter_host = item.filter_host.as_deref();
+            // A reported filter host names the destination behind a redirect; judging the
+            // redirector host instead would let an allowlist match google.com or a blocklist
+            // drop every redirect the destination should keep.
+            let host = item.filter_host.as_deref().or(url_host.as_deref());
             if let Some(blocked) = blocked
-                && (blocked_host_matches(blocked, url_host.as_deref())
-                    || blocked_host_matches(blocked, filter_host))
+                && blocked_host_matches(blocked, host)
             {
                 return false;
             }
             match allowed {
                 None => true,
-                Some(allowed) => {
-                    allowed_host_matches(allowed, url_host.as_deref())
-                        || allowed_host_matches(allowed, filter_host)
-                }
+                Some(allowed) => allowed_host_matches(allowed, host),
             }
         })
         .collect()
@@ -464,6 +463,26 @@ mod tests {
             .map(|item| item.url)
             .collect();
         assert_eq!(kept, ["https://other.test/c"]);
+    }
+
+    #[test]
+    fn redirect_destination_decides_filters_over_the_redirector_host() {
+        let mut goto = domain_item("https://www.google.com/goto?url=CAESdocs");
+        goto.filter_host = Some("docs.example.com".into());
+        let google = vec!["google.com".into()];
+        assert!(
+            filter_result_domains(vec![goto.clone()], Some(&google), None).is_empty(),
+            "an allowlisted redirector does not admit a result whose destination is elsewhere"
+        );
+        let kept: Vec<_> = filter_result_domains(vec![goto], None, Some(&google))
+            .into_iter()
+            .map(|item| item.url)
+            .collect();
+        assert_eq!(
+            kept,
+            ["https://www.google.com/goto?url=CAESdocs"],
+            "a blocklisted redirector does not drop a result whose destination is allowed"
+        );
     }
 
     #[test]

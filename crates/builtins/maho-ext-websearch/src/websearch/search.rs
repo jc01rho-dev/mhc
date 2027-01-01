@@ -426,6 +426,13 @@ fn interpret_page(
         });
     }
     if super::providers::search_response_is_html(config.provider) {
+        if let Err(message) = super::html_document::check_page_depth(&page.body) {
+            return Err(PageFailure {
+                message,
+                blocked: Some(SearchBlockReason::Network),
+                retry_after_seconds: None,
+            });
+        }
         let document = super::html_document::parse_html_document(&page.body);
         if let Err(message) = super::html_document::check_document_depth(&document) {
             return Err(PageFailure {

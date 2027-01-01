@@ -91,12 +91,10 @@ pub fn normalize_response(data: &Value) -> Vec<SearchResultItem> {
         let url = http_url(item.get("link").and_then(Value::as_str))?;
         // Many links are google.com/goto redirects that open the real page; `domain` (or the
         // publisher name in `source`) names the site behind them.
-        let domain = item.get("domain").and_then(Value::as_str);
-        let site = domain.or_else(|| item.get("source").and_then(Value::as_str));
-        let title = item
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or(url.as_str());
+        let domain = non_empty(item.get("domain"));
+        let source = non_empty(item.get("source"));
+        let site = domain.or(source);
+        let title = non_empty(item.get("title")).unwrap_or(url.as_str());
         let mut normalized = result(
             Some(title),
             Some(url.as_str()),
@@ -104,9 +102,31 @@ pub fn normalize_response(data: &Value) -> Vec<SearchResultItem> {
             site,
             None,
         )?;
-        normalized.filter_host = filter_host(domain);
+        if is_google_redirect(&url) {
+            normalized.filter_host = filter_host(domain);
+        }
         Some(normalized)
     }))
+}
+
+/// A provider field as a trimmed non-empty string.
+fn non_empty(value: Option<&Value>) -> Option<&str> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+}
+
+/// Whether `url` is a Google redirect whose `domain` field names the real destination. A direct
+/// link keeps its own host, so a spoofed `domain` cannot stand in for it during filtering.
+fn is_google_redirect(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    let google_host =
+        host == "google.com" || host.ends_with(".google.com") || host.starts_with("www.google.");
+    google_host && matches!(parsed.path(), "/goto" | "/url")
 }
 
 /// The provider's `domain` field is the destination behind a goto link; accept it only when it is
@@ -252,12 +272,44 @@ mod tests {
         assert_eq!(results[0].url, "https://docs.example.com/page");
         assert_eq!(results[0].snippet.as_deref(), Some("SearchApi snippet"));
         assert_eq!(results[0].source.as_deref(), Some("docs.example.com"));
-        assert_eq!(results[0].filter_host.as_deref(), Some("docs.example.com"));
+        assert_eq!(results[0].filter_host, None);
         assert_eq!(results[1].title, "Thread");
         assert_eq!(results[1].url, "https://www.google.com/goto?url=CAESabc");
         assert_eq!(results[1].snippet.as_deref(), Some("A thread"));
         assert_eq!(results[1].source.as_deref(), Some("Reddit · r/typescript"));
         assert_eq!(results[1].filter_host, None);
+    }
+
+    #[test]
+    fn sets_filter_host_only_for_google_redirects_and_skips_empty_fields() {
+        let results = normalize_response(&json!({"organic_results": [
+            {
+                "title": "Docs",
+                "link": "https://www.google.com/goto?url=CAESdocs",
+                "domain": "docs.example.com"
+            },
+            {
+                "title": "Spoof",
+                "link": "https://evil.example/page",
+                "domain": "allowed.example"
+            },
+            {
+                "title": "Empty domain",
+                "link": "https://empty.example/page",
+                "domain": "",
+                "source": "Reddit"
+            },
+            {
+                "title": "",
+                "link": "https://untitled.example/page",
+                "domain": "untitled.example"
+            }
+        ]}));
+        assert_eq!(results.len(), 4);
+        assert_eq!(results[0].filter_host.as_deref(), Some("docs.example.com"));
+        assert_eq!(results[1].filter_host, None);
+        assert_eq!(results[2].source.as_deref(), Some("Reddit"));
+        assert_eq!(results[3].title, "https://untitled.example/page");
     }
 
     #[test]

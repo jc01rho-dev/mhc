@@ -2541,6 +2541,12 @@ mod tests {
             html_to_text(&nested(512), "https://example.test/"),
             Err("Page is nested deeper than 512 levels".into())
         );
+        assert!(
+            html_to_text(&nested(511), "https://example.test/")
+                .unwrap()
+                .contains("Article")
+        );
+        assert!(html_to_text(&stacked(512), "https://example.test/").is_ok());
     }
     #[test]
     fn reader_relative_uris_preserve_hashes_and_javascript_child_shapes() {

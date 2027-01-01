@@ -475,6 +475,13 @@ struct OpenElement {
     foreign: bool,
 }
 
+impl OpenElement {
+    /// Foreign elements nest even when their local name is table scaffolding or a document root.
+    fn counts_toward_depth(&self) -> bool {
+        self.foreign || counts_toward_depth(&self.name)
+    }
+}
+
 struct DepthState {
     stack: Vec<OpenElement>,
     depth: usize,
@@ -487,7 +494,7 @@ impl DepthState {
             let Some(element) = self.stack.pop() else {
                 break;
             };
-            if counts_toward_depth(&element.name) {
+            if element.counts_toward_depth() {
                 self.depth -= 1;
             }
         }
@@ -676,6 +683,11 @@ struct DepthSink {
 impl TokenSink for DepthSink {
     type Handle = ();
     fn process_token(&self, token: Token, _line: u64) -> TokenSinkResult<()> {
+        if self.too_deep.get() {
+            // The verdict is already settled; scanning the rest of a multi-megabyte run would
+            // only spend CPU proportional to the remaining tokens times the open stack.
+            return TokenSinkResult::Continue;
+        }
         let Token::TagToken(tag) = token else {
             return TokenSinkResult::Continue;
         };
@@ -688,11 +700,22 @@ impl TokenSink for DepthSink {
                     drop(state);
                     return TokenSinkResult::Continue;
                 }
+                // The tree builder ignores repeated html/head/body start tags; letting them
+                // stack would let one uncounted element repeat without bound.
+                if matches!(name, "html" | "head" | "body")
+                    && state
+                        .stack
+                        .iter()
+                        .any(|open| !open.foreign && open.name == name)
+                {
+                    drop(state);
+                    return TokenSinkResult::Continue;
+                }
                 auto_close_for_start(name, &mut state);
             }
             let void = is_void(name) && !foreign;
             let self_closed = foreign && tag.self_closing;
-            let counted = counts_toward_depth(name);
+            let counted = foreign || counts_toward_depth(name);
             if (void || self_closed) && counted && state.depth + 1 > MAX_PAGE_DEPTH {
                 // A leaf still sits one level below its parent in the document tree.
                 self.too_deep.set(true);
@@ -716,9 +739,12 @@ impl TokenSink for DepthSink {
                 return TokenSinkResult::Continue;
             }
             return match name {
-                "script" | "style" | "xmp" | "textarea" | "iframe" | "noembed" | "noframes"
-                | "plaintext" => TokenSinkResult::RawData(RawKind::Rawtext),
-                "title" => TokenSinkResult::RawData(RawKind::Rcdata),
+                "script" => TokenSinkResult::RawData(RawKind::ScriptData),
+                "style" | "xmp" | "iframe" | "noembed" | "noframes" => {
+                    TokenSinkResult::RawData(RawKind::Rawtext)
+                }
+                "textarea" | "title" => TokenSinkResult::RawData(RawKind::Rcdata),
+                "plaintext" => TokenSinkResult::Plaintext,
                 _ => TokenSinkResult::Continue,
             };
         }
@@ -1056,5 +1082,50 @@ mod tests {
             ))
             .is_err()
         );
+    }
+    #[test]
+    fn repeated_scaffolding_and_deep_runs_stay_bounded() {
+        assert_eq!(
+            check_page_depth(&"<div>".repeat(500_000)),
+            Err("Page is nested deeper than 512 levels".into())
+        );
+        for open in ["<html>", "<head>", "<body>"] {
+            let page = format!("{}<div>Article</div>", open.repeat(100_000));
+            assert!(
+                check_page_depth(&page).is_ok(),
+                "repeated {open} does not nest"
+            );
+        }
+        let stray_end = format!("{}{}", "<html>".repeat(100_000), "</x>".repeat(100_000));
+        assert!(check_page_depth(&stray_end).is_ok());
+    }
+    #[test]
+    fn foreign_table_names_nest_toward_the_depth_limit() {
+        let nested = format!("<svg>{}<tr>", "<g>".repeat(MAX_PAGE_DEPTH - 1));
+        assert_eq!(
+            check_page_depth(&nested),
+            Err("Page is nested deeper than 512 levels".into())
+        );
+        assert!(
+            check_page_depth(&format!("<svg>{}<tr>", "<g>".repeat(MAX_PAGE_DEPTH - 2))).is_ok()
+        );
+    }
+    #[test]
+    fn script_plaintext_and_textarea_use_their_html5_tokenizer_states() {
+        let escaped_script = format!(
+            "<script><!-- <script></script> -->{}</script>",
+            "<div>".repeat(MAX_PAGE_DEPTH + 1)
+        );
+        assert!(check_page_depth(&escaped_script).is_ok());
+        let plaintext = format!(
+            "<plaintext></plaintext>{}",
+            "<div>".repeat(MAX_PAGE_DEPTH + 1)
+        );
+        assert!(check_page_depth(&plaintext).is_ok());
+        let textarea = format!(
+            "<textarea><div>{}</div></textarea>",
+            "<div>".repeat(MAX_PAGE_DEPTH + 1)
+        );
+        assert!(check_page_depth(&textarea).is_ok());
     }
 }
