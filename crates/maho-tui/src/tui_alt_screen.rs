@@ -7,6 +7,7 @@
 //! only hit-tests scrollbar geometry for drag/click handling.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::alt_screen_search::{
@@ -27,6 +28,7 @@ use crate::mouse_input::{
     MouseTracking, SgrMouseEvent, ToTuiMouseEventExtra, WheelEvent, decode_mouse_button,
     is_mouse_sequence, parse_sgr_mouse_event, parse_wheel_event, to_tui_mouse_event,
 };
+use crate::scroll_region::{RegionScroll, ScrollRows, scroll_region};
 use crate::terminal::Terminal;
 use crate::tui::{
     CURSOR_MARKER, Component, Container, MouseBlocker, OverlayAnchor, OverlayHandle, OverlayMargin,
@@ -498,6 +500,10 @@ pub struct TuiAltScreen {
     previous_screen: Vec<String>,
     previous_screen_width: usize,
     previous_screen_height: usize,
+    /// Rows of the last frame cut to its width; a scroll shows most of them again (senpi `#fittedRows`).
+    fitted_rows: HashMap<String, String>,
+    /// Scroll position of the primary scroll view in the frame the terminal shows (senpi `#paintedScroll`).
+    painted_scroll: Option<(Rc<RefCell<ScrollView>>, usize)>,
     /// Cursor position sequence and visibility the last written frame left the terminal in.
     cursor_position: Option<String>,
     cursor_visible: Option<bool>,
@@ -596,6 +602,8 @@ impl TuiAltScreen {
             previous_screen: Vec::new(),
             previous_screen_width: 0,
             previous_screen_height: 0,
+            fitted_rows: HashMap::new(),
+            painted_scroll: None,
             cursor_position: None,
             cursor_visible: None,
             last_document: Vec::new(),
@@ -838,16 +846,27 @@ impl TuiAltScreen {
 
         let cursor_pos = self.base.extract_cursor_position(&mut screen, height);
         screen = TuiBase::apply_line_reset_result(&mut self.base.state.borrow_mut(), &screen).lines;
+        let mut last_fitted = if self.previous_screen_width == width {
+            std::mem::take(&mut self.fitted_rows)
+        } else {
+            HashMap::new()
+        };
+        let mut fitted = HashMap::with_capacity(screen.len());
         screen = screen
             .into_iter()
             .map(|line| {
-                if image_stub::is_image_line(&line) || visible_width(&line) <= width {
-                    line
-                } else {
-                    slice_by_column(&line, 0, width, true)
-                }
+                let row = match last_fitted.remove(&line) {
+                    Some(row) => row,
+                    None if image_stub::is_image_line(&line) || visible_width(&line) <= width => {
+                        line.clone()
+                    }
+                    None => slice_by_column(&line, 0, width, true),
+                };
+                fitted.insert(line, row.clone());
+                row
             })
             .collect();
+        self.fitted_rows = fitted;
 
         let full_redraw = self.previous_screen.is_empty()
             || self.previous_screen_width != width
@@ -933,16 +952,25 @@ impl TuiAltScreen {
                 }
             }
         }
+        let scroll = if redraw_images || had_uploaded_kitty_images {
+            None
+        } else {
+            self.scroll_painted(&next_layout, &screen)
+        };
+        if let Some(scroll) = &scroll {
+            buffer.push_str(&scroll.sequence);
+        }
+        let shown: &[String] = scroll
+            .as_ref()
+            .map_or(self.previous_screen.as_slice(), |scroll| {
+                scroll.screen.as_slice()
+            });
         // Full redraws retain the established byte stream. On differential frames, a later row
         // can omit a redundant reset when its predecessor left the terminal in the default state.
         let mut default_state = false;
         for row in 0..height {
             let line = screen.get(row).map(String::as_str).unwrap_or("");
-            let previous = self
-                .previous_screen
-                .get(row)
-                .map(String::as_str)
-                .unwrap_or("");
+            let previous = shown.get(row).map(String::as_str).unwrap_or("");
             if !full_redraw && !images_need_redraw && line == previous {
                 continue;
             }
@@ -1028,6 +1056,10 @@ impl TuiAltScreen {
             terminal.write(&format!("{BEGIN_SYNCHRONIZED_OUTPUT}{buffer}"));
         }
 
+        self.painted_scroll = next_layout.primary_scroll_view.as_ref().map(|view| {
+            let top = view.borrow().scroll_top();
+            (Rc::clone(view), top)
+        });
         self.previous_screen = screen;
         self.previous_screen_width = width;
         self.previous_screen_height = height;
@@ -1267,9 +1299,36 @@ impl TuiAltScreen {
         self.previous_screen.clear();
         self.previous_screen_width = 0;
         self.previous_screen_height = 0;
+        self.fitted_rows.clear();
+        self.painted_scroll = None;
         self.current_layout = None;
         self.cursor_position = None;
         self.cursor_visible = None;
+    }
+
+    /// Has the terminal scroll the rows the primary scroll view moved since the last frame, when
+    /// that saves writes (senpi `scrollPainted`).
+    fn scroll_painted(&self, layout: &LayoutFrame, screen: &[String]) -> Option<RegionScroll> {
+        let view = layout.primary_scroll_view.as_ref()?;
+        let (painted_view, painted_top) = self.painted_scroll.as_ref()?;
+        if !Rc::ptr_eq(painted_view, view) {
+            return None;
+        }
+        let rect = get_scroll_view_box(layout, view)?.clip;
+        if rect.x != 0 || rect.width != layout.width || rect.y < 0 {
+            return None;
+        }
+        let top = view.borrow().scroll_top();
+        let lines = top as isize - *painted_top as isize;
+        scroll_region(
+            &self.previous_screen,
+            screen,
+            ScrollRows {
+                top: rect.y as usize,
+                height: rect.height,
+            },
+            lines,
+        )
     }
 
     fn delete_alt_screen_kitty_images(&self) -> String {

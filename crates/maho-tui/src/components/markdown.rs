@@ -347,6 +347,108 @@ pub fn lex_markdown_tokens_for_test(source: &str, prefilter: bool) -> Vec<Token>
     )
 }
 
+/// One lexed state of a text that grows (senpi `LexedMarkdown`).
+pub struct LexedMarkdown {
+    pub text: String,
+    pub tokens: Vec<Token>,
+}
+
+/// The last stream state's tokens, kept shared so storing it copies no token tree.
+struct LastLexed {
+    text: String,
+    tokens: Arc<Vec<Token>>,
+}
+
+/// Blocks that a blank line ends for good, whatever text follows it (senpi `BLANK_LINE_ENDS`).
+const BLANK_LINE_ENDS: [&str; 5] = ["paragraph", "heading", "hr", "table", "code"];
+/// Blocks that are settled once one of [`BLANK_LINE_ENDS`] follows them; HTML and math are always
+/// lexed again (senpi `SETTLED_BY_NEXT`).
+const SETTLED_BY_NEXT: [&str; 8] = [
+    "paragraph",
+    "heading",
+    "hr",
+    "table",
+    "code",
+    "space",
+    "list",
+    "blockquote",
+];
+/// Opens block math, which a later delimiter may close across blank lines (senpi
+/// `BLOCK_MATH_OPENER`).
+static BLOCK_MATH_OPENER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\$\$|\\\[").expect("valid regex"));
+
+/// The leading blocks of `last` that no longer text can change, with where they end (senpi
+/// `settledBlocks`). `None` when nothing is settled or a block may change with later text.
+fn settled_blocks(text: &str, tokens: &[Token]) -> Option<(usize, usize)> {
+    let mut count = 0;
+    let mut end = 0;
+    let mut offset = 0;
+    for index in 0..tokens.len().saturating_sub(1) {
+        let token = &tokens[index];
+        if !SETTLED_BY_NEXT.contains(&token.type_name()) {
+            break;
+        }
+        // The lexer rewrites tabs and carriage returns, so a block that held one cannot be
+        // located in the text.
+        let Some(rest) = text.get(offset..) else {
+            break;
+        };
+        let raw = token.raw();
+        if !rest.starts_with(raw) {
+            break;
+        }
+        offset += raw.len();
+        if token.type_name() == "space"
+            && index > 0
+            && BLANK_LINE_ENDS.contains(&tokens[index - 1].type_name())
+        {
+            count = index + 1;
+            end = offset;
+        }
+    }
+    // A definition resolves references in every block, the settled ones included.
+    if count == 0 || text.contains("]:") || holds_link_definition(tokens) {
+        return None;
+    }
+    let settled = &text[..end];
+    if BLOCK_MATH_OPENER.is_match(settled) || LEXER_STATE_TAG.is_match(settled) {
+        return None;
+    }
+    Some((count, end))
+}
+
+fn lex_grown_tokens(text: &str, last: Option<(&str, &[Token])>) -> Vec<Token> {
+    let settled = last.and_then(|(last_text, last_tokens)| {
+        if !text.starts_with(last_text) {
+            return None;
+        }
+        let (count, end) = settled_blocks(last_text, last_tokens)?;
+        Some((last_tokens[..count].to_vec(), end))
+    });
+    let Some((prefix, end)) = settled else {
+        return lex_markdown(text);
+    };
+    let tail_text = &text[end..];
+    let tail = lex_markdown(tail_text);
+    // A definition resolves references in every block, the settled ones included.
+    if tail_text.contains("]:") || holds_link_definition(&tail) {
+        return lex_markdown(text);
+    }
+    let mut tokens = prefix;
+    tokens.extend(tail);
+    tokens
+}
+
+/// [`lex_markdown`] for a `text` that usually extends `last`: only what follows its settled blocks
+/// is lexed (senpi `lexGrownMarkdown`).
+pub fn lex_grown_markdown(text: &str, last: Option<&LexedMarkdown>) -> Vec<Token> {
+    lex_grown_tokens(
+        text,
+        last.map(|last| (last.text.as_str(), last.tokens.as_slice())),
+    )
+}
+
 /// Compiles the lexer's rules on a background thread. They compile on first use, and the first
 /// markdown frame (the echo of the first prompt) otherwise paid for the whole set on the render
 /// thread. A render that needs a rule first waits for its one compile, so tokens are unchanged.
@@ -474,6 +576,8 @@ pub struct Markdown {
     /// finished lines. A new text keeps them, since each is keyed by its own text; `invalidate`
     /// drops them.
     finished_rows: Option<FinishedRows>,
+    /// The last stream state's tokens, for the longer text that follows it (senpi `lastLexed`).
+    last_lexed: Option<LastLexed>,
 }
 
 impl Markdown {
@@ -499,6 +603,7 @@ impl Markdown {
             cached_lines: None,
             streaming: false,
             finished_rows: None,
+            last_lexed: None,
         }
     }
 
@@ -575,7 +680,16 @@ impl Markdown {
         };
 
         let tokens: Arc<Vec<Token>> = match &cache_keys {
-            None => Arc::new(lex_markdown(&normalized_text)),
+            None => Arc::new(if self.streaming {
+                lex_grown_tokens(
+                    &normalized_text,
+                    self.last_lexed
+                        .as_ref()
+                        .map(|last| (last.text.as_str(), last.tokens.as_slice())),
+                )
+            } else {
+                lex_markdown(&normalized_text)
+            }),
             Some(keys) => {
                 let cached = {
                     let mut cache = PARSE_CACHE
@@ -606,6 +720,11 @@ impl Markdown {
                 }
             }
         };
+
+        self.last_lexed = self.streaming.then(|| LastLexed {
+            text: normalized_text.clone(),
+            tokens: Arc::clone(&tokens),
+        });
 
         let growing_code = self
             .streaming

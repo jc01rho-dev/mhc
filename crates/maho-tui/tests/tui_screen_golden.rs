@@ -4091,6 +4091,20 @@ mod alt_screen_viewport {
     }
 
     #[test]
+    fn lets_the_terminal_move_the_rows_a_fullscreen_scroll_keeps() {
+        let mut alt = Alt::new(20, 4);
+        alt.tui.base.add_child(text(&numbered(12)));
+        alt.start();
+        assert_eq!(alt.tui.viewport_top(), 8);
+        let before = alt.terminal.writes.len();
+        alt.tui.scroll_by(-1);
+        alt.render();
+        let written = &alt.terminal.writes[before..];
+        assert!(written.contains("\x1b[1;4r\x1b[1T\x1b[r"), "{written:?}");
+        assert_eq!(alt.viewport(), ["line 8", "line 9", "line 10", "line 11"]);
+    }
+
+    #[test]
     fn scrolls_faster_while_alt_is_held_during_wheel_input() {
         let mut alt = Alt::new(20, 4);
         alt.tui.base.add_child(text(&numbered(12)));
