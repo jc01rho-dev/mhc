@@ -322,7 +322,9 @@ mod tests {
             tick(Duration::from_millis(400)).await;
             assert_eq!(count.load(Ordering::SeqCst), 0);
         }
-        // The hard ceiling was armed once from the first queued work and opens the gate once.
+        // Re-arm the quiet wait so its deadline moves to 5550 ms: only the 5000 ms hard ceiling
+        // armed from the first queued work can open the gate during the next tick.
+        gate.arm_quiet_wait();
         tick(Duration::from_millis(400)).await;
         assert_eq!(count.load(Ordering::SeqCst), 1);
         gate.open();
