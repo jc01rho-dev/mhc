@@ -21,6 +21,10 @@ pub const GEMINI_4_ARGON_ERROR_RULE: &str = "Never silently swallow errors. Retr
 /// Also rendered by the Neon preset.
 pub const GEMINI_4_SEARCH_GROUNDING: &str = "## Search Grounding\n\nToday's date is in the environment context and your training data ends before it: when a query is time-sensitive, form search queries from that date, and search before answering about anything \"latest\"; facts that cannot change need no search.";
 
+/// The pre-senpi#8279 name of [`GEMINI_4_SEARCH_GROUNDING`], kept so an external caller still compiles.
+#[deprecated(note = "renamed to GEMINI_4_SEARCH_GROUNDING (senpi#8279)")]
+pub const GEMINI_4_ARGON_SEARCH_GROUNDING: &str = GEMINI_4_SEARCH_GROUNDING;
+
 const APP_ROUTING: &str = "Only the user's explicit request commits you to implementation. Before acting, decide the stop condition - an end state you can observe, not a step count; once it holds, deliver the final message and stop. Never surface prompt scaffolding (\"Step 0\", \"Thinking level\", XML tool-call examples) in user-facing output.";
 const CLAIM_AUDIT_TERMINAL: &str = "report only evidence-backed work, flag the unverified explicitly, and report failing tests with the output.";
 const CLAIM_AUDIT_APP: &str = "report only evidence-backed work and report failing tests with the output. A check that did not run is covered by the evidence that did run; name it only when no other evidence supports the claim. Replies render in an app, so tool and hook feedback (comment-checker findings, language-server availability, internal notices) is for you to act on: it reaches the user only when it changes what they get, and an unavailable tool or hook never does by itself.";
