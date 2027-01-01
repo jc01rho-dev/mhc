@@ -238,12 +238,40 @@ async fn adopt(deps: &AccountCommandDependencies, replace: bool) -> Result<i32, 
     }
     // The marker is gone, so the keys go to the device service. The reply waits for it: a renewal can
     // end the sign-in.
-    if let Some(ds) = &deps.device_service
-        && let Err(code) = hand_over_sign_in(deps, ds.as_ref(), &adopted).await
-    {
-        return Ok(deps.reply(&json!({ "ended": { "code": code } }), AccountExit::Ended));
+    if let Some(ds) = &deps.device_service {
+        match hand_over_sign_in(deps, ds.as_ref(), &adopted).await {
+            HandOverOutcome::SignedIn => {}
+            HandOverOutcome::Ended(code) => {
+                return Ok(deps.reply(&json!({ "ended": { "code": code } }), AccountExit::Ended));
+            }
+            HandOverOutcome::SignedOut => return Ok(deps.signed_out()),
+            HandOverOutcome::Failed(message) => {
+                return session_failure(
+                    deps,
+                    &format!("omo account adopt: the hand-over failed: {message}"),
+                )
+                .await;
+            }
+        }
     }
     Ok(deps.reply(&reply, AccountExit::Ok))
+}
+
+/// What the renewal during a hand-off left behind. `lost` is a failure after which the stored sign-in
+/// cannot be relied on any more (another process holds the refresh, or the store failed), so the
+/// caller must not report success.
+#[derive(Default)]
+struct RenewState {
+    ended: Option<String>,
+    signed_out: bool,
+    lost: Option<String>,
+}
+
+enum HandOverOutcome {
+    SignedIn,
+    SignedOut,
+    Ended(String),
+    Failed(String),
 }
 
 /// The renewal of a stored sign-in for the hand-off: only a sign-in that names no account needs its
@@ -251,30 +279,51 @@ async fn adopt(deps: &AccountCommandDependencies, replace: bool) -> Result<i32, 
 /// returned as [`HandOverRenewError::Ended`].
 fn renew_for_hand_over<'a>(
     deps: &'a AccountCommandDependencies,
-    ended: Arc<Mutex<Option<String>>>,
+    state: Arc<Mutex<RenewState>>,
 ) -> HandOverRenew<'a> {
     Box::new(
         move || -> BoxFuture<'a, Result<Option<Credentials>, HandOverRenewError>> {
             Box::pin(async move {
                 match access_token(deps).await {
                     Ok(AccessToken::Token(current)) => Ok(Some(*current)),
-                    Ok(AccessToken::SignedOut) => Ok(None),
-                    Ok(AccessToken::Ended(code)) => {
-                        *ended
+                    Ok(AccessToken::SignedOut) => {
+                        state
                             .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                            Some(code.clone());
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .signed_out = true;
+                        Ok(None)
+                    }
+                    Ok(AccessToken::Ended(code)) => {
+                        state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .ended = Some(code.clone());
                         Err(HandOverRenewError::Ended(format!(
                             "the account service ended this sign-in ({code})"
                         )))
                     }
-                    Ok(AccessToken::Uncertain(_) | AccessToken::Failure) => Err(
-                        HandOverRenewError::Other("the sign-in could not be renewed now".into()),
-                    ),
+                    Ok(AccessToken::Uncertain(_)) => {
+                        let message = "the sign-in could not be renewed now".to_owned();
+                        state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .lost = Some(message.clone());
+                        Err(HandOverRenewError::Other(message))
+                    }
+                    Ok(AccessToken::Failure) => Err(HandOverRenewError::Other(
+                        "the sign-in could not be renewed now".into(),
+                    )),
                     Ok(AccessToken::TermsNotAccepted) => {
                         Err(HandOverRenewError::Other(TERMS_NOT_ACCEPTED_MESSAGE.into()))
                     }
-                    Err(error) => Err(HandOverRenewError::Other(error.message().to_owned())),
+                    Err(error) => {
+                        let message = error.message().to_owned();
+                        state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .lost = Some(message.clone());
+                        Err(HandOverRenewError::Other(message))
+                    }
                 }
             })
         },
@@ -282,28 +331,33 @@ fn renew_for_hand_over<'a>(
 }
 
 /// Hands a stored sign-in to the device service, which renews it only when it needs its token. A
-/// renewal that finds the session ended has discarded the stored sign-in, so that is returned as an
-/// error with its code: the caller must not report success.
+/// renewal that finds the session ended, removed, or no longer reliable is returned as an outcome
+/// the caller answers instead of reporting success.
 async fn hand_over_sign_in(
     deps: &AccountCommandDependencies,
     device_service: &dyn DeviceServiceHandoff,
     credentials: &Credentials,
-) -> Result<(), String> {
-    let ended = Arc::new(Mutex::new(None));
+) -> HandOverOutcome {
+    let state = Arc::new(Mutex::new(RenewState::default()));
     device_service
         .adopt(
             credentials,
-            Some(renew_for_hand_over(deps, Arc::clone(&ended))),
+            Some(renew_for_hand_over(deps, Arc::clone(&state))),
         )
         .await;
-    let code = ended
+    let state = state
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
-    match code {
-        Some(code) => Err(code),
-        None => Ok(()),
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(code) = &state.ended {
+        return HandOverOutcome::Ended(code.clone());
     }
+    if state.signed_out {
+        return HandOverOutcome::SignedOut;
+    }
+    if let Some(message) = &state.lost {
+        return HandOverOutcome::Failed(message.clone());
+    }
+    HandOverOutcome::SignedIn
 }
 
 const REVOKING_CODES: [&str; 5] = [

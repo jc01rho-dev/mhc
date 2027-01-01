@@ -1556,3 +1556,135 @@ async fn adopt_keeps_the_adopted_reply_when_the_renewal_cannot_run_now() {
         "a rate-limited refresh keeps the stored sign-in"
     );
 }
+
+struct SigningOutHandoff {
+    store: Arc<MemoryStore>,
+}
+
+impl DeviceServiceHandoff for SigningOutHandoff {
+    fn adopt<'a>(
+        &'a self,
+        _credentials: &'a Credentials,
+        renew: Option<HandOverRenew<'a>>,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            if let Some(renew) = renew {
+                self.store.clear().await.expect("another process signs out");
+                let _ = renew().await;
+            }
+        })
+    }
+
+    fn forget(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+
+    fn machine_device(&self) -> BoxFuture<'_, MachineDeviceState> {
+        Box::pin(async { MachineDeviceState::Absent })
+    }
+}
+
+struct StoreFailingHandoff {
+    store: Arc<MemoryStore>,
+}
+
+impl DeviceServiceHandoff for StoreFailingHandoff {
+    fn adopt<'a>(
+        &'a self,
+        _credentials: &'a Credentials,
+        renew: Option<HandOverRenew<'a>>,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            if let Some(renew) = renew {
+                *lock(&self.store.read_err) =
+                    Some(AccountStoreError::StoreUnavailable("locked".into()));
+                let _ = renew().await;
+            }
+        })
+    }
+
+    fn forget(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+
+    fn machine_device(&self) -> BoxFuture<'_, MachineDeviceState> {
+        Box::pin(async { MachineDeviceState::Absent })
+    }
+}
+
+#[tokio::test]
+async fn adopt_answers_signed_out_when_another_process_removed_the_sign_in_during_the_hand_over() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = MemoryStore::new(None);
+    let mut h = Harness::new(
+        Arc::clone(&store) as Arc<dyn AccountCredentialStore>,
+        dir.path(),
+        &dir.path().join("pins"),
+    );
+    let handoff = Arc::new(SigningOutHandoff {
+        store: Arc::clone(&store),
+    });
+    h.deps.device_service = Some(Arc::clone(&handoff) as Arc<dyn DeviceServiceHandoff>);
+    let incoming = credential("dev_a", -60_000, "rt");
+    let (code, out, _) = h
+        .run(&["adopt"], Some(&incoming.to_value().to_string()))
+        .await;
+    assert_eq!(code, AccountExit::SignedOut.code());
+    assert_eq!(out, vec![json!({ "signedIn": false })]);
+}
+
+#[tokio::test]
+async fn adopt_answers_uncertain_when_the_hand_over_renewal_cannot_be_confirmed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = MemoryStore::new(None);
+    let mut h = Harness::new(
+        Arc::clone(&store) as Arc<dyn AccountCredentialStore>,
+        dir.path(),
+        &dir.path().join("pins"),
+    );
+    h.deps.refresh_token = Arc::new(|_, _| {
+        Box::pin(async {
+            RefreshOutcome::Pending {
+                deadline_iso: "2099-01-01T00:00:00.000Z".into(),
+            }
+        })
+    });
+    let handoff = Arc::new(RecordingHandoff {
+        handed: Mutex::new(Vec::new()),
+        renews: Mutex::new(0),
+    });
+    h.deps.device_service = Some(Arc::clone(&handoff) as Arc<dyn DeviceServiceHandoff>);
+    let incoming = credential("dev_a", -60_000, "rt");
+    let (code, out, _) = h
+        .run(&["adopt"], Some(&incoming.to_value().to_string()))
+        .await;
+    assert_eq!(code, AccountExit::Uncertain.code());
+    assert!(out[0]["uncertain"].is_object(), "{out:?}");
+    assert!(lock(&handoff.handed).is_empty());
+    assert_eq!(
+        store.current().and_then(|c| c.refresh_state),
+        Some("uncertain".to_owned()),
+        "the renewal journal is kept for the next call"
+    );
+}
+
+#[tokio::test]
+async fn adopt_reports_a_store_failure_during_the_hand_over_renewal() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = MemoryStore::new(None);
+    let mut h = Harness::new(
+        Arc::clone(&store) as Arc<dyn AccountCredentialStore>,
+        dir.path(),
+        &dir.path().join("pins"),
+    );
+    let handoff = Arc::new(StoreFailingHandoff {
+        store: Arc::clone(&store),
+    });
+    h.deps.device_service = Some(Arc::clone(&handoff) as Arc<dyn DeviceServiceHandoff>);
+    let incoming = credential("dev_a", -60_000, "rt");
+    let (code, out, _) = h
+        .run(&["adopt"], Some(&incoming.to_value().to_string()))
+        .await;
+    assert_eq!(code, AccountExit::StoreUnavailable.code());
+    assert_eq!(out, vec![json!({ "error": "store-unavailable" })]);
+}
