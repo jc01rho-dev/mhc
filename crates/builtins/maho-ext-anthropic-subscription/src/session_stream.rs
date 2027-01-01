@@ -636,7 +636,8 @@ impl SessionRegistry {
                 if withheld_rejection.is_some() {
                     return;
                 }
-                if !visible
+                if input.reseed.is_none()
+                    && !visible
                     && let Some(failure) = crate::long_context_retry::sdk_failure(&message)
                         .as_ref()
                         .and_then(Value::as_str)

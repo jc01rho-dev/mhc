@@ -386,6 +386,9 @@ pub fn stream_anthropic_subscription(
         // sensi#8628: a one-shot request the API refuses for its cache breakpoints is sent once more without
         // senpi's breakpoint.
         let mut one_shot_breakpoint_enabled = true;
+        // Whether the last attempt really sent senpi's one-shot cache breakpoint: only such a request can be
+        // retried for refusing it.
+        let mut one_shot_breakpoint_sent = false;
         let senpi_owns_compaction =
             crate::settings::resolve_compaction_owner(&deps.settings) == "senpi";
         let context_window =
@@ -616,7 +619,9 @@ pub fn stream_anthropic_subscription(
             }
             query = Some(handle);
             let messages = context_json["messages"].as_array().ok_or_else(|| anyhow::anyhow!("Context messages are not an array"))?;
-            let blocks = crate::prompt_bridge::build_prompt_blocks_with(messages, &resolved.to_sdk, tool_note.as_deref(), if one_shot_breakpoint_enabled { one_shot_cache_ttl } else { None }, Some(&model));
+            let breakpoint_ttl = if one_shot_breakpoint_enabled { one_shot_cache_ttl } else { None };
+            one_shot_breakpoint_sent = breakpoint_ttl.is_some();
+            let blocks = crate::prompt_bridge::build_prompt_blocks_with(messages, &resolved.to_sdk, tool_note.as_deref(), breakpoint_ttl, Some(&model));
             let blocks = crate::prompt_directive_dedupe::dedupe_registered_directive_blocks(&blocks).blocks;
             let handle = query.as_mut().expect("query started");
             handle.send(crate::prompt_bridge::prompt_message(blocks)).await?;
@@ -680,7 +685,7 @@ pub fn stream_anthropic_subscription(
             // senpi#8628: a request refused for its cache breakpoints before any visible output is sent once
             // more without senpi's breakpoint.
             if !visible
-                && one_shot_breakpoint_enabled
+                && one_shot_breakpoint_sent
                 && crate::cold_seed_frames::is_cache_breakpoint_rejection(&error.to_string())
             {
                 one_shot_breakpoint_enabled = false;
