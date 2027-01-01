@@ -110,9 +110,11 @@ try {
 	await service.release(clientId, owner);
 	port.close();
 
-	// A list without the Chrome tree retires quietly.
+	// A list without the Chrome tree retires quietly without asking tasklist.exe: the failing tasklist stub
+	// would be logged as a failed check if the empty plan still waited for the process list.
+	writeFileSync(rowsFile, `${process.pid} 1 100 0 bun.exe\t\n`);
 	script(powershell, `cat '${rowsFile}'`);
-	script(tasklist, `echo '"bun.exe","${process.pid}","Console","1","1 K"'`);
+	script(tasklist, "exit 1");
 	resetLog();
 	const noTree = viewClass();
 	await asset.retireBunChrome(noTree.webViewClass);
@@ -134,12 +136,37 @@ try {
 		log: sessionLog(),
 	};
 
+	// taskkill.exe fails and the list still shows the child: the refusal is logged as a failed retirement.
+	const killFailArgs = join(root, "taskkill-fail-args");
+	script(taskkill, `printf '%s\\n' "$@" > '${killFailArgs}'; echo 'ERROR: Access is denied.' >&2; exit 1`);
+	script(tasklist, `echo '"bun.exe","${process.pid}","Console","1","1 K"'; echo '"chrome.exe","${child.pid}","Console","1","1 K"'`);
+	resetLog();
+	const killFailsRemainsView = viewClass();
+	await asset.retireBunChrome(killFailsRemainsView.webViewClass);
+	const killFailsRemains = {
+		closed: killFailsRemainsView.closed,
+		args: existsSync(killFailArgs) ? readFileSync(killFailArgs, "utf8").split("\n") : null,
+		log: sessionLog(),
+	};
+
+	// taskkill.exe fails but the list no longer shows the child: it ended meanwhile, so retirement passes quietly.
+	script(tasklist, `echo '"bun.exe","${process.pid}","Console","1","1 K"'`);
+	resetLog();
+	const killFailsGoneView = viewClass();
+	await asset.retireBunChrome(killFailsGoneView.webViewClass);
+	const killFailsGone = {
+		closed: killFailsGoneView.closed,
+		log: sessionLog(),
+	};
+
 	// A tree that adopted a protected image is not killed and the refusal goes to the readiness log.
 	const protectedRows = `${process.pid} 1 100 0 bun.exe\t\n70 ${process.pid} 200 1 chrome.exe\t--remote-debugging-pipe\n71 70 300 0 csrss.exe\t\n`;
 	const parsed = asset.parseWindowsProcessRows(protectedRows);
 	const plan = asset.bunChromeKillPlan(parsed, process.pid);
 	writeFileSync(rowsFile, `${protectedRows}\n`);
 	script(powershell, `cat '${rowsFile}'`);
+	script(taskkill, `printf '%s\\n' "$@" > '${killArgs}'; exit 1`);
+	rmSync(killArgs, { force: true });
 	process.env.SENPI_WEBVIEW_READINESS_LOG = readinessLog;
 	resetLog();
 	const protectedTree = viewClass();
@@ -149,8 +176,19 @@ try {
 		closed: protectedTree.closed,
 		log: sessionLog(),
 		readiness: existsSync(readinessLog) ? readFileSync(readinessLog, "utf8") : null,
+		taskkillArgs: existsSync(killArgs),
 	};
 	delete process.env.SENPI_WEBVIEW_READINESS_LOG;
+
+	// The tree guard keeps a reused pid or an unreadable creation time out of the tree.
+	const guardedRows = `${process.pid} 1 100 0 bun.exe\t\n700001 ${process.pid} 200 1 chrome.exe\t--remote-debugging-pipe\n700002 700001 150 0 chrome.exe\t\n700003 700001 250 0 chrome.exe\t\n700004 ${process.pid} 50 1 chrome.exe\t--remote-debugging-pipe\n`;
+	const treeGuard = asset.bunChromeTree(asset.parseWindowsProcessRows(guardedRows), process.pid);
+	const zeroCreatedRows = `${process.pid} 1 0 0 bun.exe\t\n700010 ${process.pid} 100 1 chrome.exe\t--remote-debugging-pipe\n`;
+	const zeroCreatedTree = asset.bunChromeTree(asset.parseWindowsProcessRows(zeroCreatedRows), process.pid);
+
+	// A tree that reaches an ancestor of this process is refused instead of killed.
+	const ancestorRows = `${process.pid} 700070 100 0 bun.exe\t\n700070 ${process.pid} 100 1 chrome.exe\t--remote-debugging-pipe\n`;
+	const ancestorPlan = asset.bunChromeKillPlan(asset.parseWindowsProcessRows(ancestorRows), process.pid);
 
 	console.log(
 		JSON.stringify({
@@ -160,7 +198,12 @@ try {
 			launchError,
 			withoutTree,
 			liveKill,
+			killFailsRemains,
+			killFailsGone,
 			protectedPlan,
+			treeGuard,
+			zeroCreatedTree,
+			ancestorPlan,
 		}),
 	);
 } finally {
@@ -226,6 +269,27 @@ async fn retiring_chrome_on_windows_reports_a_failed_check_without_hiding_a_laun
     );
     assert!(live["log"].is_null(), "{live}");
 
+    let kill_fails_remains = &value["killFailsRemains"];
+    assert_eq!(kill_fails_remains["closed"], serde_json::json!([1]));
+    let failed_args = kill_fails_remains["args"]
+        .as_array()
+        .expect("taskkill args");
+    assert_eq!(failed_args[0], "/F");
+    assert!(
+        failed_args
+            .iter()
+            .any(|arg| arg.as_str().is_some_and(|pid| pid.parse::<u32>().is_ok())),
+        "{failed_args:?}"
+    );
+    let failed_log = log("killFailsRemains");
+    assert!(failed_log.contains("\"event\":\"webview_chrome_retire_failed\""));
+    assert!(failed_log.contains("taskkill.exe exited with code 1: ERROR: Access is denied."));
+    assert!(!failed_log.contains("tasklist.exe"));
+
+    let kill_fails_gone = &value["killFailsGone"];
+    assert_eq!(kill_fails_gone["closed"], serde_json::json!([1]));
+    assert!(kill_fails_gone["log"].is_null(), "{kill_fails_gone}");
+
     let plan = &value["protectedPlan"];
     assert_eq!(
         plan["plan"],
@@ -235,10 +299,30 @@ async fn retiring_chrome_on_windows_reports_a_failed_check_without_hiding_a_laun
         })
     );
     assert!(plan["log"].is_null());
+    assert_eq!(
+        plan["taskkillArgs"], false,
+        "taskkill.exe must not be called"
+    );
     assert!(
         plan["readiness"]
             .as_str()
             .expect("readiness log")
             .contains("chrome-retire skipped csrss.exe (71): protected_image")
+    );
+
+    assert_eq!(value["treeGuard"], serde_json::json!([700001, 700003]));
+    assert_eq!(value["zeroCreatedTree"], serde_json::json!([]));
+    let ancestor_plan = &value["ancestorPlan"];
+    assert_eq!(ancestor_plan["kill"], serde_json::json!([]));
+    let ancestor_skipped = ancestor_plan["skipped"].as_array().expect("skipped");
+    assert_eq!(ancestor_skipped.len(), 2, "{ancestor_skipped:?}");
+    assert!(
+        ancestor_skipped
+            .contains(&serde_json::json!({"pid": 700070, "name": "chrome.exe", "reason": "ancestor_of_this_process"}))
+    );
+    assert!(
+        ancestor_skipped
+            .iter()
+            .all(|entry| entry["reason"] == "ancestor_of_this_process")
     );
 }
