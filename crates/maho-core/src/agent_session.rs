@@ -6616,7 +6616,8 @@ impl AgentSession {
                 held_preparation: tokio::sync::Mutex::new(()),
                 reserved_held_inputs: Mutex::new(BTreeSet::new()),
                 observed_held_inputs: Mutex::new(BTreeSet::new()),
-                external_admission: Default::default(),
+                // senpi#10150: the session's own provider scope, captured where the session is made.
+                external_admission: crate::external_admission::ExternalAdmission::in_active_scope(),
                 stop_interrupt: Mutex::new(None),
                 lifecycle_human_pending: std::sync::atomic::AtomicBool::new(false),
                 lifecycle_restart_continues: std::sync::atomic::AtomicBool::new(false),
@@ -15658,13 +15659,18 @@ impl AgentSession {
         // A fixed-overhead refusal cannot be compacted away: retrying or compacting it would loop (senpi#8071).
         // A policy refusal is not an overflow either: the turn ends and the refused exchange leaves the
         // context (senpi#7989), so it never compacts.
-        !maho_ai::utils::overflow::is_non_recoverable_fixed_overhead_overflow(message)
-            && ((maho_ai::utils::overflow::is_context_overflow(
-                message,
-                Some(model.context_window),
-            ) && (same_model || current_context_needs_compaction))
-                || recoverable_length
-                || Self::is_cursor_payload_overflow(message))
+        let overflow =
+            !maho_ai::utils::overflow::is_non_recoverable_fixed_overhead_overflow(message)
+                && ((maho_ai::utils::overflow::is_context_overflow(
+                    message,
+                    Some(model.context_window),
+                ) && (same_model || current_context_needs_compaction))
+                    || recoverable_length
+                    || Self::is_cursor_payload_overflow(message));
+        if overflow && same_model && message.stop_reason == StopReason::Error {
+            self.learn_route_input_limit(&model, message.error_message.as_deref().unwrap_or(""));
+        }
+        overflow
     }
 
     /// senpi `_truncateAgentMessagesToLastUserTurn`.
@@ -16040,6 +16046,10 @@ impl AgentSession {
         let same_model = message.provider == model.provider
             && (message.model == model.id
                 || upstream_model_id.as_deref() == Some(message.model.as_str()));
+        if message.stop_reason == StopReason::Error && same_model {
+            self.learn_route_input_limit(&model, message.error_message.as_deref().unwrap_or(""));
+        }
+        let model = self.model();
         let settings = self.threshold_compaction_settings(&model)?;
         let current_context_needs_compaction = self
             .get_context_usage()
@@ -21631,6 +21641,14 @@ impl AgentSession {
         {
             return Some("A turn is settling.");
         }
+        // A run that stopped for a compaction looks idle until its continuation starts, and the extension that
+        // sends it forgets it on a reload (senpi#9998). Under a hold it has become a notice, which a reload keeps.
+        if lock(&self.lifecycle).compacting == Some(crate::lifecycle_ledger::CompactingKind::Paused)
+            && (self.state().pending_compaction_admission.is_some()
+                || !self.engine_turn_hold.lock().is_held())
+        {
+            return Some("A compacted turn is about to continue.");
+        }
         None
     }
 
@@ -23943,6 +23961,7 @@ impl AgentSession {
                 error_message: None,
                 thought_signature: None,
                 namespace: None,
+                open_ai_completions_google_thought_signature: None,
             },
             result,
             is_error,
@@ -25613,6 +25632,41 @@ impl AgentSession {
             .info("cursor_context_window_observed", Some(&data));
     }
 
+    /// A refusal that names the route's limit sizes every later turn, so the route is not asked past it
+    /// again (senpi#10143).
+    fn learn_route_input_limit(&self, model: &Model, error_message: &str) {
+        let Some(limit) = maho_ai::utils::overflow::stated_input_limit(error_message) else {
+            return;
+        };
+        let previous = model.context_window;
+        let mut model = model.clone();
+        if !self
+            .model_runtime()
+            .route_input_limits()
+            .learn(&mut model, limit)
+        {
+            return;
+        }
+        let mut data = Map::new();
+        data.insert("provider".to_owned(), Value::String(model.provider.clone()));
+        data.insert("modelId".to_owned(), Value::String(model.id.clone()));
+        data.insert("previous".to_owned(), serde_json::json!(previous));
+        data.insert("limit".to_owned(), serde_json::json!(limit));
+        self.session_logger
+            .info("route_input_limit_learned", Some(&data));
+        self.agent.set_model(model);
+    }
+
+    /// Gives the live model the window its route takes, which another process may have learned.
+    fn apply_route_input_limit(&self) {
+        let mut model = self.model();
+        let before = model.context_window;
+        self.model_runtime().route_input_limits().apply(&mut model);
+        if model.context_window != before {
+            self.agent.set_model(model);
+        }
+    }
+
     /// Cursor request admission (upstream `_installAgentNextTurnRefresh` transformContext): per-result
     /// caps, then blanking the oldest tool result bodies while the history exceeds the window.
     fn admit_cursor_context(&self, transformed: Vec<AgentMessage>) -> Vec<AgentMessage> {
@@ -26166,6 +26220,7 @@ impl AgentSession {
                     // The idle path tokenizes the runtime messages in place; every provider request
                     // re-hydrates here so tokens never reach a model.
                     let messages = session.readable_request_messages(messages).await;
+                    session.apply_route_input_limit();
                     // Every provider request passes here, so a filled value is masked once more right before
                     // the model sees it, whatever route the message took to the transcript (senpi#7945). This
                     // runs after resident materialization, which can replace the messages from the store.
@@ -26423,6 +26478,7 @@ impl AgentSession {
         }
         self.agent
             .set_abort_server_side_fallback(Some(self.abort_server_side_fallback_enabled()));
+        self.state().required_compaction_admission_error = None;
         self.flush_model_switch_markers();
         // The agent's run starts without another wait, so from here an abort reaches it.
         drop(scheduled);
@@ -26442,10 +26498,17 @@ impl AgentSession {
         }
         drop(_work);
         drop(_admission);
+        // Read, not taken: the settle below decides this end's continuation from it, and clears it.
+        let required_compaction_error = self.state().required_compaction_admission_error.clone();
         if finish_error.is_none() || self.agent.signal().is_none() {
             self.emit_agent_settled().await;
         }
         if let Some(error) = finish_error {
+            return Err(ContinueSessionError::Failed(error));
+        }
+        // A continuation has no `prompt()` caller to reject: a notice stranded behind its failed
+        // compaction must surface here, and the stored rejection must not outlive the turn.
+        if let Some(error) = required_compaction_error {
             return Err(ContinueSessionError::Failed(error));
         }
         Ok(())
@@ -29113,6 +29176,7 @@ impl AgentSession {
         self.hydrate_runtime_messages_for_run_offloaded().await;
         self.agent
             .set_abort_server_side_fallback(Some(self.abort_server_side_fallback_enabled()));
+        self.state().required_compaction_admission_error = None;
         // senpi `_promptAgent` (senpi#6524): a switch noted while idle is written before the request
         // an extension message starts.
         if !self.is_streaming() {
@@ -29140,10 +29204,17 @@ impl AgentSession {
         }
         drop(_work);
         drop(_admission);
+        // Read, not taken: the settle below decides this end's continuation from it, and clears it.
+        let required_compaction_error = self.state().required_compaction_admission_error.clone();
         if finish_error.is_none() || self.agent.signal().is_none() {
             self.emit_agent_settled().await;
         }
         if let Some(error) = finish_error {
+            return Err(error);
+        }
+        // A wake turn has no `prompt()` caller to reject: a notice stranded behind its failed
+        // compaction must surface as the turn's error, and the stored rejection must not outlive it.
+        if let Some(error) = required_compaction_error {
             return Err(error);
         }
         Ok(true)
@@ -29814,6 +29885,7 @@ impl AgentSession {
         lock(&self.mcp_wire_status_retention).take();
         lock(&self.extension_rpc_event_forwarding).take();
         lock(&self.extension_rpc_event_listeners).clear();
+        *lock(&self.control_endpoint_host) = None;
         {
             // senpi#7785 (PR #7801, ledger row 150): a bare dispose() delivers `session_shutdown` before retiring the
             // generation, so a built-in timer (the handoff hint's prompt-cache ping) stops with the session instead
@@ -29840,6 +29912,7 @@ impl AgentSession {
                 runner.invalidate(
                     "This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx after ctx.newSession(), ctx.fork(), ctx.switchSession(), or ctx.reload(). For newSession, fork, and switchSession, move post-replacement work into withSession and use the ctx passed to withSession. For reload, do not use the old ctx after await ctx.reload().",
                 );
+                let _ = runner.runtime.dispose_providers();
             }
         }
         // In-process offload jobs are closed with the child: replacement awaits both before the next session runs.
@@ -29878,6 +29951,11 @@ impl AgentSession {
             state.base_system_prompt = String::new();
             state.resolved_system_prompt = None;
             state.abort_provenance = Default::default();
+            state.extension_runner_snapshot = None;
+            state.extension_tool_context = None;
+            state.extension_command_catalog = None;
+            state.extension_bound_ui = None;
+            state.extension_commands.clear();
         }
         self.with_session_manager_mut(|manager| manager.dispose());
         maho_tool_child::allocator::reclaim_unused_heap();

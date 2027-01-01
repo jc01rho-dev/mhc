@@ -43,6 +43,55 @@ fn task_rows_match_pinned_upstream_status_goldens() {
 }
 
 #[test]
+fn the_live_row_counts_run_time_from_the_start_and_reads_queued_while_pending() {
+    use senpi_task::state::*;
+    let now = 1_783_382_460_000i64; // 2026-07-07T00:01:00Z
+    let mut queued = create_task_record(TaskRecordInput::default(), Some(1)).unwrap();
+    queued.task_id = "st_queued".into();
+    queued.status = TaskStatus::Running;
+    queued.created_at = "2026-07-07T00:00:00.000Z".into();
+    queued.started_at = Some("2026-07-07T00:00:57.000Z".into());
+    let mut unstarted = create_task_record(TaskRecordInput::default(), Some(1)).unwrap();
+    unstarted.task_id = "st_unstarted".into();
+    unstarted.status = TaskStatus::Running;
+    unstarted.created_at = "2026-07-07T00:00:00.000Z".into();
+    let mut waiting = create_task_record(TaskRecordInput::default(), Some(1)).unwrap();
+    waiting.task_id = "st_waiting".into();
+    waiting.created_at = "2026-07-07T00:00:00.000Z".into();
+    let no_stats = |_: &str| -> Option<TaskRunStats> { None };
+    let rows = background_widget_rows(
+        &[queued, unstarted],
+        &BTreeMap::new(),
+        now,
+        &no_stats,
+        Some(220),
+    );
+    let tails: Vec<&str> = rows
+        .iter()
+        .map(|row| row.rsplit(" · ").next().unwrap_or(""))
+        .collect();
+    assert_eq!(tails, vec!["3s", "1m 0s"]);
+    let row =
+        background_widget_rows(&[waiting], &BTreeMap::new(), now, &no_stats, Some(220)).remove(0);
+    assert!(row.ends_with(" · queued · 1m 0s"), "{row}");
+}
+
+#[test]
+fn an_unreadable_start_time_falls_back_to_the_creation_time() {
+    use senpi_task::state::*;
+    let now = 1_783_382_460_000i64;
+    let mut record = create_task_record(TaskRecordInput::default(), Some(1)).unwrap();
+    record.task_id = "st_unreadable".into();
+    record.status = TaskStatus::Running;
+    record.created_at = "2026-07-07T00:00:00.000Z".into();
+    record.started_at = Some("not a timestamp".into());
+    let no_stats = |_: &str| -> Option<TaskRunStats> { None };
+    let row =
+        background_widget_rows(&[record], &BTreeMap::new(), now, &no_stats, Some(220)).remove(0);
+    assert!(row.ends_with(" · 1m 0s"), "{row}");
+}
+
+#[test]
 fn parent_fallback_status_distinguishes_selected_from_observed() {
     use senpi_task::state::*;
     let mut record = create_task_record(TaskRecordInput::default(), Some(1)).unwrap();

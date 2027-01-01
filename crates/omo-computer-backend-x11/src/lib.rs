@@ -1,5 +1,6 @@
 //! X11 capture, input, toolkit evidence, stop path and presence.
 #![cfg(target_os = "linux")]
+#![cfg_attr(not(test), deny(clippy::print_stderr))]
 
 mod backend;
 pub mod capture;

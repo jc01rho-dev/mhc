@@ -2,8 +2,8 @@
 //! makes it. Whichever side settles it first decides for both: the caller gives up at its
 //! deadline (the registration is then abandoned and the thread keeps nothing it made for it),
 //! or the thread answers first (the caller returns that answer). The caller's answer and the
-//! thread's kept set therefore never disagree, and a pid already kept answers `true` without a
-//! second observer.
+//! thread's kept set therefore never disagree, and a process already kept answers `true` without a
+//! second observer. A pid says nothing about the process: macOS gives it to another one later.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -84,7 +84,7 @@ impl Registration {
     }
 
     /// The thread's answer; `true` only when the caller still waits for it and `kept` is true.
-    fn answer(&self, kept: bool) -> bool {
+    pub(crate) fn answer(&self, kept: bool) -> bool {
         let mut state = self.state();
         if *state != State::Pending {
             return false;
@@ -101,10 +101,10 @@ fn remaining(until: Instant) -> Option<Duration> {
         .filter(|left| !left.is_zero())
 }
 
-/// The observers the AX thread keeps, one per pid.
+/// The observers the AX thread keeps, one per pid, each with the start of the process it observes.
 #[derive(Debug)]
 pub struct Kept<T> {
-    by_pid: BTreeMap<u32, T>,
+    by_pid: BTreeMap<u32, (u64, T)>,
 }
 
 impl<T> Default for Kept<T> {
@@ -116,17 +116,22 @@ impl<T> Default for Kept<T> {
 }
 
 impl<T> Kept<T> {
-    /// Settles `registration` for `pid` and returns the observer it newly kept. A pid already
-    /// kept answers `true` and makes nothing; an abandoned or overdue request makes nothing;
+    /// Settles `registration` for the process that has `pid` since `start`, and returns the observer it
+    /// newly kept with the one of an earlier process it replaced. A process already kept answers
+    /// `true` and makes nothing; an abandoned or overdue request makes nothing;
     /// otherwise `make` builds the observer (bounded by `registration.left()`), and it is kept
     /// only when the caller still waits for the answer, else it is dropped here.
     pub fn register(
         &mut self,
-        pid: u32,
+        (pid, start): (u32, u64),
         registration: &Registration,
         make: impl FnOnce(&Registration) -> Option<T>,
-    ) -> Option<&T> {
-        if self.by_pid.contains_key(&pid) {
+    ) -> Option<(&T, Option<T>)> {
+        if self
+            .by_pid
+            .get(&pid)
+            .is_some_and(|(kept, _)| *kept == start)
+        {
             registration.answer(true);
             return None;
         }
@@ -138,7 +143,27 @@ impl<T> Kept<T> {
         if !registration.answer(true) {
             return None;
         }
-        Some(self.by_pid.entry(pid).or_insert(made))
+        let replaced = self.by_pid.insert(pid, (start, made));
+        let (_, made) = self.by_pid.get(&pid)?;
+        Some((made, replaced.map(|(_, old)| old)))
+    }
+
+    /// Drops the observer kept for `pid` when it watches a process other than `start`.
+    pub fn remove_other_process(&mut self, pid: u32, start: u64) -> Option<T> {
+        if self
+            .by_pid
+            .get(&pid)
+            .is_some_and(|(kept, _)| *kept != start)
+        {
+            self.by_pid.remove(&pid).map(|(_, kept)| kept)
+        } else {
+            None
+        }
+    }
+
+    /// Drops the observer kept for `pid`, if any.
+    pub fn remove(&mut self, pid: u32) -> Option<T> {
+        self.by_pid.remove(&pid).map(|(_, kept)| kept)
     }
 
     #[must_use]
@@ -155,4 +180,49 @@ impl<T> Kept<T> {
     pub fn is_empty(&self) -> bool {
         self.by_pid.is_empty()
     }
+}
+
+/// The run-loop source and observer calls of a registration, behind a seam so the source
+/// replacement order on a reused pid is testable without a live AX observer.
+pub trait AxSeam {
+    type KeptObserver;
+    fn process_start(&mut self, pid: u32) -> Option<u64>;
+    fn make_observer(
+        &mut self,
+        pid: u32,
+        registration: &Registration,
+    ) -> Option<Self::KeptObserver>;
+    fn remove_source(&mut self, observer: &Self::KeptObserver);
+    fn add_source(&mut self, observer: &Self::KeptObserver);
+}
+
+/// Settles one registration: a process that is gone has no start and nothing to observe, so the
+/// observer an earlier process under this pid left is dropped and the caller is answered at
+/// once; a replaced process's old run-loop source is removed before the new one is added.
+pub fn settle_registration<T, S: AxSeam<KeptObserver = T>>(
+    kept: &mut Kept<T>,
+    (pid, registration): (u32, Registration),
+    seam: &mut S,
+) {
+    let Some(start) = seam.process_start(pid) else {
+        if let Some(old) = kept.remove(pid) {
+            seam.remove_source(&old);
+        }
+        let _ = registration.answer(false);
+        return;
+    };
+    // A different process under this pid is gone even when the new observer cannot be made or
+    // the caller stops waiting: its source goes before the new registration is attempted.
+    if let Some(old) = kept.remove_other_process(pid, start) {
+        seam.remove_source(&old);
+    }
+    let made = kept.register((pid, start), &registration, |r| seam.make_observer(pid, r));
+    let Some((observer, replaced)) = made else {
+        return;
+    };
+    if let Some(old) = &replaced {
+        // The old source goes before its refcon does and before the new source is added.
+        seam.remove_source(old);
+    }
+    seam.add_source(observer);
 }

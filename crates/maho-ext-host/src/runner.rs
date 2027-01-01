@@ -607,11 +607,18 @@ struct ContextSessionManager {
     runtime: ExtensionRuntime,
     reload: ReloadState,
     models_reload: ReloadState<bool>,
-    provider_runner: Option<ExtensionRunner>,
+    provider_runner: Option<Arc<std::sync::Mutex<Option<ExtensionRunner>>>>,
     /// The runner's error listeners, for failures raised outside a dispatch (`runner.emitError`).
     errors: ErrorListener,
 }
 impl ContextSessionManager {
+    fn provider_runner(&self) -> Option<ExtensionRunner> {
+        self.provider_runner.as_ref().and_then(|slot| {
+            slot.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        })
+    }
     fn active(&self) {
         if let Err(error) = self.runtime.assert_active() {
             std::panic::panic_any(error);
@@ -1089,7 +1096,7 @@ impl ExtensionContextActions for ContextSessionManager {
         source: &str,
     ) -> maho_ext_api::ExtensionFuture<'_, maho_ext_api::SessionStopReport> {
         let source = source.to_owned();
-        let runner = self.provider_runner.clone();
+        let runner = self.provider_runner();
         Box::pin(async move {
             self.runtime
                 .assert_active()
@@ -1114,7 +1121,7 @@ impl ExtensionContextActions for ContextSessionManager {
         report: maho_ext_api::ReportedToolResult,
     ) -> maho_ext_api::ExtensionFuture<'_, maho_ext_api::ReportedToolResultOutcome> {
         let caller_id = caller_id.to_owned();
-        let runner = self.provider_runner.clone();
+        let runner = self.provider_runner();
         Box::pin(async move {
             let inactive = || {
                 maho_ext_api::ExtensionFailure::new(
@@ -1245,7 +1252,7 @@ impl ExtensionContextActions for ContextSessionManager {
                 .try_with(|path| path.clone())
                 .ok()
                 .flatten();
-            let result = match &self.provider_runner {
+            let result = match self.provider_runner() {
                 Some(runner) => runner.prepare_provider_request(messages, exclude).await?,
                 None => self.actions.prepare_provider_request(messages).await?,
             };
@@ -1295,9 +1302,8 @@ impl ExtensionContextActions for ContextSessionManager {
     }
     fn get_registered_mcp_servers(&self) -> Option<Vec<RegisteredMcpServerDeclaration>> {
         self.active();
-        self.provider_runner
-            .as_ref()
-            .map(ExtensionRunner::get_registered_mcp_servers)
+        self.provider_runner()
+            .map(|runner| runner.get_registered_mcp_servers())
             .or_else(|| self.actions.get_registered_mcp_servers())
     }
     fn kernel_tools(&self) -> Option<&dyn ExtensionKernelTools> {
@@ -1434,6 +1440,10 @@ pub struct ExtensionRunner {
     /// One stable `ctx.session_manager` adapter per runner (session/generation); see
     /// `create_context_for_extension`. Cleared whenever the bound context/actions change.
     context_session_manager: Arc<std::sync::Mutex<Option<Arc<dyn SessionManager>>>>,
+    /// Shared slot holding the detached `provider_runner` clone used by `ContextSessionManager`.
+    /// Cleared in `invalidate()` so cached `ExtensionContext`s held by extensions cannot pin this
+    /// runner or its `LoadedExtension`s in a strong reference cycle.
+    provider_runner_slot: Arc<std::sync::Mutex<Option<ExtensionRunner>>>,
     /// The host-bound UI and mode, shared by every clone of this runner. Upstream `createContext`
     /// reads `runner.uiContext` / `runner.mode` through live getters, so a clone taken before the
     /// host binds (e.g. the tool context factory) must still observe the later binding.
@@ -1598,6 +1608,7 @@ impl ExtensionRunner {
             process_exit_requested_at: Arc::new(std::sync::Mutex::new(None)),
             runtime_factory: None,
             context_session_manager: Arc::new(std::sync::Mutex::new(None)),
+            provider_runner_slot: Arc::new(std::sync::Mutex::new(None)),
             live_bindings,
             session_error_listener: None,
             event_handler_budget: None,
@@ -1770,6 +1781,10 @@ impl ExtensionRunner {
             .context_session_manager
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .provider_runner_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
     pub fn bind_context_actions(
         &mut self,
@@ -1798,6 +1813,10 @@ impl ExtensionRunner {
         });
         *self
             .context_session_manager
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .provider_runner_slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         Ok(())
@@ -1851,6 +1870,10 @@ impl ExtensionRunner {
             .ui = Some(ui);
         *self
             .context_session_manager
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .provider_runner_slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         Ok(())
@@ -2208,20 +2231,31 @@ impl ExtensionRunner {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get_or_insert_with(|| {
-                    // The adapter reaches the runner to re-run the nested provider dispatch, but that
-                    // clone must NOT reach this cache through `context_session_manager` or the pair forms
-                    // a strong cycle (`cache -> adapter -> runner -> cache`) that keeps the runner and its
-                    // runtime alive forever. Detach the clone's cache so the edge never closes; the
-                    // adapter still owns the clone, preserving its lifetime.
-                    let mut provider_runner = self.clone();
-                    provider_runner.context_session_manager = Arc::new(std::sync::Mutex::new(None));
+                    // The adapter reaches the runner to re-run the nested provider dispatch, through
+                    // `provider_runner_slot` cleared in `invalidate()`. Detach both the cache and
+                    // slot on the cloned runner so the pair never closes a cycle on its own, and
+                    // clearing the slot on invalidation breaks any cycle through extensions that
+                    // retain `ctx: ExtensionContext`.
+                    let mut slot = self
+                        .provider_runner_slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if slot.is_none() && self.runtime.assert_active().is_ok() {
+                        let mut provider_runner = self.clone();
+                        provider_runner.context_session_manager =
+                            Arc::new(std::sync::Mutex::new(None));
+                        provider_runner.provider_runner_slot =
+                            Arc::new(std::sync::Mutex::new(None));
+                        *slot = Some(provider_runner);
+                    }
+                    drop(slot);
                     Arc::new(ContextSessionManager {
                         session: Arc::clone(&self.context.session_manager),
                         actions: Arc::clone(actions),
                         runtime: self.runtime.clone(),
                         reload: Arc::clone(&self.reload),
                         models_reload: Arc::clone(&self.models_reload),
-                        provider_runner: Some(provider_runner),
+                        provider_runner: Some(Arc::clone(&self.provider_runner_slot)),
                         errors: self.error_sink(),
                     }) as Arc<dyn SessionManager>
                 })
@@ -2252,6 +2286,14 @@ impl ExtensionRunner {
     pub fn invalidate(&self, message: &str) {
         self.runtime.invalidate(message);
         self.events.clear();
+        *self
+            .provider_runner_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .context_session_manager
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         *self
             .login_start_guard
             .lock()

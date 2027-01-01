@@ -84,24 +84,50 @@ fn home_directory() -> Option<PathBuf> {
     )
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_HOME: Option<PathBuf>;
+}
+
+fn home_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Ok(home) = TEST_HOME.try_with(Clone::clone) {
+        return home;
+    }
+    home_directory()
+}
+
+/// The home that holds the identity files. Without one nobody can tell which files are protected, so every check
+/// fails closed instead of protecting names below the working directory.
+fn home() -> Result<PathBuf, MachineOpError> {
+    home_dir().ok_or_else(|| {
+        MachineOpError::policy_denied(format!(
+            "{IDENTITY_FILE_REFUSED} no home directory was found, so the device identity files cannot be told from other files. Set HOME."
+        ))
+    })
+}
+
 /// `~/.omo`: it holds an identity file among the settings, skills, plans and worktrees every session works with.
-pub(crate) fn shared_home() -> Option<PathBuf> {
-    home_directory().map(|home| crate::node_path::resolve(Path::new(""), &home.join(".omo")))
+pub(crate) fn shared_home() -> Result<PathBuf, MachineOpError> {
+    Ok(crate::node_path::resolve(
+        Path::new(""),
+        &home()?.join(".omo"),
+    ))
 }
 
 /// Every spelling of an identity file for this process: the home config, the vault config, the device
-/// service state dir and the task-local service dir.
-pub fn identity_names() -> Vec<PathBuf> {
+/// service state dir and the task-local service dir. Without a home the check cannot tell which files are
+/// protected, so it is refused rather than left with no names.
+pub fn identity_names() -> Result<Vec<PathBuf>, MachineOpError> {
     let mut names = Vec::new();
-    if let Some(home) = home_directory() {
-        names.push(home.join(".omo").join("device-identity.json"));
-        names.push(
-            home.join(".omo")
-                .join("device-service")
-                .join("device-identity.json"),
-        );
-        names.push(home.join(".config").join("typevault").join("identity.json"));
-    }
+    let home = home()?;
+    names.push(home.join(".omo").join("device-identity.json"));
+    names.push(
+        home.join(".omo")
+            .join("device-service")
+            .join("device-identity.json"),
+    );
+    names.push(home.join(".config").join("typevault").join("identity.json"));
     if let Some(omo_home) = std::env::var("OMO_HOME")
         .ok()
         .map(|value| value.trim().to_owned())
@@ -123,13 +149,13 @@ pub fn identity_names() -> Vec<PathBuf> {
     if let Some(service) = service_directory() {
         names.push(service.join("device-identity.json"));
     }
-    names
+    Ok(names)
 }
 
 /// The directories holding identity files, whole: a walk never enters one.
-pub fn identity_directories() -> Vec<PathBuf> {
+pub fn identity_directories() -> Result<Vec<PathBuf>, MachineOpError> {
     let mut dirs: Vec<PathBuf> = Vec::new();
-    for name in identity_names() {
+    for name in identity_names()? {
         let Some(dir) = crate::node_path::resolve(Path::new(""), &name)
             .parent()
             .map(Path::to_path_buf)
@@ -141,7 +167,7 @@ pub fn identity_directories() -> Vec<PathBuf> {
             dirs.push(dir);
         }
     }
-    dirs
+    Ok(dirs)
 }
 
 fn variant_regexes() -> &'static (Regex, Regex, Regex) {
@@ -236,7 +262,7 @@ async fn identity_bases_with_mounts(
 ) -> Result<Vec<PathBuf>, MachineOpError> {
     abort_if_cancelled(signal)?;
     let mut bases: Vec<PathBuf> = Vec::new();
-    for base in identity_names() {
+    for base in identity_names()? {
         if !bases.contains(&base) {
             bases.push(base);
         }
@@ -1288,6 +1314,41 @@ mod tests {
             Some(PathBuf::from("/os/home"))
         );
         assert_eq!(home_directory_from(None, None, None), None);
+    }
+
+    #[tokio::test]
+    async fn without_a_home_nothing_is_opened_or_searched() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let file = temp.path().join("notes.txt");
+        tokio::fs::write(&file, "text").await.expect("write notes");
+
+        TEST_HOME
+            .scope(None, async {
+                let refusals = [
+                    open_tool_file(&file, ToolFileOpen::read()).await.err(),
+                    crate::files::identity_walk::identity_walk(temp.path())
+                        .await
+                        .err(),
+                    identity_files_for_native_search().await.err(),
+                ];
+                for error in refusals {
+                    let error = error.expect("refused without a home");
+                    assert_eq!(error.code, OpErrorCode::PolicyDenied);
+                    assert!(error.message.starts_with(IDENTITY_FILE_REFUSED));
+                }
+            })
+            .await;
+
+        let home = temp.path().join("home");
+        TEST_HOME
+            .scope(Some(home.clone()), async {
+                let names = identity_names().expect("a home is known");
+                assert!(names.contains(&home.join(".omo/device-identity.json")));
+                open_tool_file(&file, ToolFileOpen::read())
+                    .await
+                    .expect("another file");
+            })
+            .await;
     }
 
     #[test]

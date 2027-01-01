@@ -628,6 +628,7 @@ fn process_proxy_event(
                 error_message: None,
                 thought_signature: None,
                 namespace: None,
+                open_ai_completions_google_thought_signature: None,
             });
             argument_accumulators.insert(content_index, StreamingJsonAccumulator::new());
             Some(AssistantMessageEvent::ToolcallStart {

@@ -133,11 +133,9 @@ async fn a_cli_built_host_answers_the_protocol_and_exits_on_its_empty_window() {
             .env(ISOLATED, "1")
             .kill_on_drop(true);
         for (key, _) in std::env::vars_os() {
-            if key
-                .to_string_lossy()
-                .to_ascii_uppercase()
-                .starts_with("SENPI_RPC_")
-            {
+            let name = key.to_string_lossy().to_ascii_uppercase();
+            // An inherited agent folder would win over the one below `HOME`.
+            if name.starts_with("SENPI_RPC_") || name.ends_with("_CODING_AGENT_DIR") {
                 command.env_remove(key);
             }
         }

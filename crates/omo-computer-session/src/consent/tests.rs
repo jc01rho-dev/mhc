@@ -137,6 +137,30 @@ fn identity_changed_refuses_under_same_app_key() {
     );
 }
 
+/// A stop and a changed binary only keep input out: a read still tells the agent what became of
+/// the window.
+#[test]
+fn a_stop_and_a_changed_binary_keep_input_out_but_not_a_read() {
+    let mut stopped = consent(json!({}));
+    let notes = app("com.apple.Notes", "aa");
+    stopped.stop_app(&notes);
+    assert_eq!(
+        refusal(stopped.admit_exec(Some(&notes))),
+        Some(ConsentRefusal::UserStopped)
+    );
+    assert!(stopped.admit_read(Some(&notes)).is_ok());
+
+    let changed = consent(json!({ "apps": { "allow": [
+        { "appKey": "com.example.app", "identity": { "teamId": "TEAM123456", "cdhash": "aa" } }
+    ] } }));
+    let copy = app("com.example.app", "bb");
+    assert_eq!(
+        refusal(changed.admit_exec(Some(&copy))),
+        Some(ConsentRefusal::IdentityChanged)
+    );
+    assert!(changed.admit_read(Some(&copy)).is_ok());
+}
+
 #[test]
 fn consent_tampered_refuses_exec_reads_continue() {
     let consent = consent(json!({ "tampered": true }));

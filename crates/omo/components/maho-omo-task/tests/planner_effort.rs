@@ -319,3 +319,66 @@ fn unknown_target_and_dead_agent_chain_preserve_available_target_metadata() {
         ])
     );
 }
+
+fn plan_deep_with_tools(tools: Value, target: ManagerStartSpec) -> ResolvedChildPlan {
+    let registry = Arc::new(Registry(json!({"provider":"openai","id":"gpt-6"})));
+    let planner = create_task_child_planner(
+        json!({"categories":{"deep":{"models":["openai/gpt-6"],"tools":tools}}}),
+        vec![],
+        Arc::new(move || Some(registry.clone())),
+    );
+    planner(&ManagerStartSpec {
+        prompt: "Fix it.".into(),
+        parent_session_id: "root".into(),
+        depth: 0,
+        ..target
+    })
+    .expect("resolved")
+}
+
+#[test]
+fn a_category_that_sets_a_tool_to_false_denies_it_and_allows_nothing_by_name() {
+    // omo 87b55e50bcc (#17764)
+    let plan = plan_deep_with_tools(
+        json!({"mcp_db_query": false, "read": true}),
+        ManagerStartSpec {
+            category: Some("deep".into()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(plan.tool_denylist, Some(vec!["mcp_db_query".to_string()]));
+    assert_eq!(plan.tool_allowlist, None);
+}
+
+#[test]
+fn a_pinned_model_on_a_category_keeps_the_categorys_tool_denials() {
+    for category in ["deep", "ultrabrain"] {
+        let plan = plan_deep_with_tools(
+            json!({"mcp_db_query": false, "read": true}),
+            ManagerStartSpec {
+                category: Some(category.into()),
+                model: Some("openai/gpt-6".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            plan.tool_denylist,
+            Some(vec!["mcp_db_query".to_string()]),
+            "{category}"
+        );
+        assert_eq!(plan.tool_allowlist, None, "{category}");
+    }
+}
+
+#[test]
+fn a_category_that_denies_no_tool_adds_no_denylist() {
+    let plan = plan_deep_with_tools(
+        json!({"read": true}),
+        ManagerStartSpec {
+            category: Some("deep".into()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(plan.tool_denylist, None);
+    assert_eq!(plan.tool_allowlist, None);
+}

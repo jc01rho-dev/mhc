@@ -533,6 +533,22 @@ pub fn hash_config(
         &hashable_config(config)?,
     ))
 }
+/// The identity of a local server apart from the folder it starts in, so its saved catalog can serve a session in a
+/// new folder (senpi#9601). None for a server with resolved references (`mcp_connection_identity` joins their hash
+/// with NUL): its catalog may belong to one account.
+pub fn folder_free_hash(
+    config: &McpServerDeclaredConfig,
+    identity: &str,
+    agent_dir: Option<&Path>,
+) -> Option<String> {
+    if config.transport == Some(crate::config_schema::Transport::Http) || identity.contains('\0') {
+        return None;
+    }
+    // Through the declared shape, so that a field declared as absent and one left unset are the same server.
+    let mut folder_free = config.clone();
+    folder_free.cwd = None;
+    hash_config(&folder_free, agent_dir).ok()
+}
 /// The unkeyed identity earlier builds persisted; read only to adopt a matching cache entry.
 pub fn legacy_hash_config(
     config: &McpServerDeclaredConfig,

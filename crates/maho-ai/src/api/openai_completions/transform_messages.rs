@@ -261,6 +261,16 @@ pub fn transform_messages(
                             {
                                 normalized_tool_call.thought_signature = None;
                             }
+                            if (!is_same_model
+                                || !preserve_provider_state
+                                || model.api != "openai-completions")
+                                && tool_call
+                                    .open_ai_completions_google_thought_signature
+                                    .is_some()
+                            {
+                                normalized_tool_call.open_ai_completions_google_thought_signature =
+                                    None;
+                            }
                             if (!is_same_model || normalize_same_model_tool_call_ids)
                                 && let Some(normalize) = normalize_tool_call_id
                             {

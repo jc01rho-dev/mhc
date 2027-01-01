@@ -39,6 +39,17 @@ impl Identity {
                 || self.stable_text == other.stable_text)
     }
 
+    /// Both observations name the same element by its stable identity: role, native id and its
+    /// place in the tree (ancestors' roles and sibling positions, and its own). The label may
+    /// change between observations and is not compared.
+    #[must_use]
+    pub fn same_as(&self, other: &Self) -> bool {
+        self.role == other.role
+            && self.native_id == other.native_id
+            && self.ancestor_path == other.ancestor_path
+            && self.path == other.path
+    }
+
     fn key(&self) -> TupleKey<'_> {
         (
             &self.role,
