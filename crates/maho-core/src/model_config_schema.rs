@@ -205,6 +205,7 @@ pub fn validate_models_config(value: Value) -> Result<ModelsJson, ModelsConfigVa
             provider.api_key.as_ref().and_then(|value| value.as_str()),
             format!("{path}.apiKey"),
         )?;
+        validate_gzip_request_body_compat(provider.compat.as_ref(), &path)?;
         for (name, values) in [
             ("whitelist", &provider.whitelist),
             ("blacklist", &provider.blacklist),
@@ -256,6 +257,10 @@ pub fn validate_models_config(value: Value) -> Result<ModelsJson, ModelsConfigVa
                 model.prompt_cache.as_ref(),
                 &format!("{path}.models.{index}.promptCache"),
             )?;
+            validate_gzip_request_body_compat(
+                model.compat.as_ref(),
+                &format!("{path}.models.{index}"),
+            )?;
         }
         for (id, model) in provider.model_overrides.iter().flatten() {
             nonempty(
@@ -274,9 +279,30 @@ pub fn validate_models_config(value: Value) -> Result<ModelsJson, ModelsConfigVa
                 model.prompt_cache.as_ref(),
                 &format!("{path}.modelOverrides.{id}.promptCache"),
             )?;
+            validate_gzip_request_body_compat(
+                model.compat.as_ref(),
+                &format!("{path}.modelOverrides.{id}"),
+            )?;
         }
     }
     Ok(config)
+}
+
+/// senpi#9891: the Anthropic proxy gzip switch is a JSON boolean at the provider, model and override
+/// scope. A quoted "false" is truthy where the transport selects its fetch wrapper.
+fn validate_gzip_request_body_compat(
+    compat: Option<&Map<String, Value>>,
+    path: &str,
+) -> Result<(), ModelsConfigValidationError> {
+    if let Some(value) = compat.and_then(|compat| compat.get("supportsGzipRequestBody"))
+        && !value.is_boolean()
+    {
+        return Err(ModelsConfigValidationError::Constraint {
+            path: format!("{path}.compat.supportsGzipRequestBody"),
+            message: "Expected boolean",
+        });
+    }
+    Ok(())
 }
 
 fn validate_prompt_cache(
@@ -446,6 +472,35 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// senpi#9891: a quoted "false" is truthy when the transport selects its fetch wrapper, so the gzip
+    /// switch must be a JSON boolean at the provider, model and override scope.
+    #[test]
+    fn the_gzip_switch_is_a_boolean_at_every_models_json_scope() {
+        let placements: [fn(Value) -> Value; 3] = [
+            |compat| json!({"providers":{"proxy":{"compat":compat}}}),
+            |compat| json!({"providers":{"proxy":{"models":[{"id":"custom","compat":compat}]}}}),
+            |compat| json!({"providers":{"proxy":{"modelOverrides":{"custom":{"compat":compat}}}}}),
+        ];
+        for place in placements {
+            assert!(validate_models_config(place(json!({"supportsWebSearch": true}))).is_ok());
+            for value in [false, true] {
+                assert!(
+                    validate_models_config(place(
+                        json!({"supportsGzipRequestBody": value, "supportsWebSearch": true})
+                    ))
+                    .is_ok()
+                );
+            }
+            for value in [json!("false"), json!("true"), json!(0), json!(null)] {
+                assert!(
+                    validate_models_config(place(json!({"supportsGzipRequestBody": value})))
+                        .is_err(),
+                    "{value} is not a boolean gzip switch"
+                );
+            }
+        }
     }
 
     #[test]
