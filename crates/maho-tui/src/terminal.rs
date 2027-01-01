@@ -20,8 +20,10 @@ use crate::keys::set_kitty_protocol_active;
 use crate::mux::is_multiplexer_session_in;
 use crate::native_modifiers::{ModifierKey, is_native_modifier_pressed};
 use crate::native_platform::{NativePlatformHelper, get_native_platform_helper, node_platform};
+use crate::pane_text::{PaneText, read_tmux_pane, tmux_pane_reader};
 use crate::process_env::{self, Env};
 use crate::process_stdio::{self, StreamWrite};
+use crate::resize_placement::ScreenPosition;
 use crate::stderr_observer::observe_process_stderr_writes;
 use crate::stdin_buffer::{
     Clock, StdinBuffer, StdinBufferOptions, StdinEvent, StdinInput, SystemClock,
@@ -36,6 +38,11 @@ use crate::wsl_session::is_wsl_session;
 const TERMINAL_PROGRESS_KEEPALIVE_MS: u64 = 1000;
 const TERMINAL_PROGRESS_ACTIVE_SEQUENCE: &str = "\x1b]9;4;3\x07";
 const TERMINAL_PROGRESS_CLEAR_SEQUENCE: &str = "\x1b]9;4;0\x07";
+/// A multiplexer answers from its own memory; without an answer the resize is painted as before.
+const RESIZED_CURSOR_TIMEOUT_MS: u64 = 250;
+const LATE_CURSOR_ANSWER_MS: u64 = 1_000;
+const STATUS_REQUEST: &str = "\x1b[5n";
+const STATUS_REPORT: &str = "\x1b[0n";
 /// What [`ENTER_ALT_SCREEN`] and [`EXIT_ALT_SCREEN`] have in common.
 const ALT_SCREEN_SWITCH: &str = "\x1b[?1049";
 const NATIVE_SHIFT_ENTER_SEQUENCE: &str = "\x1b[13;2u";
@@ -65,6 +72,8 @@ static KITTY_FLAGS_PATTERN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\x1b\[\?(\d+)u$").expect("valid regex"));
 static DEVICE_ATTRIBUTES_PATTERN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\x1b\[\?[\d;]*c$").expect("valid regex"));
+static CURSOR_REPORT_PATTERN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\x1b\[(\d+);(\d+)R$").expect("valid regex"));
 static PRIVATE_PREFIX_PATTERN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\x1b\[\?[\d;]*$").expect("valid regex"));
 static FINAL_BYTE_PATTERN: LazyLock<Regex> =
@@ -861,6 +870,26 @@ impl CursorQueryTicket {
     }
 }
 
+/// Resolution of a [`ProcessTerminal::query_resized_cursor`] call.
+#[derive(Clone, Default)]
+pub struct ResizedCursorTicket(Rc<RefCell<Option<Option<ScreenPosition>>>>);
+
+impl ResizedCursorTicket {
+    /// `None` while pending; `Some(result)` once settled.
+    pub fn result(&self) -> Option<Option<ScreenPosition>> {
+        *self.0.borrow()
+    }
+
+    /// A ticket that already holds its answer, for virtual terminals and tests.
+    pub fn resolved(position: Option<ScreenPosition>) -> Self {
+        Self(Rc::new(RefCell::new(Some(position))))
+    }
+
+    fn settle(&self, position: Option<ScreenPosition>) {
+        *self.0.borrow_mut() = Some(position);
+    }
+}
+
 pub type InputHandler = Box<dyn FnMut(&str)>;
 pub type ResizeHandler = Box<dyn FnMut()>;
 pub type ExternalWriteListener = Arc<dyn Fn() + Send + Sync>;
@@ -882,9 +911,18 @@ pub trait Terminal {
     /// Synchronously restore owned protocols on process exit. Kitty must pop before the TUI
     /// leaves its screen.
     fn restore_on_exit(&mut self, _before: &str, _after: &str) {}
-    /// Optional tmux pane soft-wrap snapshot for a regular-screen width change.
-    fn query_tmux_reflow(&mut self) -> Option<crate::tmux_reflow::TmuxReflow> {
+    /// Where the cursor is after the multiplexer around this pane applied a resize; `None`
+    /// without an answer in time.
+    fn query_resized_cursor(&mut self) -> Option<ResizedCursorTicket> {
         None
+    }
+    /// What is in this multiplexer pane, where it can be asked.
+    fn read_pane(&mut self) -> Option<PaneText> {
+        None
+    }
+    /// Whether this terminal can read its multiplexer pane at all.
+    fn has_pane_reader(&self) -> bool {
+        false
     }
     /// Observe external writes without changing their output policy; returns the unsubscribe.
     fn observe_external_writes(
@@ -955,6 +993,12 @@ struct PendingCursorQuery {
     tmux_second_read: Option<(u64, CursorPosition)>,
 }
 
+struct PendingResizedCursorQuery {
+    ticket: ResizedCursorTicket,
+    deadline: u64,
+    position: Option<ScreenPosition>,
+}
+
 type Observers = Arc<Mutex<Vec<(u64, ExternalWriteListener)>>>;
 
 fn note_external_write(observers: &Observers) {
@@ -994,6 +1038,13 @@ pub struct ProcessTerminal {
     keyboard_negotiation_settled: bool,
     cursor_query_timed_out: bool,
     cursor_query: Option<PendingCursorQuery>,
+    /// The tmux pane this process runs in, when one names it.
+    tmux_pane: Option<String>,
+    resized_cursor_query: Option<PendingResizedCursorQuery>,
+    /// Runs while an answer that did not come in time can still come.
+    owed_cursor_answer: Option<u64>,
+    /// A report whose status has not come yet.
+    reported_cursor: Option<ScreenPosition>,
     forwarding_external_write: Arc<AtomicBool>,
     input_handler: Option<InputHandler>,
     resize_handler: Option<ResizeHandler>,
@@ -1091,6 +1142,10 @@ impl ProcessTerminal {
             keyboard_negotiation_settled: false,
             cursor_query_timed_out: false,
             cursor_query: None,
+            tmux_pane: tmux_pane_reader(),
+            resized_cursor_query: None,
+            owed_cursor_answer: None,
+            reported_cursor: None,
             forwarding_external_write: Arc::new(AtomicBool::new(false)),
             input_handler: None,
             resize_handler: None,
@@ -1123,6 +1178,77 @@ impl ProcessTerminal {
         if let Some(pending) = self.cursor_query.take() {
             pending.ticket.settle(position);
         }
+    }
+
+    fn settle_resized_cursor(&mut self) {
+        self.reported_cursor = None;
+        if let Some(pending) = self.resized_cursor_query.take() {
+            pending.ticket.settle(pending.position);
+        }
+    }
+
+    /// Expects a late answer for a while. A terminal that never answers must not keep the keys
+    /// that look like one.
+    fn owe_cursor_answer(&mut self) {
+        self.owed_cursor_answer = Some(self.now() + LATE_CURSOR_ANSWER_MS);
+    }
+
+    fn drop_owed_cursor_answer(&mut self) {
+        self.owed_cursor_answer = None;
+    }
+
+    /// The standard report, not the private one of `query_cursor_position`: every multiplexer
+    /// answers it for its own pane, and it comes in order with what this terminal wrote before.
+    fn start_resized_cursor_query(&mut self) -> ResizedCursorTicket {
+        if self.input_handler.is_none() {
+            return ResizedCursorTicket::resolved(None);
+        }
+        // A question asked again before its answer leaves that answer owed.
+        if self.resized_cursor_query.is_some() {
+            self.owe_cursor_answer();
+        }
+        self.settle_resized_cursor();
+        let ticket = ResizedCursorTicket::default();
+        self.resized_cursor_query = Some(PendingResizedCursorQuery {
+            ticket: ticket.clone(),
+            deadline: self.now() + RESIZED_CURSOR_TIMEOUT_MS,
+            position: None,
+        });
+        self.raw_write(&format!("\x1b[6n{STATUS_REQUEST}"));
+        ticket
+    }
+
+    /// Takes the answer to `query_resized_cursor`: the last report before the status that ends
+    /// the answer. Shift+F3 can look like a report for the first row, so a report counts only
+    /// once its status is there.
+    fn take_cursor_report(&mut self, sequence: &str) -> bool {
+        if self.resized_cursor_query.is_none() && self.owed_cursor_answer.is_none() {
+            return false;
+        }
+        if sequence == STATUS_REPORT {
+            if let Some(pending) = self.resized_cursor_query.as_mut() {
+                pending.position = self.reported_cursor.take();
+            }
+            self.reported_cursor = None;
+            // The first of two answers owed belongs to the older question.
+            if self.owed_cursor_answer.is_some() {
+                self.drop_owed_cursor_answer();
+            } else {
+                self.settle_resized_cursor();
+            }
+            return true;
+        }
+        let Some(captures) = CURSOR_REPORT_PATTERN.captures(sequence) else {
+            return false;
+        };
+        let (Some(row), Some(column)) = (
+            captures[1].parse::<usize>().ok(),
+            captures[2].parse::<usize>().ok(),
+        ) else {
+            return false;
+        };
+        self.reported_cursor = Some(ScreenPosition { row, column });
+        true
     }
 
     fn issue_cursor_query(&mut self) {
@@ -1337,6 +1463,9 @@ impl ProcessTerminal {
                 return;
             }
         }
+        if self.take_cursor_report(sequence) {
+            return;
+        }
         match self.read_keyboard_protocol_negotiation_sequence(sequence) {
             NegotiationRead::Pending => {
                 // Wait briefly for the rest of a split Kitty response.
@@ -1539,7 +1668,9 @@ impl ProcessTerminal {
     /// around the protocol reset in the order the screens need: Kitty keeps one keyboard stack per
     /// screen, so the pop must reach the alternate screen before it closes.
     fn release(&mut self, abandoned: bool) -> Result<(), TerminalError> {
+        self.drop_owed_cursor_answer();
         self.settle_cursor_query(None);
+        self.settle_resized_cursor();
         if let Some(stop) = self.stop_external_stderr_observation.take() {
             stop();
         }
@@ -1677,6 +1808,11 @@ impl ProcessTerminal {
                 .and_then(|q| q.tmux_second_read)
                 .map(|(d, _)| (d, DueTimer::TmuxSecondRead)),
             query.map(|q| (q.timer_due, DueTimer::CursorTimeout)),
+            self.resized_cursor_query
+                .as_ref()
+                .map(|q| (q.deadline, DueTimer::ResizedCursorTimeout)),
+            self.owed_cursor_answer
+                .map(|due| (due, DueTimer::OwedCursorAnswer)),
             self.progress_due.map(|d| (d, DueTimer::Progress)),
             self.stdin_error_cleanup_due
                 .map(|d| (d, DueTimer::StdinErrorCleanup)),
@@ -1722,6 +1858,21 @@ impl ProcessTerminal {
                 self.cursor_query_timed_out = true;
                 self.settle_cursor_query(None);
             }
+            DueTimer::ResizedCursorTimeout => {
+                // With an older answer still missing, one that came alone is this one's: the
+                // older is lost.
+                if self
+                    .resized_cursor_query
+                    .as_ref()
+                    .is_some_and(|pending| pending.position.is_none())
+                {
+                    self.owe_cursor_answer();
+                }
+                self.settle_resized_cursor();
+            }
+            DueTimer::OwedCursorAnswer => {
+                self.owed_cursor_answer = None;
+            }
             DueTimer::Progress => {
                 self.progress_due = Some(self.now() + TERMINAL_PROGRESS_KEEPALIVE_MS);
                 self.raw_write(TERMINAL_PROGRESS_ACTIVE_SEQUENCE);
@@ -1742,6 +1893,8 @@ enum DueTimer {
     NegotiationFlush,
     TmuxSecondRead,
     CursorTimeout,
+    ResizedCursorTimeout,
+    OwedCursorAnswer,
     Progress,
     StdinErrorCleanup,
 }
@@ -1781,6 +1934,7 @@ impl Terminal for ProcessTerminal {
         self.install_external_stderr_observer();
         self.keyboard_negotiation_settled = !keyboard_enhancement_enabled();
         self.cursor_query_timed_out = false;
+        self.drop_owed_cursor_answer();
         self.discarding_private_response = false;
         self.input_handler = Some(on_input);
         self.resize_handler = Some(on_resize);
@@ -1806,19 +1960,17 @@ impl Terminal for ProcessTerminal {
         self.query_and_enable_kitty_protocol();
     }
 
-    fn query_tmux_reflow(&mut self) -> Option<crate::tmux_reflow::TmuxReflow> {
-        // `TMUX` names the server. With only an inherited `TMUX_PANE`, tmux would ask whatever server
-        // owns the default socket about a pane that is not this one.
-        if process_env::var("TMUX").is_none_or(|server| server.is_empty()) {
-            return None;
-        }
-        let pane = process_env::var("TMUX_PANE")?;
-        let valid = pane
-            .strip_prefix('%')
-            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()));
-        valid
-            .then(|| crate::tmux_reflow::read_tmux_reflow(&pane, self.tmux_exec_file.as_ref()))
-            .flatten()
+    fn query_resized_cursor(&mut self) -> Option<ResizedCursorTicket> {
+        Some(self.start_resized_cursor_query())
+    }
+
+    fn read_pane(&mut self) -> Option<PaneText> {
+        let pane = self.tmux_pane.clone()?;
+        read_tmux_pane(&pane, self.tmux_exec_file.as_ref())
+    }
+
+    fn has_pane_reader(&self) -> bool {
+        self.tmux_pane.is_some()
     }
 
     fn restore_on_exit(&mut self, before: &str, after: &str) {

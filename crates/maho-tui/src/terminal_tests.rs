@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 
 use super::*;
 use crate::keys::is_kitty_protocol_active;
+use crate::pane_text::PaneText;
 use crate::process_env::{env_from, with_overrides};
+use crate::resize_placement::ScreenPosition;
 
 #[cfg(windows)]
 mod console_input_tests {
@@ -1453,39 +1455,145 @@ fn restore_on_exit_releases_each_mode_once_when_repeated_or_followed_by_stop() {
 }
 
 #[test]
-fn tmux_reflow_asks_tmux_only_inside_a_tmux_session() {
+fn reads_the_tmux_pane_only_when_tmux_pane_names_one() {
     let calls = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&calls);
-    let exec: TmuxExecFile = Arc::new(move |_file: &str, args: &[String]| {
+    let exec: TmuxExecFile = Arc::new(move |file: &str, args: &[String]| {
+        assert_eq!(file, "tmux");
         assert!(args.iter().any(|arg| arg == "%3"), "{args:?}");
         counted.fetch_add(1, Ordering::SeqCst);
-        Ok("60 4 1\nfourth\neditor\n".to_string())
+        Ok("60 2\nfirst\nsecond\n".to_string())
     });
-    let clock = Arc::new(ManualClock::default());
-    let mut terminal = terminal_with(ScriptedIo::new(&Rc::default()), &clock, Some(exec));
-    // GNU screen or zellij can inherit the pane id of a tmux session that is not this one.
-    for server in [None, Some("")] {
-        let reflow = with_env(&[("TMUX", server), ("TMUX_PANE", Some("%3"))], || {
-            terminal.query_tmux_reflow()
-        });
-        assert_eq!(reflow, None, "TMUX={server:?}");
-    }
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
-
-    let inside = [
-        ("TMUX", Some("/tmp/tmux-1000/default,1,0")),
-        ("TMUX_PANE", Some("%3")),
-    ];
-    assert_eq!(
-        with_env(&inside, || terminal.query_tmux_reflow()),
-        Some(crate::tmux_reflow::TmuxReflow {
-            width: 60,
-            height: 4,
-            cursor_row: 1,
-            rows: vec!["fourth".to_string(), "editor".to_string()],
-        })
-    );
+    with_env(&[("TMUX_PANE", Some("%3"))], || {
+        let clock = Arc::new(ManualClock::default());
+        let writes: Writes = Rc::default();
+        let mut terminal = terminal_with(ScriptedIo::new(&writes), &clock, Some(Arc::clone(&exec)));
+        assert!(terminal.has_pane_reader());
+        assert_eq!(
+            terminal.read_pane(),
+            Some(PaneText {
+                columns: 60,
+                height: 2,
+                rows: vec!["first".to_string(), "second".to_string()],
+            })
+        );
+    });
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    for pane in [None, Some("3"), Some("%"), Some("%x")] {
+        with_env(&[("TMUX_PANE", pane)], || {
+            let clock = Arc::new(ManualClock::default());
+            let writes: Writes = Rc::default();
+            let mut terminal =
+                terminal_with(ScriptedIo::new(&writes), &clock, Some(Arc::clone(&exec)));
+            assert!(!terminal.has_pane_reader(), "TMUX_PANE={pane:?}");
+            assert_eq!(terminal.read_pane(), None, "TMUX_PANE={pane:?}");
+        });
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn resized_cursor_query_before_start_resolves_undefined() {
+    let writes: Writes = Rc::default();
+    let clock = Arc::new(ManualClock::default());
+    let mut terminal = terminal_with(ScriptedIo::new(&writes), &clock, None);
+    assert_eq!(
+        terminal.query_resized_cursor().expect("ticket").result(),
+        Some(None)
+    );
+    assert!(writes.borrow().is_empty());
+}
+
+#[test]
+fn takes_the_report_before_the_status_after_a_resize() {
+    with_env(&[], || {
+        let mut s = Scripted::new(None, false, None);
+        let query = s.terminal.query_resized_cursor().expect("ticket");
+        s.send("\x1b[12;3R\x1b[0n");
+        assert_eq!(
+            query.result(),
+            Some(Some(ScreenPosition { row: 12, column: 3 }))
+        );
+        assert!(s.input().is_empty());
+        s.send("\x1b[1;2R");
+        assert_eq!(s.input(), ["\x1b[1;2R"]);
+    });
+}
+
+#[test]
+fn takes_the_last_report_and_not_shift_f3_after_a_resize() {
+    with_env(&[], || {
+        let mut s = Scripted::new(None, false, None);
+        let query = s.terminal.query_resized_cursor().expect("ticket");
+        s.send("\x1b[1;2R");
+        s.send("\x1b[12;3R\x1b[0n");
+        assert_eq!(
+            query.result(),
+            Some(Some(ScreenPosition { row: 12, column: 3 }))
+        );
+        assert!(s.input().is_empty());
+    });
+}
+
+#[test]
+fn goes_on_asking_after_an_answer_that_never_came_or_came_late() {
+    with_env(&[], || {
+        let mut s = Scripted::new(None, false, None);
+        let lost = s.terminal.query_resized_cursor().expect("ticket");
+        s.tick(250);
+        assert_eq!(lost.result(), Some(None));
+
+        let alone = s.terminal.query_resized_cursor().expect("ticket");
+        s.send("\x1b[7;3R\x1b[0n");
+        s.send("\x1b[1;2R");
+        s.tick(250);
+        assert_eq!(
+            alone.result(),
+            Some(Some(ScreenPosition { row: 7, column: 3 }))
+        );
+
+        let late = s.terminal.query_resized_cursor().expect("ticket");
+        s.tick(250);
+        assert_eq!(late.result(), Some(None));
+        let next = s.terminal.query_resized_cursor().expect("ticket");
+        s.send("\x1b[5;3R\x1b[0n");
+        s.send("\x1b[9;3R\x1b[0n");
+        assert_eq!(
+            next.result(),
+            Some(Some(ScreenPosition { row: 9, column: 3 }))
+        );
+        assert!(s.input().is_empty());
+    });
+}
+
+#[test]
+fn keeps_shift_f3_a_key_when_a_terminal_never_answers() {
+    with_env(&[], || {
+        let mut s = Scripted::new(None, false, None);
+        let lost = s.terminal.query_resized_cursor().expect("ticket");
+        s.tick(250);
+        assert_eq!(lost.result(), Some(None));
+        s.tick(1_000);
+        s.send("\x1b[1;2R");
+        assert_eq!(s.input(), ["\x1b[1;2R"]);
+    });
+}
+
+#[test]
+fn gives_each_resized_cursor_question_its_own_answer() {
+    with_env(&[], || {
+        let mut s = Scripted::new(None, false, None);
+        let first = s.terminal.query_resized_cursor().expect("ticket");
+        let second = s.terminal.query_resized_cursor().expect("ticket");
+        assert_eq!(first.result(), Some(None));
+        s.send("\x1b[4;3R\x1b[0n");
+        s.send("\x1b[8;3R\x1b[0n");
+        assert_eq!(
+            second.result(),
+            Some(Some(ScreenPosition { row: 8, column: 3 }))
+        );
+        assert!(s.input().is_empty());
+    });
 }
 
 #[test]

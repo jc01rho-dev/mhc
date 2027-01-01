@@ -888,7 +888,9 @@ impl TuiAltScreen {
         screen = self.composite_flashes(screen, width, height);
 
         let cursor_pos = self.base.extract_cursor_position(&mut screen, height);
-        screen = TuiBase::apply_line_reset_result(&mut self.base.state.borrow_mut(), &screen).lines;
+        screen =
+            TuiBase::apply_line_reset_result(&mut self.base.state.borrow_mut(), &screen, false)
+                .lines;
         let mut last_fitted = if self.previous_screen_width == width {
             std::mem::take(&mut self.fitted_rows)
         } else {
@@ -1226,9 +1228,12 @@ impl TuiAltScreen {
             .iter()
             .map(|line| line.replace(CURSOR_MARKER, ""))
             .collect();
-        let normalized =
-            TuiBase::apply_line_reset_result(&mut self.base.state.borrow_mut(), &without_cursor)
-                .lines;
+        let normalized = TuiBase::apply_line_reset_result(
+            &mut self.base.state.borrow_mut(),
+            &without_cursor,
+            false,
+        )
+        .lines;
         self.last_document = normalized
             .into_iter()
             .map(|line| {
