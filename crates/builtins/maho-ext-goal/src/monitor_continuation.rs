@@ -2075,7 +2075,8 @@ mod tests {
             monitor.record_tool_effect(&turn("a")),
             ToolEffectRecord {
                 progress: false,
-                new_effect: true
+                new_effect: true,
+                new_call: true
             }
         );
         assert!(monitor.record_tool_effect(&turn("b")).progress);

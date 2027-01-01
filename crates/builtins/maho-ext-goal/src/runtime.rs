@@ -1195,7 +1195,9 @@ mod tests {
                 timer.due_at_ms,
                 2000.0
                     + crate::cache_warm::resolve_goal_monitor_continuation_delay_ms(
-                        context.get_prompt_cache_goal_backstop_max_seconds()
+                        context
+                            .get_prompt_cache_goal_backstop_max_seconds()
+                            .unwrap()
                     )
             );
         }
