@@ -4,6 +4,7 @@
 //! call boundary.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -1048,14 +1049,48 @@ struct ResponseEndState {
 }
 
 /// Clears the loop's open response when the stream ends, including when the future is cancelled or panics.
-struct ResponseOpenGuard<'a>(&'a Option<crate::internal_events::ResponseOpenCallback>);
+struct ResponseOpenGuard<'a> {
+    callback: &'a Option<crate::internal_events::ResponseOpenCallback>,
+    closed: AtomicBool,
+}
 
-impl Drop for ResponseOpenGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(callback) = self.0 {
+impl<'a> ResponseOpenGuard<'a> {
+    fn new(callback: &'a Option<crate::internal_events::ResponseOpenCallback>) -> Self {
+        Self {
+            callback,
+            closed: AtomicBool::new(false),
+        }
+    }
+    /// Tells the agent the response is no longer open, once.
+    fn close(&self) {
+        if !self.closed.swap(true, Ordering::SeqCst)
+            && let Some(callback) = self.callback
+        {
             callback(None);
         }
     }
+}
+
+impl Drop for ResponseOpenGuard<'_> {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// Closes the open response when the stream scope ends, including through `?`, cancellation or panic.
+struct ResponseOpenScope<'a, 'b>(&'a ResponseOpenGuard<'b>);
+
+impl Drop for ResponseOpenScope<'_, '_> {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+/// Whether a stream rule ended this response (`ResponseEndedError`), rather than the run being aborted.
+fn response_was_ended(signal: &AbortSignal) -> bool {
+    signal
+        .reason()
+        .is_some_and(|reason| reason.payload::<ResponseEndedError>().is_some())
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -1101,14 +1136,19 @@ async fn stream_assistant_response(
     // senpi `onResponseOpen` (senpi#10148): a stream rule may end this response as a completed reply while the
     // run it belongs to goes on.
     let response_end_state: Arc<Mutex<ResponseEndState>> = Arc::default();
-    let _response_open_guard = ResponseOpenGuard(&config.on_response_open);
+    let response_open_guard = ResponseOpenGuard::new(&config.on_response_open);
     if let Some(on_response_open) = config.on_response_open.as_ref() {
         let controller = request_abort_controller.clone();
         let state = Arc::clone(&response_end_state);
         let tool_results = Arc::clone(&provider_tool_results);
+        let run_signal = signal.clone();
         on_response_open(Some(Arc::new(move || {
             // A call whose arguments are still arriving is an action the model meant: that response is left to finish.
-            if !lock(&tool_results).is_empty() || controller.signal().aborted() {
+            // A run abort that already landed owns the outcome: this verdict cannot override it.
+            if run_signal.as_ref().is_some_and(AbortSignal::aborted)
+                || !lock(&tool_results).is_empty()
+                || controller.signal().aborted()
+            {
                 return false;
             }
             {
@@ -1262,219 +1302,241 @@ async fn stream_assistant_response(
 
             let mut finalized: Option<(AssistantMessage, CapturedEvent)> = None;
             let mut empty_thinking = EmptyThinkingRun::default();
-            loop {
-                let next = match event_reader.next().await {
-                    Ok(next) => next,
-                    Err(error) => return Err(error),
-                };
-                let Some(record) = next else { break };
-                {
-                    let guard = silence_watch
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if let Some(watch) = guard.as_ref() {
-                        watch.activity();
-                    }
-                }
-                let captured = match record {
-                    AssistantRecord::Progress(progress) => {
-                        if let Some(sink) = &sink {
-                            sink(progress).await;
-                        }
-                        continue;
-                    }
-                    AssistantRecord::Event(event) => event,
-                };
-                let event = &captured.value;
-                empty_thinking.note(event).map_err(stream_error)?;
-                let terminal = match event {
-                    AssistantMessageEvent::Done { .. } => Some(TerminalAssistantMessageEvent::Done),
-                    AssistantMessageEvent::Error { reason, .. } => {
-                        Some(TerminalAssistantMessageEvent::Error {
-                            reason: match reason {
-                                ErrorReason::Aborted => StopReason::Aborted,
-                                ErrorReason::Error => StopReason::Error,
-                            },
-                        })
-                    }
-                    _ => None,
-                };
-                if let Some(terminal) = terminal {
-                    // The provider can report the abort before the reader does (senpi#10148).
-                    if matches!(terminal, TerminalAssistantMessageEvent::Error { .. })
-                        && request_abort_controller
-                            .signal()
-                            .reason()
-                            .is_some_and(|reason| reason.payload::<ResponseEndedError>().is_some())
+            {
+                // The response stops being open as soon as its stream does: the final message and the
+                // `MessageEnd` that follow belong to a completed reply, so `end_response` answers `false`.
+                let _open_response_scope = ResponseOpenScope(&response_open_guard);
+                loop {
+                    let next = match event_reader.next().await {
+                        Ok(next) => next,
+                        Err(error) => return Err(error),
+                    };
+                    let Some(record) = next else { break };
                     {
+                        let guard = silence_watch
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if let Some(watch) = guard.as_ref() {
+                            watch.activity();
+                        }
+                    }
+                    let captured = match record {
+                        AssistantRecord::Progress(progress) => {
+                            if let Some(sink) = &sink {
+                                sink(progress).await;
+                            }
+                            continue;
+                        }
+                        AssistantRecord::Event(event) => event,
+                    };
+                    let event = &captured.value;
+                    // A verdict already ended this response: buffered events behind it must not overwrite
+                    // the completed reply or open a tool call (senpi#10148).
+                    if response_was_ended(&request_abort_controller.signal()) {
                         return Err(AgentStreamError::ResponseEnded);
                     }
-                    let final_message = settle_stop_reason(normalize_terminal_assistant_message(
-                        result().await?,
-                        terminal,
-                    ));
-                    finalized = Some((final_message, captured));
-                    break;
-                }
-                match event {
-                    AssistantMessageEvent::Start { partial } => {
-                        response_timing.started();
-                        context.messages.push(assistant_event(partial));
-                        added_partial = true;
-                        {
-                            let mut state = lock(&response_end_state);
-                            state.partial = true;
-                            if partial
-                                .content
-                                .iter()
-                                .any(|block| matches!(block, ContentBlock::ToolCall(_)))
-                            {
-                                state.tool_call = true;
-                            }
+                    empty_thinking.note(event).map_err(stream_error)?;
+                    let terminal = match event {
+                        AssistantMessageEvent::Done { .. } => {
+                            Some(TerminalAssistantMessageEvent::Done)
                         }
-                        send_captured(
-                            emit,
-                            captured_sink,
-                            carry_assistant_capture(
-                                &captured,
-                                AgentEvent::MessageStart {
-                                    message: assistant_event(&snapshot_at_push(&captured, partial)),
-                                    streaming: Some(true),
+                        AssistantMessageEvent::Error { reason, .. } => {
+                            Some(TerminalAssistantMessageEvent::Error {
+                                reason: match reason {
+                                    ErrorReason::Aborted => StopReason::Aborted,
+                                    ErrorReason::Error => StopReason::Error,
                                 },
-                                None,
-                            ),
-                        )
-                        .await;
-                    }
-                    AssistantMessageEvent::ThinkingStart {
-                        content_index,
-                        partial,
-                    } => {
-                        if added_partial {
-                            let timing =
-                                thinking_timing
-                                    .entry(*content_index)
-                                    .or_insert(ThinkingTiming {
-                                        started_at: now_ms(),
-                                        ended_at: None,
-                                    });
-                            let (started_at, ended_at) = (timing.started_at, timing.ended_at);
-                            let mut updated = partial.clone();
-                            let stamped = set_thinking_block_timing(
-                                &mut updated,
-                                *content_index,
-                                started_at,
-                                ended_at,
-                            );
-                            emit_message_update(
-                                emit,
-                                captured_sink,
-                                context,
-                                updated,
-                                &captured,
-                                &response_end_state,
-                            )
-                            .await;
-                            if stamped {
-                                send_timing_progress(
-                                    sink.as_ref(),
-                                    &captured,
-                                    *content_index,
-                                    started_at,
-                                    ended_at,
-                                )
-                                .await;
-                            }
+                            })
                         }
-                    }
-                    AssistantMessageEvent::ThinkingDelta {
-                        content_index,
-                        partial,
-                        ..
-                    } => {
-                        if added_partial {
-                            response_timing.observe(event);
-                            let mut updated = partial.clone();
-                            if let Some(timing) = thinking_timing.get(content_index) {
-                                set_thinking_block_timing(
-                                    &mut updated,
-                                    *content_index,
-                                    timing.started_at,
-                                    timing.ended_at,
-                                );
-                            }
-                            emit_message_update(
-                                emit,
-                                captured_sink,
-                                context,
-                                updated,
-                                &captured,
-                                &response_end_state,
-                            )
-                            .await;
+                        _ => None,
+                    };
+                    if let Some(terminal) = terminal {
+                        // The provider can report the abort before the reader does (senpi#10148); a `Done`
+                        // behind a verdict must not bypass it either.
+                        if response_was_ended(&request_abort_controller.signal()) {
+                            return Err(AgentStreamError::ResponseEnded);
                         }
+                        let final_message = settle_stop_reason(
+                            normalize_terminal_assistant_message(result().await?, terminal),
+                        );
+                        finalized = Some((final_message, captured));
+                        break;
                     }
-                    AssistantMessageEvent::ThinkingEnd {
-                        content_index,
-                        partial,
-                        ..
-                    } => {
-                        if added_partial {
-                            let mut updated = partial.clone();
-                            let mut stamped = None;
-                            if let Some(timing) = thinking_timing.get_mut(content_index) {
-                                timing.ended_at = Some(now_ms());
-                                let (started_at, ended_at) = (timing.started_at, timing.ended_at);
-                                if set_thinking_block_timing(
-                                    &mut updated,
-                                    *content_index,
-                                    started_at,
-                                    ended_at,
-                                ) {
-                                    stamped = Some((started_at, ended_at));
+                    match event {
+                        AssistantMessageEvent::Start { partial } => {
+                            response_timing.started();
+                            context.messages.push(assistant_event(partial));
+                            added_partial = true;
+                            {
+                                let mut state = lock(&response_end_state);
+                                state.partial = true;
+                                if partial
+                                    .content
+                                    .iter()
+                                    .any(|block| matches!(block, ContentBlock::ToolCall(_)))
+                                {
+                                    state.tool_call = true;
                                 }
                             }
-                            emit_message_update(
+                            send_captured(
                                 emit,
                                 captured_sink,
-                                context,
-                                updated,
-                                &captured,
-                                &response_end_state,
+                                carry_assistant_capture(
+                                    &captured,
+                                    AgentEvent::MessageStart {
+                                        message: assistant_event(&snapshot_at_push(
+                                            &captured, partial,
+                                        )),
+                                        streaming: Some(true),
+                                    },
+                                    None,
+                                ),
                             )
                             .await;
-                            if let Some((started_at, ended_at)) = stamped {
-                                send_timing_progress(
-                                    sink.as_ref(),
-                                    &captured,
+                        }
+                        AssistantMessageEvent::ThinkingStart {
+                            content_index,
+                            partial,
+                        } => {
+                            if added_partial {
+                                let timing = thinking_timing.entry(*content_index).or_insert(
+                                    ThinkingTiming {
+                                        started_at: now_ms(),
+                                        ended_at: None,
+                                    },
+                                );
+                                let (started_at, ended_at) = (timing.started_at, timing.ended_at);
+                                let mut updated = partial.clone();
+                                let stamped = set_thinking_block_timing(
+                                    &mut updated,
                                     *content_index,
                                     started_at,
                                     ended_at,
+                                );
+                                emit_message_update(
+                                    emit,
+                                    captured_sink,
+                                    context,
+                                    updated,
+                                    &captured,
+                                    &response_end_state,
                                 )
                                 .await;
+                                if response_was_ended(&request_abort_controller.signal()) {
+                                    return Err(AgentStreamError::ResponseEnded);
+                                }
+                                if stamped {
+                                    send_timing_progress(
+                                        sink.as_ref(),
+                                        &captured,
+                                        *content_index,
+                                        started_at,
+                                        ended_at,
+                                    )
+                                    .await;
+                                }
                             }
                         }
-                    }
-                    AssistantMessageEvent::TextStart { partial, .. }
-                    | AssistantMessageEvent::TextDelta { partial, .. }
-                    | AssistantMessageEvent::TextEnd { partial, .. }
-                    | AssistantMessageEvent::ToolcallStart { partial, .. }
-                    | AssistantMessageEvent::ToolcallDelta { partial, .. }
-                    | AssistantMessageEvent::ToolcallEnd { partial, .. } => {
-                        if added_partial {
-                            response_timing.observe(event);
-                            emit_message_update(
-                                emit,
-                                captured_sink,
-                                context,
-                                partial.clone(),
-                                &captured,
-                                &response_end_state,
-                            )
-                            .await;
+                        AssistantMessageEvent::ThinkingDelta {
+                            content_index,
+                            partial,
+                            ..
+                        } => {
+                            if added_partial {
+                                response_timing.observe(event);
+                                let mut updated = partial.clone();
+                                if let Some(timing) = thinking_timing.get(content_index) {
+                                    set_thinking_block_timing(
+                                        &mut updated,
+                                        *content_index,
+                                        timing.started_at,
+                                        timing.ended_at,
+                                    );
+                                }
+                                emit_message_update(
+                                    emit,
+                                    captured_sink,
+                                    context,
+                                    updated,
+                                    &captured,
+                                    &response_end_state,
+                                )
+                                .await;
+                                if response_was_ended(&request_abort_controller.signal()) {
+                                    return Err(AgentStreamError::ResponseEnded);
+                                }
+                            }
                         }
+                        AssistantMessageEvent::ThinkingEnd {
+                            content_index,
+                            partial,
+                            ..
+                        } => {
+                            if added_partial {
+                                let mut updated = partial.clone();
+                                let mut stamped = None;
+                                if let Some(timing) = thinking_timing.get_mut(content_index) {
+                                    timing.ended_at = Some(now_ms());
+                                    let (started_at, ended_at) =
+                                        (timing.started_at, timing.ended_at);
+                                    if set_thinking_block_timing(
+                                        &mut updated,
+                                        *content_index,
+                                        started_at,
+                                        ended_at,
+                                    ) {
+                                        stamped = Some((started_at, ended_at));
+                                    }
+                                }
+                                emit_message_update(
+                                    emit,
+                                    captured_sink,
+                                    context,
+                                    updated,
+                                    &captured,
+                                    &response_end_state,
+                                )
+                                .await;
+                                if response_was_ended(&request_abort_controller.signal()) {
+                                    return Err(AgentStreamError::ResponseEnded);
+                                }
+                                if let Some((started_at, ended_at)) = stamped {
+                                    send_timing_progress(
+                                        sink.as_ref(),
+                                        &captured,
+                                        *content_index,
+                                        started_at,
+                                        ended_at,
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
+                        AssistantMessageEvent::TextStart { partial, .. }
+                        | AssistantMessageEvent::TextDelta { partial, .. }
+                        | AssistantMessageEvent::TextEnd { partial, .. }
+                        | AssistantMessageEvent::ToolcallStart { partial, .. }
+                        | AssistantMessageEvent::ToolcallDelta { partial, .. }
+                        | AssistantMessageEvent::ToolcallEnd { partial, .. } => {
+                            if added_partial {
+                                response_timing.observe(event);
+                                emit_message_update(
+                                    emit,
+                                    captured_sink,
+                                    context,
+                                    partial.clone(),
+                                    &captured,
+                                    &response_end_state,
+                                )
+                                .await;
+                                if response_was_ended(&request_abort_controller.signal()) {
+                                    return Err(AgentStreamError::ResponseEnded);
+                                }
+                            }
+                        }
+                        AssistantMessageEvent::Done { .. }
+                        | AssistantMessageEvent::Error { .. } => {}
                     }
-                    AssistantMessageEvent::Done { .. } | AssistantMessageEvent::Error { .. } => {}
                 }
             }
 
@@ -1539,6 +1601,8 @@ async fn stream_assistant_response(
         }
     }
     .await;
+    // A failure before the stream loop also ends the response before this error path emits `MessageEnd`.
+    response_open_guard.close();
 
     let result = match outcome {
         Ok(response) => Ok(response),
@@ -1552,6 +1616,15 @@ async fn stream_assistant_response(
                 context.messages.last().and_then(AgentMessage::as_assistant)
             } else {
                 None
+            };
+            // A run abort (user cancel, compaction, stream rule) that raced the response end owns the
+            // outcome: the response verdict must not replace its error (senpi#10148).
+            let error = if matches!(error, AgentStreamError::ResponseEnded)
+                && signal.as_ref().is_some_and(AbortSignal::aborted)
+            {
+                abort_error(signal.as_ref())
+            } else {
+                error
             };
             // The response a stream rule ended (senpi#10148) is a completed reply; the run goes on.
             let ended_by_rule = matches!(error, AgentStreamError::ResponseEnded)

@@ -7,10 +7,13 @@ pub struct ToolSearchExtension {
 }
 impl maho_ext_api::Extension for ToolSearchExtension {
     fn register(&self, api: &mut maho_ext_api::ExtensionApi) {
-        let service = std::sync::Arc::new(tokio::sync::Mutex::new(
-            crate::service::ToolSearchService::new(api.runtime.clone(), self.actions.clone()),
-        ));
-        self.register_with_service(api, service);
+        let service =
+            crate::service::ToolSearchService::new(api.runtime.clone(), self.actions.clone());
+        let handles = service.registration_handles();
+        let service = std::sync::Arc::new(tokio::sync::Mutex::new(service));
+        if let Err(error) = self.register_with_service(api, service, handles) {
+            std::panic::panic_any(error);
+        }
     }
 }
 impl ToolSearchExtension {
@@ -18,8 +21,10 @@ impl ToolSearchExtension {
         &self,
         api: &mut maho_ext_api::ExtensionApi,
         service: std::sync::Arc<tokio::sync::Mutex<crate::service::ToolSearchService>>,
-    ) {
+        handles: crate::service::ToolSearchRegistrationHandles,
+    ) -> Result<(), maho_ext_api::ExtensionFailure> {
         use std::sync::Arc;
+        api.runtime.assert_active()?;
         let registration = Arc::new(std::sync::Mutex::new(maho_ext_api::ExtensionApi::new(
             api.registered.clone(),
             api.profile.clone(),
@@ -28,41 +33,30 @@ impl ToolSearchExtension {
         )));
         let weak = Arc::downgrade(&service);
         let registered = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        service
-            .try_lock()
-            .unwrap_or_else(|_| {
-                std::panic::panic_any(maho_ext_api::ExtensionFailure::new(
-                    "Tool-search service is busy at registration",
-                ))
-            })
-            .bind_tool_registrar(Arc::new(move || {
-                if registered.load(std::sync::atomic::Ordering::SeqCst) {
-                    return Ok(());
-                }
-                let service = weak.upgrade().ok_or_else(|| {
-                    maho_ext_api::ExtensionFailure::new("Tool-search service disposed")
-                })?;
-                registration
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .register_tool_with_renderers(
-                        crate::tool::create_tool_search_tool(service),
-                        crate::tool::renderers(),
-                    )?;
-                registered.store(true, std::sync::atomic::Ordering::SeqCst);
-                Ok(())
-            }));
+        *handles
+            .tool_registrar
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(move || {
+            if registered.load(std::sync::atomic::Ordering::SeqCst) {
+                return Ok(());
+            }
+            let service = weak.upgrade().ok_or_else(|| {
+                maho_ext_api::ExtensionFailure::new("Tool-search service disposed")
+            })?;
+            registration
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .register_tool_with_renderers(
+                    crate::tool::create_tool_search_tool(service),
+                    crate::tool::renderers(),
+                )?;
+            registered.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }));
         // senpi `registerToolSearchServiceForExtensionLoad` (senpi#9784): the extension load's runtime answers
         // `pi.getToolSearchCatalog()` from a synchronous read-only snapshot, so a reader never waits on the
         // service's async lock and holds no strong reference back to the runtime.
-        let catalog_snapshot = service
-            .try_lock()
-            .unwrap_or_else(|_| {
-                std::panic::panic_any(maho_ext_api::ExtensionFailure::new(
-                    "Tool-search service is busy at registration",
-                ))
-            })
-            .catalog_snapshot();
+        let catalog_snapshot = handles.catalog_snapshot;
         let catalog_actions = self.actions.clone();
         api.runtime
             .bind_tool_search_catalog(std::sync::Arc::new(move || {
@@ -282,6 +276,7 @@ impl ToolSearchExtension {
                 })
             }),
         );
+        Ok(())
     }
 }
 /// senpi `toCatalogEntry` (senpi#9784): the read-only catalog entry an extension sees.
@@ -571,17 +566,18 @@ mod tests {
         );
         api.runtime
             .bind_session_actions(std::sync::Arc::new(SessionActions::default()));
-        let service = std::sync::Arc::new(tokio::sync::Mutex::new(
-            crate::service::ToolSearchService::new(
-                api.runtime.clone(),
-                std::sync::Arc::new(EmptyActions),
-            ),
-        ));
+        let service = crate::service::ToolSearchService::new(
+            api.runtime.clone(),
+            std::sync::Arc::new(EmptyActions),
+        );
+        let handles = service.registration_handles();
+        let service = std::sync::Arc::new(tokio::sync::Mutex::new(service));
         ToolSearchExtension {
             actions: std::sync::Arc::new(EmptyActions),
             mcp_native_enabled: std::sync::Arc::new(|| false),
         }
-        .register_with_service(&mut api, service.clone());
+        .register_with_service(&mut api, service.clone(), handles)
+        .expect("register");
         let mut service_guard = service
             .try_lock()
             .expect("service lock is held by the registration caller");
@@ -721,17 +717,18 @@ mod tests {
         );
         api.runtime
             .bind_session_actions(std::sync::Arc::new(SessionActions::default()));
-        let service = std::sync::Arc::new(tokio::sync::Mutex::new(
-            crate::service::ToolSearchService::new(
-                api.runtime.clone(),
-                std::sync::Arc::new(LazyActions),
-            ),
-        ));
+        let service = crate::service::ToolSearchService::new(
+            api.runtime.clone(),
+            std::sync::Arc::new(LazyActions),
+        );
+        let handles = service.registration_handles();
+        let service = std::sync::Arc::new(tokio::sync::Mutex::new(service));
         ToolSearchExtension {
             actions: std::sync::Arc::new(LazyActions),
             mcp_native_enabled: std::sync::Arc::new(|| false),
         }
-        .register_with_service(&mut api, service.clone());
+        .register_with_service(&mut api, service.clone(), handles)
+        .expect("register");
         let extension = maho_ext_api::ToolSearchCatalogEntry {
             name: "read_docs".into(),
             label: "Read documentation".into(),
@@ -783,5 +780,63 @@ mod tests {
                 extension,
             ]
         );
+    }
+    /// senpi#9784: the read-only catalog is empty before any binding and after the service retires, and
+    /// fails once the runtime is stale.
+    #[tokio::test]
+    async fn tool_search_catalog_answers_empty_when_unbound_or_disposed_and_errors_when_stale() {
+        let unbound = maho_ext_api::ExtensionApi::new(
+            maho_ext_api::LoadedExtension::new("other", Default::default(), Default::default()),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        );
+        assert!(
+            unbound
+                .get_tool_search_catalog()
+                .expect("catalog")
+                .is_empty()
+        );
+
+        let mut api = maho_ext_api::ExtensionApi::new(
+            maho_ext_api::LoadedExtension::new(
+                "tool-search",
+                Default::default(),
+                maho_ext_api::SourceInfo {
+                    source: "builtin".into(),
+                    ..Default::default()
+                },
+            ),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        );
+        api.runtime
+            .bind_session_actions(std::sync::Arc::new(SessionActions::default()));
+        let service = crate::service::ToolSearchService::new(
+            api.runtime.clone(),
+            std::sync::Arc::new(EmptyActions),
+        );
+        let handles = service.registration_handles();
+        let service = std::sync::Arc::new(tokio::sync::Mutex::new(service));
+        ToolSearchExtension {
+            actions: std::sync::Arc::new(EmptyActions),
+            mcp_native_enabled: std::sync::Arc::new(|| false),
+        }
+        .register_with_service(&mut api, service.clone(), handles)
+        .expect("register");
+        service
+            .lock()
+            .await
+            .feed(
+                vec![document(ToolSearchSource::Mcp)],
+                std::sync::Arc::new(|_| Ok(())),
+            )
+            .expect("feed");
+        assert_eq!(api.get_tool_search_catalog().expect("catalog").len(), 1);
+        service.lock().await.dispose("session", "session disposed");
+        assert!(api.get_tool_search_catalog().expect("catalog").is_empty());
+        api.runtime.invalidate("retired");
+        assert!(api.get_tool_search_catalog().is_err());
     }
 }

@@ -381,6 +381,9 @@ fn is_background_notice(message: &AgentMessage) -> bool {
 /// senpi `listenerTimeoutMs` default (senpi#4054).
 const DEFAULT_LISTENER_TIMEOUT_MS: u64 = 60_000;
 
+/// The next response id (senpi#10148). Process-wide, so two agents running in one task never share an id.
+static NEXT_RESPONSE_ID: AtomicU64 = AtomicU64::new(0);
+
 /// The rest of a run's events for a subscriber the run stopped waiting on.
 type RetiredQueue = tokio::sync::mpsc::UnboundedSender<(AgentEvent, AbortSignal)>;
 type RetiredListeners = Arc<Mutex<HashMap<u64, RetiredQueue>>>;
@@ -499,7 +502,6 @@ struct AgentInner {
     /// The response being streamed (senpi#10148). Its id tells a late verdict about it from one about the
     /// response after it.
     open_response: Mutex<Option<OpenResponse>>,
-    last_response_id: AtomicU64,
     settings: Mutex<AgentSettings>,
 }
 
@@ -629,7 +631,6 @@ impl Agent {
                 )),
                 active_run: Mutex::new(None),
                 open_response: Mutex::new(None),
-                last_response_id: AtomicU64::new(0),
                 settings: Mutex::new(settings),
             }),
         }
@@ -1481,7 +1482,7 @@ impl Agent {
                 };
                 let mut open = lock(&inner.open_response);
                 *open = end.map(|end| OpenResponse {
-                    id: inner.last_response_id.fetch_add(1, Ordering::SeqCst) + 1,
+                    id: NEXT_RESPONSE_ID.fetch_add(1, Ordering::SeqCst) + 1,
                     end,
                 });
             }));

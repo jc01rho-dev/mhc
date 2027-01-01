@@ -31,15 +31,28 @@ pub struct CatalogSnapshot {
     pub mcp_docs: Vec<ToolSearchDocument>,
     pub extension_docs: Vec<ToolSearchDocument>,
 }
+/// The synchronous snapshot handle a registration reads without the service's async lock.
+pub type CatalogSnapshotHandle = Arc<std::sync::RwLock<CatalogSnapshot>>;
+/// The callback that registers the `tool_search` tool once the catalog has documents.
+pub type ToolRegistrar = Arc<dyn Fn() -> Result<(), ExtensionFailure> + Send + Sync>;
+/// The synchronous handle that installs the `tool_search` registrar without the service's async lock.
+pub type ToolRegistrarHandle = Arc<std::sync::Mutex<Option<ToolRegistrar>>>;
+/// The synchronous handles an extension registration binds onto its runtime and service without waiting on
+/// the service's async lock (senpi#9784).
+#[derive(Clone)]
+pub struct ToolSearchRegistrationHandles {
+    pub catalog_snapshot: CatalogSnapshotHandle,
+    pub tool_registrar: ToolRegistrarHandle,
+}
 pub struct ToolSearchService {
     runtime: ExtensionRuntime,
     actions: Arc<dyn ExtensionActions>,
     feeds: BTreeMap<ToolSearchSource, FeedState>,
     extension_docs: Vec<ToolSearchDocument>,
-    snapshot: Arc<std::sync::RwLock<CatalogSnapshot>>,
+    snapshot: CatalogSnapshotHandle,
     registry_generation: u64,
     history_scanned_generation: Option<u64>,
-    register_tool_search: Option<Arc<dyn Fn() -> Result<(), ExtensionFailure> + Send + Sync>>,
+    register_tool_search: ToolRegistrarHandle,
     removed_tool_hints: Arc<dyn Fn() -> BTreeMap<String, String> + Send + Sync>,
     native_injection_failure: Option<String>,
     disposed: Option<(String, String)>,
@@ -54,7 +67,7 @@ impl ToolSearchService {
             snapshot: Arc::new(std::sync::RwLock::new(CatalogSnapshot::default())),
             registry_generation: 0,
             history_scanned_generation: None,
-            register_tool_search: None,
+            register_tool_search: Arc::new(std::sync::Mutex::new(None)),
             removed_tool_hints: Arc::new(BTreeMap::new),
             native_injection_failure: None,
             disposed: None,
@@ -87,8 +100,15 @@ impl ToolSearchService {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = next;
     }
     /// The synchronous snapshot `pi.getToolSearchCatalog()` reads, free of this service's async lock.
-    pub fn catalog_snapshot(&self) -> Arc<std::sync::RwLock<CatalogSnapshot>> {
+    pub fn catalog_snapshot(&self) -> CatalogSnapshotHandle {
         Arc::clone(&self.snapshot)
+    }
+    /// The synchronous handles an extension registration binds without locking the service.
+    pub fn registration_handles(&self) -> ToolSearchRegistrationHandles {
+        ToolSearchRegistrationHandles {
+            catalog_snapshot: Arc::clone(&self.snapshot),
+            tool_registrar: Arc::clone(&self.register_tool_search),
+        }
     }
     fn assert_live(&self) -> Result<(), ExtensionFailure> {
         match &self.disposed {
@@ -108,11 +128,11 @@ impl ToolSearchService {
     pub fn take_native_injection_failure(&mut self) -> Option<String> {
         self.native_injection_failure.take()
     }
-    pub fn bind_tool_registrar(
-        &mut self,
-        register: Arc<dyn Fn() -> Result<(), ExtensionFailure> + Send + Sync>,
-    ) {
-        self.register_tool_search = Some(register);
+    pub fn bind_tool_registrar(&self, register: ToolRegistrar) {
+        *self
+            .register_tool_search
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(register);
     }
     pub fn bind_removed_tool_hints(
         &mut self,
@@ -355,7 +375,12 @@ impl ToolSearchService {
                 .feeds
                 .get(&ToolSearchSource::Mcp)
                 .is_some_and(|feed| !feed.docs.is_empty());
-        if has_documents && let Some(register) = &self.register_tool_search {
+        let register = self
+            .register_tool_search
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if has_documents && let Some(register) = register {
             register()?;
         }
         let actions = self.runtime.session_actions()?;

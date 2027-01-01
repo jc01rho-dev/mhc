@@ -1693,3 +1693,298 @@ async fn end_response_leaves_a_response_that_holds_a_tool_call_alone() {
         .collect();
     assert_eq!(replies, vec![StopReason::ToolUse, StopReason::Stop]);
 }
+
+/// senpi#10148: the response is no longer open once its stream ends, so a `MessageEnd` subscriber
+/// cannot end it.
+#[tokio::test(flavor = "multi_thread")]
+async fn end_response_is_closed_before_message_end_is_dispatched() {
+    use maho_ai::types::{AssistantMessageEvent, ContentBlock};
+    use std::sync::Mutex;
+    let stream_fn: StreamFn = Arc::new(|_model, _context, _options| {
+        let stream = AssistantMessageEventStream::assistant();
+        let mut partial = assistant(vec![text_block("")], StopReason::Pending);
+        stream.push(AssistantMessageEvent::Start {
+            partial: partial.clone(),
+        });
+        if let ContentBlock::Text(text) = &mut partial.content[0] {
+            text.text = "answer".to_owned();
+        }
+        stream.push(AssistantMessageEvent::TextDelta {
+            content_index: 0,
+            delta: "answer".to_owned(),
+            partial: partial.clone(),
+        });
+        stream.push(AssistantMessageEvent::Done {
+            reason: support::done_reason(StopReason::Stop),
+            message: assistant(vec![text_block("answer")], StopReason::Stop),
+        });
+        stream
+    });
+    let agent = agent_with(stream_fn);
+    let seen: Arc<Mutex<Vec<(Option<u64>, bool, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let subscriber = agent.clone();
+    agent.subscribe(Arc::new(move |event, _signal| {
+        let sink = Arc::clone(&sink);
+        let subscriber = subscriber.clone();
+        Box::pin(async move {
+            match &event {
+                AgentEvent::MessageUpdate { .. } => {
+                    let id = subscriber.response_id();
+                    sink.lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push((id, id.is_some(), false));
+                }
+                AgentEvent::MessageEnd { .. } => {
+                    let id = sink
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .iter()
+                        .rev()
+                        .find_map(|entry| entry.0);
+                    let ended = id.is_some_and(|id| subscriber.end_response(id));
+                    let open = subscriber.response_id();
+                    sink.lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push((open, id.is_some(), ended));
+                }
+                _ => {}
+            }
+        })
+    }));
+    agent.prompt(AgentPromptInput::text("hello")).await;
+    let seen = seen
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    assert!(
+        seen.iter().any(|entry| entry.1),
+        "a message update saw the open response: {seen:?}"
+    );
+    let end = seen.last().expect("message end");
+    assert_eq!(
+        end.0, None,
+        "the response is closed at message_end: {seen:?}"
+    );
+    assert!(
+        end.1,
+        "the assistant message_end still knows the response id: {seen:?}"
+    );
+    assert!(
+        !end.2,
+        "a message_end subscriber cannot end the response: {seen:?}"
+    );
+}
+
+/// senpi#10148: a verdict ends the response even when more events are already buffered behind the
+/// update that triggered it; the buffered text and the truncated tool call never reach the reply.
+#[tokio::test(flavor = "multi_thread")]
+async fn end_response_ignores_buffered_text_and_tool_calls() {
+    use maho_ai::types::{AssistantMessageEvent, ContentBlock};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let call_count = Arc::clone(&calls);
+    let stream_fn: StreamFn = Arc::new(move |_model, _context, _options| {
+        call_count.fetch_add(1, Ordering::SeqCst);
+        let stream = AssistantMessageEventStream::assistant();
+        let mut partial = assistant(vec![text_block("")], StopReason::Pending);
+        stream.push(AssistantMessageEvent::Start {
+            partial: partial.clone(),
+        });
+        if let ContentBlock::Text(text) = &mut partial.content[0] {
+            text.text = "answer".to_owned();
+        }
+        stream.push(AssistantMessageEvent::TextDelta {
+            content_index: 0,
+            delta: "answer".to_owned(),
+            partial: partial.clone(),
+        });
+        if let ContentBlock::Text(text) = &mut partial.content[0] {
+            text.text = "answer leak".to_owned();
+        }
+        stream.push(AssistantMessageEvent::TextDelta {
+            content_index: 0,
+            delta: " leak".to_owned(),
+            partial: partial.clone(),
+        });
+        partial
+            .content
+            .push(support::tool_call("call-1", "noop", serde_json::json!({})));
+        partial.stop_reason = StopReason::ToolUse;
+        stream.push(AssistantMessageEvent::ToolcallStart {
+            content_index: 1,
+            partial: partial.clone(),
+        });
+        stream.push(AssistantMessageEvent::Done {
+            reason: support::done_reason(StopReason::ToolUse),
+            message: partial,
+        });
+        stream
+    });
+    let tool = support::result_tool("noop", maho_agent::AgentToolResult::text("ok"));
+    let agent = Agent::new(AgentOptions {
+        stream_fn: Some(stream_fn),
+        initial_state: Some(PartialAgentState {
+            tools: Some(vec![tool]),
+            ..PartialAgentState::default()
+        }),
+        ..AgentOptions::default()
+    });
+    let subscriber = agent.clone();
+    agent.subscribe(Arc::new(move |event, _signal| {
+        let subscriber = subscriber.clone();
+        Box::pin(async move {
+            if let AgentEvent::MessageUpdate { .. } = &event
+                && let Some(id) = subscriber.response_id()
+            {
+                subscriber.end_response(id);
+            }
+        })
+    }));
+    agent.prompt(AgentPromptInput::text("hello")).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let replies: Vec<(StopReason, Vec<maho_ai::types::ContentBlock>)> = agent
+        .state()
+        .messages()
+        .iter()
+        .filter_map(AgentMessage::as_assistant)
+        .map(|message| (message.stop_reason, message.content.clone()))
+        .collect();
+    assert_eq!(
+        replies,
+        vec![(StopReason::Stop, vec![text_block("answer")])],
+        "buffered text and the truncated tool call never reach the reply"
+    );
+}
+
+/// senpi#10148: a run abort that already landed wins over `end_response`; the verdict answers false
+/// and the aborted outcome is kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn end_response_answers_false_once_the_run_is_aborted() {
+    use maho_ai::types::{AssistantMessageEvent, ContentBlock};
+    use std::sync::Mutex;
+    let stream_fn: StreamFn = Arc::new(|_model, _context, _options| {
+        let stream = AssistantMessageEventStream::assistant();
+        let mut partial = assistant(vec![text_block("")], StopReason::Pending);
+        stream.push(AssistantMessageEvent::Start {
+            partial: partial.clone(),
+        });
+        if let ContentBlock::Text(text) = &mut partial.content[0] {
+            text.text = "answer".to_owned();
+        }
+        stream.push(AssistantMessageEvent::TextDelta {
+            content_index: 0,
+            delta: "answer".to_owned(),
+            partial: partial.clone(),
+        });
+        stream.push(AssistantMessageEvent::Done {
+            reason: support::done_reason(StopReason::Stop),
+            message: assistant(vec![text_block("answer")], StopReason::Stop),
+        });
+        stream
+    });
+    let agent = agent_with(stream_fn);
+    let ended: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&ended);
+    let subscriber = agent.clone();
+    agent.subscribe(Arc::new(move |event, _signal| {
+        let sink = Arc::clone(&sink);
+        let subscriber = subscriber.clone();
+        Box::pin(async move {
+            if let AgentEvent::MessageUpdate { .. } = &event
+                && let Some(id) = subscriber.response_id()
+            {
+                subscriber.abort(None);
+                let ended_now = subscriber.end_response(id);
+                sink.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(ended_now);
+            }
+        })
+    }));
+    agent.prompt(AgentPromptInput::text("hello")).await;
+    assert_eq!(
+        *ended
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        vec![false]
+    );
+    let last = agent
+        .state()
+        .messages()
+        .last()
+        .and_then(AgentMessage::as_assistant)
+        .cloned()
+        .expect("assistant message");
+    assert_eq!(last.stop_reason, StopReason::Aborted);
+}
+
+/// senpi#10148: a run abort that races the ended response keeps its own error and abort source.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_abort_that_races_end_response_keeps_its_abort_source() {
+    use maho_ai::types::{AssistantMessageEvent, ContentBlock};
+    use std::sync::Mutex;
+    let stream_fn: StreamFn = Arc::new(|_model, _context, _options| {
+        let stream = AssistantMessageEventStream::assistant();
+        let mut partial = assistant(vec![text_block("")], StopReason::Pending);
+        stream.push(AssistantMessageEvent::Start {
+            partial: partial.clone(),
+        });
+        if let ContentBlock::Text(text) = &mut partial.content[0] {
+            text.text = "answer".to_owned();
+        }
+        stream.push(AssistantMessageEvent::TextDelta {
+            content_index: 0,
+            delta: "answer".to_owned(),
+            partial: partial.clone(),
+        });
+        stream.push(AssistantMessageEvent::Done {
+            reason: support::done_reason(StopReason::Stop),
+            message: assistant(vec![text_block("answer")], StopReason::Stop),
+        });
+        stream
+    });
+    let agent = agent_with(stream_fn);
+    let ended: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&ended);
+    let subscriber = agent.clone();
+    agent.subscribe(Arc::new(move |event, _signal| {
+        let sink = Arc::clone(&sink);
+        let subscriber = subscriber.clone();
+        Box::pin(async move {
+            if let AgentEvent::MessageUpdate { .. } = &event
+                && let Some(id) = subscriber.response_id()
+            {
+                let ended_now = subscriber.end_response(id);
+                subscriber.abort(Some(
+                    maho_agent::CompactionAbortError::new().into_abort_reason(),
+                ));
+                sink.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(ended_now);
+            }
+        })
+    }));
+    agent.prompt(AgentPromptInput::text("hello")).await;
+    assert_eq!(
+        *ended
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        vec![true]
+    );
+    let last = agent
+        .state()
+        .messages()
+        .last()
+        .and_then(AgentMessage::as_assistant)
+        .cloned()
+        .expect("assistant message");
+    assert_eq!(last.stop_reason, StopReason::Aborted);
+    assert_eq!(
+        last.abort_source,
+        Some(maho_ai::types::AbortSource::Compaction)
+    );
+    assert_eq!(
+        last.error_message.as_deref(),
+        Some("Paused to compact the conversation")
+    );
+}

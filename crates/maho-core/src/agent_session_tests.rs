@@ -40567,3 +40567,154 @@ async fn a_wake_sent_during_a_retry_backoff_rides_the_retry_request() {
         .expect("retried answer");
     assert!(wake < recovered, "the retry request carries the wake");
 }
+
+/// senpi#10148: `ctx.end_response()` ends the streamed reply from its `message_update` handler;
+/// other events, a spawned task and a nested non-`AgentEvent` hook answer `false`.
+#[tokio::test]
+async fn extension_end_response_ends_the_streamed_reply_from_message_update() {
+    use maho_ai::types::{AssistantMessageEvent, ContentBlock, StopReason};
+    use maho_ext_api::{EventKind, EventResult};
+    let session = retry_session(Vec::new(), 0);
+    session.agent.set_stream_function(Arc::new(|_, _, _| {
+        let stream = maho_ai::utils::event_stream::create_assistant_message_event_stream();
+        let mut partial = maho_ai::providers::faux::faux_assistant_message("", Default::default());
+        partial.stop_reason = StopReason::Pending;
+        stream.push(AssistantMessageEvent::Start {
+            partial: partial.clone(),
+        });
+        if let Some(ContentBlock::Text(text)) = partial.content.first_mut() {
+            text.text = "answer".into();
+        }
+        stream.push(AssistantMessageEvent::TextDelta {
+            content_index: 0,
+            delta: "answer".into(),
+            partial: partial.clone(),
+        });
+        stream.push(AssistantMessageEvent::Done {
+            reason: maho_ai::types::DoneReason::Stop,
+            message: maho_ai::providers::faux::faux_assistant_message("answer", Default::default()),
+        });
+        stream
+    }));
+    let results: Arc<Mutex<Vec<(&'static str, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:end-response>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    let seen = results.clone();
+    extension.handlers.insert(
+        EventKind::MessageStart,
+        vec![Arc::new(move |_, ctx| {
+            let seen = seen.clone();
+            let ctx = ctx.clone();
+            Box::pin(async move {
+                let ended = ctx.end_response().expect("end_response");
+                seen.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(("message_start", ended));
+                Ok(EventResult::None)
+            })
+        })],
+    );
+    let seen = results.clone();
+    extension.handlers.insert(
+        EventKind::MessageUpdate,
+        vec![Arc::new(move |_, ctx| {
+            let seen = seen.clone();
+            let ctx = ctx.clone();
+            Box::pin(async move {
+                let spawned_ctx = ctx.clone();
+                let spawned = tokio::spawn(async move { spawned_ctx.end_response() })
+                    .await
+                    .expect("spawned end_response")
+                    .expect("end_response");
+                seen.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(("spawned", spawned));
+                ctx.check_reload_veto().await.expect("reload veto");
+                let ended = ctx.end_response().expect("end_response");
+                seen.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(("message_update", ended));
+                Ok(EventResult::None)
+            })
+        })],
+    );
+    let seen = results.clone();
+    extension.handlers.insert(
+        EventKind::SessionBeforeReload,
+        vec![Arc::new(move |_, ctx| {
+            let seen = seen.clone();
+            let ctx = ctx.clone();
+            Box::pin(async move {
+                let ended = ctx.end_response().expect("end_response");
+                seen.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(("nested_reload_veto", ended));
+                Ok(EventResult::None)
+            })
+        })],
+    );
+    let seen = results.clone();
+    extension.handlers.insert(
+        EventKind::AgentEnd,
+        vec![Arc::new(move |_, ctx| {
+            let seen = seen.clone();
+            let ctx = ctx.clone();
+            Box::pin(async move {
+                let ended = ctx.end_response().expect("end_response");
+                seen.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(("agent_end", ended));
+                Ok(EventResult::None)
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    session
+        .prompt(
+            "hello",
+            PromptOptions {
+                session_title_prompt: Some(SessionTitlePrompt::Disabled),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("prompt");
+    let results = results
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let ended = |label: &str| {
+        results
+            .iter()
+            .find(|(name, _)| *name == label)
+            .map(|(_, ended)| *ended)
+    };
+    assert_eq!(ended("message_start"), Some(false), "{results:?}");
+    assert_eq!(ended("spawned"), Some(false), "{results:?}");
+    assert_eq!(ended("nested_reload_veto"), Some(false), "{results:?}");
+    assert_eq!(ended("message_update"), Some(true), "{results:?}");
+    assert_eq!(ended("agent_end"), Some(false), "{results:?}");
+    let assistant = session
+        .messages()
+        .iter()
+        .filter_map(AgentMessage::as_assistant)
+        .last()
+        .cloned()
+        .expect("assistant reply");
+    assert_eq!(assistant.stop_reason, StopReason::Stop);
+    assert_eq!(
+        maho_ai::utils::text::content_text(&assistant.content, ""),
+        "answer"
+    );
+    session.dispose().await;
+}

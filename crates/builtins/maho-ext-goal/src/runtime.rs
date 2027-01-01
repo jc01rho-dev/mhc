@@ -1965,4 +1965,36 @@ mod tests {
             ui.notices.lock().unwrap()
         );
     }
+    /// senpi#10098: only a stale session error ends quietly; any other continuation error still fails
+    /// the command.
+    #[tokio::test]
+    async fn a_continuation_error_that_is_not_stale_propagates() {
+        use maho_ext_api::*;
+        let dir = tempfile::tempdir().unwrap();
+        let reference = GoalStoreRef {
+            base_dir: dir.path().into(),
+            thread_id: "s".into(),
+        };
+        let runtime = Arc::new(GoalRuntime::new(
+            Arc::new(move |_| reference.clone()),
+            Arc::new(|| 0.0),
+        ));
+        let mut api = ExtensionApi::new(
+            LoadedExtension::new("goal", "/tmp".into(), Default::default()),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        );
+        runtime.register_command(
+            &mut api,
+            Arc::new(move |_, _| {
+                Box::pin(async { Err::<(), _>(ExtensionFailure::new("queue failed")) })
+            }),
+        );
+        let context = crate::test_context::context();
+        let error = api.registered.commands[0].handler.as_ref()("work", &context)
+            .await
+            .unwrap_err();
+        assert_eq!(error.message, "queue failed");
+    }
 }
