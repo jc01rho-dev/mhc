@@ -3,8 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 pub const AGREEMENTS_PATH: &str = "system/agreements.md";
-pub const AGREEMENTS_DESCRIPTION: &str =
-    "Agreements - standing working agreements with my person, with how often each was broken";
+pub const AGREEMENTS_DESCRIPTION: &str = "Working agreements and their recorded counts";
 pub const AGREEMENT_TEXT_MAX_CHARS: usize = 240;
 
 /// Whether an agreement holds everywhere or only in one project.

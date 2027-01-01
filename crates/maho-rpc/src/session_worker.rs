@@ -14,6 +14,9 @@ pub fn output_needs_snapshot(record: &serde_json::Value) -> bool {
         record.get("type").and_then(serde_json::Value::as_str),
         Some(
             "session_replaced"
+                // senpi#9968: the host reads the updated `state.sessionName` from the replacement snapshot when
+                // it publishes `session_status { cause: "rename" }`.
+                | "session_info_changed"
                 | "question_resolved"
                 | "question_updated"
                 | "auto_retry_start"
@@ -917,6 +920,7 @@ mod tests {
     fn replacement_and_question_records_carry_snapshot_not_regular_events() {
         for kind in [
             "session_replaced",
+            "session_info_changed",
             "question_resolved",
             "question_updated",
             "auto_retry_start",

@@ -154,11 +154,34 @@ impl MemoryRecallWiring {
         Self::with_corpus_cache(options, cache)
     }
 
+    /// `new` sharing the caller's `WakeReporter`, so a notice reported through it (the
+    /// session-model notice at child start) shares the once-per-session slot with the sidecar's
+    /// unavailable notices and is cleared by `forget` at session shutdown.
+    pub fn with_wake_reporter(
+        options: MemoryRecallWiringOptions,
+        wake_reporter: Arc<crate::sidecar_wake_log::WakeReporter>,
+    ) -> Arc<Self> {
+        let cache = create_shared_recall_corpus_cache(Some(options.warn.clone()));
+        Self::with_corpus_cache_and_wake_reporter(options, cache, wake_reporter)
+    }
+
     /// `new` with the corpus cache supplied (pin `options.createCorpusCache`): tests substitute one
     /// whose pending term-store save they control.
     pub fn with_corpus_cache(
         options: MemoryRecallWiringOptions,
         corpus_cache: RecallCorpusCache,
+    ) -> Arc<Self> {
+        Self::with_corpus_cache_and_wake_reporter(
+            options,
+            corpus_cache,
+            Arc::new(crate::sidecar_wake_log::WakeReporter::new()),
+        )
+    }
+
+    fn with_corpus_cache_and_wake_reporter(
+        options: MemoryRecallWiringOptions,
+        corpus_cache: RecallCorpusCache,
+        wake_reporter: Arc<crate::sidecar_wake_log::WakeReporter>,
     ) -> Arc<Self> {
         let settings = options.resolve_settings.clone();
         let project_scope = Arc::new(crate::project_memory_nudge::ProjectMemoryScope::new(
@@ -194,7 +217,7 @@ impl MemoryRecallWiring {
             tool_args: Mutex::new(ToolArgWindow::new()),
             recall_settings: Mutex::new(BTreeMap::new()),
             sidecar_owner,
-            wake_reporter: Arc::new(crate::sidecar_wake_log::WakeReporter::new()),
+            wake_reporter,
         })
     }
 

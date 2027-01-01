@@ -668,6 +668,7 @@ mod tests {
                 error_message: None,
                 thought_signature: None,
                 namespace: None,
+                open_ai_completions_google_thought_signature: None,
             }),
         ])));
         let context = Context {
@@ -767,6 +768,7 @@ mod tests {
                     error_message: None,
                     thought_signature: None,
                     namespace: None,
+                    open_ai_completions_google_thought_signature: None,
                 }),
             ]))),
             Message::ToolResult(ToolResultMessage {
@@ -814,6 +816,7 @@ mod tests {
                 error_message: Some("Tool call was truncated mid-arguments".into()),
                 thought_signature: None,
                 namespace: None,
+                open_ai_completions_google_thought_signature: None,
             }),
         ])))
     }
@@ -900,6 +903,7 @@ mod tests {
                 error_message: None,
                 thought_signature: None,
                 namespace: None,
+                open_ai_completions_google_thought_signature: None,
             }),
         ])));
         let base_context = Context {

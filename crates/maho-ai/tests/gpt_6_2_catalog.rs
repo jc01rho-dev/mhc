@@ -73,14 +73,19 @@ fn fast_and_ultrafast_rows_are_priced_service_tier_views_of_their_base() {
             assert!(!fast.name.is_empty() && fast.name.ends_with("Fast"));
         }
     }
-    let ultrafast = builtin("chatgpt-subscription", "gpt-6.2-sol-ultrafast");
-    assert_eq!(ultrafast.upstream_model_id.as_deref(), Some("gpt-6.2-sol"));
-    assert_eq!(
-        ultrafast.service_tier,
-        Some(ServiceTierPreference::Ultrafast)
-    );
-    assert_eq!(ultrafast.default_thinking_level, Some(L::Xhigh));
-    assert!(get_builtin_model("openai", "gpt-6.2-sol-ultrafast").is_err());
+    for base_id in ["gpt-6.2-astra", "gpt-6.2-sol"] {
+        let base = builtin("chatgpt-subscription", base_id);
+        let ultrafast = builtin("chatgpt-subscription", &format!("{base_id}-ultrafast"));
+        assert_eq!(ultrafast.upstream_model_id.as_deref(), Some(base_id));
+        assert_eq!(
+            ultrafast.service_tier,
+            Some(ServiceTierPreference::Ultrafast)
+        );
+        assert_eq!(ultrafast.default_thinking_level, Some(L::Xhigh));
+        assert_eq!(ultrafast.context_window, base.context_window);
+        assert_eq!(ultrafast.cost, base.cost);
+        assert!(get_builtin_model("openai", &format!("{base_id}-ultrafast")).is_err());
+    }
 }
 
 #[test]
@@ -88,6 +93,7 @@ fn the_effort_ladder_runs_low_to_max_and_off_clamps_to_low() {
     for (provider, id) in [
         ("openai", "gpt-6.2-astra"),
         ("openai", "gpt-6.2-sol"),
+        ("chatgpt-subscription", "gpt-6.2-astra-ultrafast"),
         ("chatgpt-subscription", "gpt-6.2-sol-ultrafast"),
         ("azure-openai-responses", "gpt-6.2-astra"),
     ] {
@@ -121,6 +127,7 @@ fn the_gpt_6_2_rows_opt_into_configuration_updates() {
     for (provider, id) in [
         ("openai", "gpt-6.2-astra"),
         ("openai", "gpt-6.2-sol-fast"),
+        ("chatgpt-subscription", "gpt-6.2-astra-ultrafast"),
         ("chatgpt-subscription", "gpt-6.2-sol-ultrafast"),
     ] {
         assert!(
