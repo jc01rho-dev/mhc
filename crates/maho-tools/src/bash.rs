@@ -110,12 +110,16 @@ impl BashOperations for LocalShellOperations {
                 command,
             );
             let command_from_stdin = invocation.stdin.is_some();
+            let mut env = options.env;
+            if let Some((name, value)) = &invocation.env {
+                crate::shell::put_shell_command_env(&mut env, name, value);
+            }
             let mut process = tokio::process::Command::new(&shell_config.shell);
             process.args(&invocation.args);
             process
                 .current_dir(cwd)
                 .env_clear()
-                .envs(options.env)
+                .envs(&env)
                 .stdin(if command_from_stdin {
                     std::process::Stdio::piped()
                 } else {
@@ -123,9 +127,6 @@ impl BashOperations for LocalShellOperations {
                 })
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped());
-            if let Some((name, value)) = &invocation.env {
-                process.env(name, value);
-            }
             #[cfg(unix)]
             process.process_group(0);
             #[cfg(windows)]

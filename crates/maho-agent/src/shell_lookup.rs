@@ -339,26 +339,27 @@ pub fn is_wsl_launcher(path: &str) -> bool {
     let normalized = normalized
         .strip_prefix(r"\\?\")
         .unwrap_or(normalized.as_str());
-    let (dir, file) = match normalized.rsplit_once('\\') {
-        Some(parts) => parts,
-        None => return false,
+    let segments: Vec<&str> = normalized
+        .split('\\')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    let Some((file, dir)) = segments.split_last() else {
+        return false;
     };
-    if file != "bash" && file != "bash.exe" {
+    if *file != "bash" && *file != "bash.exe" {
         return false;
     }
-    let dir = dir.trim_end_matches('\\');
-    if dir.ends_with(r"\microsoft\windowsapps") {
+    if dir.ends_with(&["microsoft", "windowsapps"]) {
         return true;
     }
-    let mut parts = dir.split('\\');
     matches!(
-        (parts.next(), parts.next(), parts.next(), parts.next()),
-        (Some(drive), Some(windows), Some(sub), None)
+        dir,
+        [drive, windows, sub]
             if drive.len() == 2
                 && drive.as_bytes()[0].is_ascii_alphabetic()
                 && drive.as_bytes()[1] == b':'
-                && windows == "windows"
-                && (sub == "system32" || sub == "sysnative")
+                && *windows == "windows"
+                && (*sub == "system32" || *sub == "sysnative")
     )
 }
 
@@ -644,8 +645,10 @@ mod tests {
             SYSTEM32_BASH,
             r"C:\Windows\System32\bash",
             r"\\?\C:\Windows\System32\bash.exe",
-            r"c:/windows/sysnative/bash.exe",
+            r"C:\Windows\\System32\bash.exe",
+            r"C:/windows/sysnative/bash.exe",
             r"C:\Windows\Sysnative\bash",
+            r"C:\Users\me\AppData\Local\Microsoft\\WindowsApps\\bash.exe",
         ] {
             assert!(is_wsl_launcher(launcher), "{launcher}");
         }

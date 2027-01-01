@@ -522,9 +522,13 @@ async fn can_replace_rather_than_inherit_the_default_shell_environment() {
 async fn uses_stdin_command_transport_for_legacy_wsl_bash_paths() {
     assert!(is_legacy_wsl_bash_path("C:\\Windows\\System32\\bash.exe"));
     assert!(is_legacy_wsl_bash_path("c:/windows/sysnative/bash.exe"));
+    assert!(is_legacy_wsl_bash_path("C:\\Windows\\System32\\bash"));
     // senpi#9822: the Store WSL app execution alias takes its command on stdin too.
     assert!(is_legacy_wsl_bash_path(
         "C:\\Users\\me\\AppData\\Local\\Microsoft\\WindowsApps\\bash.exe"
+    ));
+    assert!(is_legacy_wsl_bash_path(
+        "C:\\Users\\me\\AppData\\Local\\Microsoft\\WindowsApps\\bash"
     ));
     assert!(!is_legacy_wsl_bash_path("/bin/bash"));
 
@@ -553,6 +557,58 @@ async fn uses_stdin_command_transport_for_legacy_wsl_bash_paths() {
         assert_eq!(normal.command_transport, None);
         assert_eq!(normal.args, vec!["-c".to_string()]);
     }
+}
+
+/// senpi#9822: Git Bash and MSYS2 parse their command line again, so the command rides in
+/// `SENPI_SHELL_COMMAND` and is unset before it runs. A case-insensitive duplicate in the
+/// inherited environment must not survive beside it.
+#[cfg(unix)]
+#[tokio::test]
+async fn executes_an_env_transport_command_and_drops_a_case_insensitive_duplicate() {
+    let dir = unique_dir("envtransport");
+    let env =
+        env_for(&dir).with_shell_config(Some(maho_agent::harness::env::nodejs::ShellConfig {
+            shell: "/bin/bash".to_owned(),
+            args: vec![
+                "-c".to_owned(),
+                maho_agent::shell_lookup::RUN_COMMAND_FROM_ENV.to_owned(),
+            ],
+            command_transport: Some("env"),
+        }));
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let observed = seen.clone();
+    let result = env
+        .exec(
+            "printf 'env-ok|%s|%s' \"${SENPI_SHELL_COMMAND-unset}\" \"${senpi_shell_command-unset}\"",
+            Some(ShellExecOptions {
+                env: Some(serde_json::Map::from_iter([(
+                    "senpi_shell_command".to_string(),
+                    json!("stale"),
+                )])),
+                on_update: Some(std::sync::Arc::new(move |update, _| {
+                    let mut view = observed.lock().expect("view poisoned");
+                    *view = Some(
+                        maho_agent::harness::utils::output_capture::apply_shell_output_update(
+                            view.as_ref(),
+                            &update,
+                        ),
+                    );
+                    Box::pin(async { Ok(()) })
+                })),
+                ..Default::default()
+            }),
+            &bg_context(),
+        )
+        .await
+        .expect("exec");
+    assert_eq!(result.exit_code, 0);
+    let text = seen
+        .lock()
+        .expect("view poisoned")
+        .as_ref()
+        .map(|view| view.text.clone());
+    assert_eq!(text.as_deref(), Some("env-ok|unset|unset"));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

@@ -707,11 +707,13 @@ async fn local_bash_runs_an_env_transport_command_from_the_environment() {
             },
         ),
     );
+    let mut env: std::collections::BTreeMap<String, String> = maho_support::env_vars().collect();
+    env.insert("senpi_shell_command".to_owned(), "stale".to_owned());
     let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let captured = std::sync::Arc::clone(&output);
     let exit = operations
         .exec(
-            "printf 'env-ok'; printf '|%s|' \"${SENPI_SHELL_COMMAND-unset}\"",
+            "printf 'env-ok'; printf '|%s|%s|' \"${SENPI_SHELL_COMMAND-unset}\" \"${senpi_shell_command-unset}\"",
             std::path::Path::new("."),
             BashExecOptions {
                 on_data: std::sync::Arc::new(move |data, _| {
@@ -724,7 +726,7 @@ async fn local_bash_runs_an_env_transport_command_from_the_environment() {
                 redact_secrets_in_output: false,
                 signal: AbortSignal::default(),
                 timeout: None,
-                env: maho_support::env_vars().collect(),
+                env,
                 session_id: None,
             },
         )
@@ -733,7 +735,7 @@ async fn local_bash_runs_an_env_transport_command_from_the_environment() {
     assert_eq!(exit.exit_code, Some(0));
     assert_eq!(
         String::from_utf8_lossy(&output.lock().expect("output lock")),
-        "env-ok|unset|"
+        "env-ok|unset|unset|"
     );
 }
 #[test]
