@@ -30,7 +30,7 @@ fn pty_session_streams_raw_bytes_and_exit_code() {
 #[cfg(unix)]
 struct HeldOutputDir {
     dir: std::path::PathBuf,
-    keep: std::path::PathBuf,
+    keep: String,
 }
 
 #[cfg(unix)]
