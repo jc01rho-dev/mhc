@@ -105,7 +105,8 @@ impl ReaderThread {
             killed_at = Some(Instant::now());
         }
         // Release the callback before returning so a thread left behind cannot deliver a late chunk.
-        self.on_chunk
+        let _ = self
+            .on_chunk
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
