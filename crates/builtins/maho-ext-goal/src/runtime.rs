@@ -390,6 +390,7 @@ impl GoalRuntime {
                     monitor.reset_length_recovery_after_clean_stop(goal.as_ref(), messages);
                     monitor.reset_provider_retry_backoff();
                     monitor.last_turn_progress = (false, false);
+                    monitor.last_turn_new_tool_effect = false;
                     if let Some(goal) = goal
                         .as_ref()
                         .filter(|goal| goal.status == GoalStatus::Active)
@@ -412,6 +413,7 @@ impl GoalRuntime {
                             monitor.reset_ask_user_wait_wakes();
                         }
                         monitor.last_turn_progress = (tool_effect.progress, human_input);
+                        monitor.last_turn_new_tool_effect = tool_effect.new_effect;
                         let answered_monitor_wake = monitor.awaiting_monitor_wake_reply
                             || messages
                                 .iter()

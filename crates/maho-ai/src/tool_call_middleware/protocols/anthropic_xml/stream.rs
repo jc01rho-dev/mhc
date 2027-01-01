@@ -301,6 +301,7 @@ impl StreamParser for InvokeStreamParser {
                     error_message: None,
                     thought_signature: None,
                     namespace: None,
+                    open_ai_completions_google_thought_signature: None,
                 };
                 if let Ok(Value::Object(validated)) = validate_tool_arguments(&tool, &tool_call) {
                     recovered_arguments = Some(validated);

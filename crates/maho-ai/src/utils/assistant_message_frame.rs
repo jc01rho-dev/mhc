@@ -81,6 +81,12 @@ pub enum AssistantMessageFrame {
         arguments: Map<String, Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         thought_signature: Option<String>,
+        #[serde(
+            rename = "openAICompletionsGoogleThoughtSignature",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        open_ai_completions_google_thought_signature: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         namespace: Option<String>,
     },
@@ -194,6 +200,9 @@ fn clone_tool_call(tool_call: &ToolCall) -> ToolCall {
         error_message: None,
         thought_signature: tool_call.thought_signature.clone(),
         namespace: tool_call.namespace.clone(),
+        open_ai_completions_google_thought_signature: tool_call
+            .open_ai_completions_google_thought_signature
+            .clone(),
     }
 }
 
@@ -510,6 +519,9 @@ impl AssistantMessageFrameEncoder {
                     name: tool_call.name.clone(),
                     arguments: tool_call.arguments.clone(),
                     thought_signature: tool_call.thought_signature.clone(),
+                    open_ai_completions_google_thought_signature: tool_call
+                        .open_ai_completions_google_thought_signature
+                        .clone(),
                     namespace: tool_call.namespace.clone(),
                 }))
             }
@@ -844,6 +856,7 @@ pub fn reduce_assistant_message_frames<'a>(
                 name,
                 arguments,
                 thought_signature,
+                open_ai_completions_google_thought_signature,
                 namespace,
             } => {
                 if let (ContentBlock::ToolCall(block), state) = active_block(
@@ -857,6 +870,8 @@ pub fn reduce_assistant_message_frames<'a>(
                     block.name = name.clone();
                     block.arguments = arguments.clone();
                     block.thought_signature = thought_signature.clone();
+                    block.open_ai_completions_google_thought_signature =
+                        open_ai_completions_google_thought_signature.clone();
                     block.namespace = namespace.clone();
                     state.ended = true;
                 }
@@ -1139,6 +1154,7 @@ mod tests {
             name: "write_file".into(),
             arguments: obj(&[("path", json!("final.md")), ("lines", json!([3]))]),
             thought_signature: Some("thought".into()),
+            open_ai_completions_google_thought_signature: None,
             namespace: Some("files".into()),
         });
         let reduced = reduce_assistant_message_frames(&complete_frames)
@@ -1554,6 +1570,7 @@ mod tests {
                     name: "read".into(),
                     arguments: Map::new(),
                     thought_signature: Some("stale-tool".into()),
+                    open_ai_completions_google_thought_signature: Some("c3RhbGU=".into()),
                     namespace: Some("stale-namespace".into()),
                     ..ToolCall::default()
                 },
@@ -1564,6 +1581,7 @@ mod tests {
                 name: "read".into(),
                 arguments: Map::new(),
                 thought_signature: None,
+                open_ai_completions_google_thought_signature: None,
                 namespace: None,
             },
         ];
@@ -1597,6 +1615,7 @@ mod tests {
             name: "read".into(),
             arguments: obj(&[("path", json!("README.md"))]),
             thought_signature: Some("thought".into()),
+            open_ai_completions_google_thought_signature: Some("ZmluYWw=".into()),
             namespace: Some("files".into()),
             ..ToolCall::default()
         };
@@ -1605,13 +1624,13 @@ mod tests {
             .push(ContentBlock::ToolCall(tool_call.clone()));
 
         let mut encoder = AssistantMessageFrameEncoder::new();
-        frame(
+        let start = frame(
             &mut encoder,
             AssistantMessageEvent::Start {
                 partial: partial.clone(),
             },
         );
-        frame(
+        let tool_start = frame(
             &mut encoder,
             AssistantMessageEvent::ToolcallStart {
                 content_index: 0,
@@ -1634,9 +1653,14 @@ mod tests {
                 name: "read".into(),
                 arguments: obj(&[("path", json!("README.md"))]),
                 thought_signature: Some("thought".into()),
+                open_ai_completions_google_thought_signature: Some("ZmluYWw=".into()),
                 namespace: Some("files".into()),
             }
         );
+        let reduced = reduce_assistant_message_frames([&start, &tool_start, &end])
+            .unwrap()
+            .unwrap();
+        assert_eq!(reduced.content, vec![ContentBlock::ToolCall(tool_call)]);
     }
 
     #[test]
@@ -1675,6 +1699,7 @@ mod tests {
                 name: "lookup".into(),
                 arguments: obj(&[("query", json!("pi"))]),
                 thought_signature: None,
+                open_ai_completions_google_thought_signature: None,
                 namespace: None,
             },
             AssistantMessageFrame::TextEnd {
