@@ -978,6 +978,10 @@ fn given_a_tip_equal_to_the_base_when_validated_then_it_reports_no_changes() {
 const SHRINK_LEDGER: &str = "notes/facts/2026-12.md";
 const SHRINK_OTHER: &str = "notes/topic.md";
 
+/// One cleanup case: its name, the ledger lines before the run, and the notes it wrote.
+#[allow(clippy::type_complexity)]
+type ShrinkCleanupCase = (&'static str, Vec<String>, Vec<(&'static str, Vec<String>)>);
+
 fn shrink_facts(from: usize, to: usize) -> Vec<String> {
     (from..to)
         .map(|index| format!("- [2026-12-24] fact number {index}"))
@@ -1231,7 +1235,7 @@ fn given_a_cleanup_that_keeps_most_lines_when_validated_then_it_is_kept() {
             }
         })
         .collect();
-    let cases: Vec<(&str, Vec<String>, Vec<(&str, Vec<String>)>)> = vec![
+    let cases: Vec<ShrinkCleanupCase> = vec![
         (
             "repeated lines are merged",
             repeated_before,
