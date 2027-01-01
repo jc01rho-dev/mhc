@@ -28,6 +28,9 @@ thread_local! {
 
 tokio::task_local! {
     static EXTENSION_EVENT_SIGNAL: maho_ext_api::AbortSignal;
+    /// senpi `_extensionEventResponseId` (senpi#10148): the response the `message_update` being dispatched came
+    /// from, bound to that dispatch's task so a nested event or another task never reads it.
+    static EXTENSION_EVENT_RESPONSE_ID: Option<u64>;
     static EXTENSION_COMPACTION_PREPARATION: maho_ext_api::CompactionPreparationDetails;
     static NESTED_TOOL_SCOPE: (String, Arc<Mutex<crate::session_record::NestedCallRecorder>>, Arc<AtomicU64>);
     static NESTED_TOOL_QUEUE_HELD: bool;
@@ -1236,9 +1239,6 @@ struct AgentSessionState {
     /// (senpi#6524). Written right before a request starts, so the answering model reads them.
     model_switch_markers: crate::model_switch_marker::PendingModelSwitchMarkers,
     extension_event_signal: Option<maho_ext_api::AbortSignal>,
-    /// senpi `_extensionEventResponseId` (senpi#10148): the response the extension event being dispatched came
-    /// from, while a `message_update` handler runs.
-    extension_event_response_id: Option<u64>,
     /// The context signal of each extension command still running, by invocation. A user abort
     /// fires them; a command runs before any turn exists, so no turn signal reaches it.
     extension_command_signals: BTreeMap<String, maho_ext_api::AbortSignal>,
@@ -3572,7 +3572,10 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
         let Ok(session) = self.session() else {
             return false;
         };
-        let response_id = session.state().extension_event_response_id;
+        let response_id = EXTENSION_EVENT_RESPONSE_ID
+            .try_with(|id| *id)
+            .ok()
+            .flatten();
         response_id.is_some_and(|id| session.agent.end_response(id))
     }
     fn abort(&self, source: Option<maho_ext_api::AbortSource>) {
@@ -6561,7 +6564,6 @@ impl AgentSession {
             pending_custom_messages: Vec::new(),
             model_switch_markers: crate::model_switch_marker::PendingModelSwitchMarkers::default(),
             extension_event_signal: None,
-            extension_event_response_id: None,
             extension_command_signals: BTreeMap::new(),
             compaction_extension_signal: None,
             branch_summary_abort_controller: None,
@@ -7950,14 +7952,12 @@ impl AgentSession {
                 parent_tool_call_id: parent_tool_call_id.clone(),
             },
         };
-        if response_id.is_some() {
-            self.state().extension_event_response_id = response_id;
-        }
+        // senpi `_extensionEventResponseId` (senpi#10148): bound to this dispatch's task only, so a nested event
+        // or another task's extension command never sees the response this update came from.
         // Boxed so the runner's `emit` state machine is not inlined into every caller's future.
-        let result = Box::pin(runner.emit(extension_event)).await;
-        if response_id.is_some() {
-            self.state().extension_event_response_id = None;
-        }
+        let result = EXTENSION_EVENT_RESPONSE_ID
+            .scope(response_id, Box::pin(runner.emit(extension_event)))
+            .await;
         if let Err(error) = result {
             self.emit(AgentSessionEvent::ContinuationError {
                 error_message: error.to_string(),

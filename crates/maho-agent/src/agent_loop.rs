@@ -1043,6 +1043,19 @@ struct ResponseEndState {
     partial: bool,
     /// The partial message holds a tool call: an action the model meant, so the response is left to finish.
     tool_call: bool,
+    /// A stream rule already ended this response: one verdict per response.
+    ended: bool,
+}
+
+/// Clears the loop's open response when the stream ends, including when the future is cancelled or panics.
+struct ResponseOpenGuard<'a>(&'a Option<crate::internal_events::ResponseOpenCallback>);
+
+impl Drop for ResponseOpenGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(callback) = self.0 {
+            callback(None);
+        }
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -1088,23 +1101,23 @@ async fn stream_assistant_response(
     // senpi `onResponseOpen` (senpi#10148): a stream rule may end this response as a completed reply while the
     // run it belongs to goes on.
     let response_end_state: Arc<Mutex<ResponseEndState>> = Arc::default();
+    let _response_open_guard = ResponseOpenGuard(&config.on_response_open);
     if let Some(on_response_open) = config.on_response_open.as_ref() {
         let controller = request_abort_controller.clone();
         let state = Arc::clone(&response_end_state);
         let tool_results = Arc::clone(&provider_tool_results);
         on_response_open(Some(Arc::new(move || {
             // A call whose arguments are still arriving is an action the model meant: that response is left to finish.
-            if controller.signal().aborted() {
+            if !lock(&tool_results).is_empty() || controller.signal().aborted() {
                 return false;
             }
             {
-                let state = lock(&state);
-                if !state.partial || state.tool_call {
+                let mut state = lock(&state);
+                if !state.partial || state.tool_call || state.ended {
                     return false;
                 }
-            }
-            if !lock(&tool_results).is_empty() {
-                return false;
+                // One verdict per response: a second caller finds it already ended.
+                state.ended = true;
             }
             controller.abort(Some(ResponseEndedError.into_abort_reason()));
             true
@@ -1308,7 +1321,17 @@ async fn stream_assistant_response(
                         response_timing.started();
                         context.messages.push(assistant_event(partial));
                         added_partial = true;
-                        lock(&response_end_state).partial = true;
+                        {
+                            let mut state = lock(&response_end_state);
+                            state.partial = true;
+                            if partial
+                                .content
+                                .iter()
+                                .any(|block| matches!(block, ContentBlock::ToolCall(_)))
+                            {
+                                state.tool_call = true;
+                            }
+                        }
                         send_captured(
                             emit,
                             captured_sink,
@@ -1678,9 +1701,6 @@ async fn stream_assistant_response(
         }
     };
 
-    if let Some(on_response_open) = config.on_response_open.as_ref() {
-        on_response_open(None);
-    }
     if let Some(watch) = silence_watch
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())

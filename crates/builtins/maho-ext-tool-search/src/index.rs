@@ -53,20 +53,28 @@ impl ToolSearchExtension {
                 Ok(())
             }));
         // senpi `registerToolSearchServiceForExtensionLoad` (senpi#9784): the extension load's runtime answers
-        // `pi.getToolSearchCatalog()` from this service's read-only snapshot.
-        let catalog_reader = service.clone();
-        api.runtime.bind_tool_search_catalog(Arc::new(move || {
-            catalog_reader
-                .try_lock()
-                .map(|service| {
-                    service
-                        .peek_catalog()
-                        .into_iter()
-                        .map(tool_search_catalog_entry)
-                        .collect()
-                })
-                .unwrap_or_default()
-        }));
+        // `pi.getToolSearchCatalog()` from a synchronous read-only snapshot, so a reader never waits on the
+        // service's async lock and holds no strong reference back to the runtime.
+        let catalog_snapshot = service
+            .try_lock()
+            .unwrap_or_else(|_| {
+                std::panic::panic_any(maho_ext_api::ExtensionFailure::new(
+                    "Tool-search service is busy at registration",
+                ))
+            })
+            .catalog_snapshot();
+        let catalog_actions = self.actions.clone();
+        api.runtime
+            .bind_tool_search_catalog(std::sync::Arc::new(move || {
+                let snapshot = catalog_snapshot
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone();
+                crate::service::catalog_documents(&snapshot, catalog_actions.as_ref())
+                    .into_iter()
+                    .map(tool_search_catalog_entry)
+                    .collect()
+            }));
         register_session_hooks(api, service.clone());
         // A retired generation's activator declines, so the current generation's activator answers.
         let lazy = service.clone();

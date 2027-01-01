@@ -1508,8 +1508,17 @@ async fn end_response_completes_the_reply_and_its_run_goes_on() {
     use std::sync::Mutex;
     let request_signals: Arc<Mutex<Vec<AbortSignal>>> = Arc::new(Mutex::new(Vec::new()));
     let seen_signals = Arc::clone(&request_signals);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let call_count = Arc::clone(&calls);
     let stream_fn: StreamFn = Arc::new(move |_model, _context, options| {
         let stream = AssistantMessageEventStream::assistant();
+        if call_count.fetch_add(1, Ordering::SeqCst) > 0 {
+            stream.push(AssistantMessageEvent::Done {
+                reason: support::done_reason(StopReason::Stop),
+                message: assistant(vec![text_block("second answer")], StopReason::Stop),
+            });
+            return stream;
+        }
         let signal = options.and_then(|options| options.simple.stream.request.signal);
         if let Some(signal) = signal.clone() {
             seen_signals
@@ -1545,7 +1554,7 @@ async fn end_response_completes_the_reply_and_its_run_goes_on() {
         stream
     });
     let agent = agent_with(stream_fn);
-    let ended: Arc<Mutex<Vec<(u64, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let ended: Arc<Mutex<Vec<(u64, bool, bool)>>> = Arc::new(Mutex::new(Vec::new()));
     let ended_sink = Arc::clone(&ended);
     let subscriber = agent.clone();
     agent.subscribe(Arc::new(move |event, _signal| {
@@ -1555,14 +1564,18 @@ async fn end_response_completes_the_reply_and_its_run_goes_on() {
             if let AgentEvent::MessageUpdate { .. } = &event
                 && let Some(id) = subscriber.response_id()
             {
-                let ended = subscriber.end_response(id);
+                let first = subscriber.end_response(id);
+                // The response is still open and already ended: a second verdict changes nothing.
+                let second = subscriber.end_response(id);
                 ended_sink
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .push((id, ended));
+                    .push((id, first, second));
             }
         })
     }));
+    // Queued input runs after the ended reply: the run goes on instead of being aborted.
+    agent.follow_up(user_message("next"));
     agent.prompt(AgentPromptInput::text("hello")).await;
     let ended = ended
         .lock()
@@ -1570,8 +1583,13 @@ async fn end_response_completes_the_reply_and_its_run_goes_on() {
         .clone();
     assert_eq!(ended.len(), 1, "{ended:?}");
     assert!(ended[0].1, "the update ends the response: {ended:?}");
+    assert!(
+        !ended[0].2,
+        "an ended response cannot be ended twice: {ended:?}"
+    );
     // A late verdict about the ended response changes nothing.
     assert!(!agent.end_response(ended[0].0));
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "the follow-up runs");
     assert!(
         request_signals
             .lock()
@@ -1588,7 +1606,10 @@ async fn end_response_completes_the_reply_and_its_run_goes_on() {
         .collect();
     assert_eq!(
         replies,
-        vec![(StopReason::Stop, vec![text_block("answer")])]
+        vec![
+            (StopReason::Stop, vec![text_block("answer")]),
+            (StopReason::Stop, vec![text_block("second answer")]),
+        ]
     );
 }
 

@@ -23,11 +23,20 @@ struct FeedState {
     docs: Vec<ToolSearchDocument>,
     activate: FeederActivate,
 }
+/// The read-only catalog a `pi.getToolSearchCatalog()` reader sees (senpi#9784). Kept behind its own synchronous
+/// lock so a reader answers the live catalog even while another task holds the service's async lock.
+#[derive(Clone, Default)]
+pub struct CatalogSnapshot {
+    pub disposed: bool,
+    pub mcp_docs: Vec<ToolSearchDocument>,
+    pub extension_docs: Vec<ToolSearchDocument>,
+}
 pub struct ToolSearchService {
     runtime: ExtensionRuntime,
     actions: Arc<dyn ExtensionActions>,
     feeds: BTreeMap<ToolSearchSource, FeedState>,
     extension_docs: Vec<ToolSearchDocument>,
+    snapshot: Arc<std::sync::RwLock<CatalogSnapshot>>,
     registry_generation: u64,
     history_scanned_generation: Option<u64>,
     register_tool_search: Option<Arc<dyn Fn() -> Result<(), ExtensionFailure> + Send + Sync>>,
@@ -42,6 +51,7 @@ impl ToolSearchService {
             actions,
             feeds: BTreeMap::new(),
             extension_docs: vec![],
+            snapshot: Arc::new(std::sync::RwLock::new(CatalogSnapshot::default())),
             registry_generation: 0,
             history_scanned_generation: None,
             register_tool_search: None,
@@ -58,6 +68,27 @@ impl ToolSearchService {
         if self.disposed.is_none() {
             self.disposed = Some((session_id.to_owned(), reason.to_owned()));
         }
+        self.publish_snapshot();
+    }
+    /// Publishes what the read-only `getToolSearchCatalog` reader sees; callers hold `&mut self` under the async lock.
+    fn publish_snapshot(&self) {
+        let next = CatalogSnapshot {
+            disposed: self.disposed.is_some(),
+            mcp_docs: self
+                .feeds
+                .get(&ToolSearchSource::Mcp)
+                .map(|feed| feed.docs.clone())
+                .unwrap_or_default(),
+            extension_docs: self.extension_docs.clone(),
+        };
+        *self
+            .snapshot
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = next;
+    }
+    /// The synchronous snapshot `pi.getToolSearchCatalog()` reads, free of this service's async lock.
+    pub fn catalog_snapshot(&self) -> Arc<std::sync::RwLock<CatalogSnapshot>> {
+        Arc::clone(&self.snapshot)
     }
     fn assert_live(&self) -> Result<(), ExtensionFailure> {
         match &self.disposed {
@@ -122,6 +153,7 @@ impl ToolSearchService {
     pub fn begin_session(&mut self) -> Result<(), ExtensionFailure> {
         self.assert_live()?;
         self.feeds.remove(&ToolSearchSource::Mcp);
+        self.publish_snapshot();
         self.registry_generation += 1;
         self.history_scanned_generation = None;
         self.refresh_extension_docs()?;
@@ -147,6 +179,7 @@ impl ToolSearchService {
                 activate,
             },
         );
+        self.publish_snapshot();
         self.registry_generation += 1;
         self.sync_tool_search_lifecycle()
     }
@@ -299,21 +332,12 @@ impl ToolSearchService {
     /// senpi `peekCatalog` (senpi#9784): a read-only catalog snapshot that never mutates state, registers
     /// `tool_search`, or changes active tools.
     pub fn peek_catalog(&self) -> Vec<ToolSearchDocument> {
-        if self.is_disposed() {
-            return Vec::new();
-        }
-        let extension_docs = match self.actions.get_all_tools() {
-            Ok(tools) => extension_documents(tools),
-            // Pre-bind runtimes cannot list tools yet; return whatever catalog docs are already known.
-            Err(_) => self.extension_docs.clone(),
-        };
-        self.feeds
-            .get(&ToolSearchSource::Mcp)
-            .into_iter()
-            .flat_map(|feed| feed.docs.iter())
-            .chain(&extension_docs)
-            .cloned()
-            .collect()
+        let snapshot = self
+            .snapshot
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        catalog_documents(&snapshot, self.actions.as_ref())
     }
     fn refresh_extension_docs(&mut self) -> Result<(), ExtensionFailure> {
         let docs = extension_documents(self.actions.get_all_tools()?);
@@ -321,6 +345,7 @@ impl ToolSearchService {
             return Ok(());
         }
         self.extension_docs = docs;
+        self.publish_snapshot();
         self.registry_generation += 1;
         self.sync_tool_search_lifecycle()
     }
@@ -346,6 +371,26 @@ impl ToolSearchService {
         }
         actions.set_active_tools(current)
     }
+}
+/// senpi `peekCatalog` (senpi#9784): the read-only catalog a reader sees, from the snapshot and the lazy tools
+/// the runtime lists now (a pre-bind runtime keeps the docs the snapshot already holds).
+pub fn catalog_documents(
+    snapshot: &CatalogSnapshot,
+    actions: &dyn ExtensionActions,
+) -> Vec<ToolSearchDocument> {
+    if snapshot.disposed {
+        return Vec::new();
+    }
+    let extension_docs = match actions.get_all_tools() {
+        Ok(tools) => extension_documents(tools),
+        Err(_) => snapshot.extension_docs.clone(),
+    };
+    snapshot
+        .mcp_docs
+        .iter()
+        .chain(&extension_docs)
+        .cloned()
+        .collect()
 }
 /// The discoverable extension tools a runtime lists, sorted by name like senpi's `extensionDocuments`.
 fn extension_documents(tools: Vec<ToolInfo>) -> Vec<ToolSearchDocument> {

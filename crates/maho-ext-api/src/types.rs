@@ -6389,11 +6389,14 @@ impl ExtensionRuntime {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .read_classifiers
-            .retain(|(id, _)| !owned.contains(id));
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.read_classifiers.retain(|(id, _)| !owned.contains(id));
+            state.tool_search_catalog = None;
+        }
     }
     pub fn registration_checkpoint(&self) -> RuntimeRegistrationCheckpoint {
         RuntimeRegistrationCheckpoint(
@@ -6572,6 +6575,7 @@ impl ExtensionRuntime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.stale.get_or_insert_with(|| message.into());
+        state.tool_search_catalog = None;
         state.read_classifiers.clear();
         state.memory_reporters.clear();
         state.pending_providers.clear();
