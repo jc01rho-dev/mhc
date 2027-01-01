@@ -141,10 +141,11 @@ impl LoginDialogComponent {
         self.live_hint = Some(self.content.len() - 1);
     }
 
-    /// Content that clears the dialog also drops any tracked live hint with it.
+    /// Content that clears the dialog also drops any tracked live hint and open prompt rows with it.
     fn reset_content(&mut self) {
         self.content.clear();
         self.live_hint = None;
+        self.open_prompt_rows = None;
     }
 
     /// Adds a prompt's rows above its input and remembers them while the prompt waits, for `replace_content`.
@@ -182,7 +183,7 @@ impl LoginDialogComponent {
         let Some(open_rows) = open_rows else {
             return;
         };
-        self.content.extend(open_rows);
+        self.add_open_prompt_rows(open_rows);
         self.content.push(Slot::Input);
         if let Some(hint) = hint {
             self.content.push(hint);
@@ -580,6 +581,40 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    /// senpi test/suite/regressions/5433-extension-oauth-prompt-input.test.ts: a second step arriving while the
+    /// prompt is still open must keep it too, replacing the first step's rows instead of losing the prompt.
+    #[test]
+    fn a_second_step_that_arrives_while_a_prompt_is_open_keeps_the_prompt_visible_and_answerable() {
+        let mut dialog = dialog(Rc::new(|_| Ok::<(), String>(())));
+        let mut paste =
+            dialog.show_prompt("Paste the code:", Some("https://example.invalid/manual"));
+        dialog.show_details(&["Sign in below.".to_owned()]);
+        dialog.show_auth("https://example.invalid/login", None);
+        dialog.handle_input("code-value");
+        let lines = dialog.render(120);
+        let output = lines.join("\n");
+        assert!(output.contains("https://example.invalid/login"), "{output}");
+        assert!(!output.contains("Sign in below."), "{output}");
+        assert!(output.contains("Paste the code:"), "{output}");
+        assert!(
+            output.find("https://example.invalid/login") < output.find("Paste the code:"),
+            "the latest step lands above the prompt: {output}"
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains("code-value"))
+                .count(),
+            1,
+            "one rendered input: {output}"
+        );
+        dialog.handle_input("\r");
+        assert_eq!(
+            paste.try_recv().expect("the prompt is answered"),
+            "code-value"
+        );
     }
 
     #[test]

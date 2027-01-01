@@ -277,33 +277,43 @@ pub async fn watch_inbox(
     let (arming_done_tx, arming_done) = tokio::sync::watch::channel(false);
     let arming = tokio::spawn(async move {
         let seen = confirm_arm(&sentinel_path, &mut confirmed, &arm_stopped).await;
-        arming_done_tx.send_replace(true);
-        if arm_stopped.load(std::sync::atomic::Ordering::SeqCst) {
-            return;
-        }
-        match seen {
-            Ok(false) => {
-                match poll_inbox(
-                    poll_directory,
-                    poll_change,
-                    poll_error.clone(),
-                    poll_stopped.clone(),
-                )
-                .await
-                {
-                    Ok(handle) => {
-                        if poll_stopped.load(std::sync::atomic::Ordering::SeqCst) {
-                            handle.abort();
-                        } else {
-                            *lock(&arm_poll_task) = Some(handle);
+        if !arm_stopped.load(std::sync::atomic::Ordering::SeqCst) {
+            match seen {
+                Ok(false) => {
+                    match poll_inbox(
+                        poll_directory,
+                        poll_change,
+                        poll_error.clone(),
+                        poll_stopped.clone(),
+                    )
+                    .await
+                    {
+                        Ok(handle) => {
+                            let mut slot = lock(&arm_poll_task);
+                            if poll_stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                                handle.abort();
+                            } else {
+                                *slot = Some(handle);
+                            }
+                        }
+                        Err(error) => {
+                            if !poll_stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                                poll_error(error);
+                            }
                         }
                     }
-                    Err(error) => poll_error(error),
                 }
+                Err(error) => {
+                    if !arm_stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                        arm_error(error);
+                    }
+                }
+                Ok(true) => {}
             }
-            Err(error) => arm_error(error),
-            Ok(true) => {}
         }
+        // The poll's baseline is read before `armed` settles and the arming task ends here, so a caller that
+        // removes the inbox after `stopped()` cannot race the baseline read either.
+        arming_done_tx.send_replace(true);
     });
     let mut armed_rx = confirm_rx;
     let armed: BoxFuture<'static, ()> = Box::pin(async move {
@@ -331,8 +341,17 @@ pub async fn watch_inbox(
     })
 }
 
+/// The directory's mtime and sorted entry names. Comparing both catches a create or remove that landed in the
+/// same coarse timestamp tick as the previous check (ext4/tmpfs before multigrain timestamps), while the mtime
+/// still catches a change that leaves the names alone.
+#[derive(PartialEq, Eq)]
+struct InboxDirectoryState {
+    modified: std::time::SystemTime,
+    entries: Vec<std::ffi::OsString>,
+}
+
 /// The fallback for a watch that never confirmed. A directory's mtime changes whenever an entry is
-/// created, renamed into it or removed, so each changed mtime is reported as one `on_change`. The baseline
+/// created, renamed into it or removed, so each changed state is reported as one `on_change`. The baseline
 /// is read after the arming sentinel is gone and before `armed` settles; the pass the caller requests
 /// then covers anything older. A failed check is reported once and ends the poll.
 async fn poll_inbox(
@@ -341,7 +360,7 @@ async fn poll_inbox(
     on_error: Arc<dyn Fn(String) + Send + Sync>,
     stopped: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<tokio::task::AbortHandle, String> {
-    let last = directory_modified(&directory).await?;
+    let last = inbox_directory_state(&directory).await?;
     let task = tokio::spawn(async move {
         let mut last = last;
         loop {
@@ -349,7 +368,11 @@ async fn poll_inbox(
             if stopped.load(std::sync::atomic::Ordering::SeqCst) {
                 break;
             }
-            match directory_modified(&directory).await {
+            let now = inbox_directory_state(&directory).await;
+            if stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            match now {
                 Ok(now) if now == last => {}
                 Ok(now) => {
                     last = now;
@@ -365,11 +388,24 @@ async fn poll_inbox(
     Ok(task.abort_handle())
 }
 
-async fn directory_modified(directory: &Path) -> Result<std::time::SystemTime, String> {
-    tokio::fs::metadata(directory)
+async fn inbox_directory_state(directory: &Path) -> Result<InboxDirectoryState, String> {
+    let metadata = tokio::fs::metadata(directory)
         .await
-        .and_then(|metadata| metadata.modified())
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+    let modified = metadata.modified().map_err(|error| error.to_string())?;
+    let mut entries = Vec::new();
+    let mut reader = tokio::fs::read_dir(directory)
+        .await
+        .map_err(|error| error.to_string())?;
+    while let Some(entry) = reader
+        .next_entry()
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        entries.push(entry.file_name());
+    }
+    entries.sort();
+    Ok(InboxDirectoryState { modified, entries })
 }
 
 async fn confirm_arm(
@@ -636,7 +672,7 @@ mod tests {
     }
 
     /// senpi test/suite/tui-endpoint-inbox-arm.test.ts "polls the inbox quietly when the watch never confirms":
-    /// an arm that never confirmed falls back to polling the inbox directory's mtime.
+    /// an arm that never confirmed falls back to polling the inbox directory's mtime and entries.
     #[tokio::test]
     async fn an_unconfirmed_watch_polls_the_inbox_directory() {
         let inbox = tempfile::tempdir().unwrap();
@@ -661,6 +697,68 @@ mod tests {
             .expect("the change sink is alive");
         handle.abort();
         assert!(errors.lock().unwrap().is_empty());
+    }
+
+    /// A failed check is reported once and ends the poll, even when the inbox directory is removed under it.
+    #[tokio::test]
+    async fn a_failed_inbox_poll_reports_once_and_ends() {
+        let inbox = tempfile::tempdir().unwrap();
+        let directory = inbox.path().to_path_buf();
+        let (errors_tx, mut errors_rx) = tokio::sync::mpsc::unbounded_channel();
+        let changes = Arc::new(Mutex::new(Vec::<()>::new()));
+        let change_sink = changes.clone();
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let handle = poll_inbox(
+            directory.clone(),
+            Arc::new(move || change_sink.lock().unwrap().push(())),
+            Arc::new(move |error| {
+                let _ = errors_tx.send(error);
+            }),
+            stopped.clone(),
+        )
+        .await
+        .unwrap();
+        std::fs::remove_dir_all(&directory).unwrap();
+        let error = tokio::time::timeout(std::time::Duration::from_secs(3), errors_rx.recv())
+            .await
+            .expect("the failed check is reported")
+            .expect("the error sink is alive");
+        assert!(!error.is_empty());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(1200), errors_rx.recv())
+                .await
+                .is_err(),
+            "the poll ends after reporting the failure once"
+        );
+        assert!(changes.lock().unwrap().is_empty());
+        handle.abort();
+    }
+
+    /// A stopped poll reports no change even when an entry lands afterwards.
+    #[tokio::test]
+    async fn a_stopped_inbox_poll_reports_no_change() {
+        let inbox = tempfile::tempdir().unwrap();
+        let (changed_tx, mut changed_rx) = tokio::sync::mpsc::unbounded_channel();
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let handle = poll_inbox(
+            inbox.path().to_path_buf(),
+            Arc::new(move || {
+                let _ = changed_tx.send(());
+            }),
+            Arc::new(|_| {}),
+            stopped.clone(),
+        )
+        .await
+        .unwrap();
+        stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+        std::fs::write(inbox.path().join("d-late"), "message").unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(1200), changed_rx.recv())
+                .await
+                .is_err(),
+            "a stopped poll reports nothing"
+        );
+        handle.abort();
     }
 
     #[test]

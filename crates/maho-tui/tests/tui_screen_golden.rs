@@ -5730,7 +5730,13 @@ mod alt_screen_controls {
             &alt.terminal.writes[before..]
         );
         // A second answer to an earlier placement arrives after the image was sent again.
+        let before_second = alt.terminal.writes.len();
         alt.key("\x1b_Gi=777;ENOENT: image not found\x1b\\");
+        assert!(
+            !alt.terminal.writes[before_second..].contains("\x1b_Ga=T"),
+            "a late answer does not send the image again: {:?}",
+            &alt.terminal.writes[before_second..]
+        );
         assert!(inputs.borrow().is_empty(), "{:?}", inputs.borrow());
     }
 
@@ -5804,6 +5810,35 @@ mod alt_screen_controls {
             alt.terminal
                 .writes
                 .contains("\x1b_Ga=d,d=I,i=600,q=2\x1b\\")
+        );
+    }
+
+    /// The offscreen decoded-image quota is 16 MiB: two 8 MiB images stay, a third evicts the oldest.
+    #[test]
+    fn evicts_offscreen_kitty_images_at_the_sixteen_megabyte_decoded_quota() {
+        let mut alt = Alt::new(20, 1);
+        let images: Vec<String> = (0..4)
+            .map(|index| kitty_line(660 + index, 2, 1, 2048, 1024, "AAAA"))
+            .collect();
+        let count = images.len();
+        alt.tui.set_layout_root(Some(primary(lines(images))));
+        start_with_images(&mut alt, ImageProtocol::Kitty);
+        for step in 1..count {
+            alt.tui.scroll_by(1);
+            alt.render();
+            if step < 3 {
+                assert!(
+                    !alt.terminal
+                        .writes
+                        .contains("\x1b_Ga=d,d=I,i=660,q=2\x1b\\"),
+                    "two offscreen images fit the quota: step {step}"
+                );
+            }
+        }
+        assert!(
+            alt.terminal
+                .writes
+                .contains("\x1b_Ga=d,d=I,i=660,q=2\x1b\\")
         );
     }
 
