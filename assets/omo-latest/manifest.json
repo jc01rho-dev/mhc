@@ -5554,14 +5554,14 @@
     "github": [
       {
         "path": "SKILL.md",
-        "bytes": 16848,
-        "sha256": "213abf1eb24096fee90fcb002639938d67178c165e0444b9372b087a979a8acf",
+        "bytes": 19100,
+        "sha256": "25ef2f287c7d7c77a52adf53b0c7ba00447c2db987fb60d5890bcadcdbf4bc46",
         "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/SKILL.md (SUL-1.0; local edit: line 3 names the git-master skill)"
       },
       {
         "path": "references/branch-rules.md",
-        "bytes": 7335,
-        "sha256": "7056603b08cd44be9ec648ed55866e3423990fcef55ad1d6cc7ca6e2c561735a",
+        "bytes": 7383,
+        "sha256": "d4bdc4461069013b70b801c141718b70a6baeaa9afd955f628d1228dfc0ffd43",
         "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/references/branch-rules.md (SUL-1.0)"
       },
       {
@@ -5590,8 +5590,8 @@
       },
       {
         "path": "references/workflows.md",
-        "bytes": 7668,
-        "sha256": "2bd4ba7ec4e86af676298b4795576a35deccb75714c87d850ca3c7b01f9f8329",
+        "bytes": 7678,
+        "sha256": "56c574c2d62fbf45149be11c9a85e65d448a21e74d6a05d4902c0e5ca44b5f95",
         "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/references/workflows.md (SUL-1.0)"
       },
       {
@@ -6196,8 +6196,8 @@
       },
       {
         "path": "scripts/src/wire.ts",
-        "bytes": 8376,
-        "sha256": "252bf257648049d9d282dfefe5c254f4e6dabdf82f0c76f37361d1c3389eef63",
+        "bytes": 8672,
+        "sha256": "641098d92dfceb2bd250d2d11cf037cb61f4ff7c3b93fca21cd8a8448a356bd4",
         "source": "omo@f266518aa656bc0cd2ba5bf1bcfa2a673f36d94 (v5.1.101):packages/shared-skills/skills/github/scripts/src/wire.ts (SUL-1.0)"
       },
       {
