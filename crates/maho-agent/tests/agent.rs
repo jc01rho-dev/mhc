@@ -1567,6 +1567,11 @@ async fn end_response_completes_the_reply_and_its_run_goes_on() {
                 let first = subscriber.end_response(id);
                 // The response is still open and already ended: a second verdict changes nothing.
                 let second = subscriber.end_response(id);
+                if first {
+                    // Input queued while the reply streams runs after the ended reply: the run goes on
+                    // instead of being aborted.
+                    subscriber.follow_up(user_message("next"));
+                }
                 ended_sink
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1574,8 +1579,6 @@ async fn end_response_completes_the_reply_and_its_run_goes_on() {
             }
         })
     }));
-    // Queued input runs after the ended reply: the run goes on instead of being aborted.
-    agent.follow_up(user_message("next"));
     agent.prompt(AgentPromptInput::text("hello")).await;
     let ended = ended
         .lock()
