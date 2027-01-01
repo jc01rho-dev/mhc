@@ -41,6 +41,12 @@ impl Corpus {
     }
 
     pub(super) fn search(&self, options: &GrepOptions) -> GrepResult {
+        crate::test_stats::search(options, &CancelToken::new(options.timeout_ms)).unwrap()
+    }
+
+    /// Search without taking the shared test gate; perf tests hold the exclusive
+    /// side so no other test's search can touch the counters while measuring.
+    pub(super) fn search_unlocked(&self, options: &GrepOptions) -> GrepResult {
         search(options, &CancelToken::new(options.timeout_ms)).unwrap()
     }
 }

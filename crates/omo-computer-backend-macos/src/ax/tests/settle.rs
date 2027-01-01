@@ -168,6 +168,44 @@ fn macos_notification_banner_fingerprint_and_unavailable_when_absent() {
     assert_eq!(banner.arrived_at_ms, 40, "the AXWindowCreated time");
 }
 
+/// Without the process start, a pid says nothing about the process: every notification read asks
+/// the server's kept set again instead of trusting the cache, so a restarted surface that reuses
+/// a pid still gets its own observer.
+#[test]
+fn the_notification_surface_rechecks_its_observer_on_every_read() {
+    let mut fake = FakeAx::default();
+    fake.bundles
+        .insert("com.apple.notificationcenterui".into(), 900);
+    fake.apps.insert(900, 9_000);
+    fake.add(9_000, node("AXApplication"), vec![9_001]);
+    fake.add(9_001, node("AXWindow"), Vec::new());
+    let mut ax = MacAx::new(fake);
+    ax.notifications().expect("surface");
+    ax.notifications().expect("surface");
+    assert_eq!(ax.server().observed, vec![900, 900]);
+}
+
+/// A `None` start is never a cache hit, even for a pid already observed with a known start: the
+/// AX thread must see the request again and decide by `process::start` whether the pid was
+/// reused by another process.
+#[test]
+fn a_none_start_never_hits_the_observed_cache() {
+    let mut fake = window_with(node("AXTextField"));
+    // The notification surface runs under the same pid as the observed window's app.
+    fake.bundles
+        .insert("com.apple.notificationcenterui".into(), 70);
+    let mut ax = MacAx::new(fake);
+    ax.busy("7")
+        .expect("registers the app's observer with its process start");
+    assert_eq!(ax.server().observed, vec![70]);
+    ax.notifications().expect("surface");
+    assert_eq!(
+        ax.server().observed,
+        vec![70, 70],
+        "the None start asks the AX thread again instead of trusting the cached start"
+    );
+}
+
 #[test]
 fn failed_observer_registration_is_retried() {
     let mut fake = window_with(node("AXTextField"));

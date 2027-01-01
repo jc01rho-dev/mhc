@@ -188,6 +188,7 @@ async fn collected_templates_reach_the_session_through_the_cache_round_trip() {
     };
     let root = tempfile::tempdir().unwrap();
     let collected = McpCachedServerCatalog {
+        folder_free_hash: None,
         modern: false,
         config_hash: "hash".into(),
         credential_identity: None,
@@ -311,6 +312,7 @@ async fn unconnected_server_without_cache_does_not_log_filter_warning() {
 async fn cached_server_filtered_to_zero_still_logs_server_name_warning() {
     let root = tempfile::tempdir().unwrap();
     let cached = McpCachedServerCatalog {
+        folder_free_hash: None,
         modern: false,
         config_hash: "hash".into(),
         credential_identity: None,
@@ -347,6 +349,7 @@ async fn cached_server_filtered_to_zero_still_logs_server_name_warning() {
 
 fn cached_tool(tool: &str) -> McpCachedServerCatalog {
     McpCachedServerCatalog {
+        folder_free_hash: None,
         modern: false,
         config_hash: "hash".into(),
         credential_identity: None,

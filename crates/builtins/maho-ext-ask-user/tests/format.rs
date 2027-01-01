@@ -34,7 +34,7 @@ fn variant_machine_details() {
                 "q1".into(),
                 QuestionAnswer {
                     selected: vec!["A".into(), "B".into()],
-                    text: Some("ignored".into()),
+                    text: None,
                 },
             ),
             (
@@ -66,6 +66,80 @@ fn variant_machine_details() {
     assert_eq!(claude["freeText"], "comment");
     assert_eq!(claude["questions"][0]["multiSelect"], true);
 }
+/// senpi#8211: a note typed after ticking options reaches the model beside the picks instead of
+/// being dropped; a single-select pick still wins over typed text.
+#[test]
+fn multi_select_note_travels_beside_ticked_options_and_single_select_pick_wins() {
+    let questions = vec![
+        Question {
+            id: "q1".into(),
+            header: "Features".into(),
+            question: "Which features do you want to enable?".into(),
+            options: vec![
+                maho_ext_api::QuestionOption {
+                    label: "OAuth".into(),
+                    description: None,
+                },
+                maho_ext_api::QuestionOption {
+                    label: "API keys".into(),
+                    description: None,
+                },
+            ],
+            multi_select: true,
+        },
+        Question {
+            id: "q2".into(),
+            header: "Auth".into(),
+            question: "Which auth flow?".into(),
+            options: vec![maho_ext_api::QuestionOption {
+                label: "OAuth".into(),
+                description: None,
+            }],
+            multi_select: false,
+        },
+    ];
+    let response = QuestionResponse {
+        status: QuestionStatus::Answered,
+        answers: BTreeMap::from([
+            (
+                "q1".into(),
+                QuestionAnswer {
+                    selected: vec!["OAuth".into(), "API keys".into()],
+                    text: Some("SSO later".into()),
+                },
+            ),
+            (
+                "q2".into(),
+                QuestionAnswer {
+                    selected: vec!["OAuth".into()],
+                    text: Some("stale draft".into()),
+                },
+            ),
+        ]),
+        comment: None,
+        unanswered: vec![],
+        auto_resolved_after_ms: None,
+        cancel_origin: None,
+        resolved_by: None,
+    };
+    assert_eq!(
+        format_result_text(&response, &questions, false),
+        "Features: OAuth, API keys; SSO later\nAuth: OAuth"
+    );
+    let claude = format_result_details(AskUserVariant::Claude, &response, &questions);
+    assert_eq!(
+        claude["answers"]["Which features do you want to enable?"],
+        "OAuth, API keys; SSO later"
+    );
+    assert_eq!(claude["answers"]["Which auth flow?"], "OAuth");
+    let codex = format_result_details(AskUserVariant::Codex, &response, &questions);
+    assert_eq!(
+        codex["answers"]["q1"],
+        json!({"answers":["OAuth","API keys","SSO later"]})
+    );
+    assert_eq!(codex["answers"]["q2"], json!({"answers":["OAuth"]}));
+}
+
 #[test]
 fn required_no_answer_refuses_gated_action_and_marks_drafts_unanswered() {
     let response = QuestionResponse {
@@ -360,4 +434,55 @@ fn a_typed_message_never_gates_a_required_call() {
             "{rendered}"
         );
     }
+}
+
+/// senpi#8211: a note that only repeats a ticked option is sent once; the same dedup the submit
+/// summary renders (`note_beside_picks`).
+#[test]
+fn multi_select_note_that_repeats_a_tick_is_sent_once() {
+    let questions = vec![Question {
+        id: "q1".into(),
+        header: "Features".into(),
+        question: "Which features do you want to enable?".into(),
+        options: vec![
+            maho_ext_api::QuestionOption {
+                label: "OAuth".into(),
+                description: None,
+            },
+            maho_ext_api::QuestionOption {
+                label: "API keys".into(),
+                description: None,
+            },
+        ],
+        multi_select: true,
+    }];
+    let response = QuestionResponse {
+        status: QuestionStatus::Answered,
+        answers: BTreeMap::from([(
+            "q1".into(),
+            QuestionAnswer {
+                selected: vec!["OAuth".into(), "API keys".into()],
+                text: Some("OAuth".into()),
+            },
+        )]),
+        comment: None,
+        unanswered: vec![],
+        auto_resolved_after_ms: None,
+        cancel_origin: None,
+        resolved_by: None,
+    };
+    assert_eq!(
+        format_result_text(&response, &questions, false),
+        "Features: OAuth, API keys"
+    );
+    let claude = format_result_details(AskUserVariant::Claude, &response, &questions);
+    assert_eq!(
+        claude["answers"]["Which features do you want to enable?"],
+        "OAuth, API keys"
+    );
+    let codex = format_result_details(AskUserVariant::Codex, &response, &questions);
+    assert_eq!(
+        codex["answers"]["q1"],
+        json!({"answers": ["OAuth", "API keys"]})
+    );
 }

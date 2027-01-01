@@ -91,6 +91,12 @@ fn quota_exhaustion_patterns() -> Vec<String> {
         "billing",
         "credits_required",
         "credits are required",
+        // Anthropic Console spend limits (senpi#3637): 400 invalid_request_error when an account
+        // or workspace hits its configured limit, and 429 rate_limit_error carrying
+        // details.error_code enforced_spend_limit_reached when the org hits its tier spend cap.
+        "enforced_spend_limit_reached",
+        r"reached your specified (?:workspace )?API usage limits",
+        r"reached your API usage limits",
     ]);
     patterns.extend(owned(USAGE_LIMIT_EXHAUSTION.markers));
     patterns.push(regex::escape(ANTHROPIC_THIRD_PARTY_BILLING_MARKER));
@@ -1605,6 +1611,22 @@ mod tests {
         assert!(!is_retryable_assistant_error(&error_message(
             credits_required
         )));
+    }
+
+    /// senpi#3637: Anthropic's three documented spend-limit refusals are terminal quota
+    /// exhaustion, so a spent key does not burn same-model retries.
+    #[test]
+    fn keeps_anthropic_spend_limit_errors_non_retryable() {
+        for message in [
+            r#"400 {"type":"error","error":{"type":"invalid_request_error","message":"You have reached your specified API usage limits. You will regain access on 2026-11-01 at 00:00 UTC."}}"#,
+            r#"400 {"type":"error","error":{"type":"invalid_request_error","message":"You have reached your specified workspace API usage limits. You will regain access on 2026-11-01 at 00:00 UTC."}}"#,
+            r#"429 {"type":"error","error":{"type":"rate_limit_error","message":"You have reached your API usage limits: your organization has crossed its monthly API usage threshold.","details":{"error_code":"enforced_spend_limit_reached"}}}"#,
+        ] {
+            assert!(
+                !is_retryable_assistant_error(&error_message(message)),
+                "{message}"
+            );
+        }
     }
 
     /// "classifies assistant error messages"
