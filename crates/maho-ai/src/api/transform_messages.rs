@@ -1057,7 +1057,7 @@ mod tests {
             panic!("tool call")
         };
         assert_eq!(replayed.open_ai_completions_google_thought_signature, None);
-        assert_eq!(replayed.thought_signature.as_deref(), Some("legacy"));
+        assert_eq!(replayed.thought_signature, None);
 
         // A tool-call block always preserves provider state (preserve_provider_state =
         // preserve_thinking || has_tool_calls), so preserve_thinking=false still replays; the
