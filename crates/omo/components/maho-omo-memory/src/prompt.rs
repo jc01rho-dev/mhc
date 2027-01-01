@@ -602,7 +602,7 @@ mod tests {
         input.flagged_agreements = &flagged;
         let result = handler.inject(Some(&input)).unwrap().unwrap();
         assert_eq!(result.system_prompt, plain.system_prompt);
-        assert!(result.message.content.contains("- Agreement NEEDS-HUMAN (broken x3): \"no force pushes\" Do not break it again this session; if the task needs it, stop and ask your person."));
+        assert!(result.message.content.contains("- Agreement NEEDS-HUMAN (recorded x3): \"no force pushes\" If the task conflicts with this entry, stop and ask your person."));
         assert!(
             !plain
                 .message

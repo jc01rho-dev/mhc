@@ -103,6 +103,7 @@ fn parse_batch(
             error_message: None,
             thought_signature: None,
             namespace: None,
+            open_ai_completions_google_thought_signature: None,
         };
         if validate_tool_arguments(tool, &tool_call).is_err() {
             return None;

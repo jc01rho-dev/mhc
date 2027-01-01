@@ -75,6 +75,7 @@ fn tool_call_with(args: Value) -> AgentToolCall {
         incomplete: None,
         error_message: None,
         thought_signature: None,
+        open_ai_completions_google_thought_signature: None,
         namespace: None,
     }
 }

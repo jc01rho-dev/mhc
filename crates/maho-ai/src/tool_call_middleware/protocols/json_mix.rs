@@ -875,6 +875,7 @@ impl StreamParser for JsonMixStreamParser {
                 error_message: None,
                 thought_signature: None,
                 namespace: None,
+                open_ai_completions_google_thought_signature: None,
             };
 
             if validate_tool_arguments(resolved_tool, &tool_call).is_ok() {

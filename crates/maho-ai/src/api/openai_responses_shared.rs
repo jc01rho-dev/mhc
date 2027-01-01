@@ -1782,6 +1782,7 @@ fn create_slot(
                 error_message: None,
                 thought_signature: None,
                 namespace: field_str(item, "namespace").map(str::to_owned),
+                open_ai_completions_google_thought_signature: None,
             };
             output.content.push(ContentBlock::ToolCall(tool_call));
             let content_index = output.content.len() - 1;
@@ -1829,6 +1830,7 @@ fn create_slot(
                 error_message: None,
                 thought_signature: None,
                 namespace: field_str(item, "namespace").map(str::to_owned),
+                open_ai_completions_google_thought_signature: None,
             };
             output.content.push(ContentBlock::ToolCall(tool_call));
             let content_index = output.content.len() - 1;

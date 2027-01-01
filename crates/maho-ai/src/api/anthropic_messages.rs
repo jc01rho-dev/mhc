@@ -3226,6 +3226,7 @@ fn handle_content_block_start(
                     error_message: None,
                     thought_signature: None,
                     namespace: None,
+                    open_ai_completions_google_thought_signature: None,
                 }),
                 index,
             );
@@ -5036,6 +5037,7 @@ mod cache_checkpoint_tests {
                     error_message: None,
                     thought_signature: None,
                     namespace: None,
+                    open_ai_completions_google_thought_signature: None,
                 })];
                 assistant.stop_reason = StopReason::ToolUse;
                 context

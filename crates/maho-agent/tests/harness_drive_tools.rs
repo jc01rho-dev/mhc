@@ -11,6 +11,7 @@ fn call() -> ToolCall {
         namespace: None,
         incomplete: None,
         error_message: None,
+        open_ai_completions_google_thought_signature: None,
     }
 }
 

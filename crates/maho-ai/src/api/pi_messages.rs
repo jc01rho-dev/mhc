@@ -510,6 +510,7 @@ impl EventConverter {
                     error_message: None,
                     thought_signature: None,
                     namespace: None,
+                    open_ai_completions_google_thought_signature: None,
                 });
                 self.argument_parsers
                     .insert(*content_index, StreamingJsonAccumulator::new());
@@ -1149,6 +1150,7 @@ mod tests {
                 error_message: None,
                 thought_signature: None,
                 namespace: None,
+                open_ai_completions_google_thought_signature: None,
             },
         });
         let AssistantMessageEvent::ToolcallEnd { tool_call, .. } = event else {

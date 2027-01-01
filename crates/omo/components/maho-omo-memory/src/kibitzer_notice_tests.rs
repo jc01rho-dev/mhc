@@ -127,6 +127,7 @@ fn given_an_unavailable_record_when_rendered_then_the_fix_lists_providers() {
         version: 1,
         category: "quick".into(),
         cause: "category_unavailable".into(),
+        model: None,
         missing_providers: Some(vec!["anthropic".into(), "openai".into()]),
     };
     let spec = kibitzer_unavailable_spec(&record).unwrap();
@@ -144,7 +145,41 @@ fn given_a_bad_cause_when_rendered_then_nothing_is_drawn() {
         version: 1,
         category: "quick".into(),
         cause: "other".into(),
+        model: None,
         missing_providers: None,
     };
     assert!(kibitzer_unavailable_spec(&record).is_none());
+}
+
+#[test]
+fn given_the_session_model_answers_when_rendered_then_the_notice_names_it_and_both_settings() {
+    let record = KibitzerUnavailableRecord {
+        version: 1,
+        category: "quick".into(),
+        cause: "session_model".into(),
+        model: Some("my-endpoint/house-model".into()),
+        missing_providers: Some(vec!["openai".into()]),
+    };
+    let spec = kibitzer_unavailable_spec(&record).expect("session model notice renders");
+    let rendered = format!(
+        "{} {} {}",
+        spec.title,
+        spec.why,
+        spec.extra
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    assert!(rendered.contains("my-endpoint/house-model"), "{rendered}");
+    assert!(rendered.contains("categories.quick.model"), "{rendered}");
+    assert!(rendered.contains("memory.recall.enabled"), "{rendered}");
+    assert!(!rendered.contains('\u{26a0}'), "{rendered}");
+    assert_eq!(spec.glyph, "\u{2726}");
+    assert_eq!(spec.tone, "accent");
+    let unnamed = KibitzerUnavailableRecord {
+        model: None,
+        ..record
+    };
+    assert!(kibitzer_unavailable_spec(&unnamed).is_none());
 }
