@@ -378,7 +378,7 @@ mod tests {
 
     #[test]
     fn reads_the_pane_from_tmux() {
-        let exec: TmuxExecFile = Arc::new(|file, args| {
+        let exec: TmuxExecFile = Arc::new(|file: &str, args: &[String]| {
             assert_eq!(file, "tmux");
             assert!(args.iter().any(|arg| arg == "%3"), "{args:?}");
             assert!(args.iter().any(|arg| arg == "-2000"), "{args:?}");
@@ -396,7 +396,8 @@ mod tests {
 
     #[test]
     fn rejects_a_pane_shorter_than_its_height() {
-        let exec: TmuxExecFile = Arc::new(|_file, _args| Ok("60 3\nonly\n".to_string()));
+        let exec: TmuxExecFile =
+            Arc::new(|_file: &str, _args: &[String]| Ok("60 3\nonly\n".to_string()));
         assert_eq!(read_tmux_pane("%3", Some(&exec)), None);
     }
 }

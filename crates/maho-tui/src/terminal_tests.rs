@@ -1509,7 +1509,8 @@ fn takes_the_report_before_the_status_after_a_resize() {
     with_env(&[], || {
         let mut s = Scripted::new(None, false, None);
         let query = s.terminal.query_resized_cursor().expect("ticket");
-        s.send("\x1b[12;3R\x1b[0n");
+        s.send("\x1b[12;3R");
+        s.send("\x1b[0n");
         assert_eq!(
             query.result(),
             Some(Some(ScreenPosition { row: 12, column: 3 }))
@@ -1526,7 +1527,8 @@ fn takes_the_last_report_and_not_shift_f3_after_a_resize() {
         let mut s = Scripted::new(None, false, None);
         let query = s.terminal.query_resized_cursor().expect("ticket");
         s.send("\x1b[1;2R");
-        s.send("\x1b[12;3R\x1b[0n");
+        s.send("\x1b[12;3R");
+        s.send("\x1b[0n");
         assert_eq!(
             query.result(),
             Some(Some(ScreenPosition { row: 12, column: 3 }))
@@ -1544,7 +1546,8 @@ fn goes_on_asking_after_an_answer_that_never_came_or_came_late() {
         assert_eq!(lost.result(), Some(None));
 
         let alone = s.terminal.query_resized_cursor().expect("ticket");
-        s.send("\x1b[7;3R\x1b[0n");
+        s.send("\x1b[7;3R");
+        s.send("\x1b[0n");
         s.send("\x1b[1;2R");
         s.tick(250);
         assert_eq!(
@@ -1556,8 +1559,9 @@ fn goes_on_asking_after_an_answer_that_never_came_or_came_late() {
         s.tick(250);
         assert_eq!(late.result(), Some(None));
         let next = s.terminal.query_resized_cursor().expect("ticket");
-        s.send("\x1b[5;3R\x1b[0n");
-        s.send("\x1b[9;3R\x1b[0n");
+        for report in ["\x1b[5;3R", "\x1b[0n", "\x1b[9;3R", "\x1b[0n"] {
+            s.send(report);
+        }
         assert_eq!(
             next.result(),
             Some(Some(ScreenPosition { row: 9, column: 3 }))
@@ -1586,8 +1590,9 @@ fn gives_each_resized_cursor_question_its_own_answer() {
         let first = s.terminal.query_resized_cursor().expect("ticket");
         let second = s.terminal.query_resized_cursor().expect("ticket");
         assert_eq!(first.result(), Some(None));
-        s.send("\x1b[4;3R\x1b[0n");
-        s.send("\x1b[8;3R\x1b[0n");
+        for report in ["\x1b[4;3R", "\x1b[0n", "\x1b[8;3R", "\x1b[0n"] {
+            s.send(report);
+        }
         assert_eq!(
             second.result(),
             Some(Some(ScreenPosition { row: 8, column: 3 }))
