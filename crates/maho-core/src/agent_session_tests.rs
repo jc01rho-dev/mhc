@@ -27148,7 +27148,7 @@ async fn a_dense_transcript_held_switch_summarizes_in_the_cuts_unit() {
         session.pending_model_switch().expect("pending").model.id,
         "small"
     );
-    let reduced = Arc::new(AtomicUsize::new(0));
+    let reduced = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let observed = reduced.clone();
     let _subscription = session.subscribe(Arc::new(move |event| {
         if matches!(event, AgentSessionEvent::ResumeContextReduced { .. }) {
