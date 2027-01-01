@@ -106,7 +106,6 @@ const COMPUTER_USE_BETA_PREFIX: &str = "computer-use-";
 const NATIVE_COMPUTER_TOOL_TYPE: &str = "computer_20250124";
 const SERVER_SIDE_FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
 const MID_CONVERSATION_OUTPUT_CONFIG_BETA: &str = "mid-conversation-output-config-2026-07-01";
-const THINKING_BINDING_CONTROLS_BETA: &str = "thinking-binding-controls-2026-08-01";
 
 const ADAPTIVE_THINKING_MODEL_MARKERS: [&str; 9] = [
     "opus-4-6",
@@ -1049,7 +1048,7 @@ fn get_beta_features(
         push(MID_CONVERSATION_OUTPUT_CONFIG_BETA);
     }
     if thinking_binding {
-        push(THINKING_BINDING_CONTROLS_BETA);
+        push(crate::api::anthropic_thinking_binding::THINKING_BINDING_CONTROLS_BETA);
     }
     features
 }

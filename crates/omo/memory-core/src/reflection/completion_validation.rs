@@ -15,6 +15,7 @@ use super::completion_repair::{
     DroppedEntry, commit_count, read_dropped_trailers as read_trailers_at, squash_without_paths,
 };
 use super::completion_secret_scan::find_secret_like_failures;
+use super::completion_shrink::find_shrunk_notes;
 use super::worktree::ReflectionWorktree;
 
 /// Rounds of repair a single run may take before the gate gives up on it.
@@ -135,13 +136,35 @@ pub fn validate_dream_token_budget(
     }
 }
 
+/// Validation options: a dream may condense a note to a summary; in any other run, a note cut to
+/// less than half that lost most of its lines is restored.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CompletionValidationOptions {
+    pub may_condense: bool,
+}
+
 /// Validates worktree invariants, git administrative snapshots, and branch commits.
 pub fn validate_completion(
     worktree: &ReflectionWorktree,
     recorded_base: &str,
     exec: &dyn GitExec,
 ) -> CompletionValidation {
-    match validate_completion_inner(worktree, recorded_base, exec) {
+    validate_completion_with_options(
+        worktree,
+        recorded_base,
+        exec,
+        &CompletionValidationOptions::default(),
+    )
+}
+
+/// [`validate_completion`] with the caller's run kind: a dream may condense notes.
+pub fn validate_completion_with_options(
+    worktree: &ReflectionWorktree,
+    recorded_base: &str,
+    exec: &dyn GitExec,
+    options: &CompletionValidationOptions,
+) -> CompletionValidation {
+    match validate_completion_inner(worktree, recorded_base, exec, options) {
         Ok(validation) => validation,
         Err(detail) => CompletionValidation::Failed { detail },
     }
@@ -151,6 +174,7 @@ fn validate_completion_inner(
     worktree: &ReflectionWorktree,
     recorded_base: &str,
     exec: &dyn GitExec,
+    options: &CompletionValidationOptions,
 ) -> Result<CompletionValidation, String> {
     let git_file = std::fs::read_to_string(&worktree.git_file_path)
         .map_err(|err| format!("Failed to read git administrative file: {err}"))?;
@@ -212,7 +236,7 @@ fn validate_completion_inner(
         .as_ref()
         .map_or(tip_sha.as_str(), |prior| prior.run_tip.as_str());
     let (screened_tip, changed_paths, dropped) =
-        match screen_entries(exec, worktree, recorded_base, screened_base)? {
+        match screen_entries(exec, worktree, recorded_base, screened_base, options)? {
             CompletionValidation::Valid {
                 tip_sha: screened_tip,
                 changed_paths,
@@ -263,6 +287,7 @@ fn screen_entries(
     worktree: &ReflectionWorktree,
     recorded_base: &str,
     start_tip: &str,
+    options: &CompletionValidationOptions,
 ) -> Result<CompletionValidation, String> {
     let dir = &worktree.dir;
     let mut dropped: Vec<DroppedEntry> = Vec::new();
@@ -310,14 +335,21 @@ fn screen_entries(
             });
         }
         let secrets = find_secret_like_failures(exec, dir, recorded_base, &tip_sha)?;
-        let frontmatter =
+        let mut invalid =
             find_frontmatter_failures(exec, dir, recorded_base, &tip_sha, &changed_paths)?;
-        if secrets.is_empty() && frontmatter.is_empty() && changed_paths.is_empty() {
+        // Checked on the notes that will land: an entry about to be dropped is out of the branch in
+        // the next round.
+        if !options.may_condense && secrets.is_empty() && invalid.is_empty() {
+            for (path, reason) in find_shrunk_notes(exec, dir, recorded_base, &tip_sha)? {
+                invalid.push((path, reason));
+            }
+        }
+        if secrets.is_empty() && invalid.is_empty() && changed_paths.is_empty() {
             return Ok(CompletionValidation::Failed {
                 detail: "Reflection commits contain no changed paths".to_string(),
             });
         }
-        if secrets.is_empty() && frontmatter.is_empty() {
+        if secrets.is_empty() && invalid.is_empty() {
             if dropped.is_empty() {
                 dropped = read_trailers_at(exec, dir, recorded_base, &tip_sha)?;
             }
@@ -332,15 +364,15 @@ fn screen_entries(
             let detail = secrets
                 .first()
                 .map(|failure| failure.detail.clone())
-                .or_else(|| frontmatter.first().map(|(_, reason)| reason.clone()))
+                .or_else(|| invalid.first().map(|(_, reason)| reason.clone()))
                 .unwrap_or_else(|| "completion validation failed".to_string());
             return Ok(CompletionValidation::Failed { detail });
         }
         // A secret in an earlier commit may be gone from the tip, so a multi-commit branch is first
-        // squashed with only the tip-level frontmatter failures removed; the squashed commit is then
-        // scanned and whatever still fails is a real entry to drop.
+        // squashed with only the tip-level failures removed; the squashed commit is then scanned
+        // and whatever still fails is a real entry to drop.
         let multi_commit = commit_count(exec, dir, recorded_base, &tip_sha)? > 1;
-        let mut now = frontmatter;
+        let mut now = invalid;
         if !multi_commit {
             for failure in &secrets {
                 let position = now.iter().position(|(path, _)| path == &failure.path);

@@ -809,10 +809,12 @@ impl SessionRegistry {
 }
 /// The flat replay of a cold turn: the whole history as prompt blocks, registered directives deduplicated.
 fn flat_prompt_blocks(input: &ResidentInput<'_>) -> Vec<Value> {
-    let blocks = crate::prompt_bridge::build_prompt_blocks(
+    let blocks = crate::prompt_bridge::build_prompt_blocks_with(
         input.context["messages"].as_array().expect("messages"),
         input.custom,
         input.tool_note,
+        None,
+        input.seed_model,
     );
     crate::prompt_directive_dedupe::dedupe_registered_directive_blocks(&blocks).blocks
 }

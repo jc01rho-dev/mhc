@@ -80,6 +80,11 @@ const GROK47: &str = r"(?:^|[/@:._-])grok(?:[._-]|p)?4(?:[._-]|p)?7(?:$|[/@._:-]
 const GROK46: &str = r"(?:^|[/@:._-])grok(?:[._-]|p)?4(?:[._-]|p)?6(?:$|[/@._:-])";
 const GROK45: &str = r"(?:^|[/@:._-])grok(?:[._-]|p)?4(?:[._-]|p)?5(?:$|[/@._:-])";
 const GEMINI4_ARGON: &str = r"(?:^|[/@:._-])gemini[._-]?4[._-]argon(?:$|[/@:._-])";
+// Neon id shapes in the generated catalogs (2026-12-29): gemini-4-neon with its -fast and :batch rows, the
+// google/ and chat: prefixed forms, their display names, and OpenRouter's rolling gemini-neon-latest,
+// which serves Gemini 4 Neon.
+const GEMINI4_NEON: &str =
+    r"(?:^|[/@:._-])gemini[._-]?(?:4[._-]neon|neon[._-]latest)(?:$|[/@:._-])";
 
 /// Kimi Code's rolling product ids (K2.8 Preview and K2.7 Code HighSpeed).
 pub const KIMI_CODE_K27_MODEL_ID: &str = "kimi-for-coding-highspeed";
@@ -233,12 +238,15 @@ pub fn resolve_preset_name(model: ContractModel<'_>) -> Option<PromptPresetName>
     if signal(GEMINI4_ARGON) {
         return Some(P::Gemini4Argon);
     }
+    if signal(GEMINI4_NEON) {
+        return Some(P::Gemini4Neon);
+    }
     None
 }
 
 /// Presets that render the shared prompt generators' full wording (senpi#5665): after the senpi#5335 diet
-/// shipped, Opus and Fable got slower and worse, so these keep the pre-diet text and every other preset,
-/// gpt-6-astra included, keeps the diet.
+/// shipped, Opus and Fable got slower and worse, so these keep the pre-diet text. Neon joins them because its
+/// replies were hard to read (senpi#8279). Every other preset, gpt-6-astra included, keeps the diet.
 pub const FULL_SHARED_SECTION_PRESETS: &[PromptPresetName] = {
     use PromptPresetName as P;
     &[
@@ -253,6 +261,7 @@ pub const FULL_SHARED_SECTION_PRESETS: &[PromptPresetName] = {
         P::ClaudeOpus47,
         P::ClaudeOpus46,
         P::ClaudeOpus45,
+        P::Gemini4Neon,
     ]
 };
 
@@ -268,12 +277,17 @@ pub fn preset_shared_sections(
 }
 
 /// The handoff block a preset's prompt defines, so the todo tool's cue can name that block in the
-/// prompt's own words instead of the default core's (senpi#6977).
+/// prompt's own words instead of the default core's (senpi#6977): the GPT block presets render the
+/// outcome-first block, the gpt-6.3, gpt-6.2 and deepseek-v4-1-flash cores render no handoff block on any
+/// surface (senpi#6979, senpi#7100), so a cue there would name a block those prompts do not define,
+/// gemini-4-neon renders the default block for open work only and closes with the result itself (senpi#8279), and
+/// every other preset (and the default dynamic prompt) renders the Ask / For you / Now / Next block.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HandoffCueKind {
     #[default]
     Default,
     GptBlock,
+    ProgressBlock,
     None,
 }
 
@@ -282,6 +296,7 @@ impl HandoffCueKind {
         match self {
             Self::Default => "default",
             Self::GptBlock => "gpt-block",
+            Self::ProgressBlock => "progress-block",
             Self::None => "none",
         }
     }
@@ -297,6 +312,11 @@ pub const NO_HANDOFF_BLOCK_PRESETS: &[PromptPresetName] = {
     &[P::Gpt63, P::Gpt62, P::DeepseekV41Flash]
 };
 
+pub const PROGRESS_BLOCK_HANDOFF_PRESETS: &[PromptPresetName] = {
+    use PromptPresetName as P;
+    &[P::Gemini4Neon]
+};
+
 pub fn preset_handoff_cue_kind(name: Option<PromptPresetName>) -> HandoffCueKind {
     let Some(name) = name else {
         return HandoffCueKind::Default;
@@ -305,6 +325,8 @@ pub fn preset_handoff_cue_kind(name: Option<PromptPresetName>) -> HandoffCueKind
         HandoffCueKind::GptBlock
     } else if NO_HANDOFF_BLOCK_PRESETS.contains(&name) {
         HandoffCueKind::None
+    } else if PROGRESS_BLOCK_HANDOFF_PRESETS.contains(&name) {
+        HandoffCueKind::ProgressBlock
     } else {
         HandoffCueKind::Default
     }
@@ -409,6 +431,7 @@ pub const PROMPT_PRESET_MODEL_CASES: &[PromptPresetModelCase] = {
         case("xai", "grok-4.6", P::Grok46),
         case("xai", "grok-4.5", P::Grok45),
         case("google", "gemini-4-argon", P::Gemini4Argon),
+        case("google", "gemini-4-neon", P::Gemini4Neon),
     ]
 };
 
@@ -452,6 +475,7 @@ pub const AUTO_RESOLVED_PRESET_NAMES: &[PromptPresetName] = {
         P::ClaudeOpus46,
         P::ClaudeOpus45,
         P::Gemini4Argon,
+        P::Gemini4Neon,
     ]
 };
 
@@ -530,7 +554,7 @@ mod tests {
     }
 
     #[test]
-    fn declares_full_shared_sections_for_exactly_the_opus_and_fable_presets() {
+    fn declares_full_shared_sections_for_exactly_the_opus_fable_and_neon_presets() {
         use maho_core::dynamic_prompt::SharedSections;
         for name in std::iter::once(&PromptPresetName::Gpt5).chain(AUTO_RESOLVED_PRESET_NAMES) {
             let expected = if FULL_SHARED_SECTION_PRESETS.contains(name) {
@@ -573,6 +597,53 @@ mod tests {
         assert_eq!(contract("acme", "acme-unknown-9000"), None);
     }
 
+    /// senpi `prompt-presets-gemini-4-neon.test.ts`: the Neon spellings, its display name, and what stays out.
+    #[test]
+    fn gemini_4_neon_resolves_its_catalog_spellings_and_nothing_else() {
+        for id in [
+            "gemini-4-neon",
+            "google/gemini-4-neon",
+            "google/gemini-4-neon:batch",
+            "chat:gemini-4-neon",
+            "gemini-4-neon-fast",
+            "gemini-4-neon-high",
+            "~google/gemini-neon-latest",
+        ] {
+            assert_eq!(
+                contract("google", id),
+                Some(PromptPresetName::Gemini4Neon),
+                "{id}"
+            );
+        }
+        assert_eq!(
+            resolve_preset_name(ContractModel {
+                provider_id: "google",
+                model_id: "custom-id",
+                name: Some("Google: Gemini 4 Neon (batch)"),
+            }),
+            Some(PromptPresetName::Gemini4Neon)
+        );
+        assert_eq!(
+            contract("google", "gemini-4-argon"),
+            Some(PromptPresetName::Gemini4Argon)
+        );
+        for id in [
+            "gemini-4",
+            "gemini-4-neonx",
+            "gemini-5-neon",
+            "gemini-4-carbon",
+            "gemini-4-hydrogen",
+            "neon",
+        ] {
+            assert_eq!(contract("google", id), None, "{id}");
+        }
+        assert_eq!(
+            preset_handoff_cue_kind(Some(PromptPresetName::Gemini4Neon)),
+            HandoffCueKind::ProgressBlock
+        );
+        assert_eq!(HandoffCueKind::ProgressBlock.as_str(), "progress-block");
+    }
+
     #[test]
     fn probe_ids_resolve_identically_through_runtime_and_contract() {
         let probes = [
@@ -597,6 +668,16 @@ mod tests {
                 "fireworks",
                 "accounts/fireworks/models/deepseek-v4-flash",
                 Some(PromptPresetName::DeepseekV4Flash),
+            ),
+            (
+                "google",
+                "gemini-4-neon",
+                Some(PromptPresetName::Gemini4Neon),
+            ),
+            (
+                "google",
+                "~google/gemini-neon-latest",
+                Some(PromptPresetName::Gemini4Neon),
             ),
         ];
         for (provider, id, expected) in probes {

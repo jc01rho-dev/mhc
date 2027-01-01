@@ -5,6 +5,9 @@ use std::time::Duration;
 pub const OPERATION_TIMEOUT: Duration = Duration::from_secs(60);
 /// Deadline of `close`: the session thread must release the backend within it.
 pub const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+/// What each character of `typeText` adds to its deadline. macOS types one in
+/// about 16 ms, so a flat deadline would cut long text off.
+const TYPE_TEXT_PER_CHAR: Duration = Duration::from_millis(25);
 
 /// Deadlines injected at construction, so timeout tests never wait real
 /// minutes (the engine reads `SENPI_DESKTOP_OPERATION_TIMEOUT_MS` /
@@ -17,13 +20,22 @@ pub struct SessionTimeouts {
 
 impl SessionTimeouts {
     /// A valid hold gets its requested duration plus the ordinary operation
-    /// margin for queueing, delivery, and restoration.
+    /// margin for queueing, delivery, and restoration. Long text gets time for
+    /// every character it types.
     pub(crate) fn budget_for(self, op: &crate::request::Op) -> Duration {
-        let seconds = match op {
-            crate::request::Op::HoldKeys(params) => params.duration,
-            crate::request::Op::HoldMouse(params) => params.duration,
-            _ => return self.operation,
-        };
+        match op {
+            crate::request::Op::TypeText(params) => {
+                let chars = u32::try_from(params.text.chars().count()).unwrap_or(u32::MAX);
+                self.operation
+                    .saturating_add(TYPE_TEXT_PER_CHAR.saturating_mul(chars))
+            }
+            crate::request::Op::HoldKeys(params) => self.hold_budget(params.duration),
+            crate::request::Op::HoldMouse(params) => self.hold_budget(params.duration),
+            _ => self.operation,
+        }
+    }
+
+    fn hold_budget(self, seconds: f64) -> Duration {
         if seconds.is_finite() && (0.0..=100.0).contains(&seconds) {
             self.operation + Duration::from_secs_f64(seconds)
         } else {
@@ -45,7 +57,31 @@ impl Default for SessionTimeouts {
 mod tests {
     use super::*;
     use crate::request::Op;
-    use senpi_desktop_core::protocol_params::{HoldKeysParams, HoldMouseParams};
+    use senpi_desktop_core::protocol_params::{HoldKeysParams, HoldMouseParams, TypeTextParams};
+
+    fn typing(text: String) -> Op {
+        Op::TypeText(TypeTextParams {
+            target: "desktop".to_owned(),
+            text,
+            opts: None,
+        })
+    }
+
+    #[test]
+    fn long_text_gets_time_for_every_character() {
+        let timeouts = SessionTimeouts::default();
+        // Characters, not bytes: each of these is three bytes long.
+        let deadline = timeouts.budget_for(&typing("\u{D55C}".repeat(5_000)));
+        assert_eq!(deadline, OPERATION_TIMEOUT + Duration::from_secs(125));
+    }
+
+    #[test]
+    fn other_requests_and_empty_text_keep_the_operation_deadline() {
+        let timeouts = SessionTimeouts::default();
+        for op in [Op::Displays, Op::Windows, typing(String::new())] {
+            assert_eq!(timeouts.budget_for(&op), OPERATION_TIMEOUT, "{op:?}");
+        }
+    }
 
     #[test]
     fn holds_get_their_duration_plus_the_injected_operation_margin() {
