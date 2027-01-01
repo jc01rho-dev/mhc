@@ -2406,6 +2406,105 @@ async fn a_deadline_stop_replaces_the_working_status_until_the_next_run() {
     assert!(strip_terminal_sequences(&mode.render(160).join("\n")).contains("Working ("));
 }
 
+/// senpi#10036: a working tip yields its rows when it would take the last two reply rows above the
+/// default dock in a regular pane, and returns when the pane is tall enough again. A fullscreen
+/// renderer keeps the tip even in a short pane.
+#[tokio::test]
+async fn a_working_tip_yields_the_last_reply_rows_in_a_short_pane() {
+    use maho_interactive::tui_renderer::{InteractiveTuiOptions, TuiMode, create_interactive_tui};
+    use maho_tui::{tui::Component, utils::strip_terminal_sequences};
+    let (mut mode, _directory) = native_mode();
+    let theme = maho_interactive::theme::Theme::builtin(
+        "dark",
+        maho_interactive::theme::ColorMode::Truecolor,
+    )
+    .expect("theme");
+    let mount = |mode: &mut maho_interactive::interactive_mode::InteractiveMode,
+                 tui_mode: TuiMode|
+     -> std::rc::Rc<
+        std::cell::RefCell<maho_interactive::tui_renderer::InteractiveTui>,
+    > {
+        let renderer = std::rc::Rc::new(std::cell::RefCell::new(create_interactive_tui(
+            InteractiveTuiOptions {
+                tui_mode,
+                show_hardware_cursor: false,
+                bottom_shortcut: String::new(),
+            },
+            theme.clone(),
+        )));
+        mode.set_mounted_renderer(renderer.clone());
+        renderer
+    };
+    mode.handle_event(&maho_agent::types::AgentEvent::AgentStart);
+    // The mode keeps only a weak handle, so the test holds the renderer for as long as it is mounted.
+    let _regular = mount(&mut mode, TuiMode::Regular);
+    mode.set_terminal_dimensions(120, 40);
+    let tall = strip_terminal_sequences(&mode.render(120).join("\n"));
+    assert!(
+        tall.contains("Tip: "),
+        "a tall pane shows the working tip: {tall}"
+    );
+
+    mode.set_terminal_dimensions(120, 8);
+    let short = strip_terminal_sequences(&mode.render(120).join("\n"));
+    assert!(
+        !short.contains("Tip: "),
+        "the short pane yields the tip: {short}"
+    );
+    assert!(
+        short.contains("Working ("),
+        "the spinner stays in the editor border: {short}"
+    );
+
+    mode.set_terminal_dimensions(120, 40);
+    let tall_again = strip_terminal_sequences(&mode.render(120).join("\n"));
+    assert!(
+        tall_again.contains("Tip: "),
+        "the tip returns when the pane grows: {tall_again}"
+    );
+
+    // The renderer borrows itself for the frame it renders, so the mode falls back to the cached
+    // mode while it is borrowed: a short regular pane still yields the tip.
+    mode.set_terminal_dimensions(120, 8);
+    {
+        let _borrowed = _regular.borrow_mut();
+        let borrowed_short = strip_terminal_sequences(&mode.render(120).join("\n"));
+        assert!(
+            !borrowed_short.contains("Tip: "),
+            "a borrowed regular renderer yields the tip from the cached mode: {borrowed_short}"
+        );
+        assert!(
+            borrowed_short.contains("Working ("),
+            "the spinner stays in the editor border while the renderer is borrowed: {borrowed_short}"
+        );
+    }
+
+    // Switching the mounted renderer to fullscreen refreshes the cached mode, so a borrowed
+    // fullscreen renderer keeps the working tip in a short pane.
+    let _fullscreen = mount(&mut mode, TuiMode::Fullscreen);
+    mode.set_terminal_dimensions(120, 8);
+    {
+        let _borrowed = _fullscreen.borrow_mut();
+        let fullscreen_short = strip_terminal_sequences(&mode.render(120).join("\n"));
+        assert!(
+            fullscreen_short.contains("Tip: "),
+            "a fullscreen renderer keeps the working tip in a short pane: {fullscreen_short}"
+        );
+    }
+
+    // Switching back to regular refreshes the cache in the other direction too.
+    let _regular_again = mount(&mut mode, TuiMode::Regular);
+    mode.set_terminal_dimensions(120, 8);
+    {
+        let _borrowed = _regular_again.borrow_mut();
+        let regular_again_short = strip_terminal_sequences(&mode.render(120).join("\n"));
+        assert!(
+            !regular_again_short.contains("Tip: "),
+            "a borrowed regular renderer yields the tip again after the mode switch: {regular_again_short}"
+        );
+    }
+}
+
 fn oauth_refresh_failure_message(with_diagnostic: bool) -> maho_agent::types::AgentMessage {
     use maho_ai::providers::faux::{FauxAssistantMessageOptions, faux_assistant_message};
     use maho_ai::types::{AssistantMessageDiagnostic, ContentBlock, Message, StopReason};
