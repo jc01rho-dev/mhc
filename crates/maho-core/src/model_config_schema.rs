@@ -474,47 +474,45 @@ mod tests {
         );
     }
 
+    fn assert_gzip_switch_scope(place: impl Fn(Value) -> Value, expected_path: &str) {
+        assert!(validate_models_config(place(json!({"supportsWebSearch": true}))).is_ok());
+        for value in [false, true] {
+            assert!(
+                validate_models_config(place(
+                    json!({"supportsGzipRequestBody": value, "supportsWebSearch": true})
+                ))
+                .is_ok()
+            );
+        }
+        for value in [json!("false"), json!("true"), json!(0), json!(null)] {
+            let error = validate_models_config(place(json!({"supportsGzipRequestBody": value})))
+                .expect_err("a non-boolean gzip switch is refused");
+            match &error {
+                ModelsConfigValidationError::Constraint { path, message } => {
+                    assert_eq!(path.as_str(), expected_path, "{value} gzip switch scope");
+                    assert_eq!(*message, "Expected boolean", "{value} gzip switch message");
+                }
+                other => panic!("{value}: expected a constraint refusal, got {other:?}"),
+            }
+        }
+    }
+
     /// senpi#9891: a quoted "false" is truthy when the transport selects its fetch wrapper, so the gzip
     /// switch must be a JSON boolean at the provider, model and override scope.
     #[test]
     fn the_gzip_switch_is_a_boolean_at_every_models_json_scope() {
-        let placements: [(fn(Value) -> Value, &str); 3] = [
-            (
-                |compat| json!({"providers":{"proxy":{"compat":compat}}}),
-                "providers.proxy.compat.supportsGzipRequestBody",
-            ),
-            (
-                |compat| json!({"providers":{"proxy":{"models":[{"id":"custom","compat":compat}]}}}),
-                "providers.proxy.models.0.compat.supportsGzipRequestBody",
-            ),
-            (
-                |compat| json!({"providers":{"proxy":{"modelOverrides":{"custom":{"compat":compat}}}}}),
-                "providers.proxy.modelOverrides.custom.compat.supportsGzipRequestBody",
-            ),
-        ];
-        for (place, expected_path) in placements {
-            assert!(validate_models_config(place(json!({"supportsWebSearch": true}))).is_ok());
-            for value in [false, true] {
-                assert!(
-                    validate_models_config(place(
-                        json!({"supportsGzipRequestBody": value, "supportsWebSearch": true})
-                    ))
-                    .is_ok()
-                );
-            }
-            for value in [json!("false"), json!("true"), json!(0), json!(null)] {
-                let error =
-                    validate_models_config(place(json!({"supportsGzipRequestBody": value})))
-                        .expect_err("a non-boolean gzip switch is refused");
-                match &error {
-                    ModelsConfigValidationError::Constraint { path, message } => {
-                        assert_eq!(path.as_str(), expected_path, "{value} gzip switch scope");
-                        assert_eq!(*message, "Expected boolean", "{value} gzip switch message");
-                    }
-                    other => panic!("{value}: expected a constraint refusal, got {other:?}"),
-                }
-            }
-        }
+        assert_gzip_switch_scope(
+            |compat| json!({"providers":{"proxy":{"compat":compat}}}),
+            "providers.proxy.compat.supportsGzipRequestBody",
+        );
+        assert_gzip_switch_scope(
+            |compat| json!({"providers":{"proxy":{"models":[{"id":"custom","compat":compat}]}}}),
+            "providers.proxy.models.0.compat.supportsGzipRequestBody",
+        );
+        assert_gzip_switch_scope(
+            |compat| json!({"providers":{"proxy":{"modelOverrides":{"custom":{"compat":compat}}}}}),
+            "providers.proxy.modelOverrides.custom.compat.supportsGzipRequestBody",
+        );
     }
 
     #[test]
