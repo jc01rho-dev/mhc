@@ -183,12 +183,16 @@ const INBOX_ARM_ATTEMPT_MS: u64 = 200;
 const INBOX_POLL_MS: u64 = 500;
 
 /// A live inbox watch. `armed` settles once arming did: the watch confirmed, the bounded retry ran
-/// out, or it was stopped.
+/// out (after the fallback poll read its baseline), or it was stopped.
 pub struct InboxWatch {
     pub armed: BoxFuture<'static, ()>,
     stop: Arc<dyn Fn() + Send + Sync>,
-    /// Turns `true` once the arming task ended: its last sentinel write and the sentinel's removal are done.
+    /// Turns `true` once the arming task ended: its last sentinel write and the sentinel's removal are done,
+    /// and in the poll fallback the baseline was read and the poll task started.
     arming_done: tokio::sync::watch::Receiver<bool>,
+    /// The fallback poll task, so `stop` can abort it and `stopped` can wait for it to end.
+    poll_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    stopped: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl InboxWatch {
@@ -196,14 +200,24 @@ impl InboxWatch {
         (self.stop)();
     }
 
-    /// Settles once nothing this watch started still writes into the inbox directory (the arming sentinel's last
-    /// write and its removal), so a caller that removes the directory after it cannot race them (senpi#7892).
-    /// Arming ends on its own once [`stop`](Self::stop) ran, so after it this is bounded by one sentinel write.
+    /// Settles once nothing this watch started still touches the inbox directory: the arming sentinel's last write
+    /// and its removal, and after [`stop`](Self::stop) the fallback poll task, so a caller that removes the
+    /// directory after it cannot race them (senpi#7892). Arming ends on its own once [`stop`](Self::stop) ran, so
+    /// after it this is bounded by one sentinel write and the poll task's exit.
     pub fn stopped(&self) -> BoxFuture<'static, ()> {
         let mut done = self.arming_done.clone();
+        let poll_task = self.poll_task.clone();
+        let stopped = self.stopped.clone();
         Box::pin(async move {
             // A dropped sender is an ended task too.
             let _settled = done.wait_for(|done| *done).await;
+            if stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                let handle = lock(&poll_task).take();
+                if let Some(handle) = handle {
+                    handle.abort();
+                    let _ = handle.await;
+                }
+            }
         })
     }
 
@@ -325,11 +339,11 @@ async fn watch_inbox_with(
     let poll_directory = inbox_dir.to_path_buf();
     let poll_error = on_error.clone();
     let poll_stopped = stopped.clone();
-    let poll_task: Arc<Mutex<Option<tokio::task::AbortHandle>>> = Arc::new(Mutex::new(None));
+    let poll_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
     let arm_poll_task = poll_task.clone();
-    let mut confirmed = confirm_rx.clone();
+    let mut confirmed = confirm_rx;
     let (arming_done_tx, arming_done) = tokio::sync::watch::channel(false);
-    let arming = tokio::spawn(async move {
+    let _arming = tokio::spawn(async move {
         let seen = confirm_arm(&sentinel_path, &mut confirmed, &arm_stopped, timing).await;
         if !arm_stopped.load(std::sync::atomic::Ordering::SeqCst) {
             match seen {
@@ -337,7 +351,8 @@ async fn watch_inbox_with(
                     // The watch never confirmed, so it is released before the poll reads its baseline: a
                     // late sentinel event can no longer settle `armed` early, a broken watch cannot report
                     // beside the poll, and the two cannot deliver beside each other.
-                    drop(lock(&arm_watcher).take());
+                    let released = lock(&arm_watcher).take();
+                    drop(released);
                     match poll_inbox(
                         poll_directory,
                         poll_change,
@@ -350,7 +365,10 @@ async fn watch_inbox_with(
                         Ok(handle) => {
                             let mut slot = lock(&arm_poll_task);
                             if poll_stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                                // `stop` already ran: end the poll here, since no caller will take it.
                                 handle.abort();
+                                drop(slot);
+                                let _ = handle.await;
                             } else {
                                 *slot = Some(handle);
                             }
@@ -364,7 +382,8 @@ async fn watch_inbox_with(
                 }
                 Err(error) => {
                     // Arming failed and no poll replaces the watch: release it before reporting.
-                    drop(lock(&arm_watcher).take());
+                    let released = lock(&arm_watcher).take();
+                    drop(released);
                     if !arm_stopped.load(std::sync::atomic::Ordering::SeqCst) {
                         arm_error(error);
                     }
@@ -376,22 +395,22 @@ async fn watch_inbox_with(
         // removes the inbox after `stopped()` cannot race the baseline read either.
         arming_done_tx.send_replace(true);
     });
-    let mut armed_rx = confirm_rx;
+    let mut armed_done = arming_done.clone();
     let armed: BoxFuture<'static, ()> = Box::pin(async move {
-        // Settles on the sentinel's own event, before any later event of the same watch is
-        // delivered; otherwise when arming ended.
-        tokio::select! {
-            _ = armed_rx.wait_for(|value| *value == Some(true)) => {}
-            _ = arming => {}
-        }
+        // Settles when arming ended - the sentinel was confirmed and removed, the bounded retry ran out
+        // (after the poll's baseline was read), or it was stopped - never on the sentinel event alone, so a
+        // late sentinel event cannot settle `armed` ahead of the poll's baseline.
+        let _settled = armed_done.wait_for(|done| *done).await;
     });
+    let watch_stopped = stopped.clone();
     let stop_watcher = watcher.clone();
     let stop_poll = poll_task.clone();
     let stop: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
         stopped.store(true, std::sync::atomic::Ordering::SeqCst);
         confirm_tx.send_replace(Some(false));
-        drop(lock(&stop_watcher).take());
-        if let Some(handle) = lock(&stop_poll).take() {
+        let released = lock(&stop_watcher).take();
+        drop(released);
+        if let Some(handle) = lock(&stop_poll).as_ref() {
             handle.abort();
         }
     });
@@ -399,6 +418,8 @@ async fn watch_inbox_with(
         armed,
         stop,
         arming_done,
+        poll_task,
+        stopped: watch_stopped,
     })
 }
 
@@ -421,7 +442,7 @@ async fn poll_inbox(
     on_error: Arc<dyn Fn(String) + Send + Sync>,
     stopped: Arc<std::sync::atomic::AtomicBool>,
     poll_ms: u64,
-) -> Result<tokio::task::AbortHandle, String> {
+) -> Result<tokio::task::JoinHandle<()>, String> {
     let last = inbox_directory_state(&directory).await?;
     let task = tokio::spawn(async move {
         let mut last = last;
@@ -447,7 +468,7 @@ async fn poll_inbox(
             }
         }
     });
-    Ok(task.abort_handle())
+    Ok(task)
 }
 
 async fn inbox_directory_state(directory: &Path) -> Result<InboxDirectoryState, String> {
@@ -815,12 +836,12 @@ mod tests {
             .await
             .expect("arming settles after its bounded retry");
         assert!(errors.lock().unwrap().is_empty());
+        // `armed` settles only after the poll's baseline was read, and the unconfirmed watch was already
+        // released before it.
         assert_eq!(
-            tokio::time::timeout(std::time::Duration::from_secs(3), dropped_rx.recv())
-                .await
-                .expect("the unconfirmed watch is released"),
-            Some(()),
-            "the unconfirmed watcher is dropped when the poll takes over"
+            dropped_rx.try_recv(),
+            Ok(()),
+            "the unconfirmed watcher is dropped before `armed` settles"
         );
         std::fs::write(inbox.path().join("d-late"), "message").unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(3), changed_rx.recv())
@@ -831,12 +852,129 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(1), watch.stopped())
             .await
             .expect("arming ended");
+        // `stopped` resolves only after the poll task ended, which drops its change sink.
         assert_eq!(
-            tokio::time::timeout(std::time::Duration::from_secs(3), changed_rx.recv())
-                .await
-                .expect("the stopped poll task ends"),
-            None,
-            "stop aborts the poll task, dropping its change sink"
+            changed_rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected),
+            "the stopped poll task ended before `stopped` settled"
+        );
+        assert!(errors.lock().unwrap().is_empty());
+    }
+
+    /// Waits for the arming task to write its sentinel entry and returns its path.
+    async fn await_sentinel(directory: &Path) -> std::path::PathBuf {
+        loop {
+            let sentinel = std::fs::read_dir(directory)
+                .expect("inbox readable")
+                .flatten()
+                .map(|entry| entry.file_name())
+                .find(|name| {
+                    name.to_string_lossy()
+                        .starts_with(INBOX_ENGINE_ENTRY_PREFIX)
+                });
+            if let Some(name) = sentinel {
+                return directory.join(name);
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn entry_created(path: &Path) -> notify::Event {
+        notify::Event::new(notify::EventKind::Create(notify::event::CreateKind::File))
+            .add_path(path.to_path_buf())
+    }
+
+    /// A watch the test can fire events into: it keeps the callback in a shared slot and clears it on drop,
+    /// so a released watch no longer delivers events.
+    struct SharedWatcher {
+        callback: Arc<Mutex<Option<InboxEventCallback>>>,
+        dropped: tokio::sync::mpsc::UnboundedSender<()>,
+    }
+
+    impl Drop for SharedWatcher {
+        fn drop(&mut self) {
+            let released = lock(&self.callback).take();
+            drop(released);
+            let _ = self.dropped.send(());
+        }
+    }
+
+    /// A watch whose arm confirms keeps its native watch: the sentinel's own event ends arming, `armed`
+    /// settles with no error, and a later entry still wakes `on_change`.
+    #[tokio::test]
+    async fn a_confirmed_watch_keeps_its_watcher_and_wakes_on_an_entry() {
+        let inbox = tempfile::tempdir().unwrap();
+        let (changed_tx, mut changed_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (dropped_tx, mut dropped_rx) = tokio::sync::mpsc::unbounded_channel();
+        let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = errors.clone();
+        let callback: Arc<Mutex<Option<InboxEventCallback>>> = Arc::new(Mutex::new(None));
+        let factory_callback = callback.clone();
+        let mut watch = watch_inbox_with(
+            inbox.path(),
+            Arc::new(move || {
+                let _ = changed_tx.send(());
+            }),
+            Arc::new(move |error| sink.lock().unwrap().push(error)),
+            Box::new(
+                move |_directory: &Path,
+                      on_event: InboxEventCallback|
+                      -> Result<LiveWatcher, String> {
+                    *lock(&factory_callback) = Some(on_event);
+                    let watcher: LiveWatcher = Box::new(SharedWatcher {
+                        callback: factory_callback,
+                        dropped: dropped_tx,
+                    });
+                    Ok(watcher)
+                },
+            ),
+            InboxTiming {
+                arm_attempts: 1,
+                arm_attempt_ms: 60_000,
+                poll_ms: 20,
+            },
+        )
+        .await
+        .unwrap();
+        let sentinel = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            await_sentinel(inbox.path()),
+        )
+        .await
+        .expect("arming writes its sentinel");
+        // The sentinel's own event is the arm's confirmation, as the native watch delivers it.
+        if let Some(on_event) = lock(&callback).as_mut() {
+            on_event(Ok(entry_created(&sentinel)));
+        } else {
+            panic!("the watch keeps its callback while it arms");
+        }
+        let armed = std::mem::replace(&mut watch.armed, Box::pin(async {}));
+        tokio::time::timeout(std::time::Duration::from_secs(3), armed)
+            .await
+            .expect("arming settles once the sentinel confirmed");
+        assert!(errors.lock().unwrap().is_empty());
+        assert_eq!(
+            dropped_rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty),
+            "a confirmed watch is kept"
+        );
+        if let Some(on_event) = lock(&callback).as_mut() {
+            on_event(Ok(entry_created(&inbox.path().join("d-live"))));
+        } else {
+            panic!("the confirmed watch stays live");
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(3), changed_rx.recv())
+            .await
+            .expect("the watch reports the entry")
+            .expect("the change sink is alive");
+        watch.stop();
+        tokio::time::timeout(std::time::Duration::from_secs(1), watch.stopped())
+            .await
+            .expect("arming ended");
+        assert_eq!(
+            dropped_rx.try_recv(),
+            Ok(()),
+            "stop releases the confirmed watch"
         );
         assert!(errors.lock().unwrap().is_empty());
     }
