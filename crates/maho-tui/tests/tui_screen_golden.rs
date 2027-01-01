@@ -4263,13 +4263,28 @@ mod alt_screen_viewport {
     }
 
     #[test]
-    fn keeps_the_dock_cursor_after_a_scroll_that_writes_no_rows() {
+    fn keeps_the_dock_cursor_after_a_scroll_that_rewrites_no_content_rows() {
         use maho_tui::tui::CURSOR_MARKER;
+
+        struct Lines(Vec<String>);
+        impl Component for Lines {
+            fn render(&mut self, _width: usize) -> Vec<String> {
+                self.0.clone()
+            }
+            fn invalidate(&mut self) {}
+        }
 
         let mut alt = Alt::new(20, 4);
         alt.tui.base.set_show_hardware_cursor(true);
         let transcript = scroll_view(
-            text("line 1\nline 2\nline 3\n\nline 4\nline 5\nline 6"),
+            Rc::new(RefCell::new(Lines(
+                [
+                    "line 1", "line 2", "line 3", "", "line 4", "line 5", "line 6",
+                ]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            ))),
             ScrollViewFollow::End,
             true,
             ScrollViewScrollbar::Hidden,
@@ -4288,7 +4303,10 @@ mod alt_screen_viewport {
             written.contains("\x1b[0m\x1b[1;3r\x1b[1T\x1b[r"),
             "{written:?}"
         );
-        assert!(!written.contains("\x1b[1;1H"), "{written:?}");
+        // Only the exposed blank row is cleared; no content row is written again.
+        assert_eq!(written.matches("\x1b[2K").count(), 1, "{written:?}");
+        assert!(!written.contains("line 4"), "{written:?}");
+        assert!(!written.contains("dock"), "{written:?}");
         assert!(written.contains("\x1b[4;1H"), "{written:?}");
         assert_eq!(alt.viewport(), ["", "line 4", "line 5", "dock"]);
         let cursor = alt.terminal.vt.cursor_position();
