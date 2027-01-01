@@ -205,6 +205,7 @@ fn append_tool_call(
             error_message: None,
             thought_signature: None,
             namespace: None,
+            open_ai_completions_google_thought_signature: None,
         }));
         let content_index = output.content.len() - 1;
         state.tool_calls.insert(
