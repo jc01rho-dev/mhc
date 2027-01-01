@@ -1755,6 +1755,7 @@ fn long_session_working_row_animates_between_its_content_ticks() {
 #[test]
 fn pending_exploration_group_holds_the_frame_cadence_until_it_settles() {
     use maho_agent::types::AgentEvent;
+    use maho_tui::tui::Component;
     let (mut mode, _directory) = native_mode();
     mode.handle_event(&AgentEvent::ToolExecutionStart {
         parent_tool_call_id: None,
