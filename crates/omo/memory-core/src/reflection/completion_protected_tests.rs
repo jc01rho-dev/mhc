@@ -103,7 +103,7 @@ fn a_reflection_may_not_change_facts_read_only_notes_or_empty_an_existing_note()
     );
     write_at(&fixture.dir, "notes/topic.md", "");
     let tip = commit_paths(
-        &fixture.exec,
+        fixture.exec.as_ref(),
         &fixture.dir,
         &[
             "notes/facts/2026-12.md",
@@ -154,7 +154,7 @@ fn a_new_note_and_a_normal_edit_are_not_protected() {
     );
     write_at(&fixture.dir, "notes/new.md", NOTE);
     let tip = commit_paths(
-        &fixture.exec,
+        fixture.exec.as_ref(),
         &fixture.dir,
         &["notes/topic.md", "notes/new.md"],
         "edit and add",
