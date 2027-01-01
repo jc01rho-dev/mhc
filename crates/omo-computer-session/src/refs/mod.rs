@@ -132,6 +132,46 @@ impl RefRegistry {
         latest.same_as(entry).map(|index| latest.token(index))
     }
 
+    /// The token of the element `token` names in the window's newest full observation, by its
+    /// number alone: a new label does not make it another element. It moves only when the entry
+    /// the token names is certainly the same element: the same role and native id with the same
+    /// native object (its position may move), or no native object on either side and the same
+    /// stable identity (role, native id and tree position), a label both reads knew, and a number
+    /// that was unique at capture. An element that took the number without that identity is a
+    /// lookalike, not a new token for the same element.
+    #[must_use]
+    pub fn newest_by_number(&self, token: &str) -> Option<String> {
+        let parsed = RefToken::parse(token)?;
+        let n = parsed.n();
+        let window = self.owner.get(&n)?;
+        let latest = self.latest(window)?;
+        let index = latest.position(n)?;
+        let certain = match parsed {
+            // A bare token names the newest generation that holds `n`: it already points at the
+            // entry it would move to. `waitFor` is object-mode only, so a bare token is refused
+            // before it reaches this check.
+            RefToken::Bare { .. } => true,
+            RefToken::Qualified { generation, .. } if generation == latest.number => true,
+            RefToken::Qualified { generation, .. } => {
+                let at = self.generation(window, generation)?.position(n)?;
+                let old = &self.generation(window, generation)?.entries[at];
+                let entry = &latest.entries[index];
+                let same_object = old.object.is_some() && old.object == entry.object;
+                let no_objects = old.object.is_none() && entry.object.is_none();
+                let same_role_and_native_id = old.identity.role == entry.identity.role
+                    && old.identity.native_id == entry.identity.native_id;
+                same_role_and_native_id
+                    && (same_object
+                        || (no_objects
+                            && old.identity.same_as(&entry.identity)
+                            && old.identity.unique_at_capture
+                            && !old.identity.stable_text_unknown
+                            && !entry.identity.stable_text_unknown))
+            }
+        };
+        certain.then(|| latest.token(index))
+    }
+
     /// The generation and entry `token` names, before any re-identification. On an
     /// object-mode session a bare `e<n>` is refused; on a null-mode session it names the
     /// newest generation that holds `n`.

@@ -65,7 +65,13 @@ impl Session {
         self.admit_window_read(&request.target)?;
         let settled = self.settle_before_read(&request.target, request.settle, None);
         let reader = self.backend.ax_reader().ok_or(NO_READER)?;
-        let mut packet = observe(&mut self.refs, reader, &request)?;
+        let read = observe(&mut self.refs, reader, &request);
+        // A window that is gone takes no input again, so looking for it ends its stop too.
+        let gone = |unread: &Unresolved| unread.refusal.code == EngineCode::WindowNotFound;
+        if read.as_ref().err().is_some_and(gone) {
+            self.observed_target(&request.target);
+        }
+        let mut packet = read?;
         packet.settle = settled.as_ref().map(crate::settle::Settled::wire);
         self.observed_target(&request.target);
         Ok(packet)

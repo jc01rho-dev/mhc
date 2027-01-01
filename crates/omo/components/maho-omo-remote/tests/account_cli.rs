@@ -15,8 +15,8 @@ use maho_omo_remote::account_store::{
     retire_sync_pin_on_discard, signed_out_marker_path, write_signed_out_marker,
 };
 use maho_omo_remote::device_service_handoff::{
-    CliDeviceServiceHandoff, DeviceServiceHandoff, HandoffClient, HeldDeviceCredential,
-    MachineDeviceState,
+    CliDeviceServiceHandoff, DeviceServiceHandoff, HandOverRenew, HandoffClient,
+    HeldDeviceCredential, MachineDeviceState,
 };
 use memory_core::sync::crypto::signatures::sha256_b64;
 use serde_json::{Value, json};
@@ -609,7 +609,7 @@ async fn device_service_handoff_adopts_after_clearing_marker_and_handles_dead_en
     });
 
     handoff
-        .adopt(&credential("dev-self", 3_600_000, "rt"))
+        .adopt(&credential("dev-self", 3_600_000, "rt"), None)
         .await;
     assert!(lock(&adopted).is_empty());
     assert_eq!(handoff.machine_device().await, MachineDeviceState::Absent);
@@ -1392,4 +1392,167 @@ async fn devices_answers_terms_not_accepted_and_restores_credential() {
         "pre-send credential is restored"
     );
     assert!(store.current().is_some(), "credential not cleared");
+}
+
+/// The device service side of a hand-over, following the real hand-off's rule: only a sign-in that
+/// names no account is renewed, and nothing is handed over when the renewal answers nothing.
+struct RecordingHandoff {
+    handed: Mutex<Vec<String>>,
+    renews: Mutex<u32>,
+}
+
+impl DeviceServiceHandoff for RecordingHandoff {
+    fn adopt<'a>(
+        &'a self,
+        credentials: &'a Credentials,
+        renew: Option<HandOverRenew<'a>>,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            if credentials.effective_account_id().is_none()
+                && let Some(renew) = renew
+            {
+                *lock(&self.renews) += 1;
+                match renew().await {
+                    Ok(Some(renewed)) => {
+                        lock(&self.handed).push(renewed.access_token);
+                        return;
+                    }
+                    Ok(None) | Err(_) => return,
+                }
+            }
+            lock(&self.handed).push(credentials.access_token.clone());
+        })
+    }
+
+    fn forget(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+
+    fn machine_device(&self) -> BoxFuture<'_, MachineDeviceState> {
+        Box::pin(async { MachineDeviceState::Absent })
+    }
+}
+
+#[tokio::test]
+async fn adopt_renews_an_expired_sign_in_without_an_account_before_handing_it_over() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = MemoryStore::new(None);
+    let mut h = Harness::new(
+        Arc::clone(&store) as Arc<dyn AccountCredentialStore>,
+        dir.path(),
+        &dir.path().join("pins"),
+    );
+    h.deps.refresh_token = Arc::new(|_, _| {
+        Box::pin(async {
+            RefreshOutcome::Refreshed {
+                access_token: "renewed".into(),
+                access_token_expires_at: iso_at(3_600_000),
+                refresh_token: "rt-2".into(),
+            }
+        })
+    });
+    let handoff = Arc::new(RecordingHandoff {
+        handed: Mutex::new(Vec::new()),
+        renews: Mutex::new(0),
+    });
+    h.deps.device_service = Some(Arc::clone(&handoff) as Arc<dyn DeviceServiceHandoff>);
+    let incoming = credential("dev_a", -60_000, "rt");
+    let (code, out, _) = h
+        .run(&["adopt"], Some(&incoming.to_value().to_string()))
+        .await;
+    assert_eq!(code, AccountExit::Ok.code());
+    assert_eq!(out[0]["adopted"], true);
+    assert_eq!(lock(&handoff.handed).clone(), vec!["renewed".to_owned()]);
+    assert_eq!(*lock(&handoff.renews), 1);
+    assert_eq!(
+        store.current().map(|c| c.access_token),
+        Some("renewed".to_owned())
+    );
+}
+
+#[tokio::test]
+async fn adopt_reports_an_ended_sign_in_and_hands_nothing_to_the_device_service() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = MemoryStore::new(None);
+    let mut h = Harness::new(
+        Arc::clone(&store) as Arc<dyn AccountCredentialStore>,
+        dir.path(),
+        &dir.path().join("pins"),
+    );
+    h.deps.refresh_token = Arc::new(|_, _| {
+        Box::pin(async {
+            RefreshOutcome::Refused {
+                status: 401,
+                code: "invalid_grant".into(),
+            }
+        })
+    });
+    let handoff = Arc::new(RecordingHandoff {
+        handed: Mutex::new(Vec::new()),
+        renews: Mutex::new(0),
+    });
+    h.deps.device_service = Some(Arc::clone(&handoff) as Arc<dyn DeviceServiceHandoff>);
+    let incoming = credential("dev_a", -60_000, "rt");
+    let (code, out, _) = h
+        .run(&["adopt"], Some(&incoming.to_value().to_string()))
+        .await;
+    assert_eq!(code, AccountExit::Ended.code());
+    assert_eq!(out, vec![json!({ "ended": { "code": "invalid_grant" } })]);
+    assert!(lock(&handoff.handed).is_empty());
+    assert_eq!(*lock(&handoff.renews), 1);
+    assert!(store.current().is_none(), "the ended sign-in is gone");
+}
+
+#[tokio::test]
+async fn adopt_does_not_renew_a_sign_in_that_names_its_account() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = MemoryStore::new(None);
+    let mut h = Harness::new(
+        Arc::clone(&store) as Arc<dyn AccountCredentialStore>,
+        dir.path(),
+        &dir.path().join("pins"),
+    );
+    let handoff = Arc::new(RecordingHandoff {
+        handed: Mutex::new(Vec::new()),
+        renews: Mutex::new(0),
+    });
+    h.deps.device_service = Some(Arc::clone(&handoff) as Arc<dyn DeviceServiceHandoff>);
+    let mut incoming = credential("dev_a", -60_000, "rt");
+    incoming.account_id = Some("acct_1".into());
+    let (code, out, _) = h
+        .run(&["adopt"], Some(&incoming.to_value().to_string()))
+        .await;
+    assert_eq!(code, AccountExit::Ok.code());
+    assert_eq!(out[0]["adopted"], true);
+    assert_eq!(*lock(&handoff.renews), 0, "a named sign-in needs no token");
+    assert_eq!(lock(&handoff.handed).clone(), vec!["at-dev_a".to_owned()]);
+}
+
+#[tokio::test]
+async fn adopt_keeps_the_adopted_reply_when_the_renewal_cannot_run_now() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = MemoryStore::new(None);
+    let mut h = Harness::new(
+        Arc::clone(&store) as Arc<dyn AccountCredentialStore>,
+        dir.path(),
+        &dir.path().join("pins"),
+    );
+    h.deps.refresh_token = Arc::new(|_, _| Box::pin(async { RefreshOutcome::RateLimited }));
+    let handoff = Arc::new(RecordingHandoff {
+        handed: Mutex::new(Vec::new()),
+        renews: Mutex::new(0),
+    });
+    h.deps.device_service = Some(Arc::clone(&handoff) as Arc<dyn DeviceServiceHandoff>);
+    let incoming = credential("dev_a", -60_000, "rt");
+    let (code, out, _) = h
+        .run(&["adopt"], Some(&incoming.to_value().to_string()))
+        .await;
+    assert_eq!(code, AccountExit::Ok.code());
+    assert_eq!(out[0]["adopted"], true);
+    assert!(lock(&handoff.handed).is_empty());
+    assert_eq!(
+        store.current().map(|c| c.access_token),
+        Some("at-dev_a".to_owned()),
+        "a rate-limited refresh keeps the stored sign-in"
+    );
 }

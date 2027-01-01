@@ -15,9 +15,13 @@ use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
 pub const DEFAULT_ARTIFACT_MAX_BYTES: usize = 16 * 1024 * 1024;
 const ARTIFACT_MARKER_RESERVE_BYTES: usize = 512;
+/// Spilled chunks are written through a buffered writer, as upstream writes them through a buffered
+/// Node WriteStream: a `spawn_blocking` write syscall per chunk is avoided while `close()` flushes
+/// and shuts the file down before any reader receives `artifact_id`.
+const ARTIFACT_WRITE_BUFFER_BYTES: usize = 64 * 1024;
 
 pub struct BoundedArtifactWriter {
-    file: tokio::fs::File,
+    file: tokio::io::BufWriter<tokio::fs::File>,
     max_bytes: usize,
     head_limit: usize,
     tail_limit: usize,
@@ -45,7 +49,10 @@ impl BoundedArtifactWriter {
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
-        let file = tokio::fs::File::create(&path).await?;
+        let file = tokio::io::BufWriter::with_capacity(
+            ARTIFACT_WRITE_BUFFER_BYTES,
+            tokio::fs::File::create(&path).await?,
+        );
         Ok(Self {
             file,
             max_bytes,
@@ -111,8 +118,9 @@ impl BoundedArtifactWriter {
                 self.head_bytes, self.total_bytes
             );
             self.file.flush().await?;
-            self.file.set_len(self.head_bytes as u64).await?;
+            self.file.get_ref().set_len(self.head_bytes as u64).await?;
             self.file
+                .get_mut()
                 .seek(SeekFrom::Start(self.head_bytes as u64))
                 .await?;
             self.file.write_all(marker.as_bytes()).await?;

@@ -200,6 +200,7 @@ mod tests {
 
     fn catalog(hints: McpListHintsByKind) -> McpCachedServerCatalog {
         McpCachedServerCatalog {
+            folder_free_hash: None,
             modern: true,
             config_hash: "h".into(),
             credential_identity: None,

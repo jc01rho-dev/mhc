@@ -1,4 +1,5 @@
-use crate::{search_guarded, CancelToken, GrepError, GrepOptions};
+use crate::test_stats::search_guarded;
+use crate::{CancelToken, GrepError, GrepOptions};
 use std::fs;
 
 #[test]

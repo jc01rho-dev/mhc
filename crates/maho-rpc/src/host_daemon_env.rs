@@ -1,14 +1,8 @@
+use maho_tools::env_scrub::SESSION_ENV;
 use std::collections::{BTreeMap, BTreeSet};
 
-const TRANSIENT_ENV_NAMES: &[&str] = &[
-    "PI_SESSION_ID",
-    "PI_SESSION_FILE",
-    "PI_SESSION_CWD",
-    "PI_GOAL_STORE_FILE",
-    "PI_PROVIDER",
-    "PI_MODEL",
-    "PI_REASONING_LEVEL",
-    "OMO_BROWSER_ENGINE",
+/// What one host generation owns. [`is_transient_daemon_env_name`] adds what one session owns.
+const HOST_ENV_NAMES: &[&str] = &[
     "PI_PROMPT_CACHE_SAFE_WAIT_SECONDS",
     "SENPI_PY_KERNEL_PARENT_PID",
     // Host hand-off variables come from the single owner in `maho-process-env` (senpi#5635);
@@ -27,12 +21,13 @@ pub fn is_transient_daemon_env_name(name: &str) -> bool {
     }
     // mhc reads every setting under its own `MAHO_` brand prefix as well (`maho_core::brand::env_value`), so the
     // `MAHO_` alias of a transient name identifies the same session or host and is dropped with it.
-    TRANSIENT_ENV_NAMES.contains(&name)
+    let transient_names = || SESSION_ENV.iter().chain(HOST_ENV_NAMES);
+    transient_names().any(|transient| *transient == name)
         || name
             .strip_prefix("MAHO_")
             .or_else(|| name.strip_prefix("SENPI_"))
             .is_some_and(|suffix| {
-                TRANSIENT_ENV_NAMES.iter().any(|transient| {
+                transient_names().any(|transient| {
                     transient
                         .split_once('_')
                         .is_some_and(|(_, rest)| rest == suffix)
@@ -250,13 +245,7 @@ mod tests {
     }
     #[test]
     fn transient_session_and_host_variables_override_allowed_prefixes() {
-        for name in [
-            "PI_SESSION_ID",
-            "PI_SESSION_FILE",
-            "PI_SESSION_CWD",
-            "PI_PROVIDER",
-            "PI_MODEL",
-            "OMO_BROWSER_ENGINE",
+        for name in SESSION_ENV.into_iter().chain([
             "SENPI_RPC_HOST_WATCH_FD",
             "SENPI_RPC_HOST_DAEMON_DIR",
             "SENPI_RPC_HOST_WATCH_PSTART",
@@ -268,7 +257,7 @@ mod tests {
             "SENPI_RPC_CLIENT_CAPABILITIES",
             "SENPI_RPC_INTERNAL_KEY_FD",
             "MAHO_RPC_INTERNAL_KEY_FD",
-        ] {
+        ]) {
             assert!(!daemon_env_is_allowed(name, "linux"), "{name}");
             assert!(
                 !daemon_env_is_allowed(&name.to_ascii_lowercase(), "win32"),

@@ -795,6 +795,11 @@ async fn refuses_a_newly_invalid_current_schema_without_dispatching_or_throwing(
     })
     .await
     .expect("a refusal is a result, not a thrown error");
+    assert_eq!(
+        result.is_error,
+        Some(true),
+        "a refused call is marked as an error result"
+    );
     let details = result.details.expect("details");
     assert_eq!(details["error"]["kind"], "schema_changed");
     assert_eq!(details["error"]["tool"], "fixture");

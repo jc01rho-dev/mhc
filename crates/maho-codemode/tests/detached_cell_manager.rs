@@ -314,3 +314,51 @@ async fn unknown_cell_id_suggests_unique_close_match_and_suppresses_ties() {
         "Unknown detached eval cell \"completely-different\""
     );
 }
+
+#[tokio::test]
+async fn a_detached_cell_stays_in_the_crash_ledger_until_its_notice_went_out() {
+    use maho_codemode::extension::detached_cell_ledger::{DetachedCellLedger, OwedCell};
+    let root = tempfile::tempdir().expect("temp dir");
+    let ledger = Arc::new(Mutex::new(DetachedCellLedger::open(Some(root.path()))));
+    let mut manager = EvalDetachedCellManager::new(DetachedCellManagerOptions {
+        artifacts_dir: Some(root.path().to_path_buf()),
+        ledger: Some(ledger.clone()),
+        notifier: Some(Arc::new(|_| Ok(()))),
+        ..Default::default()
+    });
+    let cell = manager
+        .create("cell".into(), input(EvalLanguage::Js))
+        .unwrap();
+    manager.bind_kernel(
+        &cell,
+        Arc::new(|| AgentToolResult::text("42")),
+        Arc::new(|| (None, vec![])),
+    );
+    assert!(manager.detach(&cell));
+    let owed = OwedCell {
+        cell_id: "cell".into(),
+        language: EvalLanguage::Js,
+        summary: Some("compute result".into()),
+    };
+    assert_eq!(
+        DetachedCellLedger::open(Some(root.path()))
+            .inherited()
+            .to_vec(),
+        vec![owed]
+    );
+    manager.mark_running(&cell);
+    assert!(manager.complete(&cell, AgentToolResult::text("42")));
+    // The notice is owed: a crash before it is delivered still leaves the cell in the file.
+    assert_eq!(
+        DetachedCellLedger::open(Some(root.path()))
+            .inherited()
+            .len(),
+        1
+    );
+    manager.flush_notifications().await.unwrap();
+    assert!(
+        DetachedCellLedger::open(Some(root.path()))
+            .inherited()
+            .is_empty()
+    );
+}

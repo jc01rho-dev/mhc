@@ -4441,6 +4441,7 @@ impl RpcConnectionHandler {
         }
         // senpi `sessionControl?.dispose()`: every control edge source stops here.
         self.session_control.dispose();
+        self.session.set_control_endpoint_host(None);
         if self
             .enabled_error_settle_wake_hold
             .swap(false, std::sync::atomic::Ordering::SeqCst)

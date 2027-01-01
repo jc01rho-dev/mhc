@@ -26,7 +26,9 @@ pub struct ShellConfig {
     pub kind: Option<ShellKind>,
 }
 
-pub use maho_agent::shell_lookup::{GIT_BASH_PATH_ENV, find_system_windows_bash, is_wsl_launcher};
+pub use maho_agent::shell_lookup::{
+    GIT_BASH_PATH_ENV, SYSTEM_SHELL, find_system_windows_bash, is_wsl_launcher,
+};
 
 fn is_legacy_wsl_bash_path(path: &str) -> bool {
     let normalized = path.replace('/', "\\").to_lowercase();
@@ -91,12 +93,13 @@ pub fn shell_config_for_path(path: &str) -> ShellConfig {
 }
 
 /// `getShellConfig(customShellPath)`. Resolution order:
-/// 1. User-specified shellPath
+/// 1. User-specified shellPath; `system` asks for the shell of this machine, which is this
+///    port's default (senpi#10005)
 /// 2. `SENPI_GIT_BASH_PATH`
 /// 3. On Windows: Git Bash in known locations, then bash on PATH, never WSL
 /// 4. On Unix: /bin/bash, then bash on PATH, then fallback to sh
 pub fn get_shell_config(custom_shell_path: Option<&str>) -> Result<ShellConfig, String> {
-    if let Some(path) = custom_shell_path.filter(|path| !path.is_empty()) {
+    if let Some(path) = custom_shell_path.filter(|path| !path.is_empty() && *path != SYSTEM_SHELL) {
         return if Path::new(path).exists() {
             Ok(shell_config_for_path(path))
         } else {
@@ -438,6 +441,18 @@ mod tests {
             send.send(()).expect("the test waits for the end");
         });
         (child, ended)
+    }
+
+    #[test]
+    fn shell_path_system_asks_for_the_shell_of_the_machine() {
+        let resolved = get_shell_config(Some(SYSTEM_SHELL));
+        assert!(
+            !matches!(&resolved, Err(error) if error.contains("Custom shell path not found")),
+            "{resolved:?}"
+        );
+        if let Ok(config) = resolved {
+            assert_eq!(config, get_shell_config(None).expect("the default shell"));
+        }
     }
 
     #[test]

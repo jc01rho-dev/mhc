@@ -132,7 +132,7 @@ fn serialize(globals: &LostGlobals) -> String {
     value.to_string()
 }
 
-fn write_ledger(path: &Path, text: &str) -> std::io::Result<()> {
+pub(crate) fn write_ledger(path: &Path, text: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }

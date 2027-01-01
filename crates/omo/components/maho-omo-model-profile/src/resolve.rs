@@ -25,7 +25,10 @@ use std::collections::BTreeSet;
 
 use indexmap::IndexMap;
 use maho_ext_api::JsonValue;
-use model_core::{fuzzy_match_model, transform_model_for_provider};
+use model_core::{
+    SplitReasoningSuffixOptions, fuzzy_match_model, split_reasoning_suffix,
+    transform_model_for_provider,
+};
 
 use crate::builtin_profiles::{
     BuiltinModelProfile, ModelProfileFamily, ModelProfileTier, builtin_model_profiles,
@@ -124,7 +127,13 @@ fn builtin_rung(rung: &crate::builtin_profiles::BuiltinRung) -> ModelProfileRung
 /// id leaves `providers` EMPTY on purpose: the matcher then accepts that model from whichever
 /// provider the registry serves it through, which is exactly what a user who named no provider
 /// asked for.
-fn user_rung(entry: &JsonValue) -> Option<ModelProfileRung> {
+///
+/// A model's own name can carry a colon too (`ollama/deepseek-v4.1-flash:1214`, `x/model:max`): a name
+/// the registry lists as written stays whole, and off any other only a known reasoning level is cut (#17742).
+fn user_rung(
+    entry: &JsonValue,
+    available: &indexmap::IndexSet<String>,
+) -> Option<ModelProfileRung> {
     let (raw, object_reasoning) = match entry {
         JsonValue::String(text) => (text.trim().to_owned(), None),
         JsonValue::Object(map) => {
@@ -137,10 +146,16 @@ fn user_rung(entry: &JsonValue) -> Option<ModelProfileRung> {
         }
         _ => return None,
     };
-    let suffix_index = raw.rfind(':');
-    let (selector, suffix_reasoning) = match suffix_index {
-        Some(index) if index > 0 => (raw[..index].to_owned(), Some(raw[index + 1..].to_owned())),
-        _ => (raw.clone(), None),
+    let (selector, suffix_reasoning) = if is_listed_name(&raw, available) {
+        (raw.clone(), None)
+    } else {
+        let split = split_reasoning_suffix(
+            &raw,
+            SplitReasoningSuffixOptions {
+                allow_max_suffix: Some(true),
+            },
+        );
+        (split.base, split.level)
     };
     let reasoning = object_reasoning.or(suffix_reasoning);
 
@@ -161,6 +176,15 @@ fn user_rung(entry: &JsonValue) -> Option<ModelProfileRung> {
         model,
         reasoning: reasoning.filter(|reasoning| !reasoning.is_empty()),
     })
+}
+
+fn is_listed_name(name: &str, available: &indexmap::IndexSet<String>) -> bool {
+    if name.contains('/') {
+        return available.contains(name);
+    }
+    available
+        .iter()
+        .any(|slug| slug.split_once('/').map_or(slug.as_str(), |(_, id)| id) == name)
 }
 
 fn family_of(value: &JsonValue) -> Option<ModelProfileFamily> {
@@ -192,6 +216,7 @@ fn caution_of(value: &JsonValue) -> Option<String> {
 /// user's label.
 pub fn merge_model_profiles(
     profiles: Option<&JsonValue>,
+    available_models: &indexmap::IndexSet<String>,
 ) -> IndexMap<String, ModelProfileDefinition> {
     let mut merged: IndexMap<String, ModelProfileDefinition> = IndexMap::new();
     for (id, builtin) in builtin_model_profiles() {
@@ -222,7 +247,12 @@ pub fn merge_model_profiles(
             let models = entry
                 .get("models")
                 .and_then(JsonValue::as_array)
-                .map(|entries| entries.iter().filter_map(user_rung).collect())
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .filter_map(|entry| user_rung(entry, available_models))
+                        .collect()
+                })
                 .unwrap_or_default();
             merged.insert(
                 id.clone(),
@@ -397,7 +427,7 @@ pub fn resolve_model_profile(input: &ResolveModelProfileInput<'_>) -> ModelProfi
         let matched = if available.is_empty() {
             None
         } else {
-            user_rung(&JsonValue::String(active.to_owned()))
+            user_rung(&JsonValue::String(active.to_owned()), &available)
                 .and_then(|rung| match_rung(&rung, &available))
         };
         return match matched {
@@ -415,7 +445,7 @@ pub fn resolve_model_profile(input: &ResolveModelProfileInput<'_>) -> ModelProfi
         };
     }
 
-    let profiles = merge_model_profiles(input.profiles);
+    let profiles = merge_model_profiles(input.profiles, &available);
     let Some(definition) = profiles.get(active) else {
         let known: Vec<String> = profiles
             .keys()

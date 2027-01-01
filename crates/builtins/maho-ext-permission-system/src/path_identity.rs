@@ -278,6 +278,19 @@ fn rule_form(pattern: &str, cwd: &Path, home: &Path, unavailable: &Cell<bool>) -
     }
 }
 
+/// Whether `pattern` names some files and not all of them: a folder that is no root, or a part of the names.
+pub(crate) fn names_some_files(pattern: &str, cwd: &Path) -> bool {
+    if pattern.starts_with(['*', '?']) {
+        return pattern.contains(char::is_alphanumeric);
+    }
+    // The canonical root is empty, or the bare drive on Windows.
+    let home = maho_core::config::home_dir();
+    let unavailable = Cell::new(false);
+    rule_form(pattern, cwd, Path::new(&home), &unavailable)
+        .folder
+        .is_some_and(|folder| folder.contains('/'))
+}
+
 /// The path rules of one decision, or of one walk, by the files they name.
 pub struct RuleIdentities {
     cwd: PathBuf,

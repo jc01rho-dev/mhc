@@ -6,7 +6,7 @@
 //! app finished.
 
 use omo_computer_core::observation::{BusyIndicator, ObservationSettle, SettleOutcome};
-use omo_computer_core::settle_profile::{RegimeNumbers, SETTLE_PROFILE, SettleRegime};
+use omo_computer_core::settle_profile::{RegimeNumbers, SettleRegime, SETTLE_PROFILE};
 
 use super::feed::Feed;
 use super::kinds::is_navigation;

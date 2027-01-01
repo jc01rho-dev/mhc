@@ -211,10 +211,11 @@ pub fn create_openai_remote_compaction_headers(
         return None;
     }
     if codex(model) {
-        headers.insert("originator".into(), "senpi".into());
+        let identity = maho_ai::wire_identity::get_wire_identity();
+        headers.insert("originator".into(), identity.clone());
         headers.insert(
             "user-agent".into(),
-            format!("senpi ({} {os_release}; {})", platform(), arch()),
+            format!("{identity} ({} {os_release}; {})", platform(), arch()),
         );
         headers.insert("openai-beta".into(), "responses=experimental".into());
         headers.insert("accept".into(), "text/event-stream".into());
