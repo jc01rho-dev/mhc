@@ -1424,3 +1424,88 @@ async fn a_settled_childs_idle_resident_is_released_now() {
         "the idle child's process is retired now"
     );
 }
+
+#[tokio::test]
+async fn a_flat_cold_turn_replays_same_model_thinking_through_the_seed_model() {
+    let directory = tempfile::tempdir().expect("dir");
+    let executable = directory.path().join("claude");
+    let log = directory.path().join("prompts");
+    std::fs::write(
+        &executable,
+        format!(
+            "#!/usr/bin/python3\nimport json,sys\nfor line in sys.stdin:\n f=json.loads(line)\n if f['type']=='control_request':\n  print(json.dumps({{'type':'control_response','response':{{'subtype':'success','request_id':f['request_id'],'response':{{}}}}}}),flush=True)\n else:\n  open({},'a').write(line)\n  print(json.dumps({{'type':'user','isReplay':True,'uuid':f['uuid']}}),flush=True)\n  print(json.dumps({{'type':'assistant','uuid':'assistant-'+f['uuid'],'parent_tool_use_id':None}}),flush=True)\n  print(json.dumps({{'type':'result','subtype':'success','user_message_uuid':f['uuid'],'result':'flat answer'}}),flush=True)\n",
+            serde_json::to_string(log.to_str().expect("path")).expect("literal")
+        ),
+    )
+    .expect("script");
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))
+        .expect("permissions");
+    let environment = BTreeMap::new();
+    let custom = BTreeMap::new();
+    let mut registry = SessionRegistry::default();
+    let options = json!({"cwd":directory.path()});
+    let seed_model = maho_ai::models_generated::MODELS["anthropic"]
+        .values()
+        .next()
+        .expect("model")
+        .clone();
+    let context = json!({"messages":[
+        {"role":"user","content":"first","timestamp":1},
+        {"role":"assistant","provider":seed_model.provider,"api":seed_model.api,"model":seed_model.id,
+         "content":[{"type":"thinking","thinking":"Own plan."},{"type":"text","text":"own answer"}],
+         "usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2,
+                  "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},
+         "stopReason":"stop","timestamp":2},
+        {"role":"assistant","provider":"other-provider","api":"openai-completions","model":"other-model",
+         "content":[{"type":"thinking","thinking":"Foreign plan."},{"type":"text","text":"foreign answer"}],
+         "usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2,
+                  "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},
+         "stopReason":"stop","timestamp":3},
+        {"role":"user","content":"next","timestamp":4}
+    ]});
+    tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        registry.turn(
+            ResidentInput {
+                session: "flat",
+                account: "default",
+                model: "model",
+                context: &context,
+                options: &options,
+                executable: &executable,
+                environment: &environment,
+                auth_lane: "ambient",
+                verify_initialization: false,
+                custom: &custom,
+                tool_note: None,
+                now: 1,
+                transcript_available: true,
+                signal: None,
+                credential_digest: None,
+                context_window: 0,
+                seed_model: Some(&seed_model),
+                cold_seed_replay: Some("flat"),
+            },
+            |_| {},
+        ),
+    )
+    .await
+    .expect("bounded turn")
+    .expect("resident turn");
+    let prompt = std::fs::read_to_string(&log).expect("prompt log");
+    assert!(
+        prompt.contains("Own plan."),
+        "same-model thinking must replay: {prompt}"
+    );
+    assert!(prompt.contains("own answer"));
+    assert!(
+        !prompt.contains("Foreign plan."),
+        "foreign thinking must stay out: {prompt}"
+    );
+    assert!(prompt.contains("foreign answer"));
+    assert_eq!(
+        registry.last_decisions["flat"].replay_mode.as_deref(),
+        Some("flat")
+    );
+    registry.close_all().await.expect("reaped");
+}

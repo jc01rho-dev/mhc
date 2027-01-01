@@ -1,7 +1,9 @@
 //! Path-bound import, staged payload checks, and file-authoritative status.
 use super::bundle::*;
 use super::landed_file::{LandedFile, outcome_in, read_landing};
-use super::landing_occupied::{LandingFile, MoveTargetOccupiedError, landing_file};
+use super::landing_occupied::{
+    LandingFile, MoveTargetOccupiedError, landing_file, refuse_second_session,
+};
 use super::move_landing::LandingOutcome;
 use super::move_ledger::{DeclineReason, FailReason, MoveLedger, MoveStatus};
 use super::move_steps::{MoveStep, move_step};
@@ -24,6 +26,9 @@ pub struct ImportMovedSessionOptions<'a> {
     pub target_cwd: &'a Path,
     pub ledger: &'a MoveLedger,
     pub session_dir: Option<&'a Path>,
+    /// The folder of all projects' session folders, looked through for a session that has the bundle's id
+    /// already (senpi#10114 `refuseSecondSession`).
+    pub sessions_root: Option<&'a Path>,
     pub from: Option<&'a str>,
     pub read_identity: Option<RepositoryIdentityReader<'a>>,
 }
@@ -258,6 +263,13 @@ pub async fn import_moved_session_with_sent(
                     land(&staged, &target, &cwd, &manifest).await
                 },
                 async {
+                    refuse_second_session(
+                        &target,
+                        &manifest.session_id,
+                        &session_dir,
+                        options.sessions_root,
+                    )
+                    .await?;
                     replace_predecessor(&target, &manifest.session_id, &session_dir).await?;
                     // Before the rename: a crash here re-copies on retry, and after it the state is already in place.
                     place_extension_state(

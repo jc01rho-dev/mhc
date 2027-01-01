@@ -6,7 +6,7 @@ mod screen;
 
 use std::sync::Arc;
 
-pub(crate) use panicky::{AfterPointer, Panics, Watches};
+pub(crate) use panicky::{AfterPointer, Consents, Panics, Watches};
 use parking_lot::Mutex;
 pub(crate) use screen::{AwakeHolds, FakeScreen};
 use senpi_desktop_backend_fake::{
@@ -38,6 +38,7 @@ pub(crate) struct Harness {
     pub(crate) faults: Faults,
     pub(crate) panics: Panics,
     pub(crate) watches: Watches,
+    pub(crate) consents: Consents,
     pub(crate) clock: Arc<FakeClock>,
     pub(crate) supervisor: Arc<Supervisor>,
     pub(crate) audits: Arc<Mutex<Vec<AuditEvent>>>,
@@ -60,6 +61,7 @@ struct Factory {
     watches: Watches,
     after_pointer: AfterPointer,
     ax_clock: Option<AxClock>,
+    consents: Consents,
 }
 
 impl BackendFactory for Factory {
@@ -76,6 +78,7 @@ impl BackendFactory for Factory {
             awake: self.awake.clone(),
             screen: self.screen.clone(),
             watches: self.watches.clone(),
+            consents: self.consents.clone(),
         }))
     }
 }
@@ -100,6 +103,7 @@ pub(crate) fn session_factory(awake: &AwakeHolds, screen: &FakeScreen) -> impl B
         watches: Watches::default(),
         after_pointer: AfterPointer::default(),
         ax_clock: None,
+        consents: Consents::default(),
     }
 }
 
@@ -136,6 +140,7 @@ pub(crate) fn harness_opened(
     let panics = Panics::default();
     let (awake, screen) = (AwakeHolds::default(), FakeScreen::default());
     let watches = Watches::default();
+    let consents = Consents::default();
     let after_pointer = AfterPointer::default();
     let ax_clock = AxClock::new(0);
     let factory = Factory {
@@ -147,6 +152,7 @@ pub(crate) fn harness_opened(
         awake: awake.clone(),
         screen: screen.clone(),
         watches: watches.clone(),
+        consents: consents.clone(),
     };
     let capabilities = Arc::new(Mutex::new(DesktopCapabilities::unavailable()));
     let report_mode = Arc::new(Mutex::new(senpi_desktop_core::report::ReportMode::Null));
@@ -166,6 +172,7 @@ pub(crate) fn harness_opened(
         faults,
         panics,
         watches,
+        consents,
         clock,
         supervisor,
         audits,

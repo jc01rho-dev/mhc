@@ -3036,6 +3036,103 @@ async fn switch_rebinds_cwd_resources_and_refuses_a_missing_cwd() {
     session.dispose().await;
 }
 
+/// senpi#10053: an extension's `ctx.switchSession` refuses a session another live process holds, naming its
+/// holders, and leaves the running session where it was.
+#[cfg(unix)]
+#[tokio::test]
+async fn extension_switch_session_refuses_a_session_another_process_holds() {
+    use crate::schedule::runner_lease::ProcessProbes;
+    use maho_ext_api::ExtensionCommandContextActions;
+    let dir = crate::test_support::isolated_tempdir();
+    let cwd = dir.path().join("cwd").to_string_lossy().into_owned();
+    std::fs::create_dir_all(&cwd).expect("cwd");
+    let model = serde_json::from_value(json!({
+        "id":"fixture","name":"fixture","api":"faux","provider":"faux","baseUrl":"",
+        "reasoning":false,"input":[],"contextWindow":128000,"maxTokens":4096,
+        "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0}
+    }))
+    .expect("model");
+    let session = crate::sdk::create_agent_session(crate::sdk::CreateAgentSessionOptions {
+        cwd: Some(cwd.clone()),
+        agent_dir: Some(dir.path().join("agent").to_string_lossy().into_owned()),
+        model: Some(model),
+        session_manager: Some(SessionManager::in_memory(&cwd, None, None)),
+        tools: Some(Vec::new()),
+        ..Default::default()
+    })
+    .await
+    .expect("session")
+    .session;
+    let target = dir.path().join("held.jsonl");
+    std::fs::write(
+        &target,
+        format!(
+            "{}\n",
+            json!({"type":"session","version":3,"id":"held","timestamp":"2026-01-01T00:00:00Z","cwd":cwd})
+        ),
+    )
+    .expect("target header");
+    struct HolderProcess(std::process::Child);
+    impl Drop for HolderProcess {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let holder = HolderProcess(
+        std::process::Command::new("sleep")
+            .arg("300")
+            .spawn()
+            .expect("holder process"),
+    );
+    let probes = crate::schedule::native_probes::NativeProbes::new(std::sync::Arc::new(|| 0))
+        .expect("probes");
+    let started = probes
+        .process_start_ms(holder.0.id())
+        .await
+        .expect("start time")
+        .expect("a live process has a start time");
+    let holders_dir = target
+        .parent()
+        .expect("parent")
+        .join("session-holders")
+        .join(crate::schedule::runner_lease::encode_session_id("held"));
+    std::fs::create_dir_all(&holders_dir).expect("holders dir");
+    std::fs::write(
+        holders_dir.join(format!("{}.json", holder.0.id())),
+        json!({
+            "pid": holder.0.id(),
+            "bootAtMs": probes.boot_at_ms(),
+            "processStartedAtMs": started,
+            "cwd": "/work",
+            "token": "t",
+        })
+        .to_string(),
+    )
+    .expect("lease");
+    let actions = SessionExtensionActions(Arc::downgrade(&session.inner));
+    let error = actions
+        .switch_session(
+            &target.to_string_lossy(),
+            maho_ext_api::SwitchSessionOptions::default(),
+        )
+        .await
+        .expect_err("a held session is refused");
+    assert_eq!(error.class.as_deref(), Some("SessionHeldError"));
+    assert_eq!(error.code.as_deref(), Some("ESESSIONHELD"));
+    assert!(
+        error.message.contains(&format!("pid {}", holder.0.id())),
+        "{}",
+        error.message
+    );
+    assert_ne!(
+        session.session_file(),
+        Some(target.to_string_lossy().into_owned())
+    );
+    drop(holder);
+    session.dispose().await;
+}
+
 /// The switch target opened on the blocking pool matches the inline `SessionManager::open` plus
 /// stored-cwd check: the same typed missing-cwd failure, and the same session once switched.
 #[tokio::test]
@@ -34844,6 +34941,49 @@ async fn blocked_by_history_counts_the_same_input_refused_twice_only_once() {
         .expect("two");
     assert_eq!(session.blocked_by_history(), None);
     assert!(!held_by_history(&session));
+    session.dispose().await;
+}
+
+/// senpi#9847: a wake's refusal records the wake's own text, not the user message that opened the turn before it, so
+/// two refused wakes are two different inputs and the history is held.
+#[tokio::test]
+async fn a_refused_wake_records_its_own_text_not_the_user_message_before_it() {
+    let (session, _provider) = ledger_session(vec![
+        maho_ai::providers::faux::faux_assistant_message("answered", Default::default()).into(),
+        refusal_response().into(),
+        refusal_response().into(),
+    ]);
+    session
+        .prompt("task", PromptOptions::default())
+        .await
+        .expect("task");
+    for (index, wake) in ["job one finished", "job two finished"]
+        .into_iter()
+        .enumerate()
+    {
+        session
+            .send_custom_message(
+                wake_custom_message(wake),
+                maho_ext_api::SendMessageOptions {
+                    trigger_turn: true,
+                    deliver_as: None,
+                },
+            )
+            .await
+            .expect("wake accepted");
+        tokio::time::timeout(std::time::Duration::from_secs(5), session.wait_for_idle())
+            .await
+            .expect("the wake turn settles");
+        if index == 0 {
+            assert_eq!(session.blocked_by_history(), None);
+        } else {
+            assert_eq!(
+                session.blocked_by_history().map(|blocked| blocked.refusals),
+                Some(2)
+            );
+        }
+    }
+    assert!(held_by_history(&session));
     session.dispose().await;
 }
 

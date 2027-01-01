@@ -240,7 +240,7 @@ impl OpenRouterOAuth {
         });
         let outcome = async {
             match super::callback_server::wait_for_callback_or_manual_input(interaction, Some(&callback.server),
-                "Complete sign-in in your browser, or paste the authorization code / redirect URL here:", &callback.callback_url).await? {
+                "Complete sign-in in your browser, or paste the authorization code / redirect URL here:", &callback.callback_url, None).await? {
                 super::callback_server::CallbackOrManual::Callback(credential) => Ok(credential),
                 super::callback_server::CallbackOrManual::Manual(input) => {
                     let code = parse_authorization_input(&input).ok_or_else(|| anyhow::anyhow!("Missing authorization code"))?;

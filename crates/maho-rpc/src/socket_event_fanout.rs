@@ -4,6 +4,14 @@ use crate::socket_peer_recovery::{
 use std::collections::VecDeque;
 pub const DEFAULT_STALL_MS: u64 = 30_000;
 pub const DEFAULT_QUEUE_BYTES: usize = 64 * 1024 * 1024;
+/// How fast whole messages may go to one peer (senpi `WHOLE_MESSAGE_BYTES_PER_MS`, oh-my-openagent#18035): a long
+/// answer was sent again in full with every update. A whole message takes the time its size needs at this rate; an
+/// update that comes sooner waits, and when a newer one arrives meanwhile it goes out as its own change only, as for
+/// a slow peer. So the newest update is always whole, and no change is lost.
+const WHOLE_MESSAGE_BYTES_PER_MS: usize = 4 * 1024;
+const WHOLE_MESSAGE_WAIT_MAX_MS: u64 = 1_000;
+/// A smaller message goes out at once, however often.
+const PACED_FROM_BYTES: usize = 64 * 1024;
 pub const OVERFLOW_NOTICE: &str =
     "{\"type\":\"overflow\",\"error\":\"overflow, resync required\"}\n";
 pub const STALL_NOTICE: &str = "{\"type\":\"overflow\",\"error\":\"stalled, resync required\"}\n";
@@ -78,6 +86,8 @@ pub struct SocketEventSinkActor {
     changed: std::sync::Arc<tokio::sync::Notify>,
     completion: tokio::sync::watch::Receiver<Result<bool, String>>,
     completion_tx: tokio::sync::watch::Sender<Result<bool, String>>,
+    /// Set when the connection ends: a whole message that was waiting for a newer one goes out now.
+    finishing: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 impl SocketEventSinkActor {
     pub fn new<W>(
@@ -96,50 +106,83 @@ impl SocketEventSinkActor {
         )));
         let changed = std::sync::Arc::new(tokio::sync::Notify::new());
         let (completion_tx, completion) = tokio::sync::watch::channel(Ok(true));
+        let finishing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let pending = queue.clone();
         let wake = changed.clone();
         let state = completion_tx.clone();
+        let finishing_task = finishing.clone();
         tokio::spawn(async move {
             let mut snapshot_lines: VecDeque<String> = VecDeque::new();
+            // Before this instant another whole message waits for a newer one (senpi `nextWholeAt`).
+            let mut next_whole_at: Option<tokio::time::Instant> = None;
             loop {
                 let notified = wake.notified();
-                let (entry, closed) = {
+                let (entry, closed, wait_for_newer) = {
                     let mut queue = pending
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let entry = queue
-                        .take_raw()
-                        .map(|line| QueueEntry {
-                            line,
-                            key: None,
-                            demoted_line: None,
-                            on_written: None,
-                        })
-                        .or_else(|| queue.next_write())
-                        .or_else(|| {
-                            // The queue is drained (replies included): a pending gap now sends its snapshot (senpi `drain`).
-                            if queue.recovery_pending() {
-                                snapshot_lines = queue
-                                    .take_snapshot()
-                                    .iter()
-                                    .filter_map(|record| {
-                                        crate::jsonl::serialize_json_line(record).ok()
-                                    })
-                                    .collect();
-                            }
-                            snapshot_lines.pop_front().map(|line| QueueEntry {
+                    // How long the next record has to wait because it is a whole message that came too soon after
+                    // the last one. Nothing behind it can replace it as the whole message, so only then it waits.
+                    let wait_for_newer = if finishing_task.load(std::sync::atomic::Ordering::SeqCst)
+                        || queue.has_raw()
+                        || queue.closed
+                    {
+                        None
+                    } else {
+                        queue
+                            .sole_entry()
+                            .filter(|entry| {
+                                entry.demoted_line.is_some() && entry.line.len() >= PACED_FROM_BYTES
+                            })
+                            .and(next_whole_at)
+                            .map(|at| at.saturating_duration_since(tokio::time::Instant::now()))
+                            .filter(|wait| !wait.is_zero())
+                    };
+                    if wait_for_newer.is_some() {
+                        (None, false, wait_for_newer)
+                    } else {
+                        let entry = queue
+                            .take_raw()
+                            .map(|line| QueueEntry {
                                 line,
                                 key: None,
                                 demoted_line: None,
                                 on_written: None,
                             })
-                        });
-                    let healthy = completion_tx.borrow().is_ok();
-                    if healthy {
-                        let _ = completion_tx.send_replace(Ok(entry.is_none()));
+                            .or_else(|| queue.next_write())
+                            .or_else(|| {
+                                // The queue is drained (replies included): a pending gap now sends its snapshot (senpi `drain`).
+                                if queue.recovery_pending() {
+                                    snapshot_lines = queue
+                                        .take_snapshot()
+                                        .iter()
+                                        .filter_map(|record| {
+                                            crate::jsonl::serialize_json_line(record).ok()
+                                        })
+                                        .collect();
+                                }
+                                snapshot_lines.pop_front().map(|line| QueueEntry {
+                                    line,
+                                    key: None,
+                                    demoted_line: None,
+                                    on_written: None,
+                                })
+                            });
+                        let healthy = completion_tx.borrow().is_ok();
+                        if healthy {
+                            let _ = completion_tx.send_replace(Ok(entry.is_none()));
+                        }
+                        (entry, queue.closed, None)
                     }
-                    (entry, queue.closed)
                 };
+                if let Some(wait) = wait_for_newer {
+                    // A newer record queued meanwhile, or the connection ending, wakes this wait.
+                    tokio::select! {
+                        () = tokio::time::sleep(wait) => {}
+                        () = wake.notified() => {}
+                    }
+                    continue;
+                }
                 let Some(mut entry) = entry else {
                     if closed {
                         let failure = completion_tx.borrow().clone().err();
@@ -166,6 +209,14 @@ impl SocketEventSinkActor {
                         written();
                     }
                     continue;
+                }
+                if entry.demoted_line.is_some() && entry.line.len() >= PACED_FROM_BYTES {
+                    let wait_ms = (entry.line.len() / WHOLE_MESSAGE_BYTES_PER_MS)
+                        .min(WHOLE_MESSAGE_WAIT_MAX_MS as usize)
+                        as u64;
+                    next_whole_at = Some(
+                        tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms),
+                    );
                 }
                 let mut deadline = DrainDeadline::new(
                     stall_ms,
@@ -235,6 +286,7 @@ impl SocketEventSinkActor {
             changed,
             completion,
             completion_tx: state,
+            finishing,
         }
     }
     pub fn enqueue(&self, entry: QueueEntry) -> Result<(), SocketEventQueueOverflowError> {
@@ -289,6 +341,14 @@ impl SocketEventSinkActor {
                 .await
                 .map_err(|_| "Socket drain actor closed".to_owned())?;
         }
+    }
+    /// Writes everything queued without further waits, before the connection ends (senpi `finish`): a whole
+    /// message that was waiting for a newer one goes out now. A failed peer is a cut peer, as in `flush`.
+    pub async fn finish(&mut self) -> Result<(), String> {
+        self.finishing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.changed.notify_one();
+        self.flush().await
     }
     /// [`Self::flush`] without borrowing the actor: settles once everything queued so far is written, or with the
     /// actor's failure (a peer that went away).
@@ -523,6 +583,20 @@ impl SocketEventQueue {
         self.queued_bytes -= entry.line.len();
         Some(entry)
     }
+    /// Whether a raw line is waiting on its own lane (a presenter frame or a recovery ping goes out at once).
+    pub fn has_raw(&self) -> bool {
+        !self
+            .raw
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    }
+    /// The next record when nothing waits behind it: a newer one may still take its place as the whole message.
+    pub fn sole_entry(&self) -> Option<&QueueEntry> {
+        let mut entries = self.queue.iter();
+        let first = entries.next()?;
+        entries.next().is_none().then_some(first)
+    }
     pub fn close(&mut self) {
         self.closed = true;
         if let Some(recovery) = &mut self.recovery {
@@ -750,6 +824,177 @@ mod tests {
             .unwrap();
             assert_eq!(rest, format!("\n{OVERFLOW_NOTICE}"));
             assert_eq!(failures.lock().unwrap().len(), 1);
+        }
+
+        const LARGE: usize = 400 * 1024;
+        type Seen = Arc<Mutex<Vec<String>>>;
+        fn paced_actor() -> (SocketEventSinkActor, Seen, Seen) {
+            let (writer, reader) = tokio::io::duplex(64 * 1024);
+            let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+            let seen_reader = seen.clone();
+            tokio::spawn(async move {
+                use tokio::io::AsyncBufReadExt;
+                let mut lines = tokio::io::BufReader::new(reader).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let short: String = line.chars().take(12).collect();
+                    seen_reader
+                        .lock()
+                        .unwrap()
+                        .push(short.trim_end_matches('x').trim().to_owned());
+                }
+            });
+            let failures: Arc<Mutex<Vec<String>>> = Arc::default();
+            let seen_failures = failures.clone();
+            let actor = SocketEventSinkActor::new(
+                writer,
+                DEFAULT_QUEUE_BYTES,
+                DEFAULT_STALL_MS,
+                Arc::default(),
+                move |error| seen_failures.lock().unwrap().push(error),
+            );
+            (actor, seen, failures)
+        }
+        fn paced_update(actor: &SocketEventSinkActor, index: usize, bytes: usize) {
+            let prefix = format!("whole {index} ");
+            let pad = bytes.saturating_sub(prefix.len() + 1);
+            let line = format!("{prefix}{}\n", "x".repeat(pad));
+            let demoted = format!("change {index}\n");
+            actor
+                .enqueue(keyed(&line, "message", Some(&demoted)))
+                .unwrap();
+        }
+        async fn settled(seen: &Seen, count: usize) {
+            for _ in 0..500 {
+                if seen.lock().unwrap().len() >= count {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+        /// oh-my-openagent#18035: a reader that keeps up got the whole message again with every update.
+        #[tokio::test(start_paused = true)]
+        async fn sends_a_large_message_whole_now_and_then_and_every_change_in_between() {
+            let (actor, seen, failures) = paced_actor();
+            for index in 0..30 {
+                paced_update(&actor, index, LARGE);
+                tokio::time::advance(std::time::Duration::from_millis(20)).await;
+            }
+            for _ in 0..20 {
+                if seen.lock().unwrap().len() >= 30 {
+                    break;
+                }
+                tokio::time::advance(std::time::Duration::from_millis(100)).await;
+                settled(&seen, 30).await;
+            }
+            let lines = seen.lock().unwrap().clone();
+            let indices: Vec<usize> = lines
+                .iter()
+                .filter_map(|line| line.split(' ').nth(1)?.parse().ok())
+                .collect();
+            assert_eq!(indices, (0..30).collect::<Vec<_>>(), "{lines:?}");
+            let whole = lines
+                .iter()
+                .filter(|line| line.starts_with("whole"))
+                .count();
+            assert!(whole <= 8, "{whole} whole messages: {lines:?}");
+            assert_eq!(lines.last().map(String::as_str), Some("whole 29"));
+            assert!(failures.lock().unwrap().is_empty());
+        }
+        #[tokio::test(start_paused = true)]
+        async fn sends_a_small_message_at_once() {
+            let (actor, seen, _) = paced_actor();
+            paced_update(&actor, 0, 1_000);
+            settled(&seen, 1).await;
+            assert_eq!(seen.lock().unwrap().as_slice(), ["whole 0"]);
+            // A small update right after a large one is not held for the pacing window either.
+            paced_update(&actor, 1, LARGE);
+            settled(&seen, 2).await;
+            paced_update(&actor, 2, 1_000);
+            settled(&seen, 3).await;
+            assert_eq!(
+                seen.lock().unwrap().as_slice(),
+                ["whole 0", "whole 1", "whole 2"]
+            );
+        }
+        #[tokio::test(start_paused = true)]
+        async fn does_not_hold_an_update_back_once_another_record_follows_or_the_connection_ends() {
+            let (mut actor, seen, _) = paced_actor();
+            paced_update(&actor, 0, LARGE);
+            tokio::time::advance(std::time::Duration::ZERO).await;
+            settled(&seen, 1).await;
+            paced_update(&actor, 1, LARGE);
+            tokio::time::advance(std::time::Duration::ZERO).await;
+            assert_eq!(seen.lock().unwrap().as_slice(), ["whole 0"]);
+            actor.enqueue(plain("tool result\n")).unwrap();
+            settled(&seen, 3).await;
+            assert_eq!(
+                seen.lock().unwrap().as_slice(),
+                ["whole 0", "whole 1", "tool result"]
+            );
+            paced_update(&actor, 2, LARGE);
+            tokio::time::advance(std::time::Duration::ZERO).await;
+            assert_eq!(seen.lock().unwrap().len(), 3);
+            actor.finish().await.unwrap();
+            settled(&seen, 4).await;
+            assert_eq!(
+                seen.lock().unwrap().last().map(String::as_str),
+                Some("whole 2")
+            );
+        }
+        #[tokio::test(start_paused = true)]
+        async fn a_flush_keeps_the_wait_between_whole_messages() {
+            let (mut actor, seen, _) = paced_actor();
+            paced_update(&actor, 0, LARGE);
+            tokio::time::advance(std::time::Duration::ZERO).await;
+            settled(&seen, 1).await;
+            paced_update(&actor, 1, LARGE);
+            tokio::time::advance(std::time::Duration::ZERO).await;
+            assert!(
+                tokio::time::timeout(std::time::Duration::ZERO, actor.flush())
+                    .await
+                    .is_err(),
+                "flush holds the wait between whole messages"
+            );
+            assert_eq!(seen.lock().unwrap().as_slice(), ["whole 0"]);
+            tokio::time::advance(std::time::Duration::from_millis(99)).await;
+            settled(&seen, 1).await;
+            assert_eq!(seen.lock().unwrap().as_slice(), ["whole 0"]);
+            tokio::time::advance(std::time::Duration::from_millis(2)).await;
+            settled(&seen, 2).await;
+            assert_eq!(seen.lock().unwrap().as_slice(), ["whole 0", "whole 1"]);
+            actor.flush().await.unwrap();
+        }
+        #[tokio::test(start_paused = true)]
+        async fn a_raw_line_goes_out_while_a_whole_message_waits() {
+            let (actor, seen, _) = paced_actor();
+            paced_update(&actor, 0, LARGE);
+            tokio::time::advance(std::time::Duration::ZERO).await;
+            settled(&seen, 1).await;
+            paced_update(&actor, 1, LARGE);
+            tokio::time::advance(std::time::Duration::ZERO).await;
+            assert_eq!(seen.lock().unwrap().as_slice(), ["whole 0"]);
+            actor.enqueue_raw("raw ping\n".to_owned());
+            settled(&seen, 2).await;
+            assert_eq!(seen.lock().unwrap().as_slice(), ["whole 0", "raw ping"]);
+        }
+        #[tokio::test(start_paused = true)]
+        async fn ends_a_wait_when_the_peer_closes() {
+            let (actor, seen, _) = paced_actor();
+            paced_update(&actor, 0, LARGE);
+            tokio::time::advance(std::time::Duration::ZERO).await;
+            settled(&seen, 1).await;
+            paced_update(&actor, 1, LARGE);
+            tokio::time::advance(std::time::Duration::ZERO).await;
+            actor.close();
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(1), actor.drained())
+                    .await
+                    .is_ok(),
+                "closing ends the wait at once"
+            );
+            assert_eq!(seen.lock().unwrap().as_slice(), ["whole 0"]);
+            tokio::time::advance(std::time::Duration::from_millis(2_000)).await;
+            assert_eq!(seen.lock().unwrap().as_slice(), ["whole 0"]);
         }
     }
     #[test]

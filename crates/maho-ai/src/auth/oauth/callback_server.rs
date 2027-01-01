@@ -146,23 +146,76 @@ impl Drop for ManualAbort {
     }
 }
 
+/// Why a pasted answer is not this sign-in's, as the next prompt says it; `None` when it is.
+pub type PasteRefusal<'a> = &'a (dyn Fn(&str) -> Option<String> + Send + Sync);
+
+pub const FOREIGN_SIGN_IN_PASTE: &str =
+    "This address belongs to an earlier sign-in. Paste the one from the tab you just opened";
+
+/// A person never gets here; a prompt that a script answers with the same wrong text would ask forever.
+const MAX_PASTE_ATTEMPTS: usize = 10;
+
+/// Ask for the code or redirect URL until `refuse` has nothing against the answer (senpi#9574). It only
+/// decides whether to ask again: the last attempt's answer is returned as it is, so callers still check it.
+pub async fn prompt_for_paste(
+    interaction: &ProviderAuthInteraction,
+    message: &str,
+    placeholder: &str,
+    signal: &AbortSignal,
+    listening: bool,
+    refuse: Option<PasteRefusal<'_>>,
+) -> anyhow::Result<String> {
+    let mut message = message.to_owned();
+    for attempt in 1.. {
+        let input = interaction
+            .prompt(AuthPrompt {
+                kind: AuthPromptKind::ManualCode {
+                    message: message.clone(),
+                    placeholder: Some(placeholder.into()),
+                },
+                signal: Some(signal.clone()),
+            })
+            .await?;
+        let refusal = refuse.and_then(|refuse| refuse(&input));
+        let Some(refusal) = refusal else {
+            return Ok(input);
+        };
+        if signal.aborted() || interaction.signal.aborted() {
+            anyhow::bail!("Login cancelled");
+        }
+        if attempt == MAX_PASTE_ATTEMPTS {
+            return Ok(input);
+        }
+        message = format!(
+            "{refusal}{}:",
+            if listening {
+                ", or finish in the browser"
+            } else {
+                ""
+            }
+        );
+    }
+    unreachable!()
+}
+
 pub async fn wait_for_callback_or_manual_input<T: Clone>(
     interaction: &ProviderAuthInteraction,
     callback: Option<&OAuthCallbackServer<T>>,
     message: &str,
     placeholder: &str,
+    refuse: Option<PasteRefusal<'_>>,
 ) -> anyhow::Result<CallbackOrManual<T>> {
     let abort = ManualAbort(AbortController::new());
     let manual = async {
-        let result = interaction
-            .prompt(AuthPrompt {
-                kind: AuthPromptKind::ManualCode {
-                    message: message.into(),
-                    placeholder: Some(placeholder.into()),
-                },
-                signal: Some(abort.0.signal()),
-            })
-            .await;
+        let result = prompt_for_paste(
+            interaction,
+            message,
+            placeholder,
+            &abort.0.signal(),
+            callback.is_some(),
+            refuse,
+        )
+        .await;
         if let Some(callback) = callback {
             callback.cancel();
         }
@@ -576,5 +629,172 @@ mod tests {
         assert_eq!(response.status().as_u16(), 200);
         assert_eq!(outcome.as_deref(), Some("completed"));
         server.close();
+    }
+
+    struct PasteInteraction {
+        signal: AbortSignal,
+        answers: Mutex<std::collections::VecDeque<String>>,
+        prompts: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::auth::types::AuthInteraction for PasteInteraction {
+        fn signal(&self) -> Option<AbortSignal> {
+            Some(self.signal.clone())
+        }
+
+        async fn prompt(&self, prompt: AuthPrompt) -> anyhow::Result<String> {
+            let AuthPromptKind::ManualCode { message, .. } = prompt.kind else {
+                anyhow::bail!("expected manual callback prompt");
+            };
+            self.prompts
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(message);
+            self.answers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .pop_front()
+                .ok_or_else(|| anyhow::anyhow!("no answer"))
+        }
+
+        fn notify(&self, _event: crate::auth::types::AuthEvent) {}
+    }
+
+    #[tokio::test]
+    async fn prompt_for_paste_asks_again_until_the_answer_is_this_sign_ins() {
+        let signal = AbortController::new().signal();
+        let inner = Arc::new(PasteInteraction {
+            signal: signal.clone(),
+            answers: Mutex::new(["wrong".to_owned(), "right".to_owned()].into()),
+            prompts: Mutex::new(Vec::new()),
+        });
+        let interaction = ProviderAuthInteraction::new(signal.clone(), inner.clone());
+        let answer = prompt_for_paste(
+            &interaction,
+            "Paste the code:",
+            "http://localhost/callback",
+            &signal,
+            true,
+            Some(&|input: &str| (input == "wrong").then(|| "That one is old".to_owned())),
+        )
+        .await
+        .expect("answer");
+        assert_eq!(answer, "right");
+        assert_eq!(
+            inner
+                .prompts
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
+            vec![
+                "Paste the code:".to_owned(),
+                "That one is old, or finish in the browser:".to_owned(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn prompt_for_paste_returns_the_last_attempt_after_ten_refusals() {
+        let signal = AbortController::new().signal();
+        let inner = Arc::new(PasteInteraction {
+            signal: signal.clone(),
+            answers: Mutex::new((0..12).map(|n| format!("wrong-{n}")).collect()),
+            prompts: Mutex::new(Vec::new()),
+        });
+        let interaction = ProviderAuthInteraction::new(signal.clone(), inner.clone());
+        let answer = prompt_for_paste(
+            &interaction,
+            "Paste the code:",
+            "http://localhost/callback",
+            &signal,
+            false,
+            Some(&|input: &str| Some(format!("Not {input}"))),
+        )
+        .await
+        .expect("answer");
+        assert_eq!(answer, "wrong-9");
+        assert_eq!(
+            inner
+                .prompts
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .len(),
+            MAX_PASTE_ATTEMPTS
+        );
+    }
+
+    #[tokio::test]
+    async fn prompt_for_paste_stops_when_the_sign_in_is_cancelled() {
+        let controller = AbortController::new();
+        let signal = controller.signal();
+        let inner = Arc::new(PasteInteraction {
+            signal: signal.clone(),
+            answers: Mutex::new(["wrong".to_owned(), "wrong".to_owned()].into()),
+            prompts: Mutex::new(Vec::new()),
+        });
+        let interaction = ProviderAuthInteraction::new(signal.clone(), inner.clone());
+        let error = prompt_for_paste(
+            &interaction,
+            "Paste the code:",
+            "http://localhost/callback",
+            &signal,
+            false,
+            Some(&|_input: &str| {
+                controller.abort(None);
+                Some("old".to_owned())
+            }),
+        )
+        .await
+        .expect_err("cancelled");
+        assert_eq!(error.to_string(), "Login cancelled");
+        assert_eq!(
+            inner
+                .prompts
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn prompt_for_paste_reports_cancellation_on_the_last_attempt() {
+        let controller = AbortController::new();
+        let signal = controller.signal();
+        let inner = Arc::new(PasteInteraction {
+            signal: signal.clone(),
+            answers: Mutex::new(
+                (0..MAX_PASTE_ATTEMPTS)
+                    .map(|n| format!("wrong-{n}"))
+                    .collect(),
+            ),
+            prompts: Mutex::new(Vec::new()),
+        });
+        let interaction = ProviderAuthInteraction::new(signal.clone(), inner.clone());
+        let error = prompt_for_paste(
+            &interaction,
+            "Paste the code:",
+            "http://localhost/callback",
+            &signal,
+            false,
+            Some(&|input: &str| {
+                if input == "wrong-9" {
+                    controller.abort(None);
+                }
+                Some(format!("Not {input}"))
+            }),
+        )
+        .await
+        .expect_err("cancelled");
+        assert_eq!(error.to_string(), "Login cancelled");
+        assert_eq!(
+            inner
+                .prompts
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .len(),
+            MAX_PASTE_ATTEMPTS
+        );
     }
 }
