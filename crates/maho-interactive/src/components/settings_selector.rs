@@ -281,7 +281,7 @@ const THINKING_DESCRIPTIONS: [(&str, &str); 8] = [
     ("max", "Maximum reasoning"),
     (
         "persistent",
-        "Persistent reasoning for long-running requests",
+        "Runs as max until persistent mode is supported",
     ),
 ];
 

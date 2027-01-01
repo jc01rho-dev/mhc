@@ -47,7 +47,7 @@ fn description(level: ModelThinkingLevel) -> &'static str {
         ModelThinkingLevel::High => "Deep reasoning (~16k tokens)",
         ModelThinkingLevel::Xhigh => "Extended reasoning (~32k tokens or native xhigh effort)",
         ModelThinkingLevel::Max => "Maximum reasoning",
-        ModelThinkingLevel::Persistent => "Persistent reasoning for long-running requests",
+        ModelThinkingLevel::Persistent => "Runs as max until persistent mode is supported",
     }
 }
 

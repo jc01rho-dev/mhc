@@ -14,6 +14,7 @@ mod stream_lifecycle;
 mod thinking_as_text;
 mod thinking_matrix;
 mod thinking_token_budget;
+mod thought_signature_replay;
 mod tool_choice;
 mod tool_result_images;
 mod tool_schema_compat;

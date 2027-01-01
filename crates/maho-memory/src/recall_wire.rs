@@ -6,7 +6,9 @@
 //! the whole behavioural contract of recall.
 use crate::bm25::RecallDocument;
 use crate::ledger::{SessionLedger, Surfaced, content_hash};
-use crate::select::{SelectOptions, select_candidates};
+use crate::select::{
+    PreparedRecallCorpus, SelectOptions, select_candidates, select_candidates_prepared,
+};
 
 /// One candidate as recall reports it, with the content the caller must have to show it.
 #[derive(Clone, Debug, PartialEq)]
@@ -85,6 +87,75 @@ pub fn recall_for_session(
             hash: content_hash(&hit.content),
         })
         .collect();
+    ledger.mark_surfaced(&recorded, at);
+
+    SessionRecall { hits, unreadable }
+}
+
+/// Run one recall pass against a [`PreparedRecallCorpus`], reusing its lazily-cached inverted
+/// BM25 index and pre-normalized haystacks, and hashing only bodies that are already recorded in
+/// `ledger` or newly surfaced as hits.
+// PERF-DIVERGENCE(memory-recall-wiring.md): avoids hashing untouched note bodies and rebuilding
+// the BM25/haystack structures on every turn when the caller holds a prepared corpus for the
+// current snapshot.
+pub fn recall_for_session_prepared(
+    ledger: &mut SessionLedger,
+    corpus: &PreparedRecallCorpus,
+    queries: &[String],
+    max_items: usize,
+    at: &str,
+) -> SessionRecall {
+    let documents = corpus.documents();
+    let already_current: std::collections::BTreeSet<String> = if ledger.is_empty() {
+        std::collections::BTreeSet::new()
+    } else {
+        documents
+            .iter()
+            .filter(|document| {
+                ledger.surfaced_at(&document.path).is_some()
+                    && ledger.is_current(&document.path, &content_hash(&document.body))
+            })
+            .map(|document| document.path.clone())
+            .collect()
+    };
+
+    let selected = select_candidates_prepared(
+        corpus,
+        queries,
+        &SelectOptions {
+            max_items,
+            surfaced: already_current,
+            exclude_paths: None,
+            expansions: None,
+            strategy: None,
+        },
+    );
+
+    let mut hits = Vec::with_capacity(selected.len());
+    let mut unreadable = Vec::new();
+    let mut recorded = Vec::with_capacity(selected.len());
+    for candidate in selected {
+        match documents
+            .iter()
+            .find(|document| document.path == candidate.path)
+        {
+            Some(document) => {
+                recorded.push(Surfaced {
+                    path: candidate.path.clone(),
+                    hash: content_hash(&document.body),
+                });
+                hits.push(SessionRecallHit {
+                    path: candidate.path,
+                    description: candidate.description,
+                    excerpt: candidate.excerpt,
+                    score: candidate.score,
+                    content: document.body.clone(),
+                });
+            }
+            None => unreadable.push(candidate.path),
+        }
+    }
+
     ledger.mark_surfaced(&recorded, at);
 
     SessionRecall { hits, unreadable }
@@ -202,5 +273,56 @@ mod tests {
         let recall = recall_for_session(&mut ledger, &documents(), &query("kubernetes"), 5, "t");
         assert!(recall.hits.is_empty());
         assert!(recall.unreadable.is_empty());
+    }
+
+    #[test]
+    fn prepared_recall_matches_direct_recall_across_turns_and_edits() {
+        let mut direct_ledger = SessionLedger::new();
+        let mut prepared_ledger = SessionLedger::new();
+        let corpus = PreparedRecallCorpus::new(documents(), Some("head-1".to_owned()));
+
+        let first_direct =
+            recall_for_session(&mut direct_ledger, &documents(), &query("rust"), 5, "t1");
+        let first_prepared =
+            recall_for_session_prepared(&mut prepared_ledger, &corpus, &query("rust"), 5, "t1");
+        assert_eq!(first_prepared, first_direct);
+        assert_eq!(first_prepared.hits.len(), 1);
+        assert_eq!(prepared_ledger.surfaced_at("notes/rust.md"), Some("t1"));
+        assert_eq!(prepared_ledger.render(), direct_ledger.render());
+
+        let second_direct =
+            recall_for_session(&mut direct_ledger, &documents(), &query("rust"), 5, "t2");
+        let second_prepared =
+            recall_for_session_prepared(&mut prepared_ledger, &corpus, &query("rust"), 5, "t2");
+        assert_eq!(second_prepared, second_direct);
+        assert!(
+            second_prepared.hits.is_empty(),
+            "an unchanged memory is suppressed on the next turn"
+        );
+        assert_eq!(
+            prepared_ledger.surfaced_at("notes/rust.md"),
+            Some("t1"),
+            "suppression does not rewrite the ledger timestamp"
+        );
+        assert_eq!(prepared_ledger.render(), direct_ledger.render());
+
+        let edited = vec![document("notes/rust.md", "Rust ownership rules, revised")];
+        let edited_corpus = PreparedRecallCorpus::new(edited.clone(), Some("head-2".to_owned()));
+        let third_direct = recall_for_session(&mut direct_ledger, &edited, &query("rust"), 5, "t3");
+        let third_prepared = recall_for_session_prepared(
+            &mut prepared_ledger,
+            &edited_corpus,
+            &query("rust"),
+            5,
+            "t3",
+        );
+        assert_eq!(third_prepared, third_direct);
+        assert_eq!(
+            third_prepared.hits.len(),
+            1,
+            "an edited memory is surfaced again"
+        );
+        assert_eq!(prepared_ledger.surfaced_at("notes/rust.md"), Some("t3"));
+        assert_eq!(prepared_ledger.render(), direct_ledger.render());
     }
 }

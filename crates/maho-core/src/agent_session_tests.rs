@@ -22366,6 +22366,7 @@ async fn quota_resource_exhaustion_admits_recovery_with_orphaned_tool_call() {
             incomplete: None,
             error_message: None,
             namespace: None,
+            open_ai_completions_google_thought_signature: None,
         },
     ));
     // senpi `_willRetryAfterAgentEnd`: quota exhaustion only announces a retry when a fallback exists.
