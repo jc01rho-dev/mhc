@@ -128,7 +128,7 @@ fn private_mode(_path: &str) -> io::Result<()> {
 /// the same file, except for a line another process adds in between, which is lost.
 #[cfg(unix)]
 fn move_content(file_path: &str, generation: &str) -> io::Result<()> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
     // The generation holds the same private log content as the source, so it must never exist with
     // the default umask mode: the target is created 0o600 and tightened before any byte is copied.
     let mut source = std::fs::File::open(file_path)?;
@@ -138,7 +138,7 @@ fn move_content(file_path: &str, generation: &str) -> io::Result<()> {
         .truncate(true)
         .mode(0o600)
         .open(generation)?;
-    target.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    private_mode(generation)?;
     std::io::copy(&mut source, &mut target)?;
     OpenOptions::new().write(true).open(file_path)?.set_len(0)
 }
