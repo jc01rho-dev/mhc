@@ -613,6 +613,17 @@ pub async fn mcp_request_with_clock(
             .unwrap_or_else(crate::auth::challenge_login::system_browser_opener),
         on_progress: options.on_progress.clone(),
     });
+    // A background credential resync can dispose the client before the resend dispatch guard runs.
+    let credential_close = {
+        let state = state.clone();
+        let credential = operation.credential.clone();
+        let closing = client.clone();
+        on_mcp_client_close(client.as_ref(), move || {
+            if closing.credential_snapshot() != credential {
+                state.stop(McpMrtrErrorCode::ContextChanged);
+            }
+        })
+    };
     // Watchers: caller abort cancels, owner abort or a connection transition changes context, the operation
     // deadline times out, and a lost presentation only withdraws the form capability.
     let mut watchers: Vec<tokio::task::JoinHandle<()>> = Vec::new();
@@ -854,6 +865,7 @@ pub async fn mcp_request_with_clock(
     continuation.clear();
     deadline_timer.0.drain(..).for_each(|timer| timer.abort());
     drop(task_close);
+    drop(credential_close);
     watchers.0.drain(..).for_each(|watcher| watcher.abort());
     match result {
         Ok(value) => Ok(value),

@@ -10,7 +10,7 @@ pub fn is_billing_error_message(message: Option<&str>) -> bool {
     static STRONG_PATTERN: OnceLock<Result<Regex, regex::Error>> = OnceLock::new();
     if STRONG_PATTERN
         .get_or_init(|| {
-            Regex::new(r"(?i)credit[- ]balance|insufficient[_ -]quota|purchase credits|credits[-_ ]required|credits are required|usage_limit_reached|usage_not_included|usage limit has been reached")
+            Regex::new(r"(?i)credit[- ]balance|insufficient[_ -]quota|purchase credits|credits[-_ ]required|credits are required|enforced_spend_limit_reached|reached your specified (?:workspace )?API usage limits|reached your API usage limits|usage_limit_reached|usage_not_included|usage limit has been reached")
         })
         .as_ref()
         .is_ok_and(|pattern| pattern.is_match(&message))
@@ -48,6 +48,9 @@ mod tests {
             "purchase credits",
             "credits_required",
             "credits are required",
+            "enforced_spend_limit_reached",
+            "You have reached your specified workspace API usage limits",
+            "You have reached your API usage limits",
             "usage_limit_reached",
             "usage_not_included",
             "usage limit has been reached",
@@ -86,6 +89,27 @@ mod tests {
             crate::retry_fallback::usage_limit::usage_limit_scope_text(Some(quota_503)),
             Some(maho_ai::types::UsageLimitScope::Account)
         );
+    }
+
+    /// senpi#3637: Anthropic's spend-limit refusals are billing failures with account scope.
+    #[test]
+    fn anthropic_spend_limit_refusals_are_billing_with_account_scope() {
+        for message in [
+            r#"400 {"type":"error","error":{"type":"invalid_request_error","message":"You have reached your specified API usage limits. You will regain access on 2026-11-01 at 00:00 UTC."}}"#,
+            r#"400 {"type":"error","error":{"type":"invalid_request_error","message":"You have reached your specified workspace API usage limits. You will regain access on 2026-11-01 at 00:00 UTC."}}"#,
+            r#"429 {"type":"error","error":{"type":"rate_limit_error","message":"You have reached your API usage limits: your organization has crossed its monthly API usage threshold.","details":{"error_code":"enforced_spend_limit_reached"}}}"#,
+            r#"503 {"type":"error","error":{"type":"rate_limit_error","message":"You have reached your API usage limits: your organization has crossed its monthly API usage threshold.","details":{"error_code":"enforced_spend_limit_reached"}}}"#,
+        ] {
+            assert!(is_billing_error_message(Some(message)), "{message}");
+            assert_eq!(
+                crate::retry_fallback::usage_limit::usage_limit_scope_text(Some(message)),
+                Some(maho_ai::types::UsageLimitScope::Account),
+                "{message}"
+            );
+        }
+        assert!(!is_billing_error_message(Some(
+            r#"429 {"type":"error","error":{"type":"rate_limit_error","message":"Number of request tokens has exceeded your per-minute rate limit."}}"#
+        )));
     }
 
     /// senpi#4712: a pool refusal's account labels are display-only, so an account called `billing-team`

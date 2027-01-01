@@ -445,6 +445,8 @@ mod windows_tests {
             let _ = sender.send(chunk.to_vec());
         })?;
         session.child.as_mut().expect("the shell").wait()?;
+        // The shell of Git Bash ends before its fork, which stays in every job, has become ping.
+        output.recv_timeout(LIMIT).expect("ping prints");
         Ok((session, output))
     }
 

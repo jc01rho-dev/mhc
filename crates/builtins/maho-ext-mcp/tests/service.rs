@@ -488,6 +488,7 @@ fn seed_cache(
         agent_dir,
         name,
         maho_ext_mcp::catalog_cache::McpCachedServerCatalog {
+            folder_free_hash: None,
             modern: false,
             credential_identity: None,
             config_hash: hash,

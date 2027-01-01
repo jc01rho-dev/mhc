@@ -616,11 +616,17 @@ impl SharedMcpConnection {
         {
             return Ok(catalog.clone());
         }
+        let folder_free = crate::config::folder_free_hash(
+            self.connection.config(),
+            &self.config_hash,
+            Some(&self.agent_dir),
+        );
         let catalog = crate::catalog_cache::collect_server_catalog_for_cache_in(
             &self.connection,
             self.request_timeout,
             &self.config_hash,
             Some(&self.agent_dir),
+            folder_free.as_deref(),
         )
         .await?;
         if self.connection.generation() == generation {

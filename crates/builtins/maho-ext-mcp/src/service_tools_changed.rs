@@ -141,6 +141,7 @@ pub async fn refresh_mcp_tools_on_list_changed(
             .unwrap_or(crate::config::MCP_DEFAULT_REQUEST_TIMEOUT_MS)
             / 1000.0,
     );
+    let folder_free = crate::config::folder_free_hash(server, &config_hash, agent_dir.as_deref());
     // The refreshed catalog's tools response is reused below instead of listing the server again (senpi 3abc4713e6).
     // A connect-only refresh of a private connection collects only when a session's registration turns out stale.
     let refreshed = match &scope.shared {
@@ -152,6 +153,7 @@ pub async fn refresh_mcp_tools_on_list_changed(
                 timeout,
                 &config_hash,
                 agent_dir.as_deref(),
+                folder_free.as_deref(),
             )
             .await?,
         ),
@@ -225,6 +227,7 @@ pub async fn refresh_mcp_tools_on_list_changed(
                         timeout,
                         &config_hash,
                         agent_dir.as_deref(),
+                        folder_free.as_deref(),
                     )
                     .await?
                 }

@@ -86,6 +86,8 @@ impl crate::bridges::output_bridge::OutputExecuteTool for RuntimeExecuteTool {
 pub struct RuntimePreparationOptions<'a> {
     pub cwd: &'a std::path::Path,
     pub home_dir: &'a std::path::Path,
+    /// The session's active agent directory; its `codemode.json` comes before the default one's.
+    pub agent_dir: Option<&'a std::path::Path>,
     pub environment: &'a crate::config::settings::Environment,
     pub event: &'a JsonValue,
     pub session_file: Option<&'a std::path::Path>,
@@ -114,9 +116,13 @@ pub async fn prepare_runtime(
     detector: &mut crate::interpreters::detect::InterpreterDetector,
 ) -> Result<PreparedRuntime, std::io::Error> {
     use crate::config::settings::{load_codemode_settings_for_project, resolve_enabled_languages};
-    let loaded =
-        load_codemode_settings_for_project(options.cwd, options.home_dir, options.project_trusted)
-            .await?;
+    let loaded = load_codemode_settings_for_project(
+        options.cwd,
+        options.home_dir,
+        options.agent_dir,
+        options.project_trusted,
+    )
+    .await?;
     let mut warnings = loaded.warnings;
     let mut settings = loaded.settings;
     settings.languages = resolve_enabled_languages(&settings, options.environment);

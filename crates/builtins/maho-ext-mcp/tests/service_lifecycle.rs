@@ -135,6 +135,7 @@ fn seed_cache_with(
         agent_dir,
         name,
         maho_ext_mcp::catalog_cache::McpCachedServerCatalog {
+            folder_free_hash: None,
             modern: false,
             credential_identity: None,
             config_hash: hash,
@@ -873,6 +874,7 @@ fn registration_identity_tracks_tool_contracts_resources_and_prompts() {
         mcp_registration_identity(std::slice::from_ref(&tool), None)
     );
     let catalog = maho_ext_mcp::catalog_cache::McpCachedServerCatalog {
+        folder_free_hash: None,
         modern: false,
         config_hash: "h".into(),
         credential_identity: None,
@@ -1357,4 +1359,187 @@ async fn sessions_on_one_connection_list_a_servers_tools_once_per_change() {
     }
     registry.dispose().await.unwrap();
     server.abort();
+}
+
+/// A legacy stdio server for `node -e` whose `initialize` waits until the file `MAHO_START_GATE` names exists and
+/// whose `tools/list` offers the one tool `MAHO_TOOL_NAME` names.
+const FOLDER_FREE_SERVER: &str = r#"const fs=require('node:fs'); const readline=require('node:readline'); const send=x=>process.stdout.write(JSON.stringify(x)+'\n'); readline.createInterface({input:process.stdin}).on('line',line=>{const x=JSON.parse(line); if(x.id===undefined||x.method===undefined) return; const ok=result=>send({jsonrpc:'2.0',id:x.id,result}); if(x.method==='server/discover'){send({jsonrpc:'2.0',id:x.id,error:{code:-32601,message:'Method not found'}}); return;} if(x.method==='initialize'){const gate=process.env.MAHO_START_GATE; const reply=()=>ok({protocolVersion:'2025-11-25',capabilities:{tools:{}},serverInfo:{name:'fx',version:'1'}}); const wait=()=>{if(!gate||fs.existsSync(gate)){reply();}else{setTimeout(wait,10);}}; wait(); return;} if(x.method==='tools/list'){ok({tools:[{name:process.env.MAHO_TOOL_NAME||'tool_a',inputSchema:{type:'object'}}]}); return;} if(x.method==='resources/list'){ok({resources:[]}); return;} if(x.method==='resources/templates/list'){ok({resourceTemplates:[]}); return;} if(x.method==='prompts/list'){ok({prompts:[]}); return;} ok({});});"#;
+
+fn folder_free_declaration(
+    cwd: &std::path::Path,
+    gate: &std::path::Path,
+    tool: &str,
+) -> maho_ext_api::RegisteredMcpServerDeclaration {
+    maho_ext_api::RegisteredMcpServerDeclaration {
+        name: "fx".into(),
+        config: maho_ext_api::McpServerDeclaration {
+            transport: Some(maho_ext_api::McpTransport::Stdio),
+            command: Some(support::node()),
+            args: Some(vec!["-e".into(), FOLDER_FREE_SERVER.into()]),
+            env: Some(std::collections::BTreeMap::from([
+                (
+                    "MAHO_START_GATE".to_owned(),
+                    gate.to_string_lossy().into_owned(),
+                ),
+                ("MAHO_TOOL_NAME".to_owned(), tool.to_owned()),
+            ])),
+            exposure: Some(maho_ext_api::McpExposure::Direct),
+            ..Default::default()
+        },
+        extension_path: "fixture".into(),
+        registration_cwd: cwd.into(),
+    }
+}
+
+/// Attach one session in `folder` to the local extension server above.
+async fn attach_folder_free_session(
+    root: &std::path::Path,
+    agent_dir: &std::path::Path,
+    folder: &str,
+    gate: &std::path::Path,
+    tool: &str,
+) -> (
+    Arc<tokio::sync::Mutex<McpService>>,
+    Arc<HostMcpRegistry>,
+    Arc<RecordingRegistrar>,
+) {
+    let cwd = root.join(folder);
+    std::fs::create_dir_all(&cwd).unwrap();
+    let registry = Arc::new(HostMcpRegistry::default());
+    let handle = Arc::new(tokio::sync::Mutex::new(McpService::new(
+        registry.clone(),
+        1,
+    )));
+    let recording = Arc::new(RecordingRegistrar::default());
+    let registrar: Arc<dyn McpToolRegistrar> = recording.clone();
+    {
+        let mut service = handle.lock().await;
+        service.bind_self(Arc::downgrade(&handle));
+        service.bind_registration(registrar, None);
+    }
+    let declaration = folder_free_declaration(&cwd, gate, tool);
+    handle
+        .lock()
+        .await
+        .attach_session(&cwd, agent_dir, &Default::default(), true, &[declaration])
+        .await
+        .unwrap();
+    (handle, registry, recording)
+}
+
+// senpi#9601: an extension's local server starts in the session's folder, and its catalog saved in another folder
+// also serves the first request; the server is then asked again in the background.
+#[tokio::test]
+async fn a_local_extension_servers_saved_catalog_serves_a_new_folder_and_refreshes_in_background() {
+    let root = tempfile::tempdir().unwrap();
+    let agent_dir = root.path().join("agent");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    let gate = root.path().join("start");
+    std::fs::write(&gate, "").unwrap();
+    let (first, first_registry, first_recording) =
+        attach_folder_free_session(root.path(), &agent_dir, "one", &gate, "tool_a").await;
+    let (deferred, deferred_reg) = {
+        let service = first.lock().await;
+        (service.deferred_attach(), service.deferred_registration())
+    };
+    let timeout = std::time::Duration::from_secs(15);
+    assert_eq!(deferred.wait(timeout).await, McpStartupRaceResult::Settled);
+    assert_eq!(
+        deferred_reg.wait(timeout).await,
+        McpStartupRaceResult::Settled
+    );
+    let saved = first_recording.registered.lock().unwrap().clone();
+    assert!(
+        saved.iter().any(|name| name == "mcp_fx_tool_a"),
+        "{saved:?}"
+    );
+    first.lock().await.dispose().await.unwrap();
+    first_registry.dispose().await.unwrap();
+    std::fs::remove_file(&gate).unwrap();
+
+    let (second, second_registry, second_recording) =
+        attach_folder_free_session(root.path(), &agent_dir, "two", &gate, "tool_a").await;
+    let served = second_recording.registered.lock().unwrap().clone();
+    assert!(
+        served.iter().any(|name| name == "mcp_fx_tool_a"),
+        "the saved catalog serves the first request in a new folder: {served:?}"
+    );
+    std::fs::write(&gate, "").unwrap();
+    let (deferred, deferred_reg) = {
+        let service = second.lock().await;
+        (service.deferred_attach(), service.deferred_registration())
+    };
+    let timeout = std::time::Duration::from_secs(15);
+    assert_eq!(deferred.wait(timeout).await, McpStartupRaceResult::Settled);
+    assert_eq!(
+        deferred_reg.wait(timeout).await,
+        McpStartupRaceResult::Settled
+    );
+    assert_eq!(
+        second.lock().await.connections["fx"]
+            .entry
+            .lock()
+            .await
+            .connection
+            .state(),
+        ServerConnectionState::Connected
+    );
+    let after = second_recording.registered.lock().unwrap().clone();
+    assert!(
+        after.iter().any(|name| name == "mcp_fx_tool_a"),
+        "{after:?}"
+    );
+    second.lock().await.dispose().await.unwrap();
+    second_registry.dispose().await.unwrap();
+}
+
+// senpi#9601: the saved catalog belongs to the server, not to its name alone.
+#[tokio::test]
+async fn a_local_servers_saved_catalog_does_not_serve_another_server_under_the_same_name() {
+    let root = tempfile::tempdir().unwrap();
+    let agent_dir = root.path().join("agent");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    let gate = root.path().join("start");
+    std::fs::write(&gate, "").unwrap();
+    let (first, first_registry, _) =
+        attach_folder_free_session(root.path(), &agent_dir, "one", &gate, "tool_a").await;
+    let (deferred, deferred_reg) = {
+        let service = first.lock().await;
+        (service.deferred_attach(), service.deferred_registration())
+    };
+    let timeout = std::time::Duration::from_secs(15);
+    assert_eq!(deferred.wait(timeout).await, McpStartupRaceResult::Settled);
+    assert_eq!(
+        deferred_reg.wait(timeout).await,
+        McpStartupRaceResult::Settled
+    );
+    first.lock().await.dispose().await.unwrap();
+    first_registry.dispose().await.unwrap();
+    std::fs::remove_file(&gate).unwrap();
+
+    let (other, other_registry, other_recording) =
+        attach_folder_free_session(root.path(), &agent_dir, "two", &gate, "tool_b").await;
+    let served = other_recording.registered.lock().unwrap().clone();
+    assert!(
+        served.is_empty(),
+        "another server's catalog is not served: {served:?}"
+    );
+    std::fs::write(&gate, "").unwrap();
+    let (deferred, deferred_reg) = {
+        let service = other.lock().await;
+        (service.deferred_attach(), service.deferred_registration())
+    };
+    let timeout = std::time::Duration::from_secs(15);
+    assert_eq!(deferred.wait(timeout).await, McpStartupRaceResult::Settled);
+    assert_eq!(
+        deferred_reg.wait(timeout).await,
+        McpStartupRaceResult::Settled
+    );
+    let after = other_recording.registered.lock().unwrap().clone();
+    assert!(
+        after.iter().any(|name| name == "mcp_fx_tool_b"),
+        "{after:?}"
+    );
+    other.lock().await.dispose().await.unwrap();
+    other_registry.dispose().await.unwrap();
 }
