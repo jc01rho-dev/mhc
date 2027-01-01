@@ -851,17 +851,24 @@ impl TuiAltScreen {
         } else {
             HashMap::new()
         };
-        let mut fitted = HashMap::with_capacity(screen.len());
+        let mut fitted = HashMap::new();
         screen = screen
             .into_iter()
             .map(|line| {
-                let row = match last_fitted.remove(&line) {
-                    Some(row) => row,
-                    None if image_stub::is_image_line(&line) || visible_width(&line) <= width => {
-                        line.clone()
-                    }
-                    None => slice_by_column(&line, 0, width, true),
-                };
+                if image_stub::is_image_line(&line) {
+                    return line;
+                }
+                if let Some(row) = last_fitted
+                    .remove(&line)
+                    .or_else(|| fitted.get(&line).cloned())
+                {
+                    fitted.insert(line, row.clone());
+                    return row;
+                }
+                if visible_width(&line) <= width {
+                    return line;
+                }
+                let row = slice_by_column(&line, 0, width, true);
                 fitted.insert(line, row.clone());
                 row
             })

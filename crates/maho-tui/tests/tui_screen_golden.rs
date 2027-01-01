@@ -4091,6 +4091,97 @@ mod alt_screen_viewport {
     }
 
     #[test]
+    fn lets_the_terminal_scroll_only_the_transcript_rows_above_a_fixed_dock() {
+        let mut alt = Alt::new(20, 4);
+        let transcript = scroll_view(
+            text(&numbered(12)),
+            ScrollViewFollow::End,
+            true,
+            ScrollViewScrollbar::Hidden,
+        );
+        alt.tui
+            .set_layout_root(Some(transcript_over_dock(transcript.clone(), text("dock"))));
+        alt.start();
+        let before = alt.terminal.writes.len();
+        alt.tui.scroll_by(-1);
+        alt.render();
+        let written = &alt.terminal.writes[before..];
+        assert!(
+            written.contains("\x1b[0m\x1b[1;3r\x1b[1T\x1b[r"),
+            "{written:?}"
+        );
+        assert!(!written.contains("\x1b[1;4r"), "{written:?}");
+        assert_eq!(alt.viewport(), ["line 9", "line 10", "line 11", "dock"]);
+    }
+
+    #[test]
+    fn discards_the_fitted_rows_when_the_width_changes() {
+        let mut alt = Alt::new(10, 3);
+        alt.tui
+            .base
+            .add_child(text("abcdefghijklmnopqrst\nshort\nabcdefghijklmnopqrst"));
+        alt.start();
+        assert_eq!(alt.viewport(), ["abcdefghij", "short", "abcdefghij"]);
+        alt.terminal.vt.resize(20, 3);
+        alt.render();
+        assert_eq!(
+            alt.viewport(),
+            ["abcdefghijklmnopqrst", "short", "abcdefghijklmnopqrst"]
+        );
+    }
+
+    #[test]
+    fn does_not_move_rows_with_the_terminal_while_an_image_is_redrawn() {
+        use maho_tui::image_stub::ImageProtocol;
+        use maho_tui::terminal_image::{
+            KittyEncodeOptions, KittyImageMetadata, encode_kitty, register_kitty_image_metadata,
+        };
+
+        struct Lines(Vec<String>);
+        impl Component for Lines {
+            fn render(&mut self, _width: usize) -> Vec<String> {
+                self.0.clone()
+            }
+            fn invalidate(&mut self) {}
+        }
+
+        let mut alt = Alt::new(20, 3);
+        register_kitty_image_metadata(KittyImageMetadata {
+            image_id: 4242,
+            columns: 2,
+            rows: 2,
+            width_px: 100,
+            height_px: 100,
+        });
+        let image = encode_kitty(
+            "AAAA",
+            &KittyEncodeOptions {
+                columns: Some(2),
+                rows: Some(2),
+                image_id: Some(4242),
+                move_cursor: false,
+                virtual_placement: false,
+            },
+        );
+        alt.tui.base.add_child(Rc::new(RefCell::new(Lines(vec![
+            "before".to_owned(),
+            image,
+            String::new(),
+            "after".to_owned(),
+        ]))));
+        alt.tui.base.prepare_start();
+        alt.tui
+            .before_terminal_start(&mut alt.terminal, true, false);
+        alt.tui.set_image_protocol(ImageProtocol::Kitty);
+        alt.render();
+        let before = alt.terminal.writes.len();
+        alt.tui.scroll_by(-1);
+        alt.render();
+        let written = &alt.terminal.writes[before..];
+        assert!(!written.contains("\x1b[0m\x1b[1;3r"), "{written:?}");
+    }
+
+    #[test]
     fn lets_the_terminal_move_the_rows_a_fullscreen_scroll_keeps() {
         let mut alt = Alt::new(20, 4);
         alt.tui.base.add_child(text(&numbered(12)));

@@ -1,8 +1,11 @@
 //! Port of senpi `packages/tui/test/markdown-stream-lex.test.ts`: lexing only the end of a
 //! Markdown reply that grows must give the same tokens as lexing the whole text.
 
+use std::sync::Arc;
+
 use maho_tui::components::markdown::{
-    LexedMarkdown, lex_grown_markdown, lex_markdown_tokens_for_test,
+    LexedMarkdown, Markdown, MarkdownOptions, MarkdownTheme, ThemeFn, lex_grown_markdown,
+    lex_markdown_tokens_for_test,
 };
 
 const PIECES: [&str; 39] = [
@@ -75,12 +78,12 @@ fn gives_the_tokens_of_lexing_the_whole_text_whatever_arrives_next() {
         let mut at = 1;
         while at < ends.len() {
             let text = &source[..ends[at]];
-            let tokens = lex_grown_markdown(text, last.as_ref());
+            let tokens = lex_grown_markdown(text, last.take());
             let whole = lex_markdown_tokens_for_test(text, true);
             assert_eq!(tokens, whole, "{text:?}");
             last = Some(LexedMarkdown {
                 text: text.to_owned(),
-                tokens,
+                tokens: Arc::new(tokens),
             });
             at += 1 + next(7);
         }
@@ -102,32 +105,91 @@ fn gives_them_for_blocks_that_later_text_joins_or_closes() {
         let mut last: Option<LexedMarkdown> = None;
         for end in boundaries(source).into_iter().skip(1) {
             let text = &source[..end];
-            let tokens = lex_grown_markdown(text, last.as_ref());
+            let tokens = lex_grown_markdown(text, last.take());
             assert_eq!(tokens, lex_markdown_tokens_for_test(text, true), "{text:?}");
             last = Some(LexedMarkdown {
                 text: text.to_owned(),
-                tokens,
+                tokens: Arc::new(tokens),
             });
         }
     }
 }
 
 #[test]
-fn keeps_the_blocks_before_the_last_one_and_lexes_them_again_when_the_text_defines_a_link() {
+fn lexes_the_settled_blocks_again_when_the_text_defines_a_link() {
     let text = "# Title\n\nfirst\n\n- a\n- b\n\nsecond [ref]\n\nthird";
+    let last_tokens = lex_markdown_tokens_for_test(text, true);
     let last = LexedMarkdown {
         text: text.to_owned(),
-        tokens: lex_markdown_tokens_for_test(text, true),
+        tokens: Arc::new(last_tokens.clone()),
     };
-    let grown = lex_grown_markdown(&format!("{text} grows"), Some(&last));
-    assert!(grown.len() > 4);
-    for index in 0..grown.len() - 1 {
-        assert_eq!(grown[index], last.tokens[index]);
-    }
+    let grown_text = format!("{text} grows");
+    let grown = lex_grown_markdown(&grown_text, Some(last));
+    assert_eq!(grown, lex_markdown_tokens_for_test(&grown_text, true));
 
+    let defined_text = format!("{text}\n\n[ref]: https://example.com");
     let defined = lex_grown_markdown(
-        &format!("{text}\n\n[ref]: https://example.com"),
-        Some(&last),
+        &defined_text,
+        Some(LexedMarkdown {
+            text: text.to_owned(),
+            tokens: Arc::new(last_tokens.clone()),
+        }),
     );
-    assert_ne!(defined[0], last.tokens[0]);
+    assert_eq!(defined, lex_markdown_tokens_for_test(&defined_text, true));
+    let changed = defined
+        .iter()
+        .zip(last_tokens.iter())
+        .position(|(after, before)| after != before)
+        .expect("the definition resolves the reference in the settled paragraph");
+    assert!(
+        defined[changed].raw().contains("second [ref]"),
+        "changed token: {:?}",
+        defined[changed]
+    );
+}
+
+fn plain_theme() -> MarkdownTheme {
+    let style: ThemeFn = Arc::new(|text: &str| text.to_string());
+    MarkdownTheme {
+        id: 9_202,
+        heading: Arc::clone(&style),
+        link: Arc::clone(&style),
+        link_url: Arc::clone(&style),
+        code: Arc::clone(&style),
+        code_block: Arc::clone(&style),
+        code_block_border: Arc::clone(&style),
+        quote: Arc::clone(&style),
+        quote_border: Arc::clone(&style),
+        hr: Arc::clone(&style),
+        list_bullet: Arc::clone(&style),
+        bold: Arc::clone(&style),
+        italic: Arc::clone(&style),
+        strikethrough: Arc::clone(&style),
+        underline: Arc::clone(&style),
+        strong: None,
+        emphasis: None,
+        deleted: None,
+        highlight_code: None,
+        code_block_indent: None,
+    }
+}
+
+#[test]
+fn streaming_markdown_renders_each_step_like_a_fresh_render() {
+    let chunks = [
+        "# Title\n\nfirst paragraph",
+        "\n\n```ts\nconst a = 1;\n```\n",
+        "\n- one\n- two\n\nsecond [ref]\n",
+        "\n[ref]: https://example.com\n\nlast paragraph",
+    ];
+    let mut streamed = Markdown::new("", 0, 0, plain_theme(), None, MarkdownOptions::default());
+    streamed.set_streaming(true);
+    let mut text = String::new();
+    for chunk in chunks {
+        text.push_str(chunk);
+        streamed.set_text(&text);
+        let got = streamed.render(60);
+        let mut fresh = Markdown::new(&text, 0, 0, plain_theme(), None, MarkdownOptions::default());
+        assert_eq!(got, fresh.render(60), "{text:?}");
+    }
 }
