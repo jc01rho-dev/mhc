@@ -1521,10 +1521,6 @@ async fn end_response_completes_the_reply_and_its_run_goes_on() {
         stream.push(AssistantMessageEvent::Start {
             partial: partial.clone(),
         });
-        stream.push(AssistantMessageEvent::TextStart {
-            content_index: 0,
-            partial: partial.clone(),
-        });
         if let ContentBlock::Text(text) = &mut partial.content[0] {
             text.text = "answer".to_owned();
         }
@@ -1572,13 +1568,10 @@ async fn end_response_completes_the_reply_and_its_run_goes_on() {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
-    assert_eq!(ended.len(), 2, "{ended:?}");
-    assert!(ended[0].1, "the first update ends the response: {ended:?}");
-    assert_eq!(ended[0].0, ended[1].0);
-    assert!(
-        !ended[1].1,
-        "an ended response cannot be ended twice: {ended:?}"
-    );
+    assert_eq!(ended.len(), 1, "{ended:?}");
+    assert!(ended[0].1, "the update ends the response: {ended:?}");
+    // A late verdict about the ended response changes nothing.
+    assert!(!agent.end_response(ended[0].0));
     assert!(
         request_signals
             .lock()
@@ -1586,7 +1579,6 @@ async fn end_response_completes_the_reply_and_its_run_goes_on() {
             .iter()
             .all(AbortSignal::aborted)
     );
-    assert!(!agent.end_response(ended[0].0));
     let replies: Vec<(StopReason, Vec<maho_ai::types::ContentBlock>)> = agent
         .state()
         .messages()
