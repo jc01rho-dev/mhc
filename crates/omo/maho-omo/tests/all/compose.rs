@@ -1,7 +1,12 @@
-use crate::support::{FakeComponent, command_names, manual_runtime_options, new_api};
-use maho_ext_api::{Extension, ExtensionApi, FlagValue};
+use crate::support::{FakeComponent, command_names, manual_runtime_options, new_api, test_context};
+use maho_ext_api::{
+    EventKind, Extension, ExtensionApi, ExtensionEvent, FlagValue, InputEvent, InputSource,
+    JsonValue,
+};
 use maho_omo::{LogLevel, OMO_DISABLED_FLAG, OmoExtension, OmoSenpiComponent, RecordingLogger};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 #[test]
 fn enabled_components_preserve_tools_commands_and_lifecycle_handlers() {
@@ -233,4 +238,118 @@ fn pycache_prefix_goes_to_the_user_cache_unless_the_user_set_python_bytecode_var
     assert_eq!(run(None), Some(expected.to_string_lossy().into_owned()));
     assert_eq!(run(Some("PYTHONDONTWRITEBYTECODE")), None);
     assert_eq!(run(Some("PYTHONPYCACHEPREFIX")), None);
+}
+
+/// Moves the paused clock forward and lets the tasks the timers woke run.
+async fn tick(duration: Duration) {
+    tokio::time::sleep(duration).await;
+    tokio::task::yield_now().await;
+}
+
+fn startup_gate_extension() -> (OmoExtension, ExtensionApi) {
+    // The bytecode prune is deferred on the same startup gate; disabling it keeps the gate under
+    // test free of unrelated work.
+    let provisioning = maho_omo::ProvisioningOptions {
+        env: Some(Arc::new(|name: &str| {
+            (name == "PYTHONDONTWRITEBYTECODE").then(|| "1".to_owned())
+        })),
+        ..Default::default()
+    };
+    let extension = OmoExtension::with_options(
+        Vec::new(),
+        manual_runtime_options(Arc::new(RecordingLogger::new())),
+        provisioning,
+    );
+    let mut api = new_api();
+    extension.register(&mut api);
+    (extension, api)
+}
+
+/// Queues one deferred task on the composition's startup gate and returns its run counter.
+fn schedule_startup_work(extension: &OmoExtension) -> Arc<AtomicUsize> {
+    let count = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&count);
+    extension
+        .runtime()
+        .expect("runtime")
+        .startup_deferral()
+        .schedule(Box::new(move || {
+            observed.fetch_add(1, Ordering::SeqCst);
+        }));
+    count
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_input_handler_restarts_the_quiet_wait_instead_of_opening_the_gate() {
+    let (extension, api) = startup_gate_extension();
+    let count = schedule_startup_work(&extension);
+    tick(Duration::from_millis(500)).await;
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+
+    let context = test_context("compose-startup-wiring");
+    let mut event = ExtensionEvent::Input(InputEvent {
+        input_id: "i-1".to_owned(),
+        text: "hello".to_owned(),
+        images: None,
+        source: InputSource::Interactive,
+        streaming_behavior: None,
+    });
+    let handlers = api.registered.handlers[&EventKind::Input].clone();
+    assert_eq!(handlers.len(), 1, "the composition wires one input handler");
+    for handler in handlers {
+        assert!(handler(&mut event, &context).await.is_ok());
+    }
+    assert_eq!(
+        count.load(Ordering::SeqCst),
+        0,
+        "an input restarts the quiet wait and never opens the gate itself"
+    );
+
+    // The 750 ms quiet wait would have opened the gate at 750 ms; the input moved it to 1250 ms.
+    tick(Duration::from_millis(400)).await;
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    tick(Duration::from_millis(400)).await;
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_before_provider_request_handler_opens_the_gate_on_the_next_macrotask() {
+    let (extension, api) = startup_gate_extension();
+    let count = schedule_startup_work(&extension);
+    tick(Duration::from_millis(100)).await;
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+
+    let context = test_context("compose-startup-wiring");
+    let mut event = ExtensionEvent::BeforeProviderRequest {
+        payload: JsonValue::Null,
+        model: None,
+        headers: None,
+    };
+    let handlers = api.registered.handlers[&EventKind::BeforeProviderRequest].clone();
+    assert_eq!(
+        handlers.len(),
+        1,
+        "the composition wires one before_provider_request handler"
+    );
+    for handler in handlers {
+        assert!(handler(&mut event, &context).await.is_ok());
+    }
+    assert_eq!(
+        count.load(Ordering::SeqCst),
+        0,
+        "the gate opens one macrotask after the request, not inside the handler"
+    );
+    tick(Duration::from_millis(1)).await;
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn before_agent_start_is_not_wired_to_the_startup_gate() {
+    let (_extension, api) = startup_gate_extension();
+    assert!(
+        !api.registered
+            .handlers
+            .contains_key(&EventKind::BeforeAgentStart),
+        "before_agent_start must not open the startup gate"
+    );
 }

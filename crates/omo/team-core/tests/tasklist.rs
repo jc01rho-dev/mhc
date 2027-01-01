@@ -139,6 +139,25 @@ fn claim_task_rejects_blocked_tasks_until_blockers_complete() {
 }
 
 #[test]
+fn claim_task_reports_duplicate_blockers_once() {
+    let fx = fixture();
+    let blocker = create_task(&fx.team_run_id, input("blocker"), &fx.config).expect("blocker");
+    let blocked = create_task(
+        &fx.team_run_id,
+        TaskInput {
+            blocked_by: vec![blocker.id.clone(), blocker.id.clone()],
+            ..input("blocked")
+        },
+        &fx.config,
+    )
+    .expect("blocked");
+    let error = claim_task(&fx.team_run_id, &blocked.id, "member-a", &fx.config)
+        .expect_err("blocked claim");
+    assert!(matches!(&error, TeamCoreError::BlockedBy(ids) if ids == &vec![blocker.id.clone()]));
+    assert_eq!(error.to_string(), format!("blocked by {}", blocker.id));
+}
+
+#[test]
 fn claim_task_reaps_a_stale_claim_lock_before_claiming() {
     let fx = fixture();
     let task = create_task(&fx.team_run_id, TaskInput::default(), &fx.config).expect("create");

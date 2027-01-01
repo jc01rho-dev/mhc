@@ -2124,6 +2124,7 @@ impl ModelRuntime {
                 now: now as i64,
                 preferred_account: turn.as_ref().and_then(|turn| turn.account()),
                 headroom_memory: remembered,
+                weekly_reset_tie_break: false,
             }),
         };
         let candidates = match session_slot_candidates(&slots, now, Some(&sources.provider_id)) {

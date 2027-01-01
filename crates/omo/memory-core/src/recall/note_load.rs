@@ -69,6 +69,12 @@ impl NoteTexts {
     ) -> Result<LoadedBlobs, GitError> {
         let live: HashSet<String> = entries.iter().map(|entry| entry.oid.clone()).collect();
         self.store.refresh();
+        // A memory whose notes are all stored writes nothing, and only a write removes what earlier
+        // revisions left behind. Without this those files stayed on the disk and in the index of
+        // every session. It never waits for the lock.
+        if self.store.has_stale(&live) {
+            self.write(&live, 0, |_, _| Ok(()));
+        }
         // Read until the notes are known to be a small memory, which stays in the heap, or a large
         // one, which never may.
         let oids = missing(&self.store, entries, previous);

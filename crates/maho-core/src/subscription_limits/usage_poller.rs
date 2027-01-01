@@ -15,12 +15,15 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use super::limit_store::AccountLimits;
 use super::limit_windows::LimitWindow;
+use super::usage_accounts::{UnaskableAccount, UnreadReason};
 use super::usage_cache::{
     CachedReading, UsageCacheFile, claimed_by, is_claimed, is_due, read_usage_cache, usage_key,
     with_claims, with_results, write_usage_cache,
 };
 use super::usage_endpoints::{UsageError, UsageFetch, UsageProvider, fetch_usage_json, read_usage};
+use serde::Serialize;
 
 /// Claude's numbers move in five-hour blocks and its endpoint is the stricter one, so it is read half as often.
 pub const fn poll_interval_ms(provider: UsageProvider) -> i64 {
@@ -69,6 +72,44 @@ pub struct PollAccount {
     /// The token comes from the process environment, so `/login` cannot replace it (senpi#8540).
     pub from_env: bool,
     pub access: Arc<dyn Fn(AbortSignal) -> AccessFuture + Send + Sync>,
+    /// Whether the stored token is past its expiry, where that can be told without asking (senpi#9661).
+    pub expired: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+}
+
+/// How far this process is with the signed-in accounts' usage, beside the store's records (senpi#9661).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageReadingsState {
+    Reading,
+    Finished,
+    Failed,
+}
+
+/// Why the looks themselves cannot run (senpi `UsageReadings.reason`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageReadingsFailure {
+    NotPolling,
+    AccountsUnreadable,
+    /// Upstream's poller-level failure; this port reports every failure per account, so it is never emitted.
+    PollFailed,
+}
+
+/// A signed-in account with no record in the store, and why (senpi `UsageReadings.unread`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UnreadReading {
+    pub provider: UsageProvider,
+    pub account: String,
+    pub reason: UnreadReason,
+}
+
+/// `get_subscription_limits`' `readings` (senpi `UsageReadings`, senpi#9661).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UsageReadings {
+    pub state: UsageReadingsState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<UsageReadingsFailure>,
+    pub unread: Vec<UnreadReading>,
 }
 
 /// What one usage-endpoint poll learned about an account: its full window set, or why it could not ask.
@@ -89,12 +130,18 @@ pub enum PollReport {
 pub type ReportSink = Arc<dyn Fn(&str, &str, PollReport) + Send + Sync>;
 pub type ListAccountsFuture = Pin<Box<dyn Future<Output = Vec<PollAccount>> + Send>>;
 pub type ListAccounts = Arc<dyn Fn() -> ListAccountsFuture + Send + Sync>;
+pub type ListUnaskableFuture =
+    Pin<Box<dyn Future<Output = Result<Vec<UnaskableAccount>, String>> + Send>>;
+/// The stored accounts `list_accounts` leaves out (usage-accounts.ts `listUnaskableAccounts`).
+pub type ListUnaskable = Arc<dyn Fn() -> ListUnaskableFuture + Send + Sync>;
 
 #[derive(Clone)]
 pub struct UsagePollerDeps {
     pub report: ReportSink,
     pub cache_path: PathBuf,
     pub list_accounts: ListAccounts,
+    /// The stored accounts `list_accounts` leaves out; absent, none.
+    pub list_unaskable: Option<ListUnaskable>,
     pub fetch: UsageFetch,
     pub now: Arc<dyn Fn() -> i64 + Send + Sync>,
 }
@@ -106,12 +153,24 @@ struct Adopted {
     token_expired_at: Option<i64>,
 }
 
+/// What the latest pass knew (senpi `UsagePoller.#seen`).
+#[derive(Clone)]
+struct Seen {
+    accounts: BTreeMap<String, PollAccount>,
+    unaskable: Vec<UnaskableAccount>,
+    cached: BTreeMap<String, CachedReading>,
+}
+
 pub struct UsagePoller {
     deps: UsagePollerDeps,
     /// What each account last handed the store, so an unchanged reading or token expiry is not re-announced.
     adopted: Mutex<HashMap<String, Adopted>>,
     /// One pass at a time; `fill` waits for the pass in flight before looking itself.
     pass: tokio::sync::Mutex<()>,
+    /// What the latest pass knew; `None` before the first one listed the accounts.
+    seen: Mutex<Option<Seen>>,
+    /// Why the looks cannot run, if they cannot (senpi `UsagePoller.#failure`).
+    failure: Mutex<Option<UsageReadingsFailure>>,
 }
 
 fn key_of(account: &PollAccount) -> String {
@@ -124,6 +183,8 @@ impl UsagePoller {
             deps,
             adopted: Mutex::new(HashMap::new()),
             pass: tokio::sync::Mutex::new(()),
+            seen: Mutex::new(None),
+            failure: Mutex::new(None),
         }
     }
 
@@ -133,6 +194,73 @@ impl UsagePoller {
             return;
         };
         self.poll_pass(signal, None).await;
+    }
+
+    /// Answered from the latest pass, without a read of its own (senpi `UsagePoller.readings`).
+    pub fn readings(&self) -> UsageReadings {
+        let shown = super::limit_store::subscription_limits().snapshot();
+        self.readings_for(&shown)
+    }
+
+    /// `readings` against the same store snapshot the caller built `accounts` from, so an account adopted between
+    /// two snapshots is not both missing from `accounts` and missing from `unread`.
+    pub fn readings_for(&self, shown_accounts: &[AccountLimits]) -> UsageReadings {
+        let shown: std::collections::HashSet<String> = shown_accounts
+            .iter()
+            .map(|record| usage_key(&record.provider, &record.account))
+            .collect();
+        let seen = self
+            .seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let mut unread = Vec::new();
+        if let Some(seen) = &seen {
+            for (key, account) in &seen.accounts {
+                if shown.contains(key) {
+                    continue;
+                }
+                unread.push(UnreadReading {
+                    provider: account.provider,
+                    account: account.account.clone(),
+                    reason: unread_reason(account, seen.cached.get(key)),
+                });
+            }
+            for account in &seen.unaskable {
+                if shown.contains(&usage_key(account.provider.as_str(), &account.account)) {
+                    continue;
+                }
+                unread.push(UnreadReading {
+                    provider: account.provider,
+                    account: account.account.clone(),
+                    reason: account.reason,
+                });
+            }
+        }
+        let failure = *self
+            .failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(reason) = failure {
+            return UsageReadings {
+                state: UsageReadingsState::Failed,
+                reason: Some(reason),
+                unread,
+            };
+        }
+        let reading = seen.is_none()
+            || unread
+                .iter()
+                .any(|account| account.reason == UnreadReason::Reading);
+        UsageReadings {
+            state: if reading {
+                UsageReadingsState::Reading
+            } else {
+                UsageReadingsState::Finished
+            },
+            reason: None,
+            unread,
+        }
     }
 
     /// Looks now, for a person's account list, at the provider's accounts that have nothing current to show: a token
@@ -150,14 +278,43 @@ impl UsagePoller {
             .any(|key| key.starts_with(prefix.as_str()) && is_claimed(&cache, key, now))
     }
 
-    async fn poll_pass(&self, signal: AbortSignal, refresh: Option<(UsageProvider, bool)>) {
+    /// Answers `false` when the account listing itself could not run (senpi `#list`'s `accounts_unreadable`).
+    async fn poll_pass(&self, signal: AbortSignal, refresh: Option<(UsageProvider, bool)>) -> bool {
         let accounts: BTreeMap<String, PollAccount> = (self.deps.list_accounts)()
             .await
             .into_iter()
             .map(|account| (key_of(&account), account))
             .collect();
+        let unaskable = match &self.deps.list_unaskable {
+            Some(list) => match list().await {
+                Ok(unaskable) => unaskable,
+                Err(_) => {
+                    *self
+                        .failure
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some(UsageReadingsFailure::AccountsUnreadable);
+                    return false;
+                }
+            },
+            None => Vec::new(),
+        };
+        // A pass that could list the accounts clears an earlier `accounts_unreadable`, whether it came through
+        // `poll_once` or `fill`.
+        *self
+            .failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         let path = self.deps.cache_path.as_path();
         let before = read_usage_cache(path);
+        *self
+            .seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Seen {
+            accounts: accounts.clone(),
+            unaskable: unaskable.clone(),
+            cached: before.accounts.clone(),
+        });
         self.adopt(&before, &accounts);
         let now = (self.deps.now)();
         let due: Vec<String> = accounts
@@ -173,7 +330,7 @@ impl UsagePoller {
             .map(|(key, _)| key.clone())
             .collect();
         if due.is_empty() {
-            return;
+            return true;
         }
         let token = uuid::Uuid::new_v4().to_string();
         write_usage_cache(path, &with_claims(&before, &due, now, &token));
@@ -189,7 +346,16 @@ impl UsagePoller {
             futures::future::join_all(reads).await.into_iter().collect();
         let after = with_results(&read_usage_cache(path), &results, &token);
         write_usage_cache(path, &after);
+        *self
+            .seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Seen {
+            accounts: accounts.clone(),
+            unaskable,
+            cached: after.accounts.clone(),
+        });
         self.adopt(&after, &accounts);
+        true
     }
 
     fn adopt(&self, cache: &UsageCacheFile, accounts: &BTreeMap<String, PollAccount>) {
@@ -328,6 +494,27 @@ impl UsagePoller {
     }
 }
 
+/// A token renewed after a look that found none is asked with next, so that account counts as being read (senpi
+/// `unreadReason`).
+fn unread_reason(account: &PollAccount, reading: Option<&CachedReading>) -> UnreadReason {
+    let Some(reading) = reading.filter(|reading| reading.pending) else {
+        return UnreadReason::Reading;
+    };
+    if reading.keychain_unreadable {
+        return UnreadReason::KeychainUnreadable;
+    }
+    match &account.expired {
+        None => UnreadReason::NoToken,
+        Some(expired) => {
+            if expired() {
+                UnreadReason::TokenExpired
+            } else {
+                UnreadReason::Reading
+            }
+        }
+    }
+}
+
 /// An account without current windows, last looked at long enough ago, and not one that would raise a Keychain
 /// prompt. An empty reading, or one older than an interval, whose next look is still ahead was postponed without
 /// asking, for example by a running older version that cannot read the Keychain. A refused account keeps its backoff.
@@ -402,6 +589,8 @@ pub struct UsagePollingOptions {
     pub report_limits: ReportSink,
     /// The signed-in accounts a poll can speak for (usage-accounts.ts `listPollAccounts`).
     pub list_accounts: ListAccounts,
+    /// The stored accounts `list_accounts` leaves out (usage-accounts.ts `listUnaskableAccounts`).
+    pub list_unaskable: Option<ListUnaskable>,
 }
 
 /// Stops the poller started by [`start_subscription_usage_polling`].
@@ -457,6 +646,7 @@ pub fn start_subscription_usage_polling(options: UsagePollingOptions) -> UsagePo
         report: options.report_limits,
         cache_path: options.agent_dir.join("subscription-usage.json"),
         list_accounts: options.list_accounts,
+        list_unaskable: options.list_unaskable,
         fetch: fetch_usage_json(),
         now: Arc::new(|| chrono::Utc::now().timestamp_millis()),
     }));
@@ -490,6 +680,36 @@ pub fn start_subscription_usage_polling(options: UsagePollingOptions) -> UsagePo
     };
     *running = Some(handle.clone());
     handle
+}
+
+/// `get_subscription_limits`' `readings`; a process that polls nothing (print mode, `--offline`) says so (senpi
+/// `subscriptionUsageReadings`, senpi#9661).
+pub fn subscription_usage_readings() -> UsageReadings {
+    let shown = super::limit_store::subscription_limits().snapshot();
+    subscription_usage_readings_for(&shown)
+}
+
+/// `readings` against the snapshot the caller already turned into `accounts`.
+pub fn subscription_usage_readings_for(shown: &[AccountLimits]) -> UsageReadings {
+    let poller = RUNNING.get().and_then(|slot| {
+        slot.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|handle| Arc::clone(&handle.poller))
+    });
+    readings_from_poller(poller.as_deref(), shown)
+}
+
+/// The pure half of [`subscription_usage_readings_for`], testable without the process-wide poller.
+fn readings_from_poller(poller: Option<&UsagePoller>, shown: &[AccountLimits]) -> UsageReadings {
+    match poller {
+        Some(poller) => poller.readings_for(shown),
+        None => UsageReadings {
+            state: UsageReadingsState::Failed,
+            reason: Some(UsageReadingsFailure::NotPolling),
+            unread: Vec::new(),
+        },
+    }
 }
 
 /// Has this process's poller look now at `provider`'s accounts with nothing current to show, for a person's account
@@ -610,6 +830,7 @@ mod tests {
             provider: UsageProvider::AnthropicSubscription,
             account: "default".into(),
             from_env: false,
+            expired: None,
             access: Arc::new(|_| {
                 Box::pin(async { Some(AccessOutcome::Access("token".to_owned())) })
             }),
@@ -617,6 +838,7 @@ mod tests {
         let poller = UsagePoller::new(UsagePollerDeps {
             report: Arc::new(move |_, _, report| sink.lock().expect("lock").push(report)),
             cache_path: directory.path().join("subscription-usage.json"),
+            list_unaskable: None,
             list_accounts: Arc::new(move || {
                 let account = account.clone();
                 Box::pin(async move { vec![account] })
@@ -644,11 +866,13 @@ mod tests {
             provider: UsageProvider::AnthropicSubscription,
             account: "cli".into(),
             from_env: false,
+            expired: None,
             access: Arc::new(|_| Box::pin(async { None })),
         };
         UsagePoller::new(UsagePollerDeps {
             report: Arc::new(move |_, _, report| reports.lock().expect("lock").push(report)),
             cache_path: directory.join("subscription-usage.json"),
+            list_unaskable: None,
             list_accounts: Arc::new(move || {
                 let account = account.clone();
                 Box::pin(async move { vec![account] })
@@ -749,6 +973,7 @@ mod tests {
             provider: UsageProvider::AnthropicSubscription,
             account: "cli".into(),
             from_env: false,
+            expired: None,
             access: Arc::new(move |_| {
                 let gated = Arc::clone(&gated);
                 Box::pin(async move {
@@ -771,11 +996,13 @@ mod tests {
         let poller = UsagePoller::new(UsagePollerDeps {
             report: Arc::new(move |_, _, report| sink.lock().expect("lock").push(report)),
             cache_path: path.clone(),
+            list_unaskable: None,
             list_accounts: Arc::new(move || {
                 let account = PollAccount {
                     provider: UsageProvider::AnthropicSubscription,
                     account: "cli".into(),
                     from_env: false,
+                    expired: None,
                     access: Arc::clone(&access_clone),
                 };
                 Box::pin(async move { vec![account] })
@@ -826,6 +1053,7 @@ mod tests {
         UsagePoller::new(UsagePollerDeps {
             report: Arc::new(move |_, _, report| reports.lock().expect("lock").push(report)),
             cache_path: directory.join("subscription-usage.json"),
+            list_unaskable: None,
             list_accounts: Arc::new(move || {
                 let list_state = Arc::clone(&list_state);
                 Box::pin(async move {
@@ -834,6 +1062,7 @@ mod tests {
                         provider: UsageProvider::AnthropicSubscription,
                         account: "my".into(),
                         from_env: false,
+                        expired: None,
                         access: Arc::new(move |_| {
                             let state = Arc::clone(&state);
                             Box::pin(async move {
@@ -1161,5 +1390,209 @@ mod tests {
                 .await
         );
         assert_eq!(state.lock().expect("lock").requests, 0);
+    }
+
+    #[tokio::test]
+    async fn readings_name_unaskable_accounts_and_say_when_the_look_is_over() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let unaskable = vec![UnaskableAccount {
+            provider: UsageProvider::AnthropicSubscription,
+            account: "work".into(),
+            reason: UnreadReason::SignInRequired,
+        }];
+        let poller = UsagePoller::new(UsagePollerDeps {
+            report: Arc::new(|_, _, _| {}),
+            cache_path: directory.path().join("subscription-usage.json"),
+            list_accounts: Arc::new(|| Box::pin(async { Vec::new() })),
+            list_unaskable: Some(Arc::new(move || {
+                let unaskable = unaskable.clone();
+                Box::pin(async move { Ok(unaskable) })
+            })),
+            fetch: Arc::new(|_, _| Box::pin(async { Err(UsageError::Other("unused".into())) })),
+            now: Arc::new(|| 1_000),
+        });
+        assert_eq!(poller.readings_for(&[]).state, UsageReadingsState::Reading);
+        poller.poll_once(fill_signal()).await;
+        let readings = poller.readings_for(&[]);
+        assert_eq!(readings.state, UsageReadingsState::Finished);
+        assert_eq!(
+            serde_json::to_value(&readings).expect("json"),
+            json!({
+                "state": "finished",
+                "unread": [{
+                    "provider": "anthropic-subscription",
+                    "account": "work",
+                    "reason": "sign_in_required"
+                }]
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_account_listing_is_a_failed_reading() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let poller = UsagePoller::new(UsagePollerDeps {
+            report: Arc::new(|_, _, _| {}),
+            cache_path: directory.path().join("subscription-usage.json"),
+            list_accounts: Arc::new(|| Box::pin(async { Vec::new() })),
+            list_unaskable: Some(Arc::new(|| {
+                Box::pin(async { Err("unreadable".to_owned()) })
+            })),
+            fetch: Arc::new(|_, _| Box::pin(async { Err(UsageError::Other("unused".into())) })),
+            now: Arc::new(|| 1_000),
+        });
+        poller.poll_once(fill_signal()).await;
+        let readings = poller.readings_for(&[]);
+        assert_eq!(readings.state, UsageReadingsState::Failed);
+        assert_eq!(
+            readings.reason,
+            Some(UsageReadingsFailure::AccountsUnreadable)
+        );
+    }
+
+    #[test]
+    fn a_process_that_polls_nothing_says_so() {
+        let readings = readings_from_poller(None, &[]);
+        assert_eq!(readings.state, UsageReadingsState::Failed);
+        assert_eq!(readings.reason, Some(UsageReadingsFailure::NotPolling));
+        assert!(readings.unread.is_empty());
+    }
+
+    #[test]
+    fn unread_reason_classifies_every_look_outcome() {
+        let account = |expired: Option<bool>| PollAccount {
+            provider: UsageProvider::AnthropicSubscription,
+            account: "work".into(),
+            from_env: false,
+            access: Arc::new(|_| Box::pin(async { None::<AccessOutcome> })),
+            expired: expired.map(|expired| -> Arc<dyn Fn() -> bool + Send + Sync> {
+                Arc::new(move || expired)
+            }),
+        };
+        let reading = |pending: bool, keychain_unreadable: bool| CachedReading {
+            windows: Vec::new(),
+            plan: None,
+            codex_plan_allowed: false,
+            error: None,
+            updated_at: 1_000,
+            next_at: 2_000,
+            pending,
+            keychain_unreadable,
+            token_expired_at: None,
+        };
+        assert_eq!(
+            unread_reason(&account(None), Some(&reading(false, false))),
+            UnreadReason::Reading
+        );
+        assert_eq!(unread_reason(&account(None), None), UnreadReason::Reading);
+        assert_eq!(
+            unread_reason(&account(None), Some(&reading(true, true))),
+            UnreadReason::KeychainUnreadable
+        );
+        assert_eq!(
+            unread_reason(&account(None), Some(&reading(true, false))),
+            UnreadReason::NoToken
+        );
+        assert_eq!(
+            unread_reason(&account(Some(true)), Some(&reading(true, false))),
+            UnreadReason::TokenExpired
+        );
+        assert_eq!(
+            unread_reason(&account(Some(false)), Some(&reading(true, false))),
+            UnreadReason::Reading
+        );
+    }
+
+    #[tokio::test]
+    async fn readings_for_omits_accounts_in_the_snapshot() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let unaskable = vec![
+            UnaskableAccount {
+                provider: UsageProvider::AnthropicSubscription,
+                account: "shown".into(),
+                reason: UnreadReason::SignInRequired,
+            },
+            UnaskableAccount {
+                provider: UsageProvider::AnthropicSubscription,
+                account: "hidden".into(),
+                reason: UnreadReason::SignInRequired,
+            },
+        ];
+        let poller = UsagePoller::new(UsagePollerDeps {
+            report: Arc::new(|_, _, _| {}),
+            cache_path: directory.path().join("subscription-usage.json"),
+            list_accounts: Arc::new(|| Box::pin(async { Vec::new() })),
+            list_unaskable: Some(Arc::new(move || {
+                let unaskable = unaskable.clone();
+                Box::pin(async move { Ok(unaskable) })
+            })),
+            fetch: Arc::new(|_, _| Box::pin(async { Err(UsageError::Other("unused".into())) })),
+            now: Arc::new(|| 1_000),
+        });
+        poller.poll_once(fill_signal()).await;
+        let shown = [AccountLimits {
+            provider: "anthropic-subscription".into(),
+            account: "shown".into(),
+            windows: Vec::new(),
+            reported_at: "2026-01-01T00:00:00Z".into(),
+            plan: None,
+            codex_plan_allowed: false,
+            error: None,
+        }];
+        let readings = poller.readings_for(&shown);
+        assert_eq!(readings.state, UsageReadingsState::Finished);
+        assert_eq!(
+            readings.unread,
+            vec![UnreadReading {
+                provider: UsageProvider::AnthropicSubscription,
+                account: "hidden".into(),
+                reason: UnreadReason::SignInRequired,
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_successful_pass_clears_an_unreadable_listing_failure() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let unreadable = Arc::new(Mutex::new(true));
+        let flag = Arc::clone(&unreadable);
+        let poller = UsagePoller::new(UsagePollerDeps {
+            report: Arc::new(|_, _, _| {}),
+            cache_path: directory.path().join("subscription-usage.json"),
+            list_accounts: Arc::new(|| Box::pin(async { Vec::new() })),
+            list_unaskable: Some(Arc::new(move || {
+                let unreadable = *flag.lock().expect("lock");
+                Box::pin(async move {
+                    if unreadable {
+                        Err("unreadable".to_owned())
+                    } else {
+                        Ok(Vec::new())
+                    }
+                })
+            })),
+            fetch: Arc::new(|_, _| Box::pin(async { Err(UsageError::Other("unused".into())) })),
+            now: Arc::new(|| 1_000),
+        });
+        poller.poll_once(fill_signal()).await;
+        assert_eq!(
+            poller.readings_for(&[]).reason,
+            Some(UsageReadingsFailure::AccountsUnreadable)
+        );
+        *unreadable.lock().expect("lock") = false;
+        poller
+            .fill(UsageProvider::AnthropicSubscription, fill_signal())
+            .await;
+        let readings = poller.readings_for(&[]);
+        assert_eq!(readings.state, UsageReadingsState::Finished);
+        assert_eq!(readings.reason, None);
+        *unreadable.lock().expect("lock") = true;
+        poller.poll_once(fill_signal()).await;
+        assert_eq!(
+            poller.readings_for(&[]).reason,
+            Some(UsageReadingsFailure::AccountsUnreadable)
+        );
+        *unreadable.lock().expect("lock") = false;
+        poller.poll_once(fill_signal()).await;
+        assert_eq!(poller.readings_for(&[]).reason, None);
     }
 }

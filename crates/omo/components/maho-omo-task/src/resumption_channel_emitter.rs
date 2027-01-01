@@ -6,10 +6,198 @@ use maho_ext_api::{BusSubscription, EventBus};
 use senpi_task::state::TaskRecord;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 pub const RESUMPTION_CHANNEL_STATE_EVENT: &str = "wake_source_state";
 pub const RESUMPTION_CHANNEL_STATE_REQUEST_EVENT: &str = "wake_source_state_request";
+
+/// How long a child may write nothing to its transcript log before the waiting parent is told once. The log gets a line
+/// per assistant message and tool call, so one long command is silent for all its run: test runs of up to an hour are
+/// ordinary, and twice that is not.
+const CHILD_SILENCE_LIMIT_MS: i64 = 2 * 60 * 60_000;
+
+/// The answer to a scheduled silence check: cancels it when the emitter publishes again or ends.
+pub trait SilenceCheckCancel: Send + Sync {
+    fn cancel(&self);
+}
+
+pub type SilenceCheckRun = Arc<dyn Fn() + Send + Sync>;
+pub type SilenceCheckAfter =
+    dyn Fn(i64, SilenceCheckRun) -> Arc<dyn SilenceCheckCancel> + Send + Sync;
+
+/// How the emitter reads the time and schedules its silence check; tests move the clock by hand.
+#[derive(Clone)]
+pub struct ResumptionChannelClock {
+    pub now: Arc<dyn Fn() -> i64 + Send + Sync>,
+    /// Runs `run` once after `delay_ms`; the returned handle cancels it.
+    pub after: Arc<SilenceCheckAfter>,
+}
+
+impl Default for ResumptionChannelClock {
+    fn default() -> Self {
+        Self {
+            now: Arc::new(|| chrono::Utc::now().timestamp_millis()),
+            after: Arc::new(system_after),
+        }
+    }
+}
+
+struct ThreadTimer {
+    cancelled: std::sync::Mutex<bool>,
+    wake: std::sync::Condvar,
+}
+
+impl SilenceCheckCancel for ThreadTimer {
+    fn cancel(&self) {
+        *self
+            .cancelled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        self.wake.notify_all();
+    }
+}
+
+fn system_after(delay_ms: i64, run: SilenceCheckRun) -> Arc<dyn SilenceCheckCancel> {
+    let timer = Arc::new(ThreadTimer {
+        cancelled: std::sync::Mutex::new(false),
+        wake: std::sync::Condvar::new(),
+    });
+    let thread_timer = Arc::clone(&timer);
+    let delay = u64::try_from(delay_ms.max(0)).unwrap_or(u64::MAX);
+    let spawned = std::thread::Builder::new()
+        .name("resumption-silence-check".into())
+        .spawn(move || {
+            // A deadline past `Instant`'s range (a future-dated activity mtime) never arrives; the
+            // timer then waits for cancellation instead of panicking on the addition.
+            let deadline =
+                std::time::Instant::now().checked_add(std::time::Duration::from_millis(delay));
+            let mut cancelled = thread_timer
+                .cancelled
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            loop {
+                if *cancelled {
+                    return;
+                }
+                let now = std::time::Instant::now();
+                let wait = match deadline {
+                    Some(deadline) if now < deadline => deadline - now,
+                    Some(_) => break,
+                    None => {
+                        cancelled = thread_timer
+                            .wake
+                            .wait(cancelled)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        continue;
+                    }
+                };
+                let (guard, _) = thread_timer
+                    .wake
+                    .wait_timeout(cancelled, wait)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                cancelled = guard;
+            }
+            if *cancelled {
+                return;
+            }
+            drop(cancelled);
+            run();
+        });
+    if let Err(error) = spawned {
+        maho_ext_api::diagnostic(&format!(
+            "task resumption silence timer could not start: {error}"
+        ));
+    }
+    timer
+}
+
+/// What one snapshot tells a waiting parent: live channels and the children that cannot go on by themselves.
+struct ChannelReport {
+    channels: Vec<Value>,
+    stalled: Vec<Value>,
+    silent: Vec<Value>,
+}
+
+impl ChannelReport {
+    fn nothing_live() -> Self {
+        Self {
+            channels: Vec::new(),
+            stalled: Vec::new(),
+            silent: Vec::new(),
+        }
+    }
+
+    /// A change is a change of WHICH children are live, stalled or silent, not only how many.
+    fn key(&self) -> String {
+        let channel_ids: Vec<&str> = self
+            .channels
+            .iter()
+            .filter_map(|channel| channel.get("id").and_then(Value::as_str))
+            .collect();
+        let stalled: Vec<Value> = self
+            .stalled
+            .iter()
+            .map(|item| json!([item.get("id"), item.get("reason")]))
+            .collect();
+        let silent: Vec<Value> = self
+            .silent
+            .iter()
+            .map(|item| json!([item.get("id"), item.get("sinceMs")]))
+            .collect();
+        json!([channel_ids, stalled, silent]).to_string()
+    }
+}
+
+/// The last moment the child did something: its transcript log's mtime, never before it started.
+fn last_activity_ms(state_dir: &std::path::Path, task_id: &str, started_at_ms: i64) -> i64 {
+    senpi_task::dag::node_activity::read_dag_node_activity_at(state_dir, task_id)
+        .and_then(|written| {
+            chrono::DateTime::parse_from_rfc3339(&written)
+                .ok()
+                .map(|date| date.timestamp_millis())
+        })
+        .map_or(started_at_ms, |written| started_at_ms.max(written))
+}
+
+/// One live child's channel entry plus whether it is stalled (waiting for input) or silent.
+fn channel_entries(
+    record: &TaskRecord,
+    now: i64,
+    state_dir: Option<&std::path::Path>,
+    next_check_ms: &mut Option<i64>,
+) -> (Value, Option<Value>, Option<Value>) {
+    let started_ms = chrono::DateTime::parse_from_rfc3339(&record.created_at)
+        .map_or(now, |date| date.timestamp_millis());
+    let started = chrono::DateTime::parse_from_rfc3339(&record.created_at)
+        .map_or(Value::Null, |date| json!(date.timestamp_millis()));
+    let description = task_status_description(record);
+    let id = record.task_id.clone();
+    let channel = json!({"id":id.clone(),"description":description.clone(),"startedAtMs":started});
+    if let Some(awaiting) = senpi_task::tools::output::snapshot::awaiting_input_details(record) {
+        let stalled = json!({"id":id,"description":description,"reason":awaiting.explanation});
+        return (channel, Some(stalled), None);
+    }
+    let Some(state_dir) = state_dir else {
+        return (channel, None, None);
+    };
+    let since_ms = last_activity_ms(state_dir, &id, started_ms);
+    let is_silent = now.saturating_sub(since_ms) >= CHILD_SILENCE_LIMIT_MS;
+    let silent = if is_silent {
+        Some(json!({"id":id,"description":description,"sinceMs":since_ms}))
+    } else {
+        None
+    };
+    let check_in_ms = if is_silent {
+        CHILD_SILENCE_LIMIT_MS
+    } else {
+        since_ms
+            .saturating_add(CHILD_SILENCE_LIMIT_MS)
+            .saturating_sub(now)
+    };
+    *next_check_ms = Some(next_check_ms.map_or(check_in_ms, |current| current.min(check_in_ms)));
+    (channel, None, silent)
+}
 
 pub trait ResumptionChannelManager: Send + Sync {
     fn list(&self, session_id: &str) -> Vec<TaskRecord>;
@@ -21,6 +209,10 @@ pub trait ResumptionChannelManager: Send + Sync {
         Ok(std::collections::BTreeSet::new())
     }
     fn is_owned_team_member(&self, record: &TaskRecord, session_id: &str) -> bool;
+    /// The state dir whose `logs/<task>.jsonl` carries each child's last activity; `None` disables the silence check.
+    fn state_dir(&self) -> Option<PathBuf> {
+        None
+    }
     fn resolve_owned_team_member<'a>(
         &'a self,
         record: &'a TaskRecord,
@@ -49,7 +241,7 @@ struct QueueEntry {
     waiters: Vec<tokio::sync::oneshot::Sender<bool>>,
 }
 struct QueuedState {
-    last_ids: String,
+    last_key: String,
     queue: VecDeque<QueueEntry>,
     /// Queue entry ID of the queued `Changed` refresh that has not started building its snapshot
     /// yet (omo f9044533c0): later mutations await that refresh instead of queueing another.
@@ -63,6 +255,11 @@ pub struct QueuedResumptionChannelEmitter {
     logger: LoggerCallback,
     active: std::sync::atomic::AtomicBool,
     state: std::sync::Mutex<QueuedState>,
+    clock: std::sync::Mutex<ResumptionChannelClock>,
+    /// Runs one Changed emission when the silence check is due; the owner wires the worker queue.
+    silence_due: std::sync::Mutex<Option<SilenceCheckRun>>,
+    /// The pending silence check, cancelled whenever a newer snapshot schedules another or the session ends.
+    silence_timer: std::sync::Mutex<Option<Arc<dyn SilenceCheckCancel>>>,
 }
 /// Removes one queued emission from `QueuedState::queue` when it completes or is dropped early,
 /// notifying coalesced waiters and promoting the next queued head without letting a dropped
@@ -192,7 +389,20 @@ impl OwnedResumptionChannels {
             thread,
             subscription,
         });
+        let due_worker = Arc::downgrade(&worker);
+        let due_emitter = Arc::downgrade(&emitter);
+        emitter.set_silence_due(Arc::new(move || {
+            if let (Some(worker_lock), Some(emitter)) =
+                (due_worker.upgrade(), due_emitter.upgrade())
+            {
+                drop(Self::submit_job(&worker_lock, &emitter, Emission::Changed));
+            }
+        }));
         Ok(Self { emitter, worker })
+    }
+    /// Moves the clock the silence check reads and schedules on (tests move it by hand).
+    pub fn set_clock(&self, clock: ResumptionChannelClock) {
+        self.emitter.set_clock(clock);
     }
     fn submit_job(
         worker_lock: &std::sync::Mutex<Option<EmissionWorker>>,
@@ -278,12 +488,72 @@ impl QueuedResumptionChannelEmitter {
             logger,
             active: std::sync::atomic::AtomicBool::new(false),
             state: std::sync::Mutex::new(QueuedState {
-                last_ids: String::new(),
+                last_key: String::new(),
                 queue: VecDeque::new(),
                 refresh_queued: None,
                 next_id: 0,
             }),
+            clock: std::sync::Mutex::new(ResumptionChannelClock::default()),
+            silence_due: std::sync::Mutex::new(None),
+            silence_timer: std::sync::Mutex::new(None),
         })
+    }
+    /// Moves the clock the silence check reads and schedules on (tests move it by hand).
+    pub fn set_clock(&self, clock: ResumptionChannelClock) {
+        *self
+            .clock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = clock;
+    }
+    /// Wires what runs when the silence check is due (the owned worker submits one Changed emission).
+    pub fn set_silence_due(&self, due: SilenceCheckRun) {
+        *self
+            .silence_due
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(due);
+    }
+    fn clock_now(&self) -> i64 {
+        let clock = self
+            .clock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (clock.now)()
+    }
+    fn cancel_silence_check(&self) {
+        let cancel = self
+            .silence_timer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(cancel) = cancel {
+            cancel.cancel();
+        }
+    }
+    fn schedule_silence_check(&self, next_check_ms: Option<i64>) {
+        self.cancel_silence_check();
+        let Some(delay_ms) = next_check_ms else {
+            return;
+        };
+        let Some(due) = self
+            .silence_due
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        else {
+            return;
+        };
+        let after = self
+            .clock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .after
+            .clone();
+        let run: SilenceCheckRun = Arc::new(move || due());
+        let cancel = after(delay_ms.max(0), run);
+        *self
+            .silence_timer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cancel);
     }
     /// A store failure is logged ONCE per snapshot, never once per record.
     fn warn(&self, message: &str, error: &str) {
@@ -426,10 +696,13 @@ impl QueuedResumptionChannelEmitter {
                 guard.completed = true;
                 return;
             }
-            let mut channels = Vec::new();
+            let mut report = ChannelReport::nothing_live();
+            let mut next_check_ms: Option<i64> = None;
             if !matches!(emission, Emission::Shutdown)
                 && let Some(session) = (emitter.session_id)()
             {
+                let now = emitter.clock_now();
+                let state_dir = emitter.manager.state_dir();
                 // One ownership-store read per snapshot, never one per record.
                 let mut pool_readable = true;
                 let mut pool_ids: Option<std::collections::BTreeSet<String>> = None;
@@ -470,32 +743,45 @@ impl QueuedResumptionChannelEmitter {
                     if !background && !owned && pool_readable {
                         continue;
                     }
-                    let started = chrono::DateTime::parse_from_rfc3339(&record.created_at)
-                        .map_or(Value::Null, |date| json!(date.timestamp_millis()));
-                    channels.push(json!({"id":record.task_id,"description":task_status_description(&record),"startedAtMs":started}));
+                    let (channel, stalled, silent) =
+                        channel_entries(&record, now, state_dir.as_deref(), &mut next_check_ms);
+                    report.channels.push(channel);
+                    if let Some(stalled) = stalled {
+                        report.stalled.push(stalled);
+                    }
+                    if let Some(silent) = silent {
+                        report.silent.push(silent);
+                    }
                 }
             }
+            emitter.schedule_silence_check(next_check_ms);
+            let key = report.key();
             {
-                let ids = channels
-                    .iter()
-                    .filter_map(|channel| {
-                        channel.get("id").and_then(Value::as_str).map(str::to_owned)
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\u{0}");
                 let mut state = emitter
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if matches!(emission, Emission::Changed) && ids == state.last_ids {
+                if matches!(emission, Emission::Changed) && key == state.last_key {
                     guard.completed = true;
                     return;
                 }
-                state.last_ids = ids;
+                state.last_key = key;
             }
-            emitter.events.emit(RESUMPTION_CHANNEL_STATE_EVENT, &json!({"source":"senpi-task","kind":"children","activeCount":channels.len(),"items":channels,"channels":channels}));
+            let ChannelReport {
+                channels,
+                stalled,
+                silent,
+            } = report;
+            // Always present, empty included: senpi reads an empty list as "this source watches its
+            // children and none of them is blocked right now". An older senpi ignores the lists.
+            emitter.events.emit(RESUMPTION_CHANNEL_STATE_EVENT, &json!({"source":"senpi-task","kind":"children","activeCount":channels.len(),"items":channels,"channels":channels,"stalled":stalled,"silent":silent}));
             guard.completed = true;
         })
+    }
+}
+impl Drop for QueuedResumptionChannelEmitter {
+    fn drop(&mut self) {
+        self.cancel_silence_check();
     }
 }
 impl ResumptionChannelManager for TaskResumptionChannelManager {
@@ -524,6 +810,9 @@ impl ResumptionChannelManager for TaskResumptionChannelManager {
             &self.ownership,
         )
     }
+    fn state_dir(&self) -> Option<PathBuf> {
+        Some(self.manager.state_dir().to_path_buf())
+    }
 }
 
 pub struct ResumptionChannelEmitter {
@@ -531,7 +820,7 @@ pub struct ResumptionChannelEmitter {
     pub manager: Arc<dyn ResumptionChannelManager>,
     pub session_id: Arc<dyn Fn() -> Option<String> + Send + Sync>,
     active: bool,
-    last_count: usize,
+    last_key: String,
 }
 
 impl ResumptionChannelEmitter {
@@ -545,47 +834,71 @@ impl ResumptionChannelEmitter {
             manager,
             session_id,
             active: false,
-            last_count: 0,
+            last_key: String::new(),
         }
     }
 
-    fn snapshot(&self) -> Vec<Value> {
+    fn snapshot(&self) -> ChannelReport {
         let Some(session) = (self.session_id)() else {
-            return vec![];
+            return ChannelReport::nothing_live();
         };
-        self.manager.list(&session).into_iter().filter(|record| !record.status.is_terminal())
-            .filter(|record| self.manager.was_background(&record.task_id)
-                || self.manager.is_owned_team_member(record, &session))
-            .map(|record| {
-                let started = chrono::DateTime::parse_from_rfc3339(&record.created_at)
-                    .map_or(Value::Null, |date| json!(date.timestamp_millis()));
-                json!({"id": record.task_id, "description": task_status_description(&record), "startedAtMs": started})
-            }).collect()
+        let now = chrono::Utc::now().timestamp_millis();
+        let state_dir = self.manager.state_dir();
+        let mut report = ChannelReport::nothing_live();
+        let mut next_check_ms: Option<i64> = None;
+        for record in self.manager.list(&session) {
+            if record.status.is_terminal() {
+                continue;
+            }
+            if !(self.manager.was_background(&record.task_id)
+                || self.manager.is_owned_team_member(&record, &session))
+            {
+                continue;
+            }
+            let (channel, stalled, silent) =
+                channel_entries(&record, now, state_dir.as_deref(), &mut next_check_ms);
+            report.channels.push(channel);
+            if let Some(stalled) = stalled {
+                report.stalled.push(stalled);
+            }
+            if let Some(silent) = silent {
+                report.silent.push(silent);
+            }
+        }
+        report
     }
 
-    fn publish(&mut self, channels: Vec<Value>) {
-        self.last_count = channels.len();
-        self.events.emit(RESUMPTION_CHANNEL_STATE_EVENT,
-            &json!({"source":"senpi-task", "kind":"children", "activeCount":channels.len(), "items":channels, "channels":channels}));
+    fn publish(&mut self, report: ChannelReport) {
+        self.last_key = report.key();
+        let ChannelReport {
+            channels,
+            stalled,
+            silent,
+        } = report;
+        self.events.emit(
+            RESUMPTION_CHANNEL_STATE_EVENT,
+            &json!({"source":"senpi-task", "kind":"children", "activeCount":channels.len(), "items":channels, "channels":channels, "stalled":stalled, "silent":silent}),
+        );
     }
 
     pub fn emit_if_changed(&mut self) {
         if !self.active {
             return;
         }
-        let channels = self.snapshot();
-        if channels.len() != self.last_count {
-            self.publish(channels);
+        let report = self.snapshot();
+        if report.key() != self.last_key {
+            self.publish(report);
         }
     }
 
     pub fn emit_session_start(&mut self) {
         self.active = true;
-        self.publish(self.snapshot());
+        let report = self.snapshot();
+        self.publish(report);
     }
 
     pub fn emit_shutdown(&mut self) {
         self.active = false;
-        self.publish(vec![]);
+        self.publish(ChannelReport::nothing_live());
     }
 }

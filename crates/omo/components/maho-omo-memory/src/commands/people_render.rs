@@ -9,6 +9,8 @@ use memory_core::{
 
 use crate::palace::people::{PalacePeople, PalacePeopleEdge, PalacePeopleNode};
 
+use super::types::display_line;
+
 const TREE_BRANCH: &str = "|-";
 const TREE_LAST: &str = "`-";
 
@@ -81,7 +83,11 @@ pub fn render_roster(graph: &PalacePeople) -> String {
     for diagnostic in &graph.diagnostics {
         lines.push(format!("! {}: {}", diagnostic.path, diagnostic.message));
     }
-    lines.join("\n")
+    lines
+        .iter()
+        .map(|line| display_line(line))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 pub fn render_person_card(
@@ -129,7 +135,6 @@ pub fn render_person_card(
     lines.push("## Observations".to_owned());
     if observations.is_empty() {
         lines.push("(none recorded)".to_owned());
-        return lines.join("\n");
     }
     for group in observations {
         lines.push(String::new());
@@ -143,7 +148,11 @@ pub fn render_person_card(
             ));
         }
     }
-    lines.join("\n")
+    lines
+        .iter()
+        .map(|line| display_line(line))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn suffix_of(entry: &memory_core::people::format::ObservationEntry) -> String {
@@ -170,4 +179,37 @@ fn suffix_of(entry: &memory_core::people::format::ObservationEntry) -> String {
 fn file_body(raw: Option<&str>) -> Option<String> {
     let raw = raw?;
     parse_memory_file(raw).ok().map(|parsed| parsed.body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_roster_and_card_keep_a_persons_name_on_one_line_in_plain_text() {
+        let node = PalacePeopleNode {
+            slug: "example".into(),
+            display_name: "예시\n\u{001b}[32m이름\u{001b}[0m\u{202e}".into(),
+            aliases: vec!["별\u{0007}명".into()],
+            path: "people/example/card.md".into(),
+            kind: "person".into(),
+            state: "committed".into(),
+        };
+        let graph = PalacePeople {
+            nodes: vec![node.clone()],
+            edges: Vec::new(),
+            diagnostics: Vec::new(),
+        };
+
+        let roster = render_roster(&graph);
+        let card = render_person_card(&node, &[], &[], &[]);
+
+        for text in [roster, card] {
+            assert!(text.contains("예시 이름"), "{text}");
+            assert!(text.contains("별명"), "{text}");
+            assert!(!text.contains('\u{001b}'), "{text}");
+            assert!(!text.contains('\u{0007}'), "{text}");
+            assert!(!text.contains('\u{202e}'), "{text}");
+        }
+    }
 }

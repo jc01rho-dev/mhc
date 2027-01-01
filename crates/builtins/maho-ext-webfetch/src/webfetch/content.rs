@@ -54,20 +54,20 @@ pub fn reader_link_density(node: &dom_query::NodeRef<'_>) -> f64 {
 }
 pub fn reader_text_density(node: &dom_query::NodeRef<'_>, tags: &[&str]) -> f64 {
     fn descendants_length(node: &dom_query::NodeRef<'_>, tags: &[&str]) -> usize {
-        node.element_children()
-            .iter()
-            .map(|child| {
-                let length = if child
-                    .node_name()
-                    .is_some_and(|name| tags.contains(&name.as_ref()))
-                {
-                    reader_inner_text(child, true).encode_utf16().count()
-                } else {
-                    0
-                };
-                length + descendants_length(child, tags)
-            })
-            .sum()
+        let mut length = 0;
+        let mut stack = node.element_children();
+        while let Some(child) = stack.pop() {
+            if child
+                .node_name()
+                .is_some_and(|name| tags.contains(&name.as_ref()))
+            {
+                length += reader_inner_text(&child, true).encode_utf16().count();
+            }
+            for element in child.element_children() {
+                stack.push(element);
+            }
+        }
+        length
     }
     let length = reader_inner_text(node, true).encode_utf16().count();
     if length == 0 {
@@ -129,63 +129,82 @@ pub fn reader_element_without_content(node: &dom_query::NodeRef<'_>) -> bool {
                     .len())
 }
 pub fn reader_has_child_block(node: &dom_query::NodeRef<'_>) -> bool {
-    node.children().iter().any(|child| {
-        child.node_name().is_some_and(|name| {
+    let mut stack = node.children();
+    while let Some(child) = stack.pop() {
+        if child.node_name().is_some_and(|name| {
             matches!(
                 name.as_ref(),
                 "blockquote" | "dl" | "div" | "img" | "ol" | "p" | "pre" | "table" | "ul"
             )
-        }) || reader_has_child_block(child)
-    })
+        }) {
+            return true;
+        }
+        for grandchild in child.children() {
+            stack.push(grandchild);
+        }
+    }
+    false
 }
 pub fn reader_is_phrasing(node: &dom_query::NodeRef<'_>) -> bool {
-    if node.is_text() {
-        return true;
+    let mut stack = vec![*node];
+    while let Some(current) = stack.pop() {
+        if current.is_text() {
+            continue;
+        }
+        let name = current.node_name();
+        let name = name.as_deref().unwrap_or("");
+        if matches!(
+            name,
+            "abbr"
+                | "audio"
+                | "b"
+                | "bdo"
+                | "br"
+                | "button"
+                | "cite"
+                | "code"
+                | "data"
+                | "datalist"
+                | "dfn"
+                | "em"
+                | "embed"
+                | "i"
+                | "img"
+                | "input"
+                | "kbd"
+                | "label"
+                | "mark"
+                | "math"
+                | "meter"
+                | "noscript"
+                | "object"
+                | "output"
+                | "progress"
+                | "q"
+                | "ruby"
+                | "samp"
+                | "script"
+                | "select"
+                | "small"
+                | "span"
+                | "strong"
+                | "sub"
+                | "sup"
+                | "textarea"
+                | "time"
+                | "var"
+                | "wbr"
+        ) {
+            continue;
+        }
+        if !matches!(name, "a" | "del" | "ins") {
+            return false;
+        }
+        for child in current.children() {
+            stack.push(child);
+        }
     }
-    let name = node.node_name();
-    let name = name.as_deref().unwrap_or("");
-    matches!(
-        name,
-        "abbr"
-            | "audio"
-            | "b"
-            | "bdo"
-            | "br"
-            | "button"
-            | "cite"
-            | "code"
-            | "data"
-            | "datalist"
-            | "dfn"
-            | "em"
-            | "embed"
-            | "i"
-            | "img"
-            | "input"
-            | "kbd"
-            | "label"
-            | "mark"
-            | "math"
-            | "meter"
-            | "noscript"
-            | "object"
-            | "output"
-            | "progress"
-            | "q"
-            | "ruby"
-            | "samp"
-            | "script"
-            | "select"
-            | "small"
-            | "span"
-            | "strong"
-            | "sub"
-            | "sup"
-            | "textarea"
-            | "time"
-            | "var"
-            | "wbr"
-    ) || (matches!(name, "a" | "del" | "ins") && node.children().iter().all(reader_is_phrasing))
+    true
 }
 pub fn reader_is_whitespace(node: &dom_query::NodeRef<'_>) -> bool {
     (node.is_text() && node.text().trim_matches(js_whitespace).is_empty())
@@ -693,35 +712,38 @@ pub fn reader_gather_siblings<'a>(
     article.remove_from_parent();
     article
 }
-pub fn reader_clean_styles(node: &dom_query::NodeRef<'_>) {
-    if node.node_name().as_deref() == Some("svg") {
-        return;
-    }
-    for attribute in [
-        "align",
-        "background",
-        "bgcolor",
-        "border",
-        "cellpadding",
-        "cellspacing",
-        "frame",
-        "hspace",
-        "rules",
-        "style",
-        "valign",
-        "vspace",
-    ] {
-        node.remove_attr(attribute);
-    }
-    if matches!(
-        node.node_name().as_deref(),
-        Some("table" | "th" | "td" | "hr" | "pre")
-    ) {
-        node.remove_attr("width");
-        node.remove_attr("height");
-    }
-    for child in node.element_children() {
-        reader_clean_styles(&child);
+pub fn reader_clean_styles(root: &dom_query::NodeRef<'_>) {
+    let mut stack = vec![*root];
+    while let Some(node) = stack.pop() {
+        if node.node_name().as_deref() == Some("svg") {
+            continue;
+        }
+        for attribute in [
+            "align",
+            "background",
+            "bgcolor",
+            "border",
+            "cellpadding",
+            "cellspacing",
+            "frame",
+            "hspace",
+            "rules",
+            "style",
+            "valign",
+            "vspace",
+        ] {
+            node.remove_attr(attribute);
+        }
+        if matches!(
+            node.node_name().as_deref(),
+            Some("table" | "th" | "td" | "hr" | "pre")
+        ) {
+            node.remove_attr("width");
+            node.remove_attr("height");
+        }
+        for child in node.element_children() {
+            stack.push(child);
+        }
     }
 }
 fn copy_reader_subtree<'a>(
@@ -733,11 +755,21 @@ fn copy_reader_subtree<'a>(
         .query_node(&source.id, |node| node.data.clone())
         .expect("existing source node");
     let id = target.create_node(data);
-    let node = target.get_unchecked(&id);
-    for child in source.children() {
-        node.append_child(&copy_reader_subtree(child, target));
+    let root = target.get_unchecked(&id);
+    let mut stack = vec![(source, root)];
+    while let Some((source_node, target_node)) = stack.pop() {
+        for child in source_node.children() {
+            let data = child
+                .tree
+                .query_node(&child.id, |node| node.data.clone())
+                .expect("existing source node");
+            let id = target.create_node(data);
+            let copied = target.get_unchecked(&id);
+            target_node.append_child(&copied);
+            stack.push((child, copied));
+        }
     }
-    node
+    root
 }
 pub fn reader_grab_article<'a>(
     document: &'a dom_query::Document,
@@ -1516,20 +1548,23 @@ pub fn reader_finish_article(root: &dom_query::NodeRef<'_>) {
         }
     }
 }
-pub fn reader_clean_classes(node: &dom_query::NodeRef<'_>, preserved: &[&str]) {
-    let classes = node.attr("class").unwrap_or_default();
-    let classes = classes
-        .split(js_whitespace)
-        .filter(|class| preserved.contains(class))
-        .collect::<Vec<_>>()
-        .join(" ");
-    if classes.is_empty() {
-        node.remove_attr("class");
-    } else {
-        node.set_attr("class", &classes);
-    }
-    for child in node.element_children() {
-        reader_clean_classes(&child, preserved);
+pub fn reader_clean_classes(root: &dom_query::NodeRef<'_>, preserved: &[&str]) {
+    let mut stack = vec![*root];
+    while let Some(node) = stack.pop() {
+        let classes = node.attr("class").unwrap_or_default();
+        let classes = classes
+            .split(js_whitespace)
+            .filter(|class| preserved.contains(class))
+            .collect::<Vec<_>>()
+            .join(" ");
+        if classes.is_empty() {
+            node.remove_attr("class");
+        } else {
+            node.set_attr("class", &classes);
+        }
+        for child in node.element_children() {
+            stack.push(child);
+        }
     }
 }
 pub fn reader_article_title(document: &dom_query::Document) -> String {
@@ -1680,11 +1715,18 @@ fn markdown_meaningful(name: &str) -> bool {
 }
 pub fn markdown_blank(node: &dom_query::NodeRef<'_>) -> bool {
     fn contains_meaningful(node: &dom_query::NodeRef<'_>) -> bool {
-        node.children().iter().any(|child| {
+        let mut stack = node.children();
+        while let Some(child) = stack.pop() {
             let name = child.node_name();
             let name = name.as_deref().unwrap_or("");
-            markdown_void(name) || markdown_meaningful(name) || contains_meaningful(child)
-        })
+            if markdown_void(name) || markdown_meaningful(name) {
+                return true;
+            }
+            for grandchild in child.children() {
+                stack.push(grandchild);
+            }
+        }
+        false
     }
     let name = node.node_name();
     let name = name.as_deref().unwrap_or("");
@@ -1909,30 +1951,16 @@ pub fn html_fragment_to_markdown(root: &dom_query::NodeRef<'_>) -> String {
         }
         value.parse().unwrap_or(f64::NAN)
     }
-    fn process(parent: &dom_query::NodeRef<'_>, is_code: bool) -> String {
-        let mut output = String::new();
-        let is_ol = parent.node_name().as_deref() == Some("ol");
-        let mut elem_idx: usize = 0;
-        for node in parent.children() {
-            let name = node.node_name();
-            let name = name.as_deref().unwrap_or("");
-            let code = is_code || name == "code";
-            let replacement = if node.is_text() {
-                if code {
-                    node.text().into()
-                } else {
-                    escape_markdown(&node.text())
-                }
-            } else if node.is_element() {
-                let ol_index = is_ol.then_some(elem_idx);
-                elem_idx += 1;
-                replace(&node, code, ol_index)
-            } else {
-                String::new()
-            };
-            push_markdown(&mut output, &replacement);
-        }
-        output
+    struct Frame<'a> {
+        node: dom_query::NodeRef<'a>,
+        children: Vec<dom_query::NodeRef<'a>>,
+        next: usize,
+        is_code: bool,
+        is_ol: bool,
+        elem_idx: usize,
+        ol_index: Option<usize>,
+        wrap: bool,
+        output: String,
     }
     fn clean_attribute(value: &str) -> String {
         static BREAKS: LazyLock<Regex> = LazyLock::new(|| {
@@ -1940,12 +1968,15 @@ pub fn html_fragment_to_markdown(root: &dom_query::NodeRef<'_>) -> String {
         });
         BREAKS.replace_all(value, "\n").into_owned()
     }
-    fn replace(node: &dom_query::NodeRef<'_>, is_code: bool, ol_index: Option<usize>) -> String {
+    fn compose(
+        node: &dom_query::NodeRef<'_>,
+        ol_index: Option<usize>,
+        mut content: String,
+    ) -> String {
         let name = node.node_name();
         let name = name.as_deref().unwrap_or("");
         let block = markdown_block(name);
         let (leading, trailing) = markdown_flanking(node);
-        let mut content = process(node, is_code);
         if !leading.is_empty() || !trailing.is_empty() {
             content = content.trim_matches(js_whitespace).into();
         }
@@ -2152,10 +2183,75 @@ pub fn html_fragment_to_markdown(root: &dom_query::NodeRef<'_>) -> String {
     let cloned = root.tree.clone();
     let root = dom_query::NodeRef::new(root.id, &cloned);
     collapse_markdown_whitespace(&root);
-    process(&root, false)
-        .trim_start_matches(['\t', '\r', '\n'])
-        .trim_end_matches(js_whitespace)
-        .into()
+    let children = root.children();
+    let is_ol = root.node_name().as_deref() == Some("ol");
+    let mut frames = vec![Frame {
+        node: root,
+        children,
+        next: 0,
+        is_code: false,
+        is_ol,
+        elem_idx: 0,
+        ol_index: None,
+        wrap: false,
+        output: String::new(),
+    }];
+    loop {
+        let next_child = frames
+            .last()
+            .and_then(|frame| frame.children.get(frame.next).copied());
+        let Some(child) = next_child else {
+            let frame = frames.pop().expect("frame present");
+            if !frame.wrap {
+                return frame
+                    .output
+                    .trim_start_matches(['\t', '\r', '\n'])
+                    .trim_end_matches(js_whitespace)
+                    .into();
+            }
+            let replacement = compose(&frame.node, frame.ol_index, frame.output);
+            let parent = frames.last_mut().expect("parent frame present");
+            push_markdown(&mut parent.output, &replacement);
+            continue;
+        };
+        let name = child.node_name();
+        let name = name.as_deref().unwrap_or("");
+        let code = frames.last().expect("frame present").is_code || name == "code";
+        if child.is_text() {
+            let replacement = if code {
+                child.text().into()
+            } else {
+                escape_markdown(&child.text())
+            };
+            let frame = frames.last_mut().expect("frame present");
+            frame.next += 1;
+            push_markdown(&mut frame.output, &replacement);
+        } else if child.is_element() {
+            let (ol_index, is_ol) = {
+                let frame = frames.last_mut().expect("frame present");
+                frame.next += 1;
+                let ol_index = frame.is_ol.then_some(frame.elem_idx);
+                frame.elem_idx += 1;
+                (ol_index, name == "ol")
+            };
+            let children = child.children();
+            frames.push(Frame {
+                node: child,
+                children,
+                next: 0,
+                is_code: code,
+                is_ol,
+                elem_idx: 0,
+                ol_index,
+                wrap: true,
+                output: String::new(),
+            });
+        } else {
+            let frame = frames.last_mut().expect("frame present");
+            frame.next += 1;
+            push_markdown(&mut frame.output, "");
+        }
+    }
 }
 pub struct ReadableArticle {
     pub document: dom_query::Document,
@@ -2198,7 +2294,8 @@ pub fn extract_readable_article(
         has_heading,
     })
 }
-pub fn html_to_markdown(html: &str, url: &str) -> String {
+pub fn html_to_markdown(html: &str, url: &str) -> Result<String, String> {
+    super::parse_web_document::check_page_depth(html)?;
     let web = super::parse_web_document::parse_web_document(html, url);
     let article = extract_readable_article(&web);
     let root = if let Some(article) = &article {
@@ -2209,31 +2306,34 @@ pub fn html_to_markdown(html: &str, url: &str) -> String {
     super::parse_web_document::normalize_web_urls(&dom_query::Selection::from(root), &web);
     let markdown = normalize_markdown(&html_fragment_to_markdown(&root));
     let Some(article) = article else {
-        return markdown;
+        return Ok(markdown);
     };
     if article.title.is_empty()
         || article.has_heading
         || markdown.starts_with(&format!("# {}", article.title))
     {
-        markdown
+        Ok(markdown)
     } else {
-        format!("# {}\n\n{markdown}", article.title)
+        Ok(format!("# {}\n\n{markdown}", article.title)
             .trim_matches(js_whitespace)
-            .to_owned()
+            .to_owned())
     }
 }
-pub fn html_to_text(html: &str, url: &str) -> String {
+pub fn html_to_text(html: &str, url: &str) -> Result<String, String> {
+    super::parse_web_document::check_page_depth(html)?;
     let web = super::parse_web_document::parse_web_document(html, url);
     let Some(article) = extract_readable_article(&web) else {
-        return html_fragment_to_plain_text(&web.document.select("body").nodes()[0]);
+        return Ok(html_fragment_to_plain_text(
+            &web.document.select("body").nodes()[0],
+        ));
     };
     let body = html_fragment_to_plain_text(&article.document.tree.get_unchecked(&article.root));
     if article.title.is_empty() || article.has_heading || body.starts_with(&article.title) {
-        body
+        Ok(body)
     } else {
-        format!("{}\n\n{body}", article.title)
+        Ok(format!("{}\n\n{body}", article.title)
             .trim_matches(js_whitespace)
-            .to_owned()
+            .to_owned())
     }
 }
 pub fn extract_explicit_article(document: &dom_query::Document) -> Option<ReadableArticle> {
@@ -2284,10 +2384,23 @@ pub fn select_preferred_title(document: &dom_query::Document, fallback: &str) ->
     normalize_plain_text(fallback)
 }
 pub fn html_fragment_to_plain_text(root: &dom_query::NodeRef<'_>) -> String {
-    fn visit(node: &dom_query::NodeRef<'_>, output: &mut String, is_root: bool) {
+    enum Step<'a> {
+        Visit(dom_query::NodeRef<'a>, bool),
+        Newline,
+    }
+    let mut output = String::new();
+    let mut stack = vec![Step::Visit(*root, true)];
+    while let Some(step) = stack.pop() {
+        let (node, is_root) = match step {
+            Step::Newline => {
+                output.push('\n');
+                continue;
+            }
+            Step::Visit(node, is_root) => (node, is_root),
+        };
         if node.is_text() {
             output.push_str(&node.text());
-            return;
+            continue;
         }
         let name = node.node_name();
         let name = name.as_deref().unwrap_or("");
@@ -2297,11 +2410,11 @@ pub fn html_fragment_to_plain_text(root: &dom_query::NodeRef<'_>) -> String {
                 "script" | "style" | "noscript" | "iframe" | "object" | "embed" | "meta" | "link"
             )
         {
-            return;
+            continue;
         }
         if !is_root && name == "br" {
             output.push('\n');
-            return;
+            continue;
         }
         let block = !is_root
             && matches!(
@@ -2342,15 +2455,14 @@ pub fn html_fragment_to_plain_text(root: &dom_query::NodeRef<'_>) -> String {
         if block {
             output.push('\n');
         }
-        for child in node.children() {
-            visit(&child, output, false);
-        }
         if block || (!is_root && matches!(name, "td" | "th")) {
-            output.push('\n');
+            stack.push(Step::Newline);
+        }
+        let children = node.children();
+        for child in children.into_iter().rev() {
+            stack.push(Step::Visit(child, false));
         }
     }
-    let mut output = String::new();
-    visit(root, &mut output, true);
     normalize_plain_text(&output)
 }
 pub fn normalize_plain_text(text: &str) -> String {
@@ -2380,18 +2492,61 @@ mod tests {
     #[test]
     fn converter_entrypoints_select_article_and_resolve_urls() {
         let html = "<title>Article title</title><div class='entry-content'><p>A sufficiently long explicit article paragraph for extraction.</p><a href='child'>Link</a></div><aside>noise</aside>";
-        let markdown = html_to_markdown(html, "https://example.test/posts/a");
+        let markdown = html_to_markdown(html, "https://example.test/posts/a").unwrap();
         assert!(markdown.starts_with("# Article title\n\n"));
         assert!(markdown.contains("[Link](https://example.test/posts/child)"));
         assert!(!markdown.contains("noise"));
-        let text = html_to_text(html, "https://example.test/posts/a");
+        let text = html_to_text(html, "https://example.test/posts/a").unwrap();
         assert!(text.starts_with("Article title\n\n"));
         assert!(!text.contains("https://"));
         let html = "<title>Fallback title</title><article><p>A readable fallback paragraph with enough words to pass the configured eighty character threshold in the reader.</p></article>";
         assert!(
-            html_to_markdown(html, "https://example.test/").contains("readable fallback paragraph")
+            html_to_markdown(html, "https://example.test/")
+                .unwrap()
+                .contains("readable fallback paragraph")
         );
-        assert!(html_to_text(html, "https://example.test/").starts_with("Fallback title\n\n"));
+        assert!(
+            html_to_text(html, "https://example.test/")
+                .unwrap()
+                .starts_with("Fallback title\n\n")
+        );
+    }
+    #[test]
+    fn reads_a_page_nested_as_deep_as_the_limit_and_refuses_a_deeper_one() {
+        let nested = |levels: usize| {
+            format!(
+                "{}<p>Article</p>{}",
+                "<div>".repeat(levels),
+                "</div>".repeat(levels)
+            )
+        };
+        let stacked =
+            |levels: usize| format!("{}{}", "<div>".repeat(levels), "</div>".repeat(levels));
+        assert!(html_to_markdown(&stacked(511), "https://example.test/").is_ok());
+        assert!(html_to_markdown(&stacked(512), "https://example.test/").is_ok());
+        assert_eq!(
+            html_to_markdown(&stacked(513), "https://example.test/"),
+            Err("Page is nested deeper than 512 levels".into())
+        );
+        assert!(
+            html_to_markdown(&nested(511), "https://example.test/")
+                .unwrap()
+                .contains("Article")
+        );
+        assert_eq!(
+            html_to_markdown(&nested(512), "https://example.test/"),
+            Err("Page is nested deeper than 512 levels".into())
+        );
+        assert_eq!(
+            html_to_text(&nested(512), "https://example.test/"),
+            Err("Page is nested deeper than 512 levels".into())
+        );
+        assert!(
+            html_to_text(&nested(511), "https://example.test/")
+                .unwrap()
+                .contains("Article")
+        );
+        assert!(html_to_text(&stacked(512), "https://example.test/").is_ok());
     }
     #[test]
     fn reader_relative_uris_preserve_hashes_and_javascript_child_shapes() {

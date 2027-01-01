@@ -93,6 +93,11 @@ pub enum ColdWakeOutcome {
     },
     Removed,
     Unsupported,
+    /// The session host unit is another omo home's, so nothing was changed (#12978).
+    OtherHome {
+        unit: String,
+        omo_home: String,
+    },
     Failed {
         step: String,
         detail: String,

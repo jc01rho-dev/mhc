@@ -254,6 +254,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn freed_transcript_strings_interleaved_with_small_survivors_return_to_the_os() {
+        use std::time::{Duration, Instant};
+
         let before = resident_kb();
         let mut survivors: Vec<Box<[u8; 48]>> = Vec::with_capacity(32 * 1024);
         let mut transient: Vec<Vec<u8>> = Vec::with_capacity(32 * 1024);
@@ -264,12 +266,23 @@ mod tests {
         let grown = resident_kb();
         assert!(grown >= before + 48 * 1024, "{before} -> {grown}");
         drop(transient);
-        reclaim_unused_heap();
-        let after = resident_kb();
-        assert!(
-            after < before + 16 * 1024,
-            "RssAnon stayed at {after} kB with {} small survivors (was {before}, peak {grown})",
-            survivors.len()
-        );
+        // At `LINUX_DECAY_MS` the free no longer returns the pages during the free itself: the
+        // arena releases them once the dirty/muzzy decay runs, which the background thread and
+        // an explicit purge advance, so the release is observed some time after the drop. Drive
+        // the purge until the pages land instead of reading once right behind the free.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            reclaim_unused_heap();
+            let after = resident_kb();
+            if after < before + 16 * 1024 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "RssAnon stayed at {after} kB with {} small survivors (was {before}, peak {grown})",
+                survivors.len()
+            );
+            std::thread::park_timeout(Duration::from_millis(10));
+        }
     }
 }

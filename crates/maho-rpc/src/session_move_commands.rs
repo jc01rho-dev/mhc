@@ -587,11 +587,13 @@ pub async fn move_session(agent_dir: &str, hosted: &[HostedOpenSession], command
                         }
                     });
                 }
+                let sessions_root = Path::new(agent_dir).join("sessions");
                 let landing = match (&session_buf, &folder_buf) {
                     (Some(session), Some(folder)) => Some(PrepareLanding {
                         session_id: &session.id,
                         session_file_name: &session.file_name,
                         session_dir: folder,
+                        sessions_root: Some(sessions_root.as_path()),
                     }),
                     _ => None,
                 };
@@ -802,6 +804,8 @@ pub async fn move_session(agent_dir: &str, hosted: &[HostedOpenSession], command
                     }
                 };
                 let from = command["from"].as_str();
+                let sessions_root_buf = Path::new(agent_dir).join("sessions");
+                let sessions_root = sessions_root_buf.as_path();
                 let outcome = if command.get("files").is_some() {
                     let files = parse_inline_files(&command["files"])?;
                     let incoming = root.join("incoming");
@@ -818,6 +822,7 @@ pub async fn move_session(agent_dir: &str, hosted: &[HostedOpenSession], command
                                         target_cwd: cwd,
                                         ledger: ledger_ref,
                                         session_dir: Some(dir_ref),
+                                        sessions_root: Some(sessions_root),
                                         from,
                                         read_identity: None,
                                     },
@@ -835,6 +840,7 @@ pub async fn move_session(agent_dir: &str, hosted: &[HostedOpenSession], command
                             target_cwd: cwd,
                             ledger: &ledger,
                             session_dir: Some(&dir),
+                            sessions_root: Some(sessions_root),
                             from,
                             read_identity: None,
                         },

@@ -36,6 +36,12 @@ impl UsageProvider {
     }
 }
 
+impl serde::Serialize for UsageProvider {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct UsageReading {
     /// A full plan meter need not prevent the next request (senpi#9180).

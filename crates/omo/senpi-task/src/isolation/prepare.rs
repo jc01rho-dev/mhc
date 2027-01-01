@@ -36,6 +36,9 @@ pub struct PrepareIsolationInput<'a> {
     pub host_pid: i64,
 }
 
+/// Machine-readable prefix of the refusal for a clone that does not match its baseline.
+pub const CLONE_BASELINE_MISMATCH: &str = "clone_baseline_mismatch";
+
 /// Build the child's sandbox before the launch is committed.
 pub fn prepare_isolation(input: &PrepareIsolationInput<'_>) -> IsolationPreparation {
     let Some(repo_root) = input.runtime.resolve_repo_root(input.cwd) else {
@@ -94,16 +97,48 @@ pub fn prepare_isolation(input: &PrepareIsolationInput<'_>) -> IsolationPreparat
         }
     };
 
-    if let Err(error) = write_baseline(input.state_dir, input.task_id, &baseline) {
-        if let Err(cleanup) = input.runtime.cleanup(&handle) {
-            utils::logger::log(
-                "senpi-task isolation cleanup failed",
-                Some(&serde_json::json!({ "taskId": input.task_id, "error": cleanup.to_string() })),
+    // Settlement attributes every difference between the baseline and the clone to the child and
+    // applies it to the parent. A clone that already differs before the child runs would overwrite
+    // parent work the child never touched, so it is refused before the child starts.
+    let drift = match input
+        .runtime
+        .capture_delta(Path::new(&handle.merged_dir), &baseline)
+    {
+        Ok(drift) => drift,
+        Err(error) => {
+            return refuse(
+                input.runtime,
+                &handle,
+                &format!("the prepared clone could not be verified: {error}"),
             );
         }
-        return IsolationPreparation::Refused {
-            reason: format!("baseline could not be persisted: {error}"),
-        };
+    };
+    let mut paths: Vec<String> = Vec::new();
+    if !drift.root_patch.trim().is_empty() {
+        paths.push(".".to_string());
+    }
+    for nested in &drift.nested_patches {
+        if !nested.patch.trim().is_empty() {
+            paths.push(nested.relative_path.clone());
+        }
+    }
+    if !paths.is_empty() {
+        return refuse(
+            input.runtime,
+            &handle,
+            &format!(
+                "{CLONE_BASELINE_MISMATCH}: the prepared clone differs from the parent checkout it was captured from ({})",
+                paths.join(", ")
+            ),
+        );
+    }
+
+    if let Err(error) = write_baseline(input.state_dir, input.task_id, &baseline) {
+        return refuse(
+            input.runtime,
+            &handle,
+            &format!("baseline could not be persisted: {error}"),
+        );
     }
 
     IsolationPreparation::Prepared {
@@ -117,5 +152,27 @@ pub fn prepare_isolation(input: &PrepareIsolationInput<'_>) -> IsolationPreparat
         },
         handle: Box::new(handle),
         baseline: Box::new(baseline),
+    }
+}
+
+/// Refuse after the clone exists. The child never ran, so the clone holds no unique work and is marked
+/// saved: if its teardown fails, the stale sweep may still remove it once this host is gone. The
+/// refusal names the leftover's path, so it can also be found and removed by hand.
+fn refuse(
+    runtime: &dyn IsolationRuntime,
+    handle: &IsolationHandle,
+    reason: &str,
+) -> IsolationPreparation {
+    let _ = runtime.mark_saved(&handle.base_dir);
+    match runtime.cleanup(handle) {
+        Ok(()) => IsolationPreparation::Refused {
+            reason: reason.to_string(),
+        },
+        Err(error) => IsolationPreparation::Refused {
+            reason: format!(
+                "{reason}; the clone at {} could not be removed: {error}",
+                handle.base_dir.display()
+            ),
+        },
     }
 }

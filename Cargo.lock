@@ -5129,6 +5129,7 @@ dependencies = [
  "maho-ext-api",
  "maho-ext-host",
  "maho-ext-openai-web-search",
+ "maho-ext-webfetch",
  "maho-interactive",
  "maho-test-support",
  "maho-tools",

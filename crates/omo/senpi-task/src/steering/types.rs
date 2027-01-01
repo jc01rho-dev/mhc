@@ -55,6 +55,9 @@ pub type StopHookFn = dyn Fn(&str) + Send + Sync;
 pub type HeldSendFn =
     dyn Fn(&TaskRecord, &str) -> Option<Result<SendOutcome, SteeringError>> + Send + Sync;
 
+/// Whether an isolated child's changes are being captured and merged right now.
+pub type SettlingIsolationFn = dyn Fn(&str) -> bool + Send + Sync;
+
 /// Whether a finished child may run again.
 pub enum RevivalAdmission {
     /// The lease, when there is a limit to keep, is held until the revived record is saved.
@@ -72,6 +75,8 @@ pub struct SteeringPort {
     pub store: TaskRecordStore,
     pub live_handle: Arc<LiveHandleFn>,
     pub send_while_run_held: Option<Arc<HeldSendFn>>,
+    /// True while an isolated child's changes are captured and merged: the task still counts as running then.
+    pub is_settling_isolation: Option<Arc<SettlingIsolationFn>>,
     /// Removes a queued (never-launched) child from the concurrency queue.
     pub dequeue_pending: Arc<dyn Fn(&str) -> bool + Send + Sync>,
     /// Re-acquires a residency slot for a revived terminal child.

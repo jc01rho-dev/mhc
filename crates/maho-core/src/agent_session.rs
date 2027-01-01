@@ -28,6 +28,9 @@ thread_local! {
 
 tokio::task_local! {
     static EXTENSION_EVENT_SIGNAL: maho_ext_api::AbortSignal;
+    /// The session (`Arc::as_ptr`) whose turn holds `prompt_admission` while its own
+    /// before_agent_start handlers run.
+    static PROMPT_PREPARATION: usize;
     static EXTENSION_COMPACTION_PREPARATION: maho_ext_api::CompactionPreparationDetails;
     static NESTED_TOOL_SCOPE: (String, Arc<Mutex<crate::session_record::NestedCallRecorder>>, Arc<AtomicU64>);
     static NESTED_TOOL_QUEUE_HELD: bool;
@@ -696,7 +699,9 @@ pub struct PendingModelSwitch {
     pub persist_default: bool,
     pub requested_thinking_level: Option<ModelThinkingLevel>,
     pub notice: String,
-    pub switch_token_scale: f64,
+    /// Reported tokens per estimated token when a provider usage measured the context the switch
+    /// was admitted on (senpi#3447); `None` when the context is only estimated.
+    pub switch_token_scale: Option<f64>,
     /// The durable effect id of the RPC selection that admitted this held switch, if any (senpi#8714).
     pub effect_id: Option<String>,
 }
@@ -2079,6 +2084,8 @@ pub struct AgentSessionInner {
     settled_delivery: Mutex<crate::agent_settled_delivery::AgentSettledDelivery>,
     error_settle_wake_hold: Mutex<crate::error_settle_wake_hold::ErrorSettleWakeHold>,
     user_abort_generation: AtomicU64,
+    /// How often the user cancelled compaction ([`AgentSession::abort_compaction`]).
+    compaction_user_aborts: AtomicU64,
     /// Continuations whose run has not started. The agent has no run to abort yet, so an abort stops them here.
     scheduled_continuations: Arc<std::sync::atomic::AtomicUsize>,
     monitor_generation: AtomicU64,
@@ -3913,6 +3920,7 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
                 // included: the extension's resume send belongs to the callback below, and a
                 // runtime swapped in before it lands leaves that send with a stale ctx.
                 let _handoff = CompactionHandoffWindow::open(session.clone());
+                let user_aborts = session.compaction_user_aborts.load(Ordering::SeqCst);
                 let continues_run = options.continues_run;
                 let result = if continues_run {
                     session
@@ -3948,7 +3956,13 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
                     }
                     Err(error) => {
                         if let Some(callback) = options.on_error {
-                            callback(maho_ext_api::ExtensionFailure::new(error));
+                            let mut failure = maho_ext_api::ExtensionFailure::new(error);
+                            if session.compaction_user_aborts.load(Ordering::SeqCst) != user_aborts
+                            {
+                                failure.code =
+                                    Some(maho_ext_api::COMPACTION_USER_ABORT_CODE.to_owned());
+                            }
+                            callback(failure);
                         }
                     }
                 }
@@ -4137,12 +4151,19 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
                     return Ok(maho_ext_api::ApplyCompactionResult::Stale);
                 }
             }
-            let Ok(_admission) = session.prompt_admission.try_lock() else {
-                return reject_before_execution("Compaction did not apply: session busy");
+            let preparing_session = Arc::as_ptr(&session.inner) as usize;
+            let _admission = match session.prompt_admission.try_lock() {
+                Ok(admission) if !session.is_streaming() => Some(admission),
+                // before_agent_start: the turn being prepared holds admission and no run is active yet.
+                _ if PROMPT_PREPARATION
+                    .try_with(|id| *id == preparing_session)
+                    .unwrap_or(false)
+                    && !session.is_streaming() =>
+                {
+                    None
+                }
+                _ => return reject_before_execution("Compaction did not apply: session busy"),
             };
-            if session.is_streaming() {
-                return reject_before_execution("Compaction did not apply: session busy");
-            }
             // senpi#5510: the revision was checked before the admission lock, so another caller on
             // another thread may have appended a compaction before this apply took the lock. Re-check it.
             if options
@@ -5157,6 +5178,33 @@ impl maho_ext_api::ExtensionSessionActions for SessionExtensionActions {
     }
 }
 
+/// An extension's `switchSession` switches onto a session where nobody can be asked about a take-over, so a
+/// session another live process holds is refused with `SessionHeldError`, as every other start of it is
+/// (senpi#10053 `switchToUnheldSession`). A failed holder lookup stays advisory, as it does there.
+async fn refuse_held_switch_target(path: &str) -> Result<(), maho_ext_api::ExtensionFailure> {
+    let Ok(probes) = crate::schedule::native_probes::NativeProbes::new(std::sync::Arc::new(|| {
+        chrono::Utc::now().timestamp_millis().max(0) as u64
+    })) else {
+        return Ok(());
+    };
+    let holders =
+        match crate::foreign_session_holders::foreign_session_holders(Some(path), None, &probes)
+            .await
+        {
+            Ok(holders) => holders,
+            Err(_) => return Ok(()),
+        };
+    if holders.is_empty() {
+        return Ok(());
+    }
+    let error = crate::session_hold_errors::SessionHeldError::new(path, holders);
+    Err(maho_ext_api::ExtensionFailure::classified(
+        error.to_string(),
+        Some("SessionHeldError".to_owned()),
+        Some(crate::session_hold_errors::SessionHeldError::CODE.to_owned()),
+    ))
+}
+
 impl maho_ext_api::ExtensionCommandContextActions for SessionExtensionActions {
     fn wait_for_idle(&self) -> maho_ext_api::ExtensionFuture<'_, ()> {
         Box::pin(async move {
@@ -5300,6 +5348,7 @@ impl maho_ext_api::ExtensionCommandContextActions for SessionExtensionActions {
     ) -> maho_ext_api::ExtensionFuture<'a, maho_ext_api::SessionNavigationResult> {
         Box::pin(async move {
             let session = self.session()?;
+            refuse_held_switch_target(path).await?;
             let changed = session
                 .switch_session(path)
                 .await
@@ -6737,6 +6786,7 @@ impl AgentSession {
                     crate::error_settle_wake_hold::ErrorSettleWakeHold::disabled(),
                 ),
                 user_abort_generation: AtomicU64::new(0),
+                compaction_user_aborts: AtomicU64::new(0),
                 scheduled_continuations: Arc::default(),
                 monitor_generation: AtomicU64::new(0),
                 settlement_epoch: AtomicU64::new(0),
@@ -9260,15 +9310,14 @@ impl AgentSession {
 
     /// Records a turn a policy refusal ended. Once the history is the likely cause, automatic turns are held so the
     /// engine does not send the same refused history again by itself; a person's input, Stop and a model switch stay
-    /// open (senpi#8003).
+    /// open (senpi#8003). The refused input is the one that opened the newest turn, a wake included (senpi#9847).
     fn note_policy_refusal(&self, message: &maho_ai::types::AssistantMessage) {
-        let text = self
+        let messages: Vec<Value> = self
             .messages()
             .iter()
-            .rev()
-            .find(|entry| entry.role() == "user")
-            .map(user_message_text)
-            .unwrap_or_default();
+            .filter_map(|message| serde_json::to_value(message).ok())
+            .collect();
+        let text = crate::session_manager::newest_turn_input(&messages);
         let blocked = {
             let mut streak = lock(&self.policy_refusals);
             let scope = streak.refused(crate::policy_refusal_streak::RefusedTurn {
@@ -11817,9 +11866,10 @@ impl AgentSession {
                     downswitch: true,
                     live_context_tokens: measured,
                     // The compacted transcript has no reported usage yet: charge it at the ratio
-                    // the switch was admitted on (senpi#3447).
-                    token_scale: Some(pending.switch_token_scale),
+                    // the switch was admitted on (senpi#3447); an unreported admission passes none.
+                    token_scale: pending.switch_token_scale,
                 },
+                true,
             )?;
             // A held switch the target still cannot fit is refused once, not retried on every prompt.
             let landing_effect_id = pending.effect_id.clone();
@@ -11883,25 +11933,26 @@ impl AgentSession {
         if let Some(guard) = &_prompt_start {
             guard.at("before_agent_start");
         }
-        let Some(before) = race_prep_abort(&prep_signal, async {
-            let mut runner = self.extension_runner.lock().await.clone();
-            match runner.as_mut() {
-                Some(runner) => runner
-                    .emit_before_agent_start(maho_ext_api::BeforeAgentStartEvent {
-                        prompt: text.clone(),
-                        images: images.clone(),
-                        system_prompt: base_system_prompt,
-                        trigger: "prompt".into(),
-                        preview: false,
-                        system_prompt_options: self.extension_system_prompt_options(),
-                    })
-                    .await
-                    .map_err(|error| error.to_string()),
-                None => Ok(None),
-            }
-        })
-        .await
-        else {
+        // A before_agent_start compaction applies under the admission this prompt holds.
+        let before_agent_start =
+            PROMPT_PREPARATION.scope(Arc::as_ptr(&self.inner) as usize, async {
+                let mut runner = self.extension_runner.lock().await.clone();
+                match runner.as_mut() {
+                    Some(runner) => runner
+                        .emit_before_agent_start(maho_ext_api::BeforeAgentStartEvent {
+                            prompt: text.clone(),
+                            images: images.clone(),
+                            system_prompt: base_system_prompt,
+                            trigger: "prompt".into(),
+                            preview: false,
+                            system_prompt_options: self.extension_system_prompt_options(),
+                        })
+                        .await
+                        .map_err(|error| error.to_string()),
+                    None => Ok(None),
+                }
+            });
+        let Some(before) = race_prep_abort(&prep_signal, before_agent_start).await else {
             self.state()
                 .pending_next_turn_messages
                 .splice(0..0, consumed);
@@ -12527,7 +12578,10 @@ impl AgentSession {
         if origin == InputOrigin::Person && !options.from_prompt {
             self.begin_person_input();
         }
-        if let Some(command_text) = text.strip_prefix('/') {
+        // senpi#9594: `expandPromptTemplates: false` sends the message as it is, so a registered command is queued
+        // as text too; the default keeps refusing it.
+        let expands = options.expand_prompt_templates.unwrap_or(true);
+        if expands && let Some(command_text) = text.strip_prefix('/') {
             let name = command_text
                 .split_once(' ')
                 .map_or(command_text, |(name, _)| name);
@@ -12553,8 +12607,12 @@ impl AgentSession {
             return Ok(PromptDisposition::Handled);
         };
         let submitted_text = options.submitted_text.as_deref().unwrap_or(&text);
-        let expand = options.expand_prompt_templates.unwrap_or(true);
-        let expanded = self.expand_input(&text, expand)?;
+        let expand = expands;
+        let expanded = if expand {
+            self.expand_input(&text, true)?
+        } else {
+            text.clone()
+        };
         // senpi `_rejectUnknownCommand` runs before the streaming queue, so a refused `/name` never
         // becomes a queued message that later reaches the model. Only a prompt qualifies: a direct
         // `steer()` caller sends text, not input the session can refuse. The handler above may have
@@ -13380,7 +13438,7 @@ impl AgentSession {
         if system && streaming {
             if compacting == Some(crate::lifecycle_ledger::CompactingKind::Paused) {
                 // It waits for this run to end, and the next host compacts for itself.
-                self.abort_compaction();
+                self.cancel_compaction();
             }
             self.abort_for_deadline().await;
             self.cut_by_host_shutdown();
@@ -13505,7 +13563,8 @@ impl AgentSession {
             self.agent.abort(reason);
         }
         self.abort_retry();
-        self.abort_compaction();
+        // The abort stops the turn, not a compaction that already takes its place: an extension whose
+        // compaction is under way aborts a turn that started meanwhile this way.
         joined.abort_current_agent
     }
 
@@ -13585,7 +13644,11 @@ impl AgentSession {
         for signal in command_signals {
             signal.abort();
         }
-        self.abort_compaction();
+        if system {
+            self.cancel_compaction();
+        } else {
+            self.abort_compaction();
+        }
         self.state().pending_session_title_prompt = None;
         if let Some(controller) = self.state().session_title_abort_controller.take() {
             controller.abort(None);
@@ -13859,8 +13922,15 @@ impl AgentSession {
         self.abort_compaction_now();
     }
 
-    /// The user's or the host's explicit stop: ends any rerun an internal state change asked for.
+    /// The user's explicit cancel: stops the compaction and reports it as a user abort, so the
+    /// paused task resumes nothing.
     pub fn abort_compaction(&self) {
+        self.compaction_user_aborts.fetch_add(1, Ordering::SeqCst);
+        self.cancel_compaction();
+    }
+
+    /// Stops the compaction without counting it as a user cancellation: the work it paused may go on.
+    fn cancel_compaction(&self) {
         self.state().compaction_explicitly_aborted = true;
         self.state().compaction_invalidated = false;
         self.abort_compaction_now();
@@ -14181,9 +14251,8 @@ impl AgentSession {
     ) -> Result<crate::compaction::compaction::CompactionResult, String> {
         use crate::compaction::compaction::{CompactionResult, prepare_compaction};
         let mut resolved = self.get_compaction_settings(Some(budget_model))?;
-        if self
-            .pending_model_switch()
-            .is_some_and(|pending| models_are_equal(Some(&pending.model), Some(budget_model)))
+        if let Some(pending) = self.pending_model_switch()
+            && models_are_equal(Some(&pending.model), Some(budget_model))
         {
             let window = budget_model.context_window;
             let ratio = match window {
@@ -14201,9 +14270,24 @@ impl AgentSession {
             } else {
                 resolved.keep_recent_tokens
             };
-            resolved.keep_recent_tokens = keep
+            let keep = keep
                 .min(((window as f64 * (1.0 - ratio - 0.05)).floor() as i64).max(1_024))
                 .max(1);
+            // The keep budget is in the reported tokens the switch is charged in, while the cut
+            // weighs messages by its own estimate (senpi#9737): convert it by the transcript's
+            // ratio of estimated to charged tokens so a dense transcript is not left too small
+            // to compact.
+            let context = self.context_message_values()?;
+            let charged_tokens =
+                charge_context_tokens(&context, pending.switch_token_scale.unwrap_or(1.0)) as f64;
+            let keep_budget_tokens =
+                crate::compaction::compaction::context_keep_budget_tokens(context.as_slice())
+                    as f64;
+            resolved.keep_recent_tokens = crate::compaction::keep_recent_tokens_in_cut_units(
+                keep as f64,
+                charged_tokens,
+                keep_budget_tokens,
+            );
         }
         if let Some(keep_recent_tokens) = keep_recent_tokens_override {
             resolved.keep_recent_tokens = keep_recent_tokens;
@@ -15567,27 +15651,83 @@ impl AgentSession {
         &self,
         failed: &maho_ai::types::AssistantMessage,
     ) -> Result<(), String> {
-        let mut messages = self.messages();
+        let messages = self.messages();
         if messages.last().and_then(AgentMessage::as_assistant) != Some(failed) {
             return Ok(());
         }
         let failed_value = serde_json::to_value(messages.last().expect("assistant tail"))
             .map_err(|error| error.to_string())?;
-        self.with_session_manager_mut(|manager| {
-            let branch = manager.current_branch();
-            if let Some(entry) = branch
-                .last()
-                .filter(|entry| entry.get("message") == Some(&failed_value))
-            {
-                return manager.set_leaf(entry.get("parentId").and_then(Value::as_str));
-            }
-            Ok(())
-        })?;
-        messages.pop();
-        self.agent.set_messages(messages);
-        let mut state = self.state();
-        state.message_revision += 1;
-        state.retired_failure_generation = Some(state.assistant_generation);
+        // Extensions write their state when a turn ends, and a usage row of a summary call may have
+        // answered meanwhile (senpi#7686). Neither is conversation, so neither keeps the failed
+        // answer in the context (senpi#9994). `None` means the branch keeps the failed answer (a
+        // later conversation entry follows it, or it is not a message entry), and then neither the
+        // branch nor the runtime transcript is touched.
+        let appended =
+            self.with_session_manager_mut(|manager| -> Result<Option<Vec<String>>, String> {
+                let branch = manager.current_branch();
+                let Some(failed_at) = branch
+                    .iter()
+                    .rposition(|entry| entry.get("message") == Some(&failed_value))
+                else {
+                    return Ok(None);
+                };
+                let failed_entry = &branch[failed_at];
+                if failed_entry.get("type").and_then(Value::as_str) != Some("message") {
+                    return Ok(None);
+                }
+                let after = &branch[failed_at + 1..];
+                if after.iter().any(|entry| {
+                    !matches!(
+                        entry.get("type").and_then(Value::as_str),
+                        Some("usage" | "custom")
+                    )
+                }) {
+                    return Ok(None);
+                }
+                let mut state = Vec::new();
+                for entry in after {
+                    if entry.get("type").and_then(Value::as_str) != Some("custom") {
+                        continue;
+                    }
+                    let Some(custom_type) = entry.get("customType").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let startup_bookkeeping =
+                        entry.get("startupBookkeeping").and_then(Value::as_bool) == Some(true);
+                    state.push((
+                        custom_type.to_owned(),
+                        entry.get("data").cloned(),
+                        startup_bookkeeping,
+                    ));
+                }
+                manager.set_leaf(failed_entry.get("parentId").and_then(Value::as_str))?;
+                // The extensions' state stays on the branch the turn goes on with.
+                let mut appended = Vec::new();
+                for (custom_type, data, startup_bookkeeping) in state {
+                    let entry =
+                        manager.append_custom_marked(&custom_type, data, startup_bookkeeping);
+                    if let Some(id) = entry.get("id").and_then(Value::as_str) {
+                        appended.push(id.to_owned());
+                    }
+                }
+                Ok(Some(appended))
+            })?;
+        let Some(appended) = appended else {
+            return Ok(());
+        };
+        let mut messages = self.messages();
+        if messages.last().and_then(AgentMessage::as_assistant) == Some(failed) {
+            messages.pop();
+            self.agent.set_messages(messages);
+        }
+        {
+            let mut state = self.state();
+            state.message_revision += 1;
+            state.retired_failure_generation = Some(state.assistant_generation);
+        }
+        for id in &appended {
+            self.emit_entry_appended(id);
+        }
         Ok(())
     }
 
@@ -17873,6 +18013,30 @@ impl AgentSession {
             .unwrap_or_else(|| self.switch_token_scale(charge.live_context_tokens))
     }
 
+    /// The ratio a held switch stores when a provider usage reported the live context
+    /// (senpi#3447); `None` for an estimated context, so a default `1.0` is never taken for a
+    /// reported scale (senpi#9737).
+    fn reported_switch_token_scale(&self, live_context_tokens: u64) -> Option<f64> {
+        if self.compacted_without_post_compaction_usage() {
+            return None;
+        }
+        let messages = self.context_message_values().ok()?;
+        if crate::compaction::compaction::estimate_context_tokens(messages.as_slice()).usage_tokens
+            == 0
+        {
+            return None;
+        }
+        let (summary_tokens, other_tokens) = context_token_parts(&messages);
+        if other_tokens == 0 {
+            return None;
+        }
+        let charged = crate::compaction::resolve_threshold_context_tokens(
+            live_context_tokens as f64,
+            (summary_tokens + other_tokens) as f64,
+        );
+        Some(((charged - summary_tokens as f64) / other_tokens as f64).max(1.0))
+    }
+
     fn switch_token_scale(&self, live_context_tokens: u64) -> f64 {
         let messages = self.context_message_values().unwrap_or_default();
         let (summary_tokens, other_tokens) = context_token_parts(&messages);
@@ -18076,10 +18240,13 @@ impl AgentSession {
         .await
     }
 
+    /// `switched`: the context is fitted to `model` by a model switch or a fallback; without it
+    /// a restored session was fitted to its own model (senpi#9737).
     fn reduce_for_switch_target(
         &self,
         model: &Model,
         charge: SwitchFitCharge,
+        switched: bool,
     ) -> Result<SwitchFitCharge, String> {
         if !self.auto_compaction_enabled() {
             return Ok(charge);
@@ -18128,7 +18295,7 @@ impl AgentSession {
                 .position(|entry| entry["id"] == entries[index]["firstKeptEntryId"])
                 .unwrap_or(index + 1)
         });
-        let mut summary = "[Resume recovery checkpoint]\nThe restored conversation was larger than this model's context window, so older context was reduced without any provider request.\nThe complete transcript is still recorded in the session file. Continue from the retained messages and treat omitted details as unknown.".to_owned();
+        let mut summary = "[Resume recovery checkpoint]\nThe conversation was larger than this model's context window has room for, so older context was reduced without any provider request.\nThe complete transcript is still recorded in the session file. Continue from the retained messages and treat omitted details as unknown.".to_owned();
         if let Some(carried) = previous
             .and_then(|index| entries[index]["summary"].as_str())
             .map(str::trim)
@@ -18170,11 +18337,19 @@ impl AgentSession {
             (after.saturating_add(overhead) <= model.context_window).then_some((cut, id, after))
         };
         let keep_budget = model.context_window.saturating_sub(overhead);
+        // The cut weighs messages by its own estimate, not in reported tokens, so the target that
+        // fits is searched for on either side of the budget only when a switch carried a scale the
+        // provider reported (senpi#9737); a guessed scale would let a dense transcript overshoot.
+        let reported_scale = if switched && charge.downswitch {
+            charge.token_scale
+        } else {
+            None
+        };
         let Some((cut, id, after)) = crate::compaction::resume_slice::plan_resume_slice_with(
             &mut entries,
             start,
             keep_budget as f64,
-            1.0,
+            reported_scale,
             fit,
         ) else {
             return Ok(charged(measured));
@@ -18205,8 +18380,22 @@ impl AgentSession {
                 .map_err(|error| error.to_string())?,
         );
         self.state().message_revision += 1;
-        self.emit(AgentSessionEvent::ResumeContextReduced { tokens_before: measured, tokens_after: after,
-            dropped_entries: cut.saturating_sub(start), notice: format!("Restored context of {measured} tokens exceeded this model's window, so older context was reduced to {after} tokens before the first prompt. The full transcript is preserved in the session file.") });
+        let notice = if switched {
+            format!(
+                "Switching to {}: the conversation's {measured} tokens do not fit its {}-token window together with the room reserved for the answer and the next compaction, so older context was reduced to {after} tokens without a summary. The full transcript is preserved in the session file.",
+                model.id, model.context_window
+            )
+        } else {
+            format!(
+                "Restored context of {measured} tokens exceeded this model's window, so older context was reduced to {after} tokens before the first prompt. The full transcript is preserved in the session file."
+            )
+        };
+        self.emit(AgentSessionEvent::ResumeContextReduced {
+            tokens_before: measured,
+            tokens_after: after,
+            dropped_entries: cut.saturating_sub(start),
+            notice,
+        });
         Ok(charged(after))
     }
 
@@ -18378,7 +18567,8 @@ impl AgentSession {
                     persist_default,
                     requested_thinking_level,
                     notice: notice.clone(),
-                    switch_token_scale: self.switch_token_scale(charge.live_context_tokens),
+                    switch_token_scale: self
+                        .reported_switch_token_scale(charge.live_context_tokens),
                     effect_id: effect_id.map(str::to_owned),
                 }),
                 effect_id,
@@ -18515,7 +18705,8 @@ impl AgentSession {
                             persist_default,
                             requested_thinking_level,
                             notice: notice.clone(),
-                            switch_token_scale: self.switch_token_scale(charge.live_context_tokens),
+                            switch_token_scale: self
+                                .reported_switch_token_scale(charge.live_context_tokens),
                             effect_id: effect_id.map(str::to_owned),
                         }),
                         effect_id,
@@ -18533,7 +18724,7 @@ impl AgentSession {
                     maho_ext_api::ModelSelectSource::Fallback
                         | maho_ext_api::ModelSelectSource::FallbackRevert
                 ) {
-                    self.reduce_for_switch_target(&model, charge)?
+                    self.reduce_for_switch_target(&model, charge, true)?
                 } else {
                     charge
                 };
@@ -18746,7 +18937,8 @@ impl AgentSession {
                         persist_default: true,
                         requested_thinking_level: None,
                         notice: notice.clone(),
-                        switch_token_scale: self.switch_token_scale(charge.live_context_tokens),
+                        switch_token_scale: self
+                            .reported_switch_token_scale(charge.live_context_tokens),
                         effect_id: None,
                     }),
                     None,
@@ -19027,6 +19219,7 @@ impl AgentSession {
                 live_context_tokens: live,
                 token_scale: None,
             },
+            false,
         )?;
         if after.live_context_tokens == live {
             self.replace_pending_model_switch(
@@ -19036,7 +19229,7 @@ impl AgentSession {
                     persist_default: false,
                     requested_thinking_level: None,
                     notice: "Resume compaction required before the first provider request".into(),
-                    switch_token_scale: 1.0,
+                    switch_token_scale: None,
                     effect_id: None,
                 }),
                 None,
@@ -21739,11 +21932,13 @@ impl AgentSession {
         }
         // A run that stopped for a compaction looks idle until its continuation starts, and the extension that
         // sends it forgets it on a reload (senpi#9998). Under a hold it has become a notice, which a reload keeps.
-        if lock(&self.lifecycle).compacting == Some(crate::lifecycle_ledger::CompactingKind::Paused)
-            && (self.state().pending_compaction_admission.is_some()
-                || !self.engine_turn_hold.lock().is_held())
-        {
-            return Some("A compacted turn is about to continue.");
+        let compacting_paused = lock(&self.lifecycle).compacting
+            == Some(crate::lifecycle_ledger::CompactingKind::Paused);
+        if compacting_paused {
+            let has_pending_admission = self.state().pending_compaction_admission.is_some();
+            if has_pending_admission || !self.engine_turn_hold.lock().is_held() {
+                return Some("A compacted turn is about to continue.");
+            }
         }
         None
     }
@@ -29175,23 +29370,27 @@ impl AgentSession {
             };
             let base_system_prompt = self.state().base_system_prompt.clone();
             self.prompt_cache_prefix_builds.cancel_all();
-            let before_agent_start = Box::pin(async {
-                let mut runner = self.extension_runner.lock().await.clone();
-                match runner.as_mut() {
-                    Some(runner) => runner
-                        .emit_before_agent_start(maho_ext_api::BeforeAgentStartEvent {
-                            prompt,
-                            images: None,
-                            system_prompt: base_system_prompt,
-                            trigger: if delivery { "delivery" } else { "extension" }.into(),
-                            preview: false,
-                            system_prompt_options: self.extension_system_prompt_options(),
-                        })
-                        .await
-                        .map_err(|error| error.to_string()),
-                    None => Ok(None),
-                }
-            });
+            // A before_agent_start compaction applies under the admission this turn holds.
+            let before_agent_start = Box::pin(PROMPT_PREPARATION.scope(
+                Arc::as_ptr(&self.inner) as usize,
+                async {
+                    let mut runner = self.extension_runner.lock().await.clone();
+                    match runner.as_mut() {
+                        Some(runner) => runner
+                            .emit_before_agent_start(maho_ext_api::BeforeAgentStartEvent {
+                                prompt,
+                                images: None,
+                                system_prompt: base_system_prompt,
+                                trigger: if delivery { "delivery" } else { "extension" }.into(),
+                                preview: false,
+                                system_prompt_options: self.extension_system_prompt_options(),
+                            })
+                            .await
+                            .map_err(|error| error.to_string()),
+                        None => Ok(None),
+                    }
+                },
+            ));
             let before =
                 delivery_gate(delivery, DeliveryGate::BeforeAgentStart, before_agent_start).await?;
             if user_abort_generation != self.user_abort_generation.load(Ordering::SeqCst) {
@@ -29960,7 +30159,7 @@ impl AgentSession {
         }
         self.cancel_probe_back();
         self.abort_retry();
-        self.abort_compaction();
+        self.cancel_compaction();
         self.abort_branch_summary();
         self.abort_bash();
         self.agent.abort(None);

@@ -7,6 +7,7 @@
 //! only hit-tests scrollbar geometry for drag/click handling.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::alt_screen_search::{
@@ -27,6 +28,7 @@ use crate::mouse_input::{
     MouseTracking, SgrMouseEvent, ToTuiMouseEventExtra, WheelEvent, decode_mouse_button,
     is_mouse_sequence, parse_sgr_mouse_event, parse_wheel_event, to_tui_mouse_event,
 };
+use crate::scroll_region::{RegionScroll, ScrollRows, scroll_region};
 use crate::terminal::Terminal;
 use crate::tui::{
     CURSOR_MARKER, Component, Container, MouseBlocker, OverlayAnchor, OverlayHandle, OverlayMargin,
@@ -423,7 +425,31 @@ struct ActiveSearch {
 
 const MAX_CACHED_OFFSCREEN_KITTY_IMAGES: usize = 16;
 const MAX_CACHED_OFFSCREEN_KITTY_TRANSMISSION_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_CACHED_OFFSCREEN_KITTY_DECODED_BYTES: u64 = 64 * 1024 * 1024;
+// A terminal on the WebAssembly Ghostty engine (Doriterm) stores 32 MiB of decoded images and drops what does not fit.
+// Half of that for the images off screen leaves the other half to the ones on it.
+const MAX_CACHED_OFFSCREEN_KITTY_DECODED_BYTES: u64 = 16 * 1024 * 1024;
+/// Times one transmission is sent again for a terminal that keeps answering that the image is gone.
+const MAX_KITTY_IMAGE_RECOVERIES: u32 = 3;
+
+/// Rows `1..=height` cleared one by one. ED 2 makes a Ghostty engine free every image left without a placement, and a
+/// full redraw of a screen with uploaded images places them by id.
+fn erase_rows(height: usize) -> String {
+    (1..=height)
+        .map(|row| format!("\x1b[{row};1H\x1b[2K"))
+        .collect()
+}
+
+/// A terminal's answer about an image it placed: `\x1b_Gi=<id>[,<controls>];<status>\x1b\\` (senpi `KITTY_IMAGE_REPLY`).
+fn parse_kitty_image_reply(data: &str) -> Option<(u32, &str)> {
+    let rest = data.strip_prefix("\x1b_Gi=")?;
+    let end = rest.find('\x1b')?;
+    if &rest[end..] != "\x1b\\" {
+        return None;
+    }
+    let (id, status) = rest[..end].split_once(';')?;
+    let id = id.split(',').next()?.parse::<u32>().ok()?;
+    Some((id, status))
+}
 
 const ENTER_ALT_SCREEN: &str = "\x1b[?1049h";
 const EXIT_ALT_SCREEN: &str = "\x1b[?1049l";
@@ -444,6 +470,14 @@ struct CachedKittyImage {
     transmission_generation: u64,
     transmission_bytes: u64,
     estimated_decoded_bytes: u64,
+}
+
+/// How the frame width fitted one row of the last frame (senpi `#fittedRows`).
+enum FittedRow {
+    /// The row already fit the width and is written as it came.
+    Fits,
+    /// The row was cut to the frame width.
+    Sliced(String),
 }
 
 /// TUI implementation that switches the terminal to the alternate screen buffer and owns the
@@ -493,11 +527,23 @@ pub struct TuiAltScreen {
     /// senpi's `uploadedKittyImages` `Map`: insertion order is the eviction order, and a
     /// re-rendered image moves to the end.
     uploaded_kitty_images: Vec<(u32, CachedKittyImage)>,
+    /// Images the frames placed by id alone, with the transmission each placement relied on. Such a placement asks the
+    /// terminal to answer when it no longer holds the image (a storage limit, a full erase, a viewer attached later):
+    /// the answer sends the image again, so no terminal's retention policy can leave its rows blank.
+    placed_kitty_images: std::collections::HashMap<u32, u64>,
+    kitty_image_recoveries: std::collections::HashMap<u32, (u64, u32)>,
+    /// The next frame places every image again, so the terminal is asked about each.
+    recheck_kitty_images: bool,
     saved_capabilities: Option<crate::terminal_image::TerminalCapabilities>,
     alt_screen_active: bool,
     previous_screen: Vec<String>,
     previous_screen_width: usize,
     previous_screen_height: usize,
+    /// Rows of the last frame as the width fitted them; a scroll shows most of them again
+    /// (senpi `#fittedRows`).
+    fitted_rows: HashMap<String, FittedRow>,
+    /// Scroll position of the primary scroll view in the frame the terminal shows (senpi `#paintedScroll`).
+    painted_scroll: Option<(Rc<RefCell<ScrollView>>, usize)>,
     /// Cursor position sequence and visibility the last written frame left the terminal in.
     cursor_position: Option<String>,
     cursor_visible: Option<bool>,
@@ -591,11 +637,16 @@ impl TuiAltScreen {
             mouse_press_moved: false,
             last_component_click: None,
             uploaded_kitty_images: Vec::new(),
+            placed_kitty_images: std::collections::HashMap::new(),
+            kitty_image_recoveries: std::collections::HashMap::new(),
+            recheck_kitty_images: false,
             saved_capabilities: None,
             alt_screen_active: false,
             previous_screen: Vec::new(),
             previous_screen_width: 0,
             previous_screen_height: 0,
+            fitted_rows: HashMap::new(),
+            painted_scroll: None,
             cursor_position: None,
             cursor_visible: None,
             last_document: Vec::new(),
@@ -684,7 +735,7 @@ impl TuiAltScreen {
         if let Some(screen) = self.base.exit_screen.as_mut() {
             screen.mouse.clear();
         }
-        self.uploaded_kitty_images.clear();
+        self.forget_kitty_images();
     }
 
     pub fn acquire_mouse_capture(
@@ -838,16 +889,46 @@ impl TuiAltScreen {
 
         let cursor_pos = self.base.extract_cursor_position(&mut screen, height);
         screen = TuiBase::apply_line_reset_result(&mut self.base.state.borrow_mut(), &screen).lines;
+        let mut last_fitted = if self.previous_screen_width == width {
+            std::mem::take(&mut self.fitted_rows)
+        } else {
+            HashMap::new()
+        };
+        let mut fitted = HashMap::with_capacity(screen.len());
         screen = screen
             .into_iter()
             .map(|line| {
-                if image_stub::is_image_line(&line) || visible_width(&line) <= width {
-                    line
-                } else {
-                    slice_by_column(&line, 0, width, true)
+                if image_stub::is_image_line(&line) {
+                    return line;
                 }
+                if let Some((key, row)) = last_fitted.remove_entry(&line) {
+                    return match row {
+                        FittedRow::Fits => {
+                            fitted.insert(key, FittedRow::Fits);
+                            line
+                        }
+                        FittedRow::Sliced(row) => {
+                            fitted.insert(key, FittedRow::Sliced(row.clone()));
+                            row
+                        }
+                    };
+                }
+                if let Some(row) = fitted.get(&line) {
+                    return match row {
+                        FittedRow::Fits => line,
+                        FittedRow::Sliced(row) => row.clone(),
+                    };
+                }
+                if visible_width(&line) <= width {
+                    fitted.insert(line.clone(), FittedRow::Fits);
+                    return line;
+                }
+                let row = slice_by_column(&line, 0, width, true);
+                fitted.insert(line, FittedRow::Sliced(row.clone()));
+                row
             })
             .collect();
+        self.fitted_rows = fitted;
 
         let full_redraw = self.previous_screen.is_empty()
             || self.previous_screen_width != width
@@ -874,6 +955,10 @@ impl TuiAltScreen {
             });
         }
 
+        if self.recheck_kitty_images {
+            self.recheck_kitty_images = false;
+            images_need_redraw = true;
+        }
         let redraw_images = full_redraw || images_need_redraw;
         let had_uploaded_kitty_images = !self.uploaded_kitty_images.is_empty();
         let (prepared_lines, evicted_image_deletion) =
@@ -886,14 +971,14 @@ impl TuiAltScreen {
         let mut buffer = String::new();
         if full_redraw {
             self.full_redraw_count += 1;
-            let clear_images =
-                if self.image_protocol == ImageProtocol::Kitty && had_uploaded_kitty_images {
-                    DELETE_ALL_KITTY_PLACEMENTS.to_string()
-                } else {
-                    self.delete_alt_screen_kitty_images()
-                };
-            buffer.push_str(&clear_images);
-            buffer.push_str("\x1b[2J");
+            // ED 2 makes a Ghostty engine free every image left without a placement, and the rows below place them by id.
+            if self.image_protocol == ImageProtocol::Kitty && had_uploaded_kitty_images {
+                buffer.push_str(DELETE_ALL_KITTY_PLACEMENTS);
+                buffer.push_str(&erase_rows(height));
+            } else {
+                buffer.push_str(&self.delete_alt_screen_kitty_images());
+                buffer.push_str("\x1b[2J");
+            }
         } else if images_need_redraw {
             if self.image_protocol == ImageProtocol::Iterm2 {
                 buffer.push_str("\x1b[2J");
@@ -933,16 +1018,25 @@ impl TuiAltScreen {
                 }
             }
         }
+        let scroll = if full_redraw || images_need_redraw || had_uploaded_kitty_images {
+            None
+        } else {
+            self.scroll_painted(&next_layout, &screen)
+        };
+        if let Some(scroll) = &scroll {
+            buffer.push_str(&scroll.sequence);
+        }
+        let shown: &[String] = scroll
+            .as_ref()
+            .map_or(self.previous_screen.as_slice(), |scroll| {
+                scroll.screen.as_slice()
+            });
         // Full redraws retain the established byte stream. On differential frames, a later row
         // can omit a redundant reset when its predecessor left the terminal in the default state.
         let mut default_state = false;
         for row in 0..height {
             let line = screen.get(row).map(String::as_str).unwrap_or("");
-            let previous = self
-                .previous_screen
-                .get(row)
-                .map(String::as_str)
-                .unwrap_or("");
+            let previous = shown.get(row).map(String::as_str).unwrap_or("");
             if !full_redraw && !images_need_redraw && line == previous {
                 continue;
             }
@@ -1028,6 +1122,10 @@ impl TuiAltScreen {
             terminal.write(&format!("{BEGIN_SYNCHRONIZED_OUTPUT}{buffer}"));
         }
 
+        self.painted_scroll = next_layout.primary_scroll_view.as_ref().map(|view| {
+            let top = view.borrow().scroll_top();
+            (Rc::clone(view), top)
+        });
         self.previous_screen = screen;
         self.previous_screen_width = width;
         self.previous_screen_height = height;
@@ -1052,7 +1150,7 @@ impl TuiAltScreen {
         self.alt_screen_active = true;
         let capabilities = crate::terminal_image::get_capabilities();
         self.image_protocol = image_stub::get_capabilities().images;
-        self.uploaded_kitty_images.clear();
+        self.forget_kitty_images();
         // iTerm2 inline images are placed relative to the scrolling main buffer; in the alternate
         // screen they break the viewport, so senpi disables them until the alt screen is left.
         if capabilities.images == Some(crate::terminal_capabilities::ImageProtocol::Iterm2) {
@@ -1271,9 +1369,42 @@ impl TuiAltScreen {
         self.previous_screen.clear();
         self.previous_screen_width = 0;
         self.previous_screen_height = 0;
+        self.fitted_rows.clear();
+        self.painted_scroll = None;
         self.current_layout = None;
         self.cursor_position = None;
         self.cursor_visible = None;
+    }
+
+    /// Has the terminal scroll the rows the primary scroll view moved since the last frame, when
+    /// that saves writes (senpi `scrollPainted`).
+    fn scroll_painted(&self, layout: &LayoutFrame, screen: &[String]) -> Option<RegionScroll> {
+        let view = layout.primary_scroll_view.as_ref()?;
+        let (painted_view, painted_top) = self.painted_scroll.as_ref()?;
+        if !Rc::ptr_eq(painted_view, view) {
+            return None;
+        }
+        let rect = get_scroll_view_box(layout, view)?.clip;
+        if rect.x != 0
+            || rect.width != layout.width
+            || rect.y < 0
+            || (rect.y as usize)
+                .checked_add(rect.height)
+                .is_none_or(|bottom| bottom > layout.height)
+        {
+            return None;
+        }
+        let top = view.borrow().scroll_top();
+        let lines = top as isize - *painted_top as isize;
+        scroll_region(
+            &self.previous_screen,
+            screen,
+            ScrollRows {
+                top: rect.y as usize,
+                height: rect.height,
+            },
+            lines,
+        )
     }
 
     fn delete_alt_screen_kitty_images(&self) -> String {
@@ -1925,7 +2056,21 @@ impl TuiAltScreen {
             self.last_click = None;
             return true;
         }
-        data == FOCUS_IN
+        if data == FOCUS_IN {
+            // A viewer attached again starts without the terminal's images. Placing them by id once more is a few
+            // bytes, and a terminal that lost one answers.
+            if self.image_protocol == ImageProtocol::Kitty
+                && self
+                    .previous_screen
+                    .iter()
+                    .any(|line| image_stub::is_image_line(line))
+            {
+                self.recheck_kitty_images = true;
+                self.base.request_render(false, 0);
+            }
+            return true;
+        }
+        false
     }
 
     /// Registered via `TuiBase::add_input_listener` (senpi's `handleViewportInput` mouse half,
@@ -3009,8 +3154,14 @@ impl TuiAltScreen {
                 if cached_image.is_some_and(|cached| {
                     cached.transmission_generation == placement.transmission_generation
                 }) {
-                    placement.replacement_line
+                    self.placed_kitty_images
+                        .insert(placement.image_id, placement.transmission_generation);
+                    // A fullscreen placement by id asks the terminal to answer when the image is gone (q=1).
+                    placement
+                        .replacement_line
+                        .replace("\x1b_Ga=p,q=2,", "\x1b_Ga=p,q=1,")
                 } else {
+                    self.placed_kitty_images.remove(&placement.image_id);
                     line.clone()
                 }
             })
@@ -3043,12 +3194,56 @@ impl TuiAltScreen {
                 continue;
             }
             evicted_image_deletion.push_str(&image_stub::delete_kitty_image(image_id));
-            self.uploaded_kitty_images.remove(index);
+            self.forget_kitty_image(image_id);
             offscreen_count -= 1;
             offscreen_transmission_bytes -= cached.transmission_bytes;
             offscreen_decoded_bytes -= cached.estimated_decoded_bytes;
         }
         (lines, evicted_image_deletion)
+    }
+
+    fn forget_kitty_image(&mut self, image_id: u32) {
+        self.uploaded_kitty_images.retain(|(id, _)| *id != image_id);
+        self.placed_kitty_images.remove(&image_id);
+        self.kitty_image_recoveries.remove(&image_id);
+    }
+
+    fn forget_kitty_images(&mut self) {
+        self.uploaded_kitty_images.clear();
+        self.placed_kitty_images.clear();
+        self.kitty_image_recoveries.clear();
+        self.recheck_kitty_images = false;
+    }
+
+    /// A terminal's reply about an image this screen placed; true when it is not input.
+    fn consume_image_reply(&mut self, data: &str) -> bool {
+        let Some((image_id, status)) = parse_kitty_image_reply(data) else {
+            return false;
+        };
+        let Some(generation) = self.placed_kitty_images.get(&image_id).copied() else {
+            // An answer about an image is never input, also a late one for an image already sent again or forgotten.
+            return true;
+        };
+        if status == "OK" {
+            return true;
+        }
+        self.placed_kitty_images.remove(&image_id);
+        let count = match self.kitty_image_recoveries.get(&image_id) {
+            Some((earlier_generation, earlier_count)) if *earlier_generation == generation => {
+                *earlier_count + 1
+            }
+            _ => 1,
+        };
+        self.kitty_image_recoveries
+            .insert(image_id, (generation, count));
+        // A terminal that never keeps this image is not sent it on every frame.
+        if count > MAX_KITTY_IMAGE_RECOVERIES {
+            return true;
+        }
+        self.uploaded_kitty_images.retain(|(id, _)| *id != image_id);
+        self.recheck_kitty_images = true;
+        self.base.request_render(false, 0);
+        true
     }
 
     /// senpi's `shouldDeferViewportInputToOverlay`: a focused overlay other than the find bar
@@ -3088,6 +3283,9 @@ impl TuiAltScreen {
         is_key_release: bool,
         focus_captures: bool,
     ) -> bool {
+        if self.consume_image_reply(data) {
+            return true;
+        }
         if self.handle_focus_input(data) {
             return true;
         }
@@ -3267,4 +3465,114 @@ fn get_selection_columns(
         };
     }
     (start_col.max(min_column), end_col.min(max_column))
+}
+
+#[cfg(test)]
+mod fitted_rows_tests {
+    use super::*;
+    use crate::terminal::{InputHandler, ResizeHandler, TerminalError};
+
+    struct StubTerminal {
+        columns: u16,
+        rows: u16,
+    }
+
+    impl Terminal for StubTerminal {
+        fn start(&mut self, _on_input: InputHandler, _on_resize: ResizeHandler) {}
+        fn stop(&mut self) -> Result<(), TerminalError> {
+            Ok(())
+        }
+        fn drain_input(&mut self, _max_ms: u64, _idle_ms: u64) {}
+        fn write(&mut self, _data: &str) {}
+        fn columns(&self) -> u16 {
+            self.columns
+        }
+        fn rows(&self) -> u16 {
+            self.rows
+        }
+        fn kitty_protocol_active(&self) -> bool {
+            false
+        }
+        fn move_by(&mut self, _lines: i64) {}
+        fn hide_cursor(&mut self) {}
+        fn show_cursor(&mut self) {}
+        fn clear_line(&mut self) {}
+        fn clear_from_cursor(&mut self) {}
+        fn clear_screen(&mut self) {}
+        fn set_title(&mut self, _title: &str) {}
+        fn set_progress(&mut self, _active: bool) {}
+    }
+
+    struct Lines(Vec<String>);
+
+    impl Component for Lines {
+        fn render(&mut self, _width: usize) -> Vec<String> {
+            self.0.clone()
+        }
+        fn invalidate(&mut self) {}
+    }
+
+    fn started_screen(columns: u16, rows: u16, lines: &[&str]) -> (TuiAltScreen, StubTerminal) {
+        let mut terminal = StubTerminal { columns, rows };
+        let mut tui = TuiAltScreen::new();
+        tui.base.add_child(Rc::new(RefCell::new(Lines(
+            lines.iter().map(|line| (*line).to_owned()).collect(),
+        ))));
+        tui.base.prepare_start();
+        tui.alt_screen_active = true;
+        tui.reset_render_state();
+        tui.do_render(&mut terminal);
+        (tui, terminal)
+    }
+
+    fn fitted<'a>(tui: &'a TuiAltScreen, raw: &str) -> Option<&'a FittedRow> {
+        tui.fitted_rows
+            .iter()
+            .find(|(line, _)| line.starts_with(raw))
+            .map(|(_, row)| row)
+    }
+
+    #[test]
+    fn caches_fitting_rows_and_reuses_them_at_the_same_width() {
+        let (mut tui, mut terminal) = started_screen(
+            10,
+            3,
+            &["abcdefghijklmnopqrst", "short", "abcdefghijklmnopqrst"],
+        );
+        assert_eq!(tui.fitted_rows.len(), 2);
+        assert!(matches!(fitted(&tui, "short"), Some(FittedRow::Fits)));
+        assert!(matches!(
+            fitted(&tui, "abcdefghijklmnopqrst"),
+            Some(FittedRow::Sliced(row)) if strip_terminal_sequences(row) == "abcdefghij"
+        ));
+
+        tui.do_render(&mut terminal);
+        assert_eq!(tui.fitted_rows.len(), 2);
+        assert!(matches!(fitted(&tui, "short"), Some(FittedRow::Fits)));
+        assert!(matches!(
+            fitted(&tui, "abcdefghijklmnopqrst"),
+            Some(FittedRow::Sliced(row)) if strip_terminal_sequences(row) == "abcdefghij"
+        ));
+    }
+
+    #[test]
+    fn slices_a_fitting_row_again_when_the_width_shrinks() {
+        let (mut tui, mut terminal) = started_screen(
+            20,
+            3,
+            &["abcdefghijklmnopqrst", "short", "abcdefghijklmnopqrst"],
+        );
+        assert!(matches!(
+            fitted(&tui, "abcdefghijklmnopqrst"),
+            Some(FittedRow::Fits)
+        ));
+
+        terminal.columns = 10;
+        tui.do_render(&mut terminal);
+        assert!(matches!(fitted(&tui, "short"), Some(FittedRow::Fits)));
+        assert!(matches!(
+            fitted(&tui, "abcdefghijklmnopqrst"),
+            Some(FittedRow::Sliced(row)) if strip_terminal_sequences(row) == "abcdefghij"
+        ));
+    }
 }

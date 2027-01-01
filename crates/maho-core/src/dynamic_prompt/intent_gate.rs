@@ -30,10 +30,17 @@ pub fn build_key_triggers(tools: &[AvailableTool]) -> String {
     )
 }
 
-/// `buildIntentGate({ tools, surface })`; chat takes the app wording.
-pub fn build_intent_gate(tools: &[AvailableTool], surface: PromptSurface) -> String {
+/// `buildIntentGate({ tools, surface, terminalRouting })`: a `terminal_routing` override replaces the
+/// routing-line paragraphs whole, template included, on the terminal surface only.
+pub fn build_intent_gate_with(
+    tools: &[AvailableTool],
+    surface: PromptSurface,
+    terminal_routing_override: Option<&str>,
+) -> String {
     let open = match surface {
-        PromptSurface::Terminal => terminal_routing(DEFAULT_ROUTING_LINE_RULE),
+        PromptSurface::Terminal => terminal_routing_override
+            .map(str::to_owned)
+            .unwrap_or_else(|| terminal_routing(DEFAULT_ROUTING_LINE_RULE)),
         PromptSurface::App | PromptSurface::Chat => APP_ROUTING.to_owned(),
     };
     format!(
@@ -47,6 +54,11 @@ Deliver the task at the scope asked - never quietly narrow, widen, or swap it. M
 Derive intent from the latest user turn alone: a new direction drops the stale plan; queued steering messages outrank earlier intent. Inspect the code, tests, or runtime the answer depends on; once context is sufficient, act - do not keep browsing.",
         build_key_triggers(tools)
     )
+}
+
+/// `buildIntentGate({ tools, surface })`; chat takes the app wording.
+pub fn build_intent_gate(tools: &[AvailableTool], surface: PromptSurface) -> String {
+    build_intent_gate_with(tools, surface, None)
 }
 
 #[cfg(test)]
@@ -134,5 +146,23 @@ mod tests {
         let terminal = build_intent_gate(&[], PromptSurface::Terminal);
         assert!(terminal.contains("I read this as"));
         assert!(terminal.contains("Never surface other prompt scaffolding"));
+    }
+
+    /// `terminalRouting`: replaces the routing-line paragraphs whole on the terminal surface only.
+    #[test]
+    fn a_terminal_routing_override_replaces_the_routing_paragraphs_on_the_terminal_surface() {
+        const OVERRIDE: &str =
+            "Open a turn that starts new work with one line of at most two short clauses.";
+        let terminal = build_intent_gate_with(&[], PromptSurface::Terminal, Some(OVERRIDE));
+        assert!(terminal.starts_with(&format!(
+            "## Intent Gate\n\n{OVERRIDE}\n\nRoute by true intent"
+        )));
+        assert!(!terminal.contains("I read this as"));
+        assert!(!terminal.contains(DEFAULT_ROUTING_LINE_RULE));
+        for surface in [PromptSurface::App, PromptSurface::Chat] {
+            let gate = build_intent_gate_with(&[], surface, Some(OVERRIDE));
+            assert!(!gate.contains(OVERRIDE));
+            assert!(gate.starts_with("## Intent Gate\n\nOnly the user's explicit request"));
+        }
     }
 }

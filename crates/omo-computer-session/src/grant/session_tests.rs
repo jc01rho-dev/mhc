@@ -1388,3 +1388,51 @@ fn the_macos_default_chord_is_armed_in_the_parsers_canonical_spelling() {
         Some("ctrl+alt+cmd+escape")
     );
 }
+
+/// A ref read is admitted by the app of the window the ref was minted in: a scope that leaves
+/// that app out refuses node, children and drill as it refuses observe.
+#[test]
+fn a_ref_read_is_admitted_by_its_windows_app() {
+    let ax = json!({
+        "1": {"role": "window", "title": "t", "children": [{"role": "button", "title": "Save"}]},
+        "2": {"role": "window", "title": "u", "children": [{"role": "button", "title": "Send"}]}
+    });
+    let backend = FakeBackend::with_parts(
+        scenario(&json!({ "ax": ax })),
+        FakeClock::default(),
+        RecordingSink::default(),
+    );
+    let consent = backend.consent_handle();
+    let mut s = Session::new(Box::new(backend));
+    s.open(params(json!({ "reportMode": "object" })))
+        .expect("open");
+    let refs: Vec<String> = ["1", "2"]
+        .iter()
+        .map(|id| {
+            let seen = s.observe(params(json!({ "target": id }))).expect("allowed");
+            let tree = seen.tree.expect("a tree");
+            let at = tree.find("[ref=").expect("a ref") + 5;
+            let rest = &tree[at..];
+            rest[..rest.find(']').expect("closed")].to_owned()
+        })
+        .collect();
+    consent.set(json!({ "scope": ["Notes"] }));
+    s.open_consent().expect("the host view is read again");
+    for (read, result) in [
+        ("node", s.ax_node(params(json!({ "ref": &refs[1] }))).err()),
+        (
+            "children",
+            s.ax_children(params(json!({ "ref": &refs[1] }))).err(),
+        ),
+        ("drill", s.drill(params(json!({ "ref": &refs[1] }))).err()),
+    ] {
+        let refused = result.unwrap_or_else(|| panic!("{read} of the Mail window is refused"));
+        assert_eq!(
+            (refused.refusal.code.wire(), refused.refusal.reason),
+            ("ControlRequired", Some(Reason::AppScope)),
+            "{read}"
+        );
+    }
+    s.ax_node(params(json!({ "ref": &refs[0] })))
+        .expect("Notes is in scope");
+}
