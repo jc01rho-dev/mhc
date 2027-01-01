@@ -79,10 +79,12 @@ impl TerminalCompletionHandle {
         ))
     }
     pub fn exit_view(&self) -> crate::tools::context::TerminalExitView {
-        crate::tools::context::TerminalExitView::new(
+        let mut view = crate::tools::context::TerminalExitView::new(
             self.exit_result(),
             self.full_output().unwrap_or_default(),
-        )
+        );
+        view.programs_warning = self.programs_may_remain();
+        view
     }
 }
 impl OutputObserverGuard {
@@ -795,6 +797,15 @@ impl TerminalRuntimeSession {
         match &self.session {
             TerminalSessionBackend::Native(session) => session.programs_may_remain(),
             TerminalSessionBackend::PipeFallback(session) => session.programs_may_remain(),
+        }
+    }
+    /// A live view of the stop doubt, for a reader that outlives the session borrow.
+    pub(crate) fn programs_doubt_handle(
+        &self,
+    ) -> std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync> {
+        match &self.session {
+            TerminalSessionBackend::Native(session) => session.programs_doubt_handle(),
+            TerminalSessionBackend::PipeFallback(session) => session.programs_doubt_handle(),
         }
     }
     /// `false` only for a pipe session no stop ever looked up; a PTY's console ends its programs itself.

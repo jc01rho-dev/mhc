@@ -318,6 +318,26 @@ pub fn send_completion_notice(
         );
 }
 
+/// senpi#9454: an aborted foreground command whose programs may still be running tells the next turn.
+pub fn send_next_turn_notice(content: String, sender: &Arc<ExtensionApi>) {
+    use maho_ext_api::types::{CustomMessage, DeliverAs, SendMessageOptions};
+    let sent = sender.send_message_with_receipt(
+        CustomMessage {
+            custom_type: crate::notify::TERMINAL_NOTIFICATION_CUSTOM_TYPE.to_owned(),
+            content: vec![ToolContent::text(content)],
+            display: false,
+            details: None,
+        },
+        SendMessageOptions {
+            trigger_turn: false,
+            deliver_as: Some(DeliverAs::NextTurn),
+        },
+    );
+    if let Err(error) = sent {
+        maho_ext_api::diagnostic(&format!("terminal notification failed: {error}"));
+    }
+}
+
 pub fn monitor_state_payload(snapshot: &[MonitorSnapshotEntry]) -> Value {
     let monitors=snapshot.iter().map(|entry| {
         let mut value=json!({"id":entry.id,"description":entry.description,"paused":entry.paused,"startedAtMs":entry.started_at_ms,"command":entry.command,"filter":entry.filter,"deadlineMs":entry.deadline_ms,"lastFiredAtMs":entry.last_fired_at_ms});

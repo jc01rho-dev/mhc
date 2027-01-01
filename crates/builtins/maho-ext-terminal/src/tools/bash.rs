@@ -590,15 +590,40 @@ pub async fn execute_configured_bash_with_launch(
     let runtime = manager.get(&id).ok_or("terminal session missing")?;
     let formatted =
         format_terminal_tool_output(&runtime.full_output().map_err(|error| error.to_string())?);
+    // senpi#9454: a command stopped by an abort or a timeout says when its programs may still be running.
+    let programs_warning = runtime.programs_may_remain().map(|reason| {
+        crate::tools::kill_bash::programs_may_remain_text(
+            &crate::manager::ProgramsMayRemain {
+                id: id.clone(),
+                pid: runtime.pid(),
+                command: runtime.command.clone(),
+                reason,
+            },
+            "was ended",
+        )
+    });
     if call.signal.is_aborted() {
-        return Ok(error_result(format!(
+        let aborted = format!(
             "{}Command aborted",
             if formatted.text.is_empty() {
                 String::new()
             } else {
                 format!("{}\n\n", formatted.text)
             }
-        )));
+        );
+        return Ok(match programs_warning {
+            Some(warning) => {
+                let mut result = error_result(format!("{aborted}\n\n{warning}"));
+                result.details = json!({
+                    "bash_id": id,
+                    "aborted_programs_may_remain": warning
+                })
+                .as_object()
+                .cloned();
+                result
+            }
+            None => error_result(aborted),
+        });
     }
     // `${output ? `${output}\n\n` : ""}`: an empty output adds no leading blank lines.
     let output_prefix = if formatted.text.is_empty() {
@@ -607,10 +632,14 @@ pub async fn execute_configured_bash_with_launch(
         format!("{}\n\n", formatted.text)
     };
     let timed_out_after = || {
-        error_result(format!(
+        let timed_out = format!(
             "{output_prefix}Command timed out after {} seconds",
             call.params.get("timeout").unwrap_or(&Value::Null)
-        ))
+        );
+        match &programs_warning {
+            Some(warning) => error_result(format!("{timed_out}\n\n{warning}")),
+            None => error_result(timed_out),
+        }
     };
     if timed_out_grace {
         return Ok(timed_out_after());

@@ -104,12 +104,14 @@ impl BashOperations for LocalShellOperations {
                     self.shell_name
                 )));
             }
-            let command_from_stdin = shell_config.command_transport == Some("stdin");
+            let invocation = crate::shell::shell_invocation(
+                &shell_config.args,
+                shell_config.command_transport,
+                command,
+            );
+            let command_from_stdin = invocation.stdin.is_some();
             let mut process = tokio::process::Command::new(&shell_config.shell);
-            process.args(&shell_config.args);
-            if !command_from_stdin {
-                process.arg(command);
-            }
+            process.args(&invocation.args);
             process
                 .current_dir(cwd)
                 .env_clear()
@@ -121,6 +123,9 @@ impl BashOperations for LocalShellOperations {
                 })
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped());
+            if let Some((name, value)) = &invocation.env {
+                process.env(name, value);
+            }
             #[cfg(unix)]
             process.process_group(0);
             #[cfg(windows)]
@@ -128,8 +133,9 @@ impl BashOperations for LocalShellOperations {
             let mut child = process
                 .spawn()
                 .map_err(|e| ToolError::Message(e.to_string()))?;
-            if command_from_stdin && let Some(mut stdin) = child.stdin.take() {
-                let input = command.to_owned();
+            if let Some(input) = invocation.stdin
+                && let Some(mut stdin) = child.stdin.take()
+            {
                 tokio::spawn(async move {
                     use tokio::io::AsyncWriteExt;
                     let _ignored_stdin_error = async {

@@ -295,6 +295,16 @@ impl PipeFallbackSession {
                             )
                         })
                         .flatten();
+                    // Record the doubt before the stop: the waiter can settle as soon as the shell ends,
+                    // and a reader of the summary must not miss what the timeout could not look for.
+                    #[cfg(windows)]
+                    if tree.job.is_none() {
+                        note_stop_doubt(
+                            &stop_doubt,
+                            "the command runs without a job object, so a program whose parent has ended is not found"
+                                .to_owned(),
+                        );
+                    }
                     match stop_child_tree(&tree, "SIGTERM") {
                         Ok(None) => {}
                         Ok(Some(reason)) => note_stop_doubt(&stop_doubt, reason),
@@ -384,6 +394,17 @@ impl PipeFallbackSession {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// A live view of the stop doubt, for a monitor's exit task.
+    pub fn programs_doubt_handle(&self) -> Arc<dyn Fn() -> Option<String> + Send + Sync> {
+        let doubt = Arc::clone(&self.stop_doubt);
+        Arc::new(move || {
+            doubt
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        })
     }
 
     #[cfg(test)]

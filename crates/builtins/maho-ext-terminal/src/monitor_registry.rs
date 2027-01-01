@@ -1149,6 +1149,9 @@ impl MonitorRegistry {
         let rpc_slot = self.rpc_slot.clone();
         let transitions = self.transitions.clone();
         let ended = self.ended.clone();
+        let programs = runtime.programs_doubt_handle();
+        let pid = runtime.pid();
+        let command = runtime.command.clone();
         self.tasks.retain(|task| !task.is_finished());
         self.tasks.push(tokio::spawn(async move {
             loop {
@@ -1167,6 +1170,22 @@ impl MonitorRegistry {
                         // passive "timed_out". The exit code is deliberately omitted in this branch: a
                         // killed child's code is noise, and "killed at deadline" names the cause instead.
                         let summary=match result {Ok(result)=>{let status=crate::tools::spawn::describe_exit(Some(&result)).unwrap_or_else(||"exited".to_owned());if result.timed_out {format!("watcher killed at deadline ({status})")} else {format!("watcher {status}{}",result.exit_code.map_or(String::new(),|code|format!(" (exit code {code})")))}},Err(error)=>format!("watcher error: {error}")};
+                        // senpi#9454: a watch stopped at its deadline says when programs it started may still be running.
+                        let summary = match programs() {
+                            Some(reason) => format!(
+                                "{summary}. {}",
+                                crate::tools::kill_bash::programs_may_remain_text(
+                                    &crate::manager::ProgramsMayRemain {
+                                        id: id.clone(),
+                                        pid,
+                                        command: command.clone(),
+                                        reason,
+                                    },
+                                    "was ended",
+                                )
+                            ),
+                            None => summary,
+                        };
                         if let Some(event)=record.settle(summary,now_ms()) {emit(event);}
                     }
                     emit_ended(&ended,&record.snapshot,reason,exit_code,now_ms());
@@ -1719,6 +1738,52 @@ mod registry_tests {
             timeouts += usize::from(event.reason == MonitorEndedReason::Timeout);
         }
         assert_eq!(timeouts, 1);
+        runtime.dispose().unwrap();
+    }
+    /// senpi#9454: a watch stopped at its deadline says when programs may still be running.
+    #[tokio::test]
+    async fn a_watch_whose_stop_lost_track_of_programs_says_so_at_its_deadline() {
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let mut registry = MonitorRegistry::new(move |event| {
+            sender.send(event).unwrap();
+        });
+        let runtime = crate::runtime_session::TerminalRuntimeSession::start(
+            "sleep",
+            crate::shared::test_sh_options("stty -echo; sleep 30")
+                .timeout(std::time::Duration::from_millis(200)),
+        )
+        .unwrap();
+        runtime.doubt_stop_for_test("listing the running programs failed");
+        let pid = runtime.pid().expect("the shell pid");
+        registry
+            .register(
+                &runtime,
+                CommandMonitor::new(
+                    MonitorSnapshotEntry {
+                        id: "bash_1".to_owned(),
+                        description: "deadline".to_owned(),
+                        ..Default::default()
+                    },
+                    None,
+                ),
+            )
+            .unwrap();
+        let summary = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(MonitorEvent::Summary { summary, .. }) = events.recv().await {
+                    return summary;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            summary,
+            format!(
+                "watcher killed at deadline (timed_out). Programs it started may still be running: its shell (process id {pid}) was ended, but senpi could not look for the programs that shell started, or could not end them (listing the running programs failed). The command was: sleep"
+            )
+        );
+        registry.dispose();
         runtime.dispose().unwrap();
     }
     #[tokio::test]

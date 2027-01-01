@@ -1693,6 +1693,25 @@ impl TerminalExtension {
                     )
                     .await
                     .map_err(ToolError::Message)?;
+                    // senpi#9454: an aborted foreground command whose programs may still be running
+                    // tells the next turn, because the turn that was stopped has already answered.
+                    if let Some(details) = &result.details
+                        && let Some(id) = details.get("bash_id").and_then(Value::as_str)
+                        && let Some(warning) = details
+                            .get("aborted_programs_may_remain")
+                            .and_then(Value::as_str)
+                        && delivery
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .is_some()
+                    {
+                        crate::extension_state::send_next_turn_notice(
+                            format!(
+                                "<system-reminder>The bash command in terminal session {id} was aborted. {warning}</system-reminder>"
+                            ),
+                            &sender,
+                        );
+                    }
                     if let Some(details) = &result.details
                         && details.get("background").and_then(Value::as_bool) == Some(true)
                         && let Some(id) = details.get("bash_id").and_then(Value::as_str)

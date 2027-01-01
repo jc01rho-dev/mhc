@@ -22,8 +22,8 @@ use super::super::types::{
 };
 use super::super::utils::output_capture::{OutputCapture, OutputCaptureHandlers};
 use crate::shell_lookup::{
-    SYSTEM_SHELL, configured_bash, find_system_unix_bash, find_system_windows_bash,
-    shell_behind_git_launcher,
+    RUN_COMMAND_FROM_ENV, SYSTEM_SHELL, configured_bash, find_system_unix_bash,
+    find_system_windows_bash, is_cygwin_shell, shell_behind_git_launcher, shell_invocation,
 };
 
 const MAX_TIMEOUT_MS: u64 = 2_147_483_647;
@@ -291,7 +291,8 @@ fn path_exists(path: &str) -> bool {
     std::fs::metadata(path).is_ok() || std::fs::symlink_metadata(path).is_ok()
 }
 
-/// `isLegacyWslBashPath(path)`.
+/// `isWslLauncherPath(path)`: Windows' own launcher (`System32`, `Sysnative`) or the Store WSL app
+/// execution alias (`Microsoft\WindowsApps`), which runs the same legacy entry point.
 pub fn is_legacy_wsl_bash_path(path: &str) -> bool {
     let normalized = path.replace('/', "\\").to_lowercase();
     let bytes = normalized.as_bytes();
@@ -303,7 +304,9 @@ pub fn is_legacy_wsl_bash_path(path: &str) -> bool {
     }
     let rest = &normalized[3..];
     let rest = rest.strip_prefix("windows\\").unwrap_or(rest);
-    rest == "system32\\bash.exe" || rest == "sysnative\\bash.exe"
+    rest == "system32\\bash.exe"
+        || rest == "sysnative\\bash.exe"
+        || normalized.ends_with("\\microsoft\\windowsapps\\bash.exe")
 }
 
 /// `ShellConfig`.
@@ -321,6 +324,14 @@ pub fn get_bash_shell_config(shell: &str) -> ShellConfig {
             shell: shell.to_string(),
             args: vec!["-s".to_string()],
             command_transport: Some("stdin"),
+        }
+    } else if is_cygwin_shell(shell) {
+        // Git Bash and MSYS2 parse the command line again; the command rides in the environment
+        // and is unset before it runs (senpi#9822).
+        ShellConfig {
+            shell: shell.to_string(),
+            args: vec!["-c".to_string(), RUN_COMMAND_FROM_ENV.to_string()],
+            command_transport: Some("env"),
         }
     } else {
         ShellConfig {
@@ -1364,16 +1375,11 @@ impl NodeExecutionEnv {
             .and_then(|options| options.spill)
             .unwrap_or(false);
 
-        let command_from_stdin = shell_config.command_transport == Some("stdin");
+        let invocation =
+            shell_invocation(&shell_config.args, shell_config.command_transport, command);
+        let command_from_stdin = invocation.stdin.is_some();
         let mut process = Command::new(&shell_config.shell);
-        if !command_from_stdin {
-            process.arg(&shell_config.args[0]);
-            process.arg(command);
-        } else {
-            for arg in &shell_config.args {
-                process.arg(arg);
-            }
-        }
+        process.args(&invocation.args);
         process
             .current_dir(&cwd)
             .env_clear()
@@ -1392,6 +1398,9 @@ impl NodeExecutionEnv {
             })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some((name, value)) = &invocation.env {
+            process.env(name, value);
+        }
         // Make the shell a process-group leader so `kill_process_tree`'s `kill -9 -{pid}` reaches grandchildren.
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut process, 0);
@@ -1411,8 +1420,10 @@ impl NodeExecutionEnv {
             .expect("active pids poisoned")
             .push(pid);
 
-        if command_from_stdin && let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(command.as_bytes());
+        if let Some(input) = invocation.stdin
+            && let Some(mut stdin) = child.stdin.take()
+        {
+            let _ = stdin.write_all(input.as_bytes());
         }
 
         let (chunk_tx, mut chunk_rx) =

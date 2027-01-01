@@ -16,6 +16,73 @@ pub const GIT_BASH_PATH_ENV: &str = "SENPI_GIT_BASH_PATH";
 /// brings (senpi#10005). This port bundles no shell, so it means the same as no `shellPath`.
 pub const SYSTEM_SHELL: &str = "system";
 
+/// Environment variable that carries the command for a shell whose runtime parses its command line
+/// again (Git Bash, MSYS2; senpi#9822).
+pub const SHELL_COMMAND_ENV: &str = "SENPI_SHELL_COMMAND";
+
+/// The `bash -c` argument that runs the command from [`SHELL_COMMAND_ENV`]. The variable is unset
+/// before the command runs, so no program sees it; the `unset` shares the first line so line numbers
+/// stay as they are under `bash -c`. A caller that forgets the variable gets an error.
+pub const RUN_COMMAND_FROM_ENV: &str = r#"eval "unset SENPI_SHELL_COMMAND; ${SENPI_SHELL_COMMAND?senpi: the command was not passed in SENPI_SHELL_COMMAND}""#;
+
+/// What to start a shell with so that it runs `command`: the arguments, and what else carries the
+/// command (stdin for the WSL launcher, the named environment variable for Cygwin shells).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShellInvocation {
+    pub args: Vec<String>,
+    pub env: Option<(&'static str, String)>,
+    pub stdin: Option<String>,
+}
+
+/// `shellInvocation` of `windows-bash.ts`: `command_transport` is `Some("stdin")` for the WSL
+/// launcher, `Some("env")` for a Cygwin shell, and `None` (argv) for every other shell.
+pub fn shell_invocation(
+    args: &[String],
+    command_transport: Option<&str>,
+    command: &str,
+) -> ShellInvocation {
+    match command_transport {
+        Some("stdin") => ShellInvocation {
+            args: args.to_vec(),
+            env: None,
+            stdin: Some(command.to_owned()),
+        },
+        Some("env") => ShellInvocation {
+            args: args.to_vec(),
+            env: Some((SHELL_COMMAND_ENV, command.to_owned())),
+            stdin: None,
+        },
+        _ => {
+            let mut args = args.to_vec();
+            args.push(command.to_owned());
+            ShellInvocation {
+                args,
+                env: None,
+                stdin: None,
+            }
+        }
+    }
+}
+
+/// Whether `shell` is a bash or sh built on Cygwin (Git Bash, MSYS2) on a Windows host: its runtime
+/// parses the command line again, cutting a quoted argument near 8 KB without an error and turning
+/// `\\` into `\` (senpi#9822). A bash below `WindowsApps` may start WSL, which does not get the
+/// Windows environment.
+pub fn is_cygwin_shell(shell: &str) -> bool {
+    is_cygwin_shell_on(shell, cfg!(windows))
+}
+
+/// [`is_cygwin_shell`] for a caller that says whether the host is Windows, so tests run everywhere.
+pub fn is_cygwin_shell_on(shell: &str, windows: bool) -> bool {
+    if !windows {
+        return false;
+    }
+    let path = shell.replace('/', "\\").to_lowercase();
+    let file = path.rsplit('\\').next().unwrap_or_default();
+    let is_bash = file == "bash" || file == "bash.exe" || file == "sh" || file == "sh.exe";
+    is_bash && !path.contains("\\windowsapps\\")
+}
+
 /// What the Windows lookup reads from the machine. Paths are text, so tests run on every host.
 pub struct WindowsSearch<'a> {
     pub env: &'a dyn Fn(&str) -> Option<OsString>,
@@ -503,5 +570,53 @@ mod tests {
         );
         let msys = r"D:\msys64\usr\bin\bash.exe";
         assert_eq!(shell_behind_git_launcher(msys, &|path| path == msys), msys);
+    }
+
+    #[test]
+    fn cygwin_shells_take_their_command_from_the_environment_on_windows() {
+        // senpi#9822: Git Bash and MSYS2 parse the command line again; a bash below
+        // WindowsApps may start WSL, which does not receive the Windows environment.
+        for shell in [
+            r"C:\Program Files\Git\bin\bash.exe",
+            r"C:\Program Files\Git\bin\sh.exe",
+            r"D:/msys64/usr/bin/bash",
+            r"C:\tools\sh",
+        ] {
+            assert!(is_cygwin_shell_on(shell, true), "{shell}");
+            assert!(!is_cygwin_shell_on(shell, false), "{shell}");
+        }
+        for shell in [
+            r"C:\Program Files\WindowsApps\Ubuntu\bash.exe",
+            r"C:\Users\u\AppData\Local\Microsoft\WindowsApps\bash.exe",
+            r"C:\tools\zsh.exe",
+            r"C:\Windows\System32\bash.exe",
+        ] {
+            assert!(!is_cygwin_shell_on(shell, true), "{shell}");
+        }
+    }
+
+    #[test]
+    fn a_shell_invocation_carries_the_command_by_transport() {
+        let args = vec!["-c".to_owned()];
+        assert_eq!(
+            shell_invocation(&args, None, "echo hi"),
+            ShellInvocation {
+                args: vec!["-c".to_owned(), "echo hi".to_owned()],
+                env: None,
+                stdin: None,
+            }
+        );
+        let stdin = shell_invocation(&["-s".to_owned()], Some("stdin"), "echo hi");
+        assert_eq!(stdin.args, ["-s"]);
+        assert_eq!(stdin.stdin.as_deref(), Some("echo hi"));
+        assert!(stdin.env.is_none());
+        let env = shell_invocation(
+            &["-c".to_owned(), RUN_COMMAND_FROM_ENV.to_owned()],
+            Some("env"),
+            "echo hi",
+        );
+        assert_eq!(env.args, ["-c", RUN_COMMAND_FROM_ENV]);
+        assert_eq!(env.env, Some((SHELL_COMMAND_ENV, "echo hi".to_owned())));
+        assert!(env.stdin.is_none());
     }
 }

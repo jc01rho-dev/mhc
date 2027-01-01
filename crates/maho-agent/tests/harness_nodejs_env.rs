@@ -522,15 +522,37 @@ async fn can_replace_rather_than_inherit_the_default_shell_environment() {
 async fn uses_stdin_command_transport_for_legacy_wsl_bash_paths() {
     assert!(is_legacy_wsl_bash_path("C:\\Windows\\System32\\bash.exe"));
     assert!(is_legacy_wsl_bash_path("c:/windows/sysnative/bash.exe"));
+    // senpi#9822: the Store WSL app execution alias takes its command on stdin too.
+    assert!(is_legacy_wsl_bash_path(
+        "C:\\Users\\me\\AppData\\Local\\Microsoft\\WindowsApps\\bash.exe"
+    ));
     assert!(!is_legacy_wsl_bash_path("/bin/bash"));
 
     let config = get_bash_shell_config("C:\\Windows\\System32\\bash.exe");
     assert_eq!(config.command_transport, Some("stdin"));
     assert_eq!(config.args, vec!["-s".to_string()]);
 
+    let alias =
+        get_bash_shell_config("C:\\Users\\me\\AppData\\Local\\Microsoft\\WindowsApps\\bash.exe");
+    assert_eq!(alias.command_transport, Some("stdin"));
+    assert_eq!(alias.args, vec!["-s".to_string()]);
+
     let normal = get_bash_shell_config("/bin/bash");
-    assert_eq!(normal.command_transport, None);
-    assert_eq!(normal.args, vec!["-c".to_string()]);
+    if cfg!(windows) {
+        // On a Windows host a bash runs through Cygwin's runtime, so its command rides in the
+        // environment (senpi#9822).
+        assert_eq!(normal.command_transport, Some("env"));
+        assert_eq!(
+            normal.args,
+            vec![
+                "-c".to_string(),
+                maho_agent::shell_lookup::RUN_COMMAND_FROM_ENV.to_string()
+            ]
+        );
+    } else {
+        assert_eq!(normal.command_transport, None);
+        assert_eq!(normal.args, vec!["-c".to_string()]);
+    }
 }
 
 #[test]

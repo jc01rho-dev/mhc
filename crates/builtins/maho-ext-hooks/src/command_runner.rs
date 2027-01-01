@@ -123,8 +123,13 @@ fn shell_process(command: &str, is_windows_command: bool) -> (tokio::process::Co
             find_system_windows_bash().found.map(|(bash, _)| bash)
         })
     {
+        let invocation =
+            maho_tools::shell::shell_invocation(&bash.args, bash.command_transport, command);
         let mut process = tokio::process::Command::new(bash.shell);
-        process.args(bash.args).arg(command);
+        process.args(invocation.args);
+        if let Some((name, value)) = invocation.env {
+            process.env(name, value);
+        }
         return (process, false);
     }
     let cmd = std::env::var_os("ComSpec").unwrap_or_else(|| "cmd.exe".into());
@@ -614,7 +619,17 @@ mod tests {
             let label = format!("{shell:?}");
             let bash = bash_for_hook(shell, || Some(GIT_BASH.to_owned())).expect("Git Bash");
             assert_eq!(bash.shell, GIT_BASH, "{label}");
-            assert_eq!(bash.args, ["-c"], "{label}");
+            if cfg!(windows) {
+                assert_eq!(
+                    bash.args,
+                    ["-c", maho_tools::shell::RUN_COMMAND_FROM_ENV],
+                    "{label}"
+                );
+                assert_eq!(bash.command_transport, Some("env"), "{label}");
+            } else {
+                assert_eq!(bash.args, ["-c"], "{label}");
+                assert_eq!(bash.command_transport, None, "{label}");
+            }
         }
     }
     #[test]
@@ -725,14 +740,22 @@ mod tests {
         async fn shell_with_descendant()
         -> std::io::Result<(tokio::process::Child, u32, tokio::process::ChildStdout)> {
             let shell = maho_tools::shell::get_shell_config(None).map_err(std::io::Error::other)?;
-            let mut child = tokio::process::Command::new(shell.shell)
-                .args(shell.args)
-                .arg("sleep 120 & echo ready; wait")
+            let invocation = maho_tools::shell::shell_invocation(
+                &shell.args,
+                shell.command_transport,
+                "sleep 120 & echo ready; wait",
+            );
+            let mut child = tokio::process::Command::new(shell.shell);
+            child
+                .args(invocation.args)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())
-                .kill_on_drop(true)
-                .spawn()?;
+                .kill_on_drop(true);
+            if let Some((name, value)) = invocation.env {
+                child.env(name, value);
+            }
+            let mut child = child.spawn()?;
             let pid = child
                 .id()
                 .ok_or_else(|| std::io::Error::other("shell pid unavailable"))?;
