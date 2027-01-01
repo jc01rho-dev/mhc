@@ -9,8 +9,8 @@
 //! exactly the bytes that were judged stale, so a fresh lease another waiter just published is
 //! never deleted and two concurrent reclaims cannot both acquire.
 use crate::process_identity::{
-    PROCESS_START_TOLERANCE_MS, own_process_started_at_ms, process_boot_at_ms,
-    read_os_started_at_ms, same_boot_as_own, same_process_start,
+    PROCESS_START_TOLERANCE_MS, own_boot_at_ms, own_process_started_at_ms, process_boot_at_ms,
+    read_os_started_at_ms, same_boot_as_own, same_process_start, same_start_since_boot,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -316,16 +316,16 @@ pub fn reclaim_lock_state(lock: &Path, probes: &mut LeaseProbes<'_>) -> std::io:
             LockState::Held(None)
         });
     };
-    if !same_boot_as_own(Some(holder.boot_at_ms)) {
-        return Ok(LockState::Stale(raw));
-    }
+    let this_boot = same_boot_as_own(Some(holder.boot_at_ms));
     if holder.pid == f64::from(std::process::id()) {
         // Our own pid: held only by this very process, never by a crashed earlier one wearing it.
         return Ok(
-            if same_process_start(
-                Some(holder.process_started_at_ms),
-                Some(own_process_started_at_ms(None)),
-            ) {
+            if this_boot
+                && same_process_start(
+                    Some(holder.process_started_at_ms),
+                    Some(own_process_started_at_ms(None)),
+                )
+            {
                 LockState::Held(Some(holder))
             } else {
                 LockState::Stale(raw)
@@ -336,10 +336,32 @@ pub fn reclaim_lock_state(lock: &Path, probes: &mut LeaseProbes<'_>) -> std::io:
         return Ok(LockState::Stale(raw));
     }
     match (probes.read_process_start_ms)(holder.pid) {
-        Some(observed) if started_after_record(observed, holder.process_started_at_ms) => {
-            Ok(LockState::Stale(raw))
+        Some(observed) => {
+            // Setting the clock on Linux moves the boot instant and an observed start alike: only
+            // the start since the boot stays, so a record from before the step is still the holder
+            // (senpi#9680).
+            let same = if this_boot {
+                !started_after_record(observed, holder.process_started_at_ms)
+            } else {
+                cfg!(target_os = "linux")
+                    && same_start_since_boot(
+                        holder.process_started_at_ms,
+                        holder.boot_at_ms,
+                        observed,
+                        own_boot_at_ms(true),
+                    )
+            };
+            Ok(if same {
+                LockState::Held(Some(holder))
+            } else {
+                LockState::Stale(raw)
+            })
         }
-        _ => Ok(LockState::Held(Some(holder))),
+        None => Ok(if this_boot {
+            LockState::Held(Some(holder))
+        } else {
+            LockState::Stale(raw)
+        }),
     }
 }
 
@@ -457,11 +479,20 @@ pub fn classify_lease(
     let recorded = existing
         .process_started_at_ms
         .unwrap_or(existing.started_at_ms);
-    Ok(if started_after_record(observed, recorded) {
-        LeaseClassification::Reused
-    } else {
-        LeaseClassification::LiveForeign
-    })
+    if started_after_record(observed, recorded) {
+        // Setting the clock on Linux moves an observed start and the boot instant alike: a live
+        // holder's start measured from its boot stays where the record has it (senpi#9680).
+        let stepped = existing.boot_at_ms.is_some_and(|boot| {
+            cfg!(target_os = "linux")
+                && same_start_since_boot(recorded, boot, observed, own_boot_at_ms(true))
+        });
+        return Ok(if stepped {
+            LeaseClassification::LiveForeign
+        } else {
+            LeaseClassification::Reused
+        });
+    }
+    Ok(LeaseClassification::LiveForeign)
 }
 
 /// Pid-liveness-only acquire (no start-instant probe): every live pid is the holder.
@@ -1592,6 +1623,49 @@ mod tests {
             assert!(!probe_alive(pid).unwrap(), "{pid}");
             assert_eq!(read_process_start_ms(pid), None, "{pid}");
         }
+    }
+
+    /// senpi#9680: a record written before the clock was set forward keeps its start measured
+    /// from the boot, so on Linux the live holder is still confirmed and its reclaim lock is held.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_clock_step_that_moves_boot_and_start_alike_keeps_the_holder() {
+        let boot = process_boot_at_ms(None);
+        let step = 300_000.0;
+        let recorded_start = boot + 600_000.0;
+        let observed = recorded_start + step;
+        let holder = ReclaimLockHolder {
+            pid: 424_242.0,
+            boot_at_ms: boot - step,
+            process_started_at_ms: recorded_start,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join("s.lease.lock");
+        let raw = serde_json::to_vec(&holder).unwrap();
+        std::fs::write(&lock_path, &raw).unwrap();
+        let mut is_process_alive = |_: f64| Ok::<_, std::io::Error>(true);
+        let mut read_process_start_ms = |_: f64| Some(observed);
+        let mut probes = LeaseProbes {
+            is_process_alive: &mut is_process_alive,
+            read_process_start_ms: &mut read_process_start_ms,
+        };
+        assert_eq!(
+            reclaim_lock_state(&lock_path, &mut probes).unwrap(),
+            LockState::Held(Some(holder.clone()))
+        );
+        let lease = LeaseRecord {
+            v: Some(LEASE_RECORD_VERSION),
+            token: Some("holder-token".into()),
+            pid: holder.pid,
+            started_at_ms: recorded_start,
+            boot_at_ms: Some(holder.boot_at_ms),
+            process_started_at_ms: Some(recorded_start),
+            acquired_at_ms: Some(recorded_start),
+        };
+        assert_eq!(
+            classify_lease(&lease, own_pid(), &mut probes).unwrap(),
+            LeaseClassification::LiveForeign
+        );
     }
 
     #[test]

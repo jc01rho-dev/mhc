@@ -118,17 +118,14 @@ pub(crate) fn read_process_start_ms(pid: u32, boot: u64) -> Result<Option<u64>> 
     #[cfg(windows)]
     {
         let _ = boot;
-        let script = format!(
-            "[DateTimeOffset](Get-Process -Id {pid} -ErrorAction Stop).StartTime | ForEach-Object {{$_.ToUnixTimeMilliseconds()}}"
-        );
-        let output = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-            .output()?;
-        Ok(output
-            .status
-            .success()
-            .then(|| String::from_utf8_lossy(&output.stdout).trim().parse().ok())
-            .flatten())
+        // In process, never a PowerShell probe: PATH may lack PowerShell (senpi#9446), and the
+        // probe's answer is the same whole-microsecond FILETIME text older records hold
+        // (senpi#3070).
+        Ok(match maho_support::process_probe::probe(pid) {
+            maho_support::process_probe::ProcessProbe::Alive { started_ms, .. } => started_ms,
+            maho_support::process_probe::ProcessProbe::Dead
+            | maho_support::process_probe::ProcessProbe::Unknown => None,
+        })
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
