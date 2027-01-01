@@ -461,6 +461,7 @@ pub fn convert_messages(
                                 text_tool_calls.insert(tool_call.id.clone(), tool_call.clone());
                                 continue;
                             }
+                            text_tool_calls.remove(&tool_call.id);
                             let thought_signature = resolve_thought_signature(
                                 is_same_provider_and_model,
                                 tool_call.thought_signature.as_deref(),
@@ -524,7 +525,7 @@ pub fn convert_messages(
                 let has_text = !text_result.is_empty();
                 let has_images = !image_content.is_empty();
 
-                if let Some(text_tool_call) = text_tool_calls.get(&result.tool_call_id) {
+                if let Some(text_tool_call) = text_tool_calls.remove(&result.tool_call_id) {
                     let has_any_images = result
                         .content
                         .iter()

@@ -386,3 +386,21 @@ async fn drops_reasoning_for_a_tool_turn_that_lost_its_thinking_before_a_text_bl
     assert!(!replayed(&bodies[1]));
     assert!(bodies[1].get("additionalModelRequestFields").is_none());
 }
+
+#[tokio::test]
+async fn sends_no_binding_controls_when_the_replayed_thinking_is_another_models() {
+    let server = Server::start(vec![answered()]).await;
+    let target = adaptive(&server);
+    let source = budgeted(&server);
+    let messages = vec![
+        user("a question", 1),
+        reply(&source, thinking_and_answer(), "stop"),
+        user("again", 3),
+    ];
+    let result = ask(&server, &target, messages, None).await;
+    assert_eq!(result.stop_reason, StopReason::Stop);
+    let body = &server.bodies()[0];
+    assert!(!replayed(body));
+    assert!(fields(body)["thinking"].get("block_binding").is_none());
+    assert!(fields(body).get("anthropic_beta").is_none());
+}

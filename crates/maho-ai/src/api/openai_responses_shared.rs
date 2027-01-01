@@ -677,10 +677,11 @@ pub fn convert_responses_messages_with_provenance(
                 for block in &assistant.content {
                     match block {
                         ContentBlock::Thinking(thinking) => {
-                            if is_same_model
-                                && let Some(reasoning_item) = parse_reasoning_signature(
-                                    thinking.thinking_signature.as_deref(),
-                                )
+                            if !is_same_model {
+                                continue;
+                            }
+                            if let Some(reasoning_item) =
+                                parse_reasoning_signature(thinking.thinking_signature.as_deref())
                             {
                                 output.push(reasoning_item);
                             } else if thinking.thinking_signature.is_some()

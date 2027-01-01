@@ -86,7 +86,7 @@ fn join_text_blocks(blocks: &mut Vec<Value>, from: usize) {
 /// prompt-cache breakpoint with the lifetime Claude Code is pinned to. History only grows by appending, so the next
 /// rebuilt prompt reads it from cache (senpi#2982). Only for one-shot queries.
 /// `model` is senpi `PromptBlockOptions.model`: flat history bypasses the native message transform, so only
-/// thinking replayed from this model is kept (senpi#99999).
+/// thinking replayed from this model is kept (senpi cbd02d435f).
 pub fn build_prompt_blocks_with(
     messages: &[Value],
     custom: &BTreeMap<String, String>,

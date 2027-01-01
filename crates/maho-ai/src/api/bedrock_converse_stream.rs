@@ -905,6 +905,20 @@ fn build_additional_model_request_fields_with(
     Some(result)
 }
 
+/// Whether the converted Bedrock messages replay reasoning the provider can bind to this request.
+fn replays_reasoning_content(messages: &[Value]) -> bool {
+    messages.iter().any(|message| {
+        message
+            .get("content")
+            .and_then(Value::as_array)
+            .is_some_and(|blocks| {
+                blocks
+                    .iter()
+                    .any(|block| block.get("reasoningContent").is_some())
+            })
+    })
+}
+
 /// Budget-based Claude refuses a tool turn whose assistant message does not open with thinking,
 /// so an active tool turn that lost its leading thinking must go without reasoning too.
 fn active_tool_turn_needs_thinking_suppressed(messages: &[Message]) -> bool {
@@ -1375,14 +1389,12 @@ async fn drive(
         let suppress_reasoning = removed_thinking
             && !supports_adaptive_thinking(model)
             && active_tool_turn_needs_thinking_suppressed(&replay.messages);
-        let binds_thinking = thinking_recovery.binding_allowed()
-            && is_anthropic_claude_model(model)
-            && crate::api::anthropic_thinking_binding::replays_signed_thinking(&replay.messages);
+        let reasoning_requested = option_str(options, "reasoning").is_some();
         let messages = convert_messages(
             &replay,
             model,
             cache_retention,
-            option_str(options, "reasoning").is_some() && !suppress_reasoning,
+            reasoning_requested && !suppress_reasoning,
             env,
         )
         .map_err(|message| BedrockFailure {
@@ -1391,6 +1403,11 @@ async fn drive(
             status: None,
             request_id: None,
         })?;
+        let binds_thinking = thinking_recovery.binding_allowed()
+            && is_anthropic_claude_model(model)
+            && reasoning_requested
+            && !suppress_reasoning
+            && replays_reasoning_content(&messages);
         let (tool_config, has_preferred_strict_tools) = convert_tool_config(
             context.tools.as_deref(),
             options.extra.get("toolChoice"),
@@ -1553,10 +1570,12 @@ async fn drive(
             let body = response.text().await.unwrap_or_default();
             let message = format_body_failure(status, &body);
             let validation_refusal = status == 400
-                && (error_type
-                    .as_deref()
-                    .is_some_and(|kind| kind.split(':').next() == Some("ValidationException"))
-                    || body.contains("ValidationException"));
+                && (error_type.as_deref().is_some_and(|kind| {
+                    kind.split(':')
+                        .next()
+                        .and_then(|head| head.rsplit('#').next())
+                        == Some("ValidationException")
+                }) || body.contains("ValidationException"));
             // senpi#9829: rebuild once without the signed thinking that Claude bound to another conversation.
             if validation_refusal
                 && crate::api::anthropic_thinking_binding::is_thinking_binding_mismatch_text(
