@@ -333,8 +333,8 @@ fn is_in_real_config_dir(path: &str, active_config_dir_name: &str) -> bool {
 }
 
 /// Case folding for the guard's path comparison where the file system is case-insensitive: Windows, and macOS by
-/// default. A string operation, so the guard applies it to a path as written, without the preload's
-/// canonicalization (senpi#8526). A false match on a case-sensitive macOS volume only blocks a test.
+/// default. Applied after canonicalization, so a path whose tail does not exist yet is still compared
+/// case-insensitively (senpi#8526). A false match on a case-sensitive macOS volume only blocks a test.
 fn fold_agent_dir_guard_case(path: &Path) -> PathBuf {
     if cfg!(any(target_os = "windows", target_os = "macos")) {
         PathBuf::from(path.to_string_lossy().to_lowercase())
@@ -1199,9 +1199,9 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let home = tmp.path().join("home");
         std::fs::create_dir_all(&home).expect("home");
-        let variant = Path::new(&home.to_string_lossy().to_uppercase())
-            .join(".SENPI")
-            .join("settings.json");
+        // Only the missing tail changes case: upper-casing the existing home too would miss the real prefix on
+        // a case-sensitive macOS volume, where canonicalization cannot resolve a wrong-case ancestor.
+        let variant = home.join(".SENPI").join("settings.json");
         let folded = cfg!(any(target_os = "windows", target_os = "macos"));
         assert_eq!(
             is_in_config_dir_of(&home, &variant.to_string_lossy(), ".senpi"),
@@ -1229,9 +1229,7 @@ mod tests {
         std::fs::create_dir_all(&home).expect("home");
         let mut env = HashMap::new();
         env.insert("SENPI_TEST_AGENT_DIR_GUARD".to_owned(), "1".to_owned());
-        let variant = Path::new(&home.to_string_lossy().to_uppercase())
-            .join(".SENPI")
-            .join("agent");
+        let variant = home.join(".SENPI").join("agent");
         let result = assert_agent_dir_allowed_in_tests_with_home(
             &variant.to_string_lossy(),
             ".senpi",
