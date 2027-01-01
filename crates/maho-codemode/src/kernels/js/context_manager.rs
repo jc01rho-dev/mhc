@@ -47,6 +47,7 @@ enum Command {
     MemoryQuery(String, oneshot::Sender<Result<Value, String>>),
     Interrupt(String, Option<String>, InterruptResponse),
     Reset(oneshot::Sender<Result<(), String>>),
+    RetireIfIdle(oneshot::Sender<Result<bool, String>>),
     Close(oneshot::Sender<Result<(), String>>),
 }
 
@@ -522,6 +523,22 @@ impl JavaScriptKernel {
             .map_err(|_| ProcessError::Closed)?
             .map_err(ProcessError::Startup)
     }
+    /// Offers an idle kernel retirement (senpi#7770). True: nothing was alive in it, so its runtime ended and the
+    /// kernel is closed as by `close()`. False: something a cell left is alive, or a cell is running or queued; the
+    /// kernel stays, state intact.
+    pub async fn retire_if_idle(&self) -> bool {
+        let (sender, receiver) = oneshot::channel();
+        if self.commands.send(Command::RetireIfIdle(sender)).is_err() {
+            return false;
+        }
+        match receiver.await {
+            Ok(Ok(true)) => {
+                let _ = self.close().await;
+                true
+            }
+            _ => false,
+        }
+    }
     pub async fn close(&self) -> Result<(), ProcessError> {
         self.shutdown.abort(None);
         let (sender, receiver) = oneshot::channel();
@@ -950,6 +967,22 @@ async fn run_actor(
                         Err(error)=>{let _=response.send(Err(error.to_string()));}
                     }
                 }
+                Some(Command::RetireIfIdle(response))=>{
+                    let busy=runs.active().is_some()||runs.has_waiting()||host_entry.is_some()||recovery.is_some();
+                    if busy||!slot.present()||slot.offer_pending(){
+                        let _=response.send(Ok(false));
+                        continue;
+                    }
+                    match slot.offer_retire().await {
+                        Some(receiver)=>{
+                            tokio::spawn(async move {
+                                let outcome=receiver.await.unwrap_or_else(|_| Ok(false));
+                                let _=response.send(outcome);
+                            });
+                        }
+                        None=>{let _=response.send(Ok(false));}
+                    }
+                }
                 Some(Command::Close(response))=>{
                     if let Some(starting)=recovery.take() {slot=starting.cancel().await;}
                     if let Some(entry)=host_entry.take() {entry.abort().await;}
@@ -974,6 +1007,7 @@ async fn run_actor(
             },
             message=slot.next_message(),if slot.present()=>match message {
                 Ok(mut message)=>{
+                    if message["type"]=="retire-declined" {continue;}
                     if options.isolation == crate::config::feature_settings::JsIsolation::Process
                         && message["type"] == "result"
                         && let Some(bytes)=super::process_memory_host::read_process_footprint(slot.pid()).await
@@ -988,6 +1022,13 @@ async fn run_actor(
                     if route(message,&mut runs,&mut calls) {deadline=None;}
                 }
                 Err(error)=>{
+                    if slot.take_retire_accepted() {
+                        // The offered worker ended itself: nothing was alive in it, so the kernel is closed as after close().
+                        if let Some(entry)=host_entry.take() {entry.abort().await;}
+                        runs.settle_all("JS kernel closed");calls.clear_tool_calls();deadline=None;
+                        if let Err(error)=slot.retire().await {maho_ext_api::diagnostic(&format!("JS retirement failed: {error}"));}
+                        break;
+                    }
                     runs.globals.on_worker_lost(super::worker_host::bridge_error(&error)["message"].as_str().unwrap_or("JavaScript worker failed"),options.isolation == crate::config::feature_settings::JsIsolation::Process);
                     if let Some(entry)=host_entry.take() {entry.abort().await;}
                     for (_, (pending, _)) in pending_memory_queries.drain() { let _ = pending.send(Err(error.to_string())); }

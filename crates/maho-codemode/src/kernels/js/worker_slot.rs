@@ -9,12 +9,19 @@ use crate::{
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
 
+struct RetireOffer {
+    held: Vec<Value>,
+    answer: Option<tokio::sync::oneshot::Sender<Result<bool, String>>>,
+}
+
 pub struct WorkerSlot {
     pub(super) watches: Arc<Mutex<WorkerWatches>>,
     worker: Option<WorkerHost>,
     mode: JavaScriptKernelMode,
     generation: u64,
     child_pids: std::collections::HashSet<u32>,
+    offer: Option<RetireOffer>,
+    retire_accepted: bool,
     #[cfg(unix)]
     scoped_groups: super::process_tree_host::ScopedGroups,
 }
@@ -27,6 +34,8 @@ impl Default for WorkerSlot {
             mode: JavaScriptKernelMode::Worker,
             generation: 0,
             child_pids: Default::default(),
+            offer: None,
+            retire_accepted: false,
             #[cfg(unix)]
             scoped_groups: Default::default(),
         }
@@ -124,18 +133,108 @@ impl WorkerSlot {
         Ok(())
     }
     pub async fn post_message(&mut self, message: &Value) -> Result<(), ProcessError> {
+        // A worker that was offered retirement gets nothing until it answers: a message would hold its loop open.
+        if let Some(offer) = &mut self.offer {
+            offer.held.push(message.clone());
+            return Ok(());
+        }
         if let Some(worker) = &mut self.worker {
             worker.post_message(message).await?;
         }
         Ok(())
     }
+
+    pub fn offer_pending(&self) -> bool {
+        self.offer.is_some()
+    }
+
+    pub fn take_retire_accepted(&mut self) -> bool {
+        std::mem::take(&mut self.retire_accepted)
+    }
+
+    /// Offers the ready worker retirement (senpi#7770): the receiver answers true once it ended itself because
+    /// nothing was alive in it, false when it declined or could not be asked.
+    pub async fn offer_retire(
+        &mut self,
+    ) -> Option<tokio::sync::oneshot::Receiver<Result<bool, String>>> {
+        if self.worker.is_none() || self.offer.is_some() {
+            return None;
+        }
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        self.offer = Some(RetireOffer {
+            held: Vec::new(),
+            answer: Some(sender),
+        });
+        let posted = match &mut self.worker {
+            Some(worker) => {
+                worker
+                    .post_message(&serde_json::json!({"type": "retire-offer"}))
+                    .await
+            }
+            None => Ok(()),
+        };
+        if posted.is_err() {
+            self.offer = None;
+            return None;
+        }
+        Some(receiver)
+    }
+
+    fn settle_offer(&mut self, outcome: Result<bool, String>) {
+        if let Some(mut offer) = self.offer.take()
+            && let Some(answer) = offer.answer.take()
+        {
+            let _ = answer.send(outcome);
+        }
+    }
+
     pub async fn next_message(&mut self) -> Result<Value, ProcessError> {
-        let message = self
+        let message = match self
             .worker
             .as_mut()
             .ok_or(ProcessError::Closed)?
             .next_message()
-            .await?;
+            .await
+        {
+            Ok(message) => message,
+            Err(error) => {
+                if self.offer.is_some() {
+                    // An offered worker that ends has accepted: nothing was alive in it, so this is no crash.
+                    self.settle_offer(Ok(true));
+                    self.retire_accepted = true;
+                }
+                return Err(error);
+            }
+        };
+        if message["type"] == "retire-declined" && self.offer.is_some() {
+            let Some(offer) = self.offer.take() else {
+                unreachable!();
+            };
+            let mut flushed = Ok(());
+            for held in offer.held {
+                let posted = match &mut self.worker {
+                    Some(worker) => worker.post_message(&held).await,
+                    None => Err(ProcessError::Closed),
+                };
+                if let Err(error) = posted {
+                    flushed = Err(error);
+                    break;
+                }
+            }
+            match flushed {
+                Ok(()) => {
+                    if let Some(answer) = offer.answer {
+                        let _ = answer.send(Ok(false));
+                    }
+                }
+                Err(error) => {
+                    if let Some(answer) = offer.answer {
+                        let _ = answer.send(Err(error.to_string()));
+                    }
+                    return Err(error);
+                }
+            }
+        }
         if message["type"] == "status"
             && message["event"]["op"] == crate::bridge::reserved::CHILD_LIFECYCLE_OP
             && let Some(pid) = message["event"]["pid"]
@@ -176,6 +275,8 @@ impl WorkerSlot {
         Ok(message)
     }
     pub async fn retire(&mut self) -> Result<WorkerRetirement, ProcessError> {
+        // The worker is going either way; what an offer held back was meant for it.
+        self.settle_offer(Ok(true));
         self.generation += 1;
         let watches = self.watches.clone();
         let (result, ()) = tokio::join!(self.retire_process(), WorkerWatches::retire(&watches));

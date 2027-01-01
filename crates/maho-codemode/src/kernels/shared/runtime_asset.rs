@@ -304,6 +304,13 @@ const EMBEDDED_RUNTIME_ASSETS: &[(&str, &str)] = &[
         )),
     ),
     (
+        "kernels/js/engine-spawn.js",
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/kernels/js/engine-spawn.js"
+        )),
+    ),
+    (
         "kernels/js/process-tree.js",
         include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -315,6 +322,20 @@ const EMBEDDED_RUNTIME_ASSETS: &[(&str, &str)] = &[
         include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/assets/kernels/js/windows-tree-kill.js"
+        )),
+    ),
+    (
+        "kernels/js/retire-offer.js",
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/kernels/js/retire-offer.js"
+        )),
+    ),
+    (
+        "kernels/js/process-control-channel.js",
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/kernels/js/process-control-channel.js"
         )),
     ),
     (

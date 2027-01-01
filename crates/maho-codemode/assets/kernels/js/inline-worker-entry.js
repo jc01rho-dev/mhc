@@ -20,6 +20,13 @@ const transport = {
 		parentPort.close();
 		setTimeout(() => exit(0), 0);
 	},
+	// The listener stays attached, so nothing the host sends is lost; only the port's hold on the loop goes.
+	release() {
+		parentPort.unref();
+		return () => {
+			parentPort.ref();
+		};
+	},
 };
 
 createWorkerCore(transport, {

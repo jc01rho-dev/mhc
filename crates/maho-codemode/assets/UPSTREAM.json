@@ -81,8 +81,8 @@
       "path": "kernels/js/inline-worker-entry.js",
       "status": "patched",
       "upstreamCommit": "30ec6461062ad86cff65e28d69dad7bc6782f26d",
-      "change": "imports power-throttling-startup.js first (senpi#6131, b666f291d); binds process.exit before any cell runs and shuts down through that binding, so the omo js-kernel-guard prelude (oh-my-openagent #14023) cannot turn the worker's own exit into a ProcessExitInCell throw",
-      "sha256": "8a441d09c86923b8eb206715ef1806c3e391caec75dbd95c5685eca2b41eb3b0",
+      "change": "imports power-throttling-startup.js first (senpi#6131, b666f291d); binds process.exit before any cell runs and shuts down through that binding, so the omo js-kernel-guard prelude (oh-my-openagent #14023) cannot turn the worker's own exit into a ProcessExitInCell throw; transport.release() unrefs parentPort for a retire offer (senpi#7770)",
+      "sha256": "4a5eae85072f2b090f5047749dd15b3819f30e6defe3c268215013d60b04e0fd",
       "reviewedThrough": "63bad86b4385e0938546d9d12b4ba0e7c0fb558a",
       "divergence": "upstream change is after the senpi pin 59d58cee5 (v2026.10.27-2): the JS eval permission core / interposition (42e0e2707c, b4e76ace01); ported with that feature at the next pin bump"
     },
@@ -169,19 +169,40 @@
       "sha256": "eee2351658b175113a9d7f2951313ee46ec1a272b44c3c2228aadf76accd7ba7"
     },
     {
+      "path": "kernels/js/engine-spawn.js",
+      "status": "local",
+      "upstreamCommit": null,
+      "change": "senpi#2881 spawnAsEngine/isEngineSpawn, kept in its own module because mhc has no worker-kill-guard.js",
+      "sha256": "f63cae0680cceb5a73b306a89d60969234075dbcd322e8397a417ab3eb712033"
+    },
+    {
       "path": "kernels/js/process-tree.js",
-      "status": "verbatim",
-      "upstreamCommit": "59d58cee59d76bbecc83be828b59ff5420eb74df",
-      "sha256": "d8528ffba3a0210c852c6c8fb91737076c653160b6bd4844285f0934de8a91a5",
+      "status": "patched",
+      "upstreamCommit": "62ecc455778c184de93a9f4ac79516df5d6a8685",
+      "sha256": "0e9134878ef9daf400a2a03d568800a60a7d5b862bececbaa8343ce56435f98e",
+      "change": "the process-table reads that retire a cell's tree are engine spawns (senpi#2881), so the cell-capturing Bun.spawn neither refuses nor tracks them; mhc has no initializeProcessCleanup hook (its process-tree uses node:child_process.execFile directly, which Bun routes through Bun.spawn)",
       "reviewedThrough": "63bad86b4385e0938546d9d12b4ba0e7c0fb558a",
-      "divergence": "verbatim at 59d58cee5; the later initializeProcessCleanup hook is after the senpi pin 59d58cee5 (v2026.10.27-2), part of the JS eval permission core / interposition (42e0e2707c, b4e76ace01)"
+      "divergence": "the later initializeProcessCleanup hook is after the senpi pin 59d58cee5 (v2026.10.27-2), part of the JS eval permission core / interposition (42e0e2707c, b4e76ace01)"
+    },
+    {
+      "path": "kernels/js/retire-offer.js",
+      "status": "verbatim",
+      "upstreamCommit": "02fdeb2acb806f23fcc62db1308f4878c9536c83",
+      "sha256": "b9aa8f42204f534a0b50466fa5ebc19f0ffc6d56d6fa9be86c92c78c2bd84eb4"
+    },
+    {
+      "path": "kernels/js/process-control-channel.js",
+      "status": "patched",
+      "upstreamCommit": "02fdeb2acb806f23fcc62db1308f4878c9536c83",
+      "sha256": "3e390fb2166e8edf527156d0686c7333e89cc2a85f80054a67cff15a0596108c",
+      "change": "Worker comes from the CJS object as in process-entry.js (senpi#4527), so importing this module does not fix Bun's worker_threads ESM namespace"
     },
     {
       "path": "kernels/js/worker-core.js",
       "status": "patched",
       "upstreamCommit": "e200aa063575c12f75feae42a0bf54f487bee0af",
-      "change": "bridge error.data, shell-wait and memory reporting; process-mode footprint reporting; webview-connect/webview-port bridge with installKernelWebView; SESSION_ENVIRONMENT_KEYS also carries OMO_BROWSER_ENGINE and SENPI_KERNEL_BASH so an unset kernel bash is deleted from the worker env instead of leaking the inherited value (senpi#3989); valueRepr is formatted by value-repr.js, which redacts image payloads (senpi#8092) and caps an auto-displayed value at 8,192 bytes with a total-bytes marker, leaving an explicit `return` unbounded (senpi#8077); results report globalNames (at most 64) and globalCount from userGlobalNames over the init baseline minus prelude exports (senpi#8106); init installs the worker-secret-fill resolver hook (senpi#7945); under jsCells.scope (senpi#7489) forward scopeRoot and tag scoped tool calls; release scoped resources even during a shell wait, guard against late output and calls, and leave worker reuse after a scoped stop to the host",
-      "sha256": "daf11428f59cf2e87978a47e8e72883f35bcced00a713c354198f37c50918cc6",
+      "change": "bridge error.data, shell-wait and memory reporting; process-mode footprint reporting; webview-connect/webview-port bridge with installKernelWebView; SESSION_ENVIRONMENT_KEYS also carries OMO_BROWSER_ENGINE and SENPI_KERNEL_BASH so an unset kernel bash is deleted from the worker env instead of leaking the inherited value (senpi#3989); valueRepr is formatted by value-repr.js, which redacts image payloads (senpi#8092) and caps an auto-displayed value at 8,192 bytes with a total-bytes marker, leaving an explicit `return` unbounded (senpi#8077); results report globalNames (at most 64) and globalCount from userGlobalNames over the init baseline minus prelude exports (senpi#8106); init installs the worker-secret-fill resolver hook (senpi#7945); under jsCells.scope (senpi#7489) forward scopeRoot and tag scoped tool calls; release scoped resources even during a shell wait, guard against late output and calls, and leave worker reuse after a scoped stop to the host; the kernel side of a retire offer (senpi#7770) answers retire-declined when a cell, pending tool, nested invoke or defined kernel tool is alive",
+      "sha256": "9ad2614a38cc04695fc75690481308df4dd997939772c21b2de0d6a8fa34922c",
       "reviewedThrough": "63bad86b4385e0938546d9d12b4ba0e7c0fb558a",
       "divergence": "port gap predating this release range (unchanged upstream between f2354d970 and 59d58cee5): upstream's full cell release lifecycle outside scope() (cell-ownership.js: 5d68b2faf9, 14d8a35324, ae45b67537, a81a155bee), unhandled-rejection reports (rejection-reports.js, eae861282a; in mhc an unhandled rejection still ends the worker), session cwd patching (worker-cwd.js, 65b03c7410; mhc runs each kernel in its own bun relay process started in the session cwd), kernelTools.enabled=false (92eb8db6ac) is not ported; of OMO_BROWSER_ENGINE (e8136d4435) only the SESSION_ENVIRONMENT_KEYS entry is ported, the engine-switch logic is not; the package resolver is installed by the local-module-loader prelude instead (25d8d2d20e); mhc adds process-mode footprint memory and error.data bridging. Later upstream changes (42e0e2707c, b4e76ace01) are after the senpi pin 59d58cee5 (v2026.10.27-2)"
     },
@@ -189,8 +210,8 @@
       "path": "kernels/js/worker-entry.js",
       "status": "patched",
       "upstreamCommit": "30ec6461062ad86cff65e28d69dad7bc6782f26d",
-      "change": "imports power-throttling-startup.js first (senpi#6131, b666f291d); binds process.exit before any cell runs and shuts down through that binding, so the omo js-kernel-guard prelude (oh-my-openagent #14023) cannot turn the worker's own exit into a ProcessExitInCell throw",
-      "sha256": "0659bcd6b5f81f221f8b6f28e0ceda2ee70c3503b344de6e44059467cb068178",
+      "change": "imports power-throttling-startup.js first (senpi#6131, b666f291d); binds process.exit before any cell runs and shuts down through that binding, so the omo js-kernel-guard prelude (oh-my-openagent #14023) cannot turn the worker's own exit into a ProcessExitInCell throw; transport.release() unrefs parentPort for a retire offer (senpi#7770)",
+      "sha256": "1c24948394975cbe68a1f910059305eaf11acf18b21a83f7e0f0d5a1accbc45f",
       "reviewedThrough": "63bad86b4385e0938546d9d12b4ba0e7c0fb558a",
       "divergence": "upstream change is after the senpi pin 59d58cee5 (v2026.10.27-2): the JS eval permission core / interposition (42e0e2707c, b4e76ace01); ported with that feature at the next pin bump"
     },
@@ -220,8 +241,8 @@
       "path": "kernels/js/worker-shell-capture.js",
       "status": "patched",
       "upstreamCommit": "c44e259d177bc65b02e5912395dbc3f58ae5e741",
-      "sha256": "3fae71b94954dfe833f0414743be4cc1267f2189dcd12f67513b27c1f929990c",
-      "change": "track shell waits and process groups; env == null pin after cell settle (senpi#6830); a failed Bun.$ is annotated by shell-error-detail.js with its command and a bounded stderr (or stdout) tail (senpi#8037); the reported command shows each interpolated value as ${…} instead of its contents so secrets in a template never reach the error message (mhc divergence)",
+      "sha256": "e106de6e2303fa28c987c64e907800a72f3352875ada809acc079d538e97bc3f",
+      "change": "track shell waits and process groups; env == null pin after cell settle (senpi#6830); a failed Bun.$ is annotated by shell-error-detail.js with its command and a bounded stderr (or stdout) tail (senpi#8037); the reported command shows each interpolated value as ${…} instead of its contents so secrets in a template never reach the error message (mhc divergence); engine spawns (senpi#2881) skip the cell-active check and are not tracked as cell children",
       "reviewedThrough": "63bad86b4385e0938546d9d12b4ba0e7c0fb558a",
       "divergence": "port gap predating this release range: group-signal notices (group-signal-notice.js, 7bb160e2bf) and the released-cell guard assertCellLive (14d8a35324) are not ported; mhc normalizes spawn options for its process-group tracking. The lint comment from b621a01c25 is applied"
     },
@@ -336,8 +357,8 @@
       "path": "kernels/js/worker-webview.js",
       "status": "patched",
       "upstreamCommit": "e0877ef6e12131998a3bb6061c39fd8dc26c1d30",
-      "sha256": "0a85767ef5f2b9c76294e9d5617318e57fe9d4fd2035e0a4446b4bc71b2409e3",
-      "change": "main-thread WebKit and goBack/goForward without the permissionBunPlugin interposition hook",
+      "sha256": "c99eb2edd1d264ffb72f4e3fb8a1889ec3497259e4d3bde909c788b5b28a52c6",
+      "change": "main-thread WebKit and goBack/goForward without the permissionBunPlugin interposition hook; a stopped cell closes its views with ownerStopped so the main-thread service retires Chrome once idle, a view stopped before its launch never launches, and a process kernel's stopped cell ends its Chrome once no view it opened is still open (senpi#7984)",
       "reviewedThrough": "f01af134919f0bbf24b2887000e2142dfd290567",
       "divergence": "upstream's permissionBunPlugin proxy arm (b4e76ace01, senpi#4391) belongs to the unported JS eval permission interposition stack"
     },
@@ -345,15 +366,15 @@
       "path": "kernels/js/windows-tree-kill.js",
       "status": "local",
       "upstreamCommit": null,
-      "change": "native kernel Windows process-tree cleanup with ancestor and system-process protection",
-      "sha256": "2b868a633d7ba3a1471f4e3bd0f68769e98205178f89acba2f32c9865c10c343"
+      "change": "native kernel Windows process-tree cleanup with ancestor and system-process protection; its listing and taskkill are engine spawns (senpi#2881)",
+      "sha256": "0e4d2acfb8f66b4d20d9e6d9335686d704d9ef1bbc1901200b7561e4143edd55"
     },
     {
       "path": "kernels/js/process-entry.js",
       "status": "patched",
       "upstreamCommit": "903b83367545bea516f35fc7f7c7cb692847988d",
-      "change": "Bun-only direct process entry; marks process mode for the WebView bridge (native views on the child main thread); imports power-throttling-startup.js first (senpi#6131, b666f291d); Worker comes from the CJS object (process.getBuiltinModule, else createRequire of the same module) so Bun does not fix the worker_threads ESM namespace before cell ownership patches it (senpi#4527, 9b1eecee7c)",
-      "sha256": "291d95f91a92c642f4fe7fe324decd8fe65321d3487cefcbb3d4e73f40594812"
+      "change": "Bun-only direct process entry; marks process mode for the WebView bridge (native views on the child main thread); imports power-throttling-startup.js first (senpi#6131, b666f291d); Worker comes from the CJS object (process.getBuiltinModule, else createRequire of the same module) so Bun does not fix the worker_threads ESM namespace before cell ownership patches it (senpi#4527, 9b1eecee7c); the control channel is read by its own thread (process-control-channel.js) and transport.release() unrefs it and the fd 1 output thread for a retire offer (senpi#7770)",
+      "sha256": "b164e229dc10b6ed4d07e8206efdf03bfd0ee4debfd55e794f8a0675e182e876"
     },
     {
       "path": "kernels/js/power-throttling.js",
@@ -391,8 +412,8 @@
       "path": "kernels/js/webview-host.js",
       "status": "local",
       "upstreamCommit": null,
-      "change": "JavaScript port of senpi kernels/js/webview-host.ts (KernelWebViewClients) and coding-agent core/webview/{webview-wire,webview-readiness,native-webview,bun-chrome,webview-client,webview-service}.ts plus the main-thread connectWebViewService route; served by the relay process main thread; Windows Chrome retirement only calls closeAll()",
-      "sha256": "a3c6c46b4473beb0b3bbc1a91180b9363ee99f146f928eed00b9dee96d8323f1"
+      "change": "JavaScript port of senpi kernels/js/webview-host.ts (KernelWebViewClients) and coding-agent core/webview/{webview-wire,webview-readiness,native-webview,bun-chrome,webview-client,webview-service}.ts plus the main-thread connectWebViewService route; served by the relay process main thread; Windows Chrome retirement only calls closeAll(); a close carrying ownerStopped retires Chrome once no view or launch needs it (senpi#7984)",
+      "sha256": "a6a518aff2bf2d647a9adb10634000ae616f48628db9ba87e1354d040219e4fc"
     },
     {
       "path": "kernels/js/worker-relay.js",

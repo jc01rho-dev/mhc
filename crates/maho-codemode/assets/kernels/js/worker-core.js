@@ -9,6 +9,7 @@ import { createHeapProbe } from "./worker-heap.js";
 import { readProcessFootprint } from "./process-footprint.js";
 import { installKernelWebView } from "./worker-webview.js";
 import { installSecretResolverHook } from "./worker-secret-fill.js";
+import { createRetireOffer } from "./retire-offer.js";
 import { captureGlobalBaseline, REPORTED_GLOBAL_NAMES, userGlobalNames } from "./worker-global-sizes.js";
 
 // Mirrors INTERRUPT_ACK_OP and CHILD_LIFECYCLE_OP in src/bridge/reserved.ts (this worker file cannot import TypeScript).
@@ -131,7 +132,20 @@ export function createWorkerCore(transport, options) {
 		}
 	}
 
+	// A tool a cell defined stays callable between cells, so its kernel is never retired.
+	const retire = createRetireOffer({
+		transport,
+		emit,
+		occupied: () => activeCell !== null || pendingTools.size > 0 || nestedInvokes.size > 0 || (runtime?.kernelTools.defined().length ?? 0) > 0,
+	});
+
 	function onMessage(message) {
+		// The host holds every message back while an offer is open; one arriving anyway ends the offer first.
+		retire.end();
+		if (message.type === "retire-offer") {
+			retire.offer();
+			return;
+		}
 		if (kernelTools.handle(message)) return;
 		if (message.type === "kernel-tools-names") {
 			runtime?.kernelTools.setCollisionNames(message.hostToolNames ?? [], message.foreignLanguageNames ?? []);
