@@ -7774,6 +7774,14 @@ impl AgentSession {
                     .get_model(&assistant.provider, &assistant.model)
                     .unwrap_or_else(|| self.model());
                 lock(&self.forced_tool_choice_recovery).record_success(Some(&answered_model));
+                // A response the provider served releases the holds it disproves (senpi#4577).
+                {
+                    let mut guard = self.retry_fallback.lock().await;
+                    if let Some(controller) = guard.as_mut() {
+                        controller.note_served(&answered_model);
+                        self.state().spent_accounts = controller.spent_accounts();
+                    }
+                }
                 if assistant.stop_reason != StopReason::Length {
                     self.state().overflow_recovery_rungs = 0;
                 }
@@ -13848,7 +13856,7 @@ impl AgentSession {
             .lock()
             .await
             .as_mut()
-            .is_some_and(|controller| controller.is_provider_spent(&model.provider));
+            .is_some_and(|controller| controller.is_spent(&model));
         if provider_spent {
             lock(&self.forced_tool_choice_recovery).reset();
         }
@@ -13857,11 +13865,12 @@ impl AgentSession {
             let Some(controller) = guard.as_mut() else {
                 return Ok(());
             };
-            if !controller.is_provider_spent(&model.provider) {
+            if !controller.is_spent(&model) {
                 return Ok(());
             }
             controller.reset_turn();
-            let error_message = controller.account_error(&model.provider);
+            // The account hold, or a gateway upstream hold on this model's vendor (senpi#4577).
+            let error_message = controller.spent_error(&model);
             let failure = crate::retry_fallback::cooldown::SelectorFailure {
                 retry_after_ms: None,
                 error_message: error_message.as_deref(),
@@ -29411,7 +29420,7 @@ impl AgentSession {
                 let mut guard = self.retry_fallback.lock().await;
                 guard.as_mut().is_some_and(|controller| {
                     controller.state.is_some()
-                        || (!pending_switch && controller.is_provider_spent(&wake_model.provider))
+                        || (!pending_switch && controller.is_spent(&wake_model))
                 })
             };
             if needs_fallback {

@@ -99,6 +99,18 @@ impl<'a> UnusableEntries<'a> {
         self.spent_key(model).is_some()
     }
 
+    /// Whether the account of `provider`, or the gateway upstream serving `provider/id`, is held.
+    pub fn is_spent_selector(&mut self, provider: &str, id: &str) -> bool {
+        if self.cooldowns.is_suppressed(&account_key(provider)) {
+            return true;
+        }
+        let Some(upstream) = model_upstream(id) else {
+            return false;
+        };
+        let key = upstream_key(provider, upstream);
+        self.cooldowns.is_suppressed(&key)
+    }
+
     /// The failure text of the account or upstream hold that rules `model` out, if one does.
     pub fn spent_error(&mut self, model: &Model) -> Option<String> {
         let key = self.spent_key(model)?;
