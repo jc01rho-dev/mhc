@@ -1024,8 +1024,8 @@ async fn ambient_one_shot_turn(
     let script = format!(
         "#!/usr/bin/python3\nimport json,sys,os\nf=json.loads(sys.stdin.readline())\nassert f['request']['subtype']=='initialize'\nwith open({},'a') as log: log.write(os.environ.get('CLAUDE_CODE_PROMPT_CACHE_TTL','')+'\\n')\nprint(json.dumps({{'type':'control_response','response':{{'subtype':'success','request_id':f['request_id'],'response':{{'account':{}}}}}}}),flush=True)\nline=sys.stdin.readline()\nif not line: sys.exit(0)\nf=json.loads(line)\nwith open({},'a') as log: log.write(json.dumps(f['message']['content'])+'\\n')\nprint(json.dumps({{'type':'result','subtype':'success','result':'ok','usage':{{}},'stop_reason':'end_turn'}}),flush=True)\nfor line in sys.stdin: pass\n",
         serde_json::to_string(spawns.to_str().expect("path")).expect("literal"),
-        serde_json::to_string(prompts.to_str().expect("path")).expect("literal"),
         account,
+        serde_json::to_string(prompts.to_str().expect("path")).expect("literal"),
     );
     std::fs::write(&executable, script).expect("script");
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))
