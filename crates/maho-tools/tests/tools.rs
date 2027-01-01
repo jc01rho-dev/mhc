@@ -728,6 +728,7 @@ async fn local_bash_runs_an_env_transport_command_from_the_environment() {
                 signal: AbortSignal::default(),
                 timeout: None,
                 env,
+                non_utf8_env: Vec::new(),
                 session_id: None,
             },
         )
