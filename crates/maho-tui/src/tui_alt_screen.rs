@@ -3408,7 +3408,8 @@ mod fitted_rows_tests {
             lines.iter().map(|line| (*line).to_owned()).collect(),
         ))));
         tui.base.prepare_start();
-        tui.before_terminal_start(&mut terminal, true, false);
+        tui.alt_screen_active = true;
+        tui.reset_render_state();
         tui.do_render(&mut terminal);
         (tui, terminal)
     }
