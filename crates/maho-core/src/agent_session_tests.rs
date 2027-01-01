@@ -24867,16 +24867,25 @@ mod model_config_fallback_hop {
     };
 
     const ERROR_TEXT: &str = r#"400 {"error":{"message":"unknown provider for model faux-1","type":"invalid_request_error"}}"#;
+    const MODEL_MISSING_TEXT: &str =
+        r#"404 {"error":{"message":"The model `faux-1` does not exist","code":"model_not_found"}}"#;
 
-    fn unknown_provider() -> maho_ai::types::AssistantMessage {
-        maho_ai::providers::faux::faux_assistant_message(
+    fn failed(error_message: &str) -> FauxResponseStep {
+        FauxResponseStep::from(maho_ai::providers::faux::faux_assistant_message(
             "",
             maho_ai::providers::faux::FauxAssistantMessageOptions {
                 stop_reason: Some(StopReason::Error),
-                error_message: Some(ERROR_TEXT.to_owned()),
+                error_message: Some(error_message.to_owned()),
                 ..Default::default()
             },
-        )
+        ))
+    }
+
+    fn answer(text: &str) -> FauxResponseStep {
+        FauxResponseStep::from(maho_ai::providers::faux::faux_assistant_message(
+            text,
+            Default::default(),
+        ))
     }
 
     /// `createHarness({ models: [faux-1, faux-2], settings: { retry } })`: a session over a faux provider carrying
@@ -24966,11 +24975,12 @@ mod model_config_fallback_hop {
         retry
     }
 
-    /// A session for one case of the chain and setting, the counting tool registered, and the harness's three
-    /// responses queued: a tool call, the model configuration error, and the rung's answer.
+    /// A session for one case of the chain and setting, the counting tool registered, and the harness's
+    /// responses queued: a tool call, then `after_tool`.
     fn tool_then_unknown_provider(
         chain: &[&str],
         model_config_fallback: Option<bool>,
+        after_tool: Vec<FauxResponseStep>,
     ) -> (
         AgentSession,
         Arc<FauxCore>,
@@ -25000,15 +25010,18 @@ mod model_config_fallback_hop {
             },
         )];
         tool_message.stop_reason = StopReason::ToolUse;
-        core.set_responses(vec![
-            FauxResponseStep::from(tool_message),
-            FauxResponseStep::from(unknown_provider()),
-            FauxResponseStep::from(maho_ai::providers::faux::faux_assistant_message(
-                "rung answer",
-                Default::default(),
-            )),
-        ]);
+        let mut responses = vec![FauxResponseStep::from(tool_message)];
+        responses.extend(after_tool);
+        core.set_responses(responses);
         (session, core, runs)
+    }
+
+    fn hop_failures() -> Vec<FauxResponseStep> {
+        vec![
+            failed(ERROR_TEXT),
+            failed(ERROR_TEXT),
+            answer("rung answer"),
+        ]
     }
 
     /// The model configuration reports and the fallback switches the session emitted while the test drove it.
@@ -25065,13 +25078,54 @@ mod model_config_fallback_hop {
             .expect("an assistant message")
     }
 
+    /// omo#17080: a proxy's momentary empty pool gets one same-model retry before the chain hops.
     #[tokio::test]
-    async fn on_continues_the_turn_on_the_next_rung_without_rerunning_the_tool() {
-        let (session, core, runs) = tool_then_unknown_provider(&["faux/faux-2"], Some(true));
+    async fn on_retries_the_same_model_once_when_the_pool_answers_again() {
+        let (session, core, runs) = tool_then_unknown_provider(
+            &["faux/faux-2"],
+            Some(true),
+            vec![failed(ERROR_TEXT), answer("pool refilled")],
+        );
+        let (observed, _subscription) = watch(&session);
+        prompt(&session).await;
+
+        assert_eq!(models_called(&core), vec!["faux-1", "faux-1", "faux-1"]);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert!(lock(&observed).applied.is_empty());
+        let last = last_assistant(&session);
+        assert_eq!(last.stop_reason, StopReason::Stop);
+        assert_eq!(
+            session.get_last_assistant_text().as_deref(),
+            Some("pool refilled")
+        );
+    }
+
+    /// omo#17080: only "unknown provider for model" marks an empty pool; other wordings hop at once.
+    #[tokio::test]
+    async fn on_any_other_model_config_wording_hops_at_once() {
+        let (session, core, _runs) = tool_then_unknown_provider(
+            &["faux/faux-2"],
+            Some(true),
+            vec![failed(MODEL_MISSING_TEXT), answer("rung answer")],
+        );
         let (observed, _subscription) = watch(&session);
         prompt(&session).await;
 
         assert_eq!(models_called(&core), vec!["faux-1", "faux-1", "faux-2"]);
+        assert_eq!(lock(&observed).applied, vec!["faux/faux-2"]);
+    }
+
+    #[tokio::test]
+    async fn on_continues_the_turn_on_the_next_rung_without_rerunning_the_tool() {
+        let (session, core, runs) =
+            tool_then_unknown_provider(&["faux/faux-2"], Some(true), hop_failures());
+        let (observed, _subscription) = watch(&session);
+        prompt(&session).await;
+
+        assert_eq!(
+            models_called(&core),
+            vec!["faux-1", "faux-1", "faux-1", "faux-2"]
+        );
         assert_eq!(runs.load(Ordering::SeqCst), 1);
         assert_eq!(lock(&observed).applied, vec!["faux/faux-2"]);
         assert_eq!(last_assistant(&session).stop_reason, StopReason::Stop);
@@ -25083,7 +25137,8 @@ mod model_config_fallback_hop {
 
     #[tokio::test]
     async fn on_still_reports_the_configuration_error_when_the_hop_handles_the_turn() {
-        let (session, _core, _runs) = tool_then_unknown_provider(&["faux/faux-2"], Some(true));
+        let (session, _core, _runs) =
+            tool_then_unknown_provider(&["faux/faux-2"], Some(true), hop_failures());
         let (observed, _subscription) = watch(&session);
         prompt(&session).await;
 
@@ -25099,7 +25154,12 @@ mod model_config_fallback_hop {
 
     #[tokio::test]
     async fn on_ends_the_turn_when_the_next_rung_is_the_same_model() {
-        let (session, core, runs) = tool_then_unknown_provider(&["faux/faux-1:high"], Some(true));
+        // No other model to continue to, so the empty-pool retry (which precedes a hop) never starts either.
+        let (session, core, runs) = tool_then_unknown_provider(
+            &["faux/faux-1:high"],
+            Some(true),
+            vec![failed(ERROR_TEXT), answer("same model again")],
+        );
         let (observed, _subscription) = watch(&session);
         prompt(&session).await;
 
@@ -25118,7 +25178,8 @@ mod model_config_fallback_hop {
     #[tokio::test]
     async fn off_and_unset_end_the_turn_with_no_fallback() {
         for setting in [Some(false), None] {
-            let (session, core, runs) = tool_then_unknown_provider(&["faux/faux-2"], setting);
+            let (session, core, runs) =
+                tool_then_unknown_provider(&["faux/faux-2"], setting, hop_failures());
             let (observed, _subscription) = watch(&session);
             prompt(&session).await;
 
