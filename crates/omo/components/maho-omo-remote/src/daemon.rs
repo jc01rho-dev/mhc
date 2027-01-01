@@ -7,7 +7,7 @@ use std::sync::Arc;
 use device_service_core::cold_wake::installed_unit::read_installed_session_host_unit;
 use device_service_core::cold_wake::{
     ColdWakeOutcome, ManagedUnit, ServicePlatform, SessionHostLaunch, UnitLaunchOptions,
-    install_unit, unit_path,
+    install_unit, own_omo_home, unit_path,
 };
 use mhc_relayd::config::CONFIG_FILE;
 use mhc_relayd::daemon::service_answers;
@@ -108,6 +108,9 @@ fn outcome_json(outcome: &ColdWakeOutcome) -> Value {
         }
         ColdWakeOutcome::Removed => json!({ "kind": "removed" }),
         ColdWakeOutcome::Unsupported => json!({ "kind": "unsupported" }),
+        ColdWakeOutcome::OtherHome { unit, omo_home } => {
+            json!({ "kind": "other_home", "unit": unit, "omo_home": omo_home })
+        }
         ColdWakeOutcome::Failed { step, detail } => {
             json!({ "kind": "failed", "step": step, "detail": detail })
         }
@@ -124,6 +127,9 @@ fn outcome_line(name: &str, outcome: &ColdWakeOutcome) -> String {
         } => format!("{name}: already installed; started."),
         ColdWakeOutcome::Removed => format!("{name}: removed."),
         ColdWakeOutcome::Unsupported => format!("{name}: not supported on this platform."),
+        ColdWakeOutcome::OtherHome { unit, omo_home } => {
+            format!("{name}: left alone; {unit} belongs to the omo home {omo_home}.")
+        }
         ColdWakeOutcome::Failed { step, detail } => format!("{name}: failed at {step}: {detail}"),
     }
 }
@@ -188,6 +194,7 @@ pub async fn run_bootstrap(ctx: &RemoteContext, json_output: bool) -> i32 {
                 mhc_bin: mhc_bin.clone(),
                 agent_dir: ctx.agent_dir.to_string_lossy().into_owned(),
                 path: installed_path.or_else(|| std::env::var("PATH").ok()),
+                omo_home: own_omo_home(&|key| std::env::var(key).ok(), &host.home),
                 ..UnitLaunchOptions::default()
             };
             for (unit, name, launch) in [
