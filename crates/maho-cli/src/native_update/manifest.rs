@@ -281,6 +281,15 @@ pub(super) mod tests {
     use super::*;
 
     pub(in crate::native_update) fn fixture(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
+        fixture_in_profile(root, "sul")
+    }
+
+    /// A package of `profile`: the MIT profile ships only `mhc` and its launcher, the full build
+    /// also carries the SUL siblings and skills.
+    pub(in crate::native_update) fn fixture_in_profile(
+        root: &Path,
+        profile: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let write = |name: &str| -> Result<serde_json::Value, Box<dyn std::error::Error>> {
             let path = root.join(name);
             fs::create_dir_all(path.parent().ok_or("missing parent")?)?;
@@ -294,18 +303,23 @@ pub(super) mod tests {
                 "path": name, "sha256": sha256(&path)?, "size": 16, "mode": "644"
             }))
         };
-        let executables = [
-            "mhc",
-            "mhc-launcher",
-            "ast-grep-mcp",
-            "lsp-daemon",
-            "omo-git-bash",
-            "senpi-desktop-engine",
-        ]
-        .into_iter()
-        .map(|name| write(&format!("{name}{}", std::env::consts::EXE_SUFFIX)))
-        .collect::<Result<Vec<_>, _>>()?;
-        let manifest = serde_json::json!({
+        let names: &[&str] = if profile == "mit" {
+            &["mhc", "mhc-launcher"]
+        } else {
+            &[
+                "mhc",
+                "mhc-launcher",
+                "ast-grep-mcp",
+                "lsp-daemon",
+                "omo-git-bash",
+                "senpi-desktop-engine",
+            ]
+        };
+        let executables = names
+            .iter()
+            .map(|name| write(&format!("{name}{}", std::env::consts::EXE_SUFFIX)))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut manifest = serde_json::json!({
             "schemaVersion": 1,
             "executables": executables,
             "licenses": [write("licenses/LICENSE")?],
@@ -313,6 +327,9 @@ pub(super) mod tests {
             "skills": { "files": [write("skills/browser/SKILL.md")?] },
             "conditionalSkills": { "files": [] }
         });
+        if profile != "sul" {
+            manifest["profile"] = profile.into();
+        }
         fs::write(root.join("manifest.json"), serde_json::to_vec(&manifest)?)?;
         Ok(())
     }
@@ -338,7 +355,7 @@ pub(super) mod tests {
         fs::write(root.path().join("user-notes.txt"), b"preserve me")?;
         assert!(validate_for_profile(root.path(), "sul").is_err());
         assert!(
-            validate_listed(root.path()).is_ok(),
+            validate_listed_for_profile(root.path(), "sul").is_ok(),
             "extra files are not damage in an installed package"
         );
         assert_eq!(

@@ -888,7 +888,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         let candidate = root.path().join(".staging-x/package");
         std::fs::create_dir_all(&candidate)?;
-        manifest::tests::fixture(&candidate)?;
+        manifest::tests::fixture_in_profile(&candidate, crate::native_update::signature::PROFILE)?;
         Ok((root, candidate))
     }
 
@@ -896,7 +896,7 @@ mod tests {
     fn install_fixture(root: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
         let target = root.join("versions/1.0.0");
         std::fs::create_dir_all(&target)?;
-        manifest::tests::fixture(&target)?;
+        manifest::tests::fixture_in_profile(&target, crate::native_update::signature::PROFILE)?;
         Ok(target)
     }
 
@@ -918,7 +918,7 @@ mod tests {
 
         std::fs::write(target.join("skills/cache"), "written by a script")?;
         std::fs::create_dir_all(&candidate)?;
-        manifest::tests::fixture(&candidate)?;
+        manifest::tests::fixture_in_profile(&candidate, crate::native_update::signature::PROFILE)?;
         assert!(!place_package(
             root.path(),
             "1.0.0",
@@ -1070,7 +1070,7 @@ mod tests {
         let staging = tempfile::tempdir_in(root.path())?;
         let candidate = staging.path().join("package");
         std::fs::create_dir(&candidate)?;
-        manifest::tests::fixture(&candidate)?;
+        manifest::tests::fixture_in_profile(&candidate, crate::native_update::signature::PROFILE)?;
         let (publish, session) = publish_waiting_for_the_runtime();
         let error = activate(
             root.path().to_path_buf(),
@@ -1099,7 +1099,7 @@ mod tests {
         let staging = tempfile::tempdir_in(root.path())?;
         let candidate = staging.path().join("package");
         std::fs::create_dir(&candidate)?;
-        manifest::tests::fixture(&candidate)?;
+        manifest::tests::fixture_in_profile(&candidate, crate::native_update::signature::PROFILE)?;
         let (published, mut publishes) = tokio::sync::mpsc::unbounded_channel();
         let (resume, resumed) = std::sync::mpsc::channel::<()>();
         let update = tokio::spawn(activate(
