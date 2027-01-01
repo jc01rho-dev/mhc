@@ -116,9 +116,28 @@ pub fn build_prompt_blocks_with(
             if role == "configurationUpdate" || role == "system" {
                 continue;
             }
+            if role == "assistant" {
+                let text = content_to_text(
+                    message["content"].as_array().expect("assistant content"),
+                    model,
+                    message,
+                    custom,
+                );
+                // An assistant turn with nothing left to show (for example only another model's
+                // thinking) leaves no empty label in the history (senpi#8914).
+                if text.is_empty() {
+                    continue;
+                }
+                push_text(
+                    &mut blocks,
+                    format!("{}ASSISTANT:\n", if previous { "\n\n" } else { "" }),
+                );
+                previous = true;
+                push_text(&mut blocks, text);
+                continue;
+            }
             let label = match role {
                 "user" => "USER:".into(),
-                "assistant" => "ASSISTANT:".into(),
                 _ => format!(
                     "TOOL RESULT (historical {}, id={}):",
                     map_pi_tool_name(message["toolName"].as_str().expect("tool name"), custom),
@@ -130,17 +149,7 @@ pub fn build_prompt_blocks_with(
                 format!("{}{label}\n", if previous { "\n\n" } else { "" }),
             );
             previous = true;
-            if role == "assistant" {
-                let text = content_to_text(
-                    message["content"].as_array().expect("assistant content"),
-                    model,
-                    message,
-                    custom,
-                );
-                if !text.is_empty() {
-                    push_text(&mut blocks, text);
-                }
-            } else {
+            {
                 let content_start = blocks.len();
                 if !append_sdk_content_blocks(
                     &mut blocks,
@@ -547,5 +556,43 @@ mod tests {
         assert!(!flat_text(&other_provider, Some(&model)).contains("Own plan."));
         let other_api = history("anthropic", "anthropic-other");
         assert!(!flat_text(&other_api, Some(&model)).contains("Own plan."));
+    }
+
+    #[test]
+    fn a_turn_with_nothing_left_to_show_leaves_no_empty_assistant_label() {
+        let model: maho_ai::types::Model = serde_json::from_value(json!({
+            "id": "claude-sonnet-4-5",
+            "name": "Claude Sonnet 4.5",
+            "api": "anthropic-messages",
+            "provider": "anthropic",
+            "baseUrl": "",
+            "reasoning": true,
+            "input": ["text"],
+            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+            "contextWindow": 200000,
+            "maxTokens": 8192
+        }))
+        .expect("model");
+        let messages = [
+            json!({"role":"user","content":"go"}),
+            json!({"role":"assistant","provider":"openai","api":"openai-completions","model":"other",
+                "content":[{"type":"thinking","thinking":"Plan from another model."}]}),
+            json!({"role":"assistant","provider":"anthropic","api":"anthropic-messages","model":"claude-sonnet-4-5",
+                "content":[{"type":"text","text":"answer"}]}),
+            json!({"role":"user","content":"next"}),
+        ];
+        let blocks =
+            build_prompt_blocks_with(&messages, &BTreeMap::new(), None, None, Some(&model));
+        let text: String = blocks
+            .iter()
+            .filter_map(|block| block["text"].as_str())
+            .collect();
+        assert!(!text.contains("Plan from another model."));
+        assert_eq!(
+            text.lines().filter(|line| *line == "ASSISTANT:").count(),
+            1,
+            "{text}"
+        );
+        assert!(text.contains("ASSISTANT:\nanswer"));
     }
 }

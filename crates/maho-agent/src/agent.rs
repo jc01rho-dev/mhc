@@ -109,6 +109,7 @@ fn empty_usage() -> Usage {
         cache_write: 0,
         cache_write_1h: None,
         reasoning: None,
+        reasoning_summarized: None,
         total_tokens: 0,
         cost: UsageCost::default(),
     }
