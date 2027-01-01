@@ -1252,8 +1252,11 @@ fn read_u32_le(buffer: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
+/// Enough base64 for the PNG signature and the IHDR size; decoding a whole picture for them cost its size again.
+const PNG_HEADER_CHARS: usize = 64;
+
 pub fn get_png_dimensions(base64_data: &str) -> Option<ImageDimensions> {
-    let buffer = decode_base64(base64_data);
+    let buffer = decode_base64(base64_data.get(..PNG_HEADER_CHARS).unwrap_or(base64_data));
     if buffer.len() < 24 {
         return None;
     }

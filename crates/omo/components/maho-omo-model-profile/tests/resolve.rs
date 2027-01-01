@@ -759,6 +759,72 @@ fn carries_the_obsessive_caution_onto_the_resolved_profile_and_an_overlay_inheri
 }
 
 #[test]
+fn keeps_a_tag_behind_a_colon_as_part_of_the_models_name() {
+    // omo d1d4234d2c6 (#17742): a tag behind a colon is part of the model's name unless it is a reasoning level.
+    const TAGGED: &str = "ollama/deepseek-v4.1-flash:1214";
+    const TAGGED_ID: &str = "deepseek-v4.1-flash:1214";
+    const BASE: &str = "ollama/deepseek-v4.1-flash";
+    let lane = |model: JsonValue| Some(json!({"mine": {"models": [model]}}));
+    let cases: Vec<(&str, JsonValue, &str, Option<&str>)> = vec![
+        ("a literal pin", json!(TAGGED), TAGGED_ID, None),
+        (
+            "a pin with a level",
+            json!(format!("{TAGGED}:high")),
+            TAGGED_ID,
+            Some("high"),
+        ),
+        (
+            "a profile entry",
+            lane(json!(TAGGED)).unwrap(),
+            TAGGED_ID,
+            None,
+        ),
+        (
+            "an entry with a level",
+            lane(json!(format!("{TAGGED}:high"))).unwrap(),
+            TAGGED_ID,
+            Some("high"),
+        ),
+        (
+            "an object entry",
+            lane(json!({"model": TAGGED, "reasoning": "high"})).unwrap(),
+            TAGGED_ID,
+            Some("high"),
+        ),
+        (
+            "a bare name",
+            lane(json!("deepseek-v4.1-flash:1214")).unwrap(),
+            "deepseek-v4.1-flash:1214",
+            None,
+        ),
+    ];
+    for (name, input, model_id, reasoning) in cases {
+        let (active, profiles) = if input.is_string() {
+            (input.as_str().unwrap().to_owned(), None)
+        } else {
+            ("mine".to_owned(), Some(input))
+        };
+        let result = resolve(&active, &[BASE, TAGGED], profiles);
+        let resolved = resolved(&result);
+        assert_eq!(resolved.provider, "ollama", "{name}");
+        assert_eq!(resolved.model_id, model_id, "{name}");
+        assert_eq!(resolved.reasoning, reasoning, "{name}");
+    }
+    let listed = resolve(
+        "ollama/model:max",
+        &["ollama/model", "ollama/model:max"],
+        None,
+    );
+    let listed = resolved(&listed);
+    assert_eq!(listed.model_id, "model:max");
+    assert_eq!(listed.reasoning, None);
+    let unlisted = resolve(&format!("{BASE}:max"), &[BASE], None);
+    let unlisted = resolved(&unlisted);
+    assert_eq!(unlisted.model_id, "deepseek-v4.1-flash");
+    assert_eq!(unlisted.reasoning, Some("max"));
+}
+
+#[test]
 fn resolves_geeky_normal_past_gpt_6_astra_to_the_sol_tier_when_both_are_served() {
     // omo a081fe1547 (#14155): GPT-6 Astra is no longer a rung; the Sol tier serves instead.
     let result = resolve("geeky-normal", &[ASTRA, SOL_61, SOL_56], None);

@@ -231,6 +231,39 @@ where
     result
 }
 
+/// omo#17814: the local identity file OmO Desktop reads to tell whether the device service holds
+/// this device.
+const DEVICE_IDENTITY_FILE: &str = "device-identity.json";
+
+/// omo#17814: a device service that did not run during logout would name the signed-out device again
+/// at its next start, so the identity it left is cleared. A filesystem error never fails a logout;
+/// `announce` writes upstream's clearing line (no endpoint file at all), and a file that could not be
+/// removed is logged with its path so a stale identity is never left without a trace.
+fn clear_device_identity(state_dir: &Path, log: Option<&LineSink>, announce: bool) {
+    let identity = state_dir.join(DEVICE_IDENTITY_FILE);
+    if !identity.exists() {
+        return;
+    }
+    match std::fs::remove_file(&identity) {
+        Ok(()) => {
+            if announce && let Some(log) = log {
+                log(
+                    "OmO device service: it was not running during logout; cleared the local device identity",
+                );
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            if let Some(log) = log {
+                log(&format!(
+                    "OmO device service: could not clear the local device identity at {} ({error})",
+                    identity.display()
+                ));
+            }
+        }
+    }
+}
+
 pub async fn forget_device_service<C, F, Fut>(
     state_dir: &Path,
     connect: F,
@@ -242,9 +275,35 @@ where
     Fut: Future<Output = Result<C, LocalApiError>>,
 {
     if !device_service_endpoint_path(state_dir).exists() {
+        clear_device_identity(state_dir, log, true);
         return Ok(());
     }
-    let Some(service) = connect_or_not_running(connect, log, None).await else {
+    // omo#17814: only a service confirmed not running (a dead endpoint) left an identity nobody holds.
+    // Any other connect failure (a refusal, a timeout, an unreadable state dir) keeps the file: the
+    // service may still run and hold the device, and its `forget` was never delivered.
+    let cause: Arc<std::sync::Mutex<Option<ConnectFailure>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let recorded = Arc::clone(&cause);
+    let reporter = log.cloned();
+    let on_failure: OnConnectFailure = Arc::new(move |failure: ConnectFailure, reason: &str| {
+        *recorded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(failure);
+        if let Some(log) = &reporter {
+            log(&format!(
+                "OmO device service: {}, treated as not running ({}).",
+                failure.code(),
+                reason
+            ));
+        }
+    });
+    let Some(service) = connect_or_not_running(connect, log, Some(&on_failure)).await else {
+        let cause = *cause
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cause == Some(ConnectFailure::DeadEndpoint) {
+            clear_device_identity(state_dir, log, false);
+        }
         return Ok(());
     };
     let result = service.forget().await;

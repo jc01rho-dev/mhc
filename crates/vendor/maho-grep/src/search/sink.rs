@@ -147,6 +147,8 @@ struct NulTracking<R> {
 impl<R: Read> Read for NulTracking<R> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let read = self.inner.read(buffer)?;
+        #[cfg(test)]
+        crate::test_stats::READ_BYTES.fetch_add(read, std::sync::atomic::Ordering::Relaxed);
         if !self.nul && memchr::memchr(0, &buffer[..read]).is_some() {
             self.nul = true;
         }
@@ -156,24 +158,57 @@ impl<R: Read> Read for NulTracking<R> {
 
 /// The rest of a file a search stopped early on (a Files-mode hit, a full budget), read through a fixed buffer
 /// only to find a NUL: a NUL anywhere makes the whole file binary, even past where the search stopped.
-fn drain_for_nul<R: Read>(reader: &mut NulTracking<R>, cancel: &CancelToken) -> io::Result<()> {
-    let mut buffer = vec![0_u8; 64 * 1024];
+fn drain_for_nul<R: Read>(
+    reader: &mut NulTracking<R>,
+    cancel: &CancelToken,
+    buffer: &mut Vec<u8>,
+) -> io::Result<()> {
+    if buffer.is_empty() {
+        buffer.resize(64 * 1024, 0);
+    }
     while !reader.nul {
         cancel.check(Checkpoint::Read)?;
-        if reader.read(&mut buffer)? == 0 {
+        if reader.read(buffer)? == 0 {
             break;
         }
     }
     Ok(())
 }
 
+/// Builds a reusable line-buffered searcher configured for `options`.
+pub(super) fn build_searcher(options: &GrepOptions) -> Searcher {
+    #[cfg(test)]
+    crate::test_stats::SEARCHER_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let content = options.mode() == GrepMode::Content;
+    SearcherBuilder::new()
+        .line_number(true)
+        .before_context(if content {
+            options.context_before.unwrap_or(0) as usize
+        } else {
+            0
+        })
+        .after_context(if content {
+            options.context_after.unwrap_or(0) as usize
+        } else {
+            0
+        })
+        .multi_line(options.multiline.unwrap_or(false))
+        .binary_detection(BinaryDetection::quit(0))
+        .heap_limit(Some(super::read::SEARCH_HEAP_LIMIT))
+        .memory_map(MmapChoice::never())
+        .bom_sniffing(false)
+        .build()
+}
+
 /// Streams the file through grep-searcher's fixed line buffer, so memory stays
 /// bounded by the longest line. Only multiline mode reads the whole file to the heap.
 pub(super) fn search_reader(
+    searcher: &mut Searcher,
     candidate: &Candidate,
     options: &GrepOptions,
     regex: &RegexMatcher,
     cancel: &CancelToken,
+    nul_buf: &mut Vec<u8>,
     reader: impl Read,
 ) -> io::Result<FileResult> {
     let budget = if options.mode() == GrepMode::Files {
@@ -196,37 +231,18 @@ pub(super) fn search_reader(
         budget,
         overflow: false,
     };
-    let content = options.mode() == GrepMode::Content;
     let mut reader = NulTracking {
         inner: reader,
         nul: false,
     };
-    SearcherBuilder::new()
-        .line_number(true)
-        .before_context(if content {
-            options.context_before.unwrap_or(0) as usize
-        } else {
-            0
-        })
-        .after_context(if content {
-            options.context_after.unwrap_or(0) as usize
-        } else {
-            0
-        })
-        .multi_line(options.multiline.unwrap_or(false))
-        .binary_detection(BinaryDetection::quit(0))
-        .heap_limit(Some(super::read::SEARCH_HEAP_LIMIT))
-        .memory_map(MmapChoice::never())
-        .bom_sniffing(false)
-        .build()
-        .search_reader(
-            CheckedMatcher { inner: regex, cancel },
-            &mut reader,
-            &mut collector,
-        )?;
+    searcher.search_reader(
+        CheckedMatcher { inner: regex, cancel },
+        &mut reader,
+        &mut collector,
+    )?;
     // One pass: a search that stopped before EOF reads on only to look for a NUL, never to search again. Any
     // matches collected before a NUL are dropped below, so a NUL anywhere skips the whole file in every mode.
-    drain_for_nul(&mut reader, cancel)?;
+    drain_for_nul(&mut reader, cancel, nul_buf)?;
     cancel.check(Checkpoint::Finish)?;
     collector.rows.retain(|&line, row| {
         !row.is_context

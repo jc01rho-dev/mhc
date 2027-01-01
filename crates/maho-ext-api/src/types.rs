@@ -2737,6 +2737,11 @@ pub trait ExtensionUi: Send + Sync {
     fn supports_secret_input(&self) -> bool {
         false
     }
+    /// Optional capability: this UI shows one dialog, so a second one dismisses the first, which then
+    /// settles without an answer (senpi `capabilities.singleDialog`, senpi#9963).
+    fn single_dialog(&self) -> bool {
+        false
+    }
     /// Collect a private single-line secret or fail closed with [`crate::secret_input::SecretInputUnavailableError`].
     fn input_secret<'a>(
         &'a self,
