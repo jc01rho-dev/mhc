@@ -7110,6 +7110,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "tiff",
+ "unicode-normalization",
  "unicode-segmentation",
  "unicode-width",
  "url",
