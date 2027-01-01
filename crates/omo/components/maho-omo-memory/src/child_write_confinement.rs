@@ -238,6 +238,7 @@ fn policy_for_roots(roots: Option<Arc<Roots>>, memory_dir: String) -> Filesystem
 
 /// The write policy of a reflection child, `None` in every other process. A child whose `MEMORY_DIR`
 /// cannot be resolved may write nothing.
+#[cfg(test)]
 fn child_write_policy(read: impl Fn(&str) -> Option<String>) -> Option<FilesystemPolicy> {
     if read("SENPI_MEMORY_REFLECTION").as_deref() != Some("1") {
         return None;
