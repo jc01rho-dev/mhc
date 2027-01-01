@@ -494,6 +494,17 @@ pub fn classify_lease(
     if !alive(probes, existing.pid)? {
         return Ok(LeaseClassification::Dead);
     }
+    // A record from another boot can never be the live holder, whatever the start probe says
+    // (senpi#9680): the per-boot identifier decides whenever the record carries one, as it does for
+    // the reclaim lock.
+    let current_boot_id = maho_support::process_probe::boot_id();
+    let same_boot = existing
+        .boot_id
+        .as_deref()
+        .is_some_and(|recorded_boot| current_boot_id.as_deref() == Some(recorded_boot));
+    if existing.boot_id.is_some() && !same_boot {
+        return Ok(LeaseClassification::Reused);
+    }
     let Some(observed) = (probes.read_process_start_ms)(existing.pid) else {
         return Ok(LeaseClassification::LiveForeign);
     };
@@ -505,11 +516,6 @@ pub fn classify_lease(
         // holder's start measured from its boot stays where the record has it (senpi#9680). Only a
         // matching per-boot identifier proves the same boot; a legacy record without one keeps the
         // one-sided rule so a real reboot is still read as reuse.
-        let current_boot_id = maho_support::process_probe::boot_id();
-        let same_boot = match (existing.boot_id.as_deref(), current_boot_id.as_deref()) {
-            (Some(recorded_boot), Some(current)) => recorded_boot == current,
-            _ => false,
-        };
         let stepped = same_boot
             && existing.boot_at_ms.is_some_and(|boot| {
                 same_start_since_boot(recorded, boot, observed, own_boot_at_ms(true))
