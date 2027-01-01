@@ -392,6 +392,7 @@ fn validate_morph_xml_arguments(
         error_message: None,
         thought_signature: None,
         namespace: None,
+        open_ai_completions_google_thought_signature: None,
     };
     validate_tool_arguments(tool, &tool_call).is_ok()
 }

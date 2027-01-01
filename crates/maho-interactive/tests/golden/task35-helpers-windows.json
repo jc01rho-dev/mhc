@@ -183,7 +183,7 @@
       "    high\u001b[38;2;157;165;169m        Deep reasoning (~16k tokens) · default\u001b[39m",
       "    xhigh\u001b[38;2;157;165;169m       Extended reasoning (~32k tokens or native xhigh effort)\u001b[39m",
       "    max\u001b[38;2;157;165;169m         Maximum reasoning\u001b[39m",
-      "    persistent\u001b[38;2;157;165;169m  Persistent reasoning for long-running requests\u001b[39m",
+      "    persistent\u001b[38;2;157;165;169m  Runs as max until persistent mode is supported\u001b[39m",
       "",
       "\u001b[38;2;126;136;142m  Enter to select · Ctrl+S to set as default · Esc/Ctrl+C to cancel\u001b[39m             ",
       "\u001b[38;2;95;168;204m────────────────────────────────────────────────────────────────────────────────\u001b[39m"
@@ -298,7 +298,7 @@
       "    high\u001b[38;2;157;165;169m        Deep reasoning (~16k tokens) · default\u001b[39m",
       "    xhigh\u001b[38;2;157;165;169m       Extended reasoning (~32k tokens or native xhigh effort)\u001b[39m",
       "    max\u001b[38;2;157;165;169m         Maximum reasoning\u001b[39m",
-      "    persistent\u001b[38;2;157;165;169m  Persistent reasoning for long-running requests\u001b[39m",
+      "    persistent\u001b[38;2;157;165;169m  Runs as max until persistent mode is supported\u001b[39m",
       "",
       "\u001b[38;2;126;136;142m  Enter to select · Ctrl+S to set as default · Esc/Ctrl+C to cancel\u001b[39m                                                     ",
       "\u001b[38;2;95;168;204m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[39m"

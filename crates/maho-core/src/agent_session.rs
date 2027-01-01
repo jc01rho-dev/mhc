@@ -6616,7 +6616,8 @@ impl AgentSession {
                 held_preparation: tokio::sync::Mutex::new(()),
                 reserved_held_inputs: Mutex::new(BTreeSet::new()),
                 observed_held_inputs: Mutex::new(BTreeSet::new()),
-                external_admission: Default::default(),
+                // senpi#10150: the session's own provider scope, captured where the session is made.
+                external_admission: crate::external_admission::ExternalAdmission::in_active_scope(),
                 stop_interrupt: Mutex::new(None),
                 lifecycle_human_pending: std::sync::atomic::AtomicBool::new(false),
                 lifecycle_restart_continues: std::sync::atomic::AtomicBool::new(false),
@@ -21639,6 +21640,14 @@ impl AgentSession {
         {
             return Some("A turn is settling.");
         }
+        // A run that stopped for a compaction looks idle until its continuation starts, and the extension that
+        // sends it forgets it on a reload (senpi#9998). Under a hold it has become a notice, which a reload keeps.
+        if lock(&self.lifecycle).compacting == Some(crate::lifecycle_ledger::CompactingKind::Paused)
+            && (self.state().pending_compaction_admission.is_some()
+                || !self.engine_turn_hold.lock().is_held())
+        {
+            return Some("A compacted turn is about to continue.");
+        }
         None
     }
 
@@ -23951,6 +23960,7 @@ impl AgentSession {
                 error_message: None,
                 thought_signature: None,
                 namespace: None,
+                open_ai_completions_google_thought_signature: None,
             },
             result,
             is_error,
