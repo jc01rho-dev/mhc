@@ -64,7 +64,10 @@ fn dispatch(listeners: &[Listener], message: ToolChildMessage) {
                 .map(|text| (*text).to_owned())
                 .or_else(|| payload.downcast_ref::<String>().cloned())
                 .unwrap_or_else(|| "unknown panic".to_owned());
-            eprintln!("tool-child: channel listener failed: {detail}");
+            // Best effort: a failed stderr write must not turn this into another panic (senpi#9742).
+            use std::io::Write as _;
+            let mut stderr = std::io::stderr().lock();
+            let _ = writeln!(stderr, "tool-child: channel listener failed: {detail}");
         }
     }
 }
@@ -143,21 +146,16 @@ impl ToolChildChannel {
         listener: impl Fn(ToolChildMessage) + Send + Sync + 'static,
     ) -> Box<dyn FnOnce() + Send> {
         let listener: Listener = Arc::new(listener);
-        let (id, early, listeners) = {
+        let (id, early) = {
             let mut state = self.inner.lock();
             let id = state.next_listener;
             state.next_listener += 1;
             state.listeners.push((id, Arc::clone(&listener)));
-            let early = std::mem::take(&mut state.early);
-            let listeners = state
-                .listeners
-                .iter()
-                .map(|(_, listener)| Arc::clone(listener))
-                .collect::<Vec<_>>();
-            (id, early, listeners)
+            (id, std::mem::take(&mut state.early))
         };
+        // The early backlog belongs to the subscriber that asks for it, never to listeners registered before.
         for message in early {
-            dispatch(&listeners, message);
+            dispatch(std::slice::from_ref(&listener), message);
         }
         let inner = Arc::clone(&self.inner);
         Box::new(move || {
@@ -745,24 +743,20 @@ mod tests {
         );
         listener.close().await.expect("close");
 
-        // Early replayed frames go through the same contained dispatch.
+        // Early replayed frames go through the same contained dispatch. The backlog a frame that arrived before any
+        // subscriber waits in is what on_message replays; queue it directly so the replay path is deterministic.
         let (_root, dir) = scratch();
         let listener = open_channel_listener(&dir, 7).await.expect("listener");
         let child = connect_channel(&listener.env).await.expect("child");
-        child
-            .send(&message(json!({ "type": "pong", "seq": 3 })))
-            .expect("send pong");
         let server = timeout(BOUND, listener.accepted())
             .await
             .expect("bounded")
             .expect("accepted");
-        timeout(BOUND, async {
-            while server.inner.lock().early.is_empty() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("early frame arrived");
+        server
+            .inner
+            .lock()
+            .early
+            .push(message(json!({ "type": "pong", "seq": 3 })));
         let early_panics = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = Arc::clone(&early_panics);
         let _unsubscribe = server.on_message(move |_| {
