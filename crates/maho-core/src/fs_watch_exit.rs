@@ -19,11 +19,11 @@ pub fn watches_end_with_process() -> bool {
 }
 
 /// A file watcher whose close is skipped once the process is certain to exit.
-pub struct LeavableWatcher<W: 'static> {
+pub struct LeavableWatcher<W> {
     inner: Option<W>,
 }
 
-impl<W: 'static> LeavableWatcher<W> {
+impl<W> LeavableWatcher<W> {
     pub fn new(watcher: W) -> Self {
         Self {
             inner: Some(watcher),
@@ -60,7 +60,7 @@ impl<W> std::ops::DerefMut for LeavableWatcher<W> {
     }
 }
 
-impl<W: 'static> Drop for LeavableWatcher<W> {
+impl<W> Drop for LeavableWatcher<W> {
     fn drop(&mut self) {
         self.release(watches_end_with_process());
     }

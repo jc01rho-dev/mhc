@@ -778,8 +778,13 @@ impl WatchInner {
         };
         let rows = {
             let mut state = self.state();
+            if state.stopped {
+                drop(state);
+                close();
+                return Ok(vec![]);
+            }
             // `lost` ran between the answer and here, when there was nothing to report yet.
-            if !state.stopped && state.observers.get(&socket).map(|(own, _)| *own) != Some(token) {
+            if state.observers.get(&socket).map(|(own, _)| *own) != Some(token) {
                 return Err(failed(format!("{socket}: connection closed")));
             }
             state.hosts.insert(
@@ -1543,6 +1548,33 @@ mod tests {
             error.starts_with(&format!("Could not watch session abc: {socket}: ")),
             "{error}"
         );
+        subject.stop();
+    }
+
+    /// The production opener against a socket nothing serves: the missing endpoint is absent, so an
+    /// all-sessions watch starts with nothing to watch instead of failing on it.
+    #[tokio::test]
+    async fn an_absent_endpoint_is_not_an_error_for_an_all_sessions_watch() {
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("gone.sock").to_str().unwrap().to_owned();
+        let listed = socket.clone();
+        let subject = RpcMonitorWatch::new(RpcWatchOptions {
+            agent_dir: temp.path().into(),
+            target: RpcTarget::All,
+            events: RpcEvents::Kinds(vec!["session_status".into()]),
+            exclude: vec![],
+            endpoints: Some(Arc::new(move || -> BoxFuture<Vec<String>> {
+                let listed = listed.clone();
+                Box::pin(async move { vec![listed] })
+            })),
+            line: Arc::new(|_| {}),
+            checkpoint: None,
+            opener: None,
+            remote_source: None,
+            restored_from: None,
+            ended: None,
+        });
+        assert_eq!(subject.start().await, Ok(vec![]));
         subject.stop();
     }
 

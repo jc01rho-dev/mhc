@@ -170,6 +170,7 @@ fn walk(
 ) -> Option<String> {
     let mut doubt = None;
     let mut tree: Vec<Process> = Vec::new();
+    let earlier = std::mem::take(refused);
     match Process::open(root) {
         Ok(process) => {
             if let Err(reason) = terminate(&process) {
@@ -180,7 +181,6 @@ fn walk(
         }
         Err(reason) => doubt = Some(reason),
     }
-    let earlier = std::mem::take(refused);
     for (pid, created) in earlier {
         if pid == root {
             continue;
@@ -283,7 +283,7 @@ mod tests {
         let (shell_pid, shell) = child_of(root.id());
         let (_, ping) = child_of(shell_pid);
         let refusing = |process: &Process| {
-            if process.created == ping.created {
+            if process.pid == ping.pid {
                 return Err("ending the process was refused".to_owned());
             }
             process.terminate()

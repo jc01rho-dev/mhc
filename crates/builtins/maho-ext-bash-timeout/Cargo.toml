@@ -13,5 +13,9 @@ maho-ext-prompt-preset = { path = "../maho-ext-prompt-preset" }
 maho-tools = { path = "../../maho-tools" }
 serde_json.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
+
 [lints]
 workspace = true
