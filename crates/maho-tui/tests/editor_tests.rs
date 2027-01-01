@@ -2008,6 +2008,38 @@ fn keeps_the_row_the_user_moved_to_when_the_final_at_list_replaces_the_partial()
 }
 
 #[test]
+fn keeps_the_row_the_user_moved_to_when_another_partial_list_replaces_the_first() {
+    let (mut editor, _host) = create_editor(30);
+    let partial = Rc::new(RefCell::new(None));
+    let finish = Rc::new(RefCell::new(None));
+    let asked_partial = Rc::new(RefCell::new(Vec::new()));
+    editor.set_autocomplete_provider(Rc::new(RefCell::new(PartialProvider {
+        partial: Rc::clone(&partial),
+        finish: Rc::clone(&finish),
+        asked_partial,
+    })));
+
+    editor.handle_editor_input("@");
+    editor.handle_editor_input("m");
+    editor.poll_autocomplete_at(after_debounce());
+    let sink = partial
+        .borrow_mut()
+        .take()
+        .expect("the request asks for partial lists");
+    sink(partial_suggest(&["@m-one.ts", "@m-two.ts"]));
+    editor.poll_autocomplete_at(after_debounce());
+    assert!(editor.is_showing_autocomplete());
+
+    // Move to the second row; another partial list then replaces the first.
+    editor.handle_editor_input("\x1b[B");
+    sink(partial_suggest(&["@m-top.ts", "@m-one.ts", "@m-two.ts"]));
+    editor.poll_autocomplete_at(after_debounce());
+    editor.handle_editor_input("\r");
+
+    assert_eq!(editor.get_text().trim(), "@m-two.ts");
+}
+
+#[test]
 fn asks_for_no_partial_list_when_tab_may_accept_the_only_match() {
     let (mut editor, _host) = create_editor(30);
     let partial = Rc::new(RefCell::new(None));

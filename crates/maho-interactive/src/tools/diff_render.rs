@@ -13,20 +13,28 @@ type HighlightContent = Box<dyn Fn(&str) -> String>;
 /// Highlighted line contents by language and content. A tool card renders its whole diff again on
 /// every rebuild (expand toggle, invalidation, execution start, result), and highlighting each
 /// line was most of that cost. Highlighting styles with the active theme, so the cache empties
-/// whenever another theme instance becomes active.
-static HIGHLIGHTED_CONTENTS: LazyLock<Mutex<BoundedCache<String, String>>> = LazyLock::new(|| {
-    Mutex::new(BoundedCache::new(BoundedCacheOptions {
-        name: "tool-diff.highlight".into(),
-        max_entries: 16_384,
-        max_bytes: 8 * 1024 * 1024,
-        max_entry_bytes: None,
-        ttl: None,
-        size_of: |key: &String, value: &String| (key.len() + value.len()) * 2,
-        same_value: |_, _| false,
-        on_evict: None,
-    }))
+/// whenever another theme instance becomes active. The theme identity and the cache share one
+/// lock so a parallel render under another theme can never mix its lines into the cache.
+struct HighlightCache {
+    theme_identity: Option<usize>,
+    entries: BoundedCache<String, String>,
+}
+
+static HIGHLIGHTED_CONTENTS: LazyLock<Mutex<HighlightCache>> = LazyLock::new(|| {
+    Mutex::new(HighlightCache {
+        theme_identity: None,
+        entries: BoundedCache::new(BoundedCacheOptions {
+            name: "tool-diff.highlight".into(),
+            max_entries: 16_384,
+            max_bytes: 8 * 1024 * 1024,
+            max_entry_bytes: None,
+            ttl: None,
+            size_of: |key: &String, value: &String| (key.len() + value.len()) * 2,
+            same_value: |_, _| false,
+            on_evict: None,
+        }),
+    })
 });
-static HIGHLIGHTED_CONTENTS_THEME: Mutex<Option<usize>> = Mutex::new(None);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiffKind {
@@ -103,18 +111,6 @@ fn content_highlighter(file_path: Option<&str>, theme: &Theme) -> HighlightConte
         return Box::new(replace_tabs);
     };
     let identity = theme.identity();
-    {
-        let mut cached_theme = HIGHLIGHTED_CONTENTS_THEME
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *cached_theme != Some(identity) {
-            HIGHLIGHTED_CONTENTS
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clear();
-            *cached_theme = Some(identity);
-        }
-    }
     // An unsupported language renders in one plain style, so every such language shares the empty prefix.
     let key_prefix = if supports_language(language) {
         format!("{language}\0")
@@ -130,15 +126,25 @@ fn content_highlighter(file_path: Option<&str>, theme: &Theme) -> HighlightConte
             let mut cache = HIGHLIGHTED_CONTENTS
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(cached) = cache.get(&key) {
+            if cache.theme_identity != Some(identity) {
+                cache.entries.clear();
+                cache.theme_identity = Some(identity);
+            }
+            if let Some(cached) = cache.entries.get(&key) {
                 return cached.clone();
             }
         }
         let highlighted = highlight_plain_content(&plain_content, language, &theme);
-        HIGHLIGHTED_CONTENTS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .set(key, highlighted.clone());
+        {
+            let mut cache = HIGHLIGHTED_CONTENTS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Another theme switched the cache while this line was highlighting: its colors are not
+            // this theme's, so only a matching cache stores the result.
+            if cache.theme_identity == Some(identity) {
+                cache.entries.set(key, highlighted.clone());
+            }
+        }
         highlighted
     })
 }

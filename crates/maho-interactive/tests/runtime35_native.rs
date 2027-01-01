@@ -1755,23 +1755,47 @@ fn long_session_working_row_animates_between_its_content_ticks() {
 #[test]
 fn pending_exploration_group_holds_the_frame_cadence_until_it_settles() {
     use maho_agent::types::AgentEvent;
+    use maho_interactive::tool_progress::tool_spinner_glyph;
     use maho_tui::tui::Component;
     let (mut mode, _directory) = native_mode();
+    let exploring_header = |mode: &mut maho_interactive::interactive_mode::InteractiveMode| {
+        mode.render(120)
+            .into_iter()
+            .map(|line| maho_tui::utils::strip_terminal_sequences(&line))
+            .find(|line| line.contains("Exploring"))
+            .expect("exploring header")
+    };
     mode.handle_event(&AgentEvent::ToolExecutionStart {
         parent_tool_call_id: None,
         tool_call_id: "exploring".into(),
         tool_name: "read".into(),
         args: serde_json::json!({ "path": "fixture.ts" }),
     });
-    mode.render(120);
+    let first = exploring_header(&mut mode);
+    assert!(
+        first.contains(tool_spinner_glyph(0)),
+        "the pending group draws its first frame: {first:?}"
+    );
     assert!(
         mode.frame_is_animating(),
         "a pending exploration spinner keeps the frame cadence"
     );
     mode.tick(80.0);
+    let second = exploring_header(&mut mode);
+    assert!(
+        second.contains(tool_spinner_glyph(1)),
+        "the tick advances the spinner to its next frame: {second:?}"
+    );
+    assert_ne!(first, second, "the spinner moved on the tick");
     assert!(
         mode.frame_is_animating(),
         "the pending group still animates one spinner frame later"
+    );
+    mode.tick(160.0);
+    let third = exploring_header(&mut mode);
+    assert!(
+        third.contains(tool_spinner_glyph(2)),
+        "every further tick moves the spinner again: {third:?}"
     );
     mode.handle_event(&AgentEvent::ToolExecutionEnd {
         parent_tool_call_id: None,
@@ -1784,6 +1808,24 @@ fn pending_exploration_group_holds_the_frame_cadence_until_it_settles() {
     assert!(
         !mode.frame_is_animating(),
         "the settled group draws no spinner and asks for no more frames"
+    );
+
+    // A pending group that leaves the transcript stops holding the cadence on its own.
+    mode.handle_event(&AgentEvent::ToolExecutionStart {
+        parent_tool_call_id: None,
+        tool_call_id: "exploring-again".into(),
+        tool_name: "read".into(),
+        args: serde_json::json!({ "path": "fixture.ts" }),
+    });
+    mode.render(120);
+    assert!(
+        mode.frame_is_animating(),
+        "a second pending group holds the cadence"
+    );
+    mode.rebuild_history();
+    assert!(
+        !mode.frame_is_animating(),
+        "a rebuilt transcript drops the projected pending group and stops animating"
     );
 }
 

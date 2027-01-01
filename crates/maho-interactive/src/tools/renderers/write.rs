@@ -297,3 +297,131 @@ impl ToolRenderers for WriteRenderers {
         Some(Rc::new(RefCell::new(component)))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::{ColorMode, Theme};
+    use maho_tui::tui::Component;
+
+    fn context<'a>(args: &'a Value, args_complete: bool) -> ToolRenderContext<'a> {
+        ToolRenderContext {
+            args,
+            tool_call_id: "call-1",
+            cwd: "/tmp",
+            execution_started: false,
+            args_complete,
+            is_partial: true,
+            expanded: false,
+            show_images: false,
+            is_error: false,
+            has_result: false,
+            spinner_frame: None,
+            now_ms: 0.0,
+            invalidate: Rc::new(|| {}),
+        }
+    }
+
+    fn render_text(component: &RenderedComponent) -> String {
+        component.borrow_mut().render(80).join("\n")
+    }
+
+    #[test]
+    fn the_streaming_cache_keeps_the_theme_it_was_built_with() {
+        let dark = Theme::builtin("dark", ColorMode::Color256).expect("dark theme");
+        let light = Theme::builtin("light", ColorMode::Color256).expect("light theme");
+        let dark_cache = update_write_highlight_cache_incremental(
+            None,
+            Some("src/a.rs"),
+            "fn a() {}
+",
+            &dark,
+        )
+        .expect("cache");
+        assert_eq!(dark_cache.theme_identity, dark.identity());
+        // The same content under another theme is re-highlighted rather than kept.
+        let light_cache = update_write_highlight_cache_incremental(
+            Some(dark_cache.clone()),
+            Some("src/a.rs"),
+            "fn a() {}
+",
+            &light,
+        )
+        .expect("cache");
+        assert_eq!(light_cache.theme_identity, light.identity());
+        assert_ne!(
+            light_cache.highlighted_lines, dark_cache.highlighted_lines,
+            "the old theme colors are dropped, not reused"
+        );
+        // Growing content under the matching theme stays incremental over the rebuilt lines.
+        let grown = update_write_highlight_cache_incremental(
+            Some(light_cache.clone()),
+            Some("src/a.rs"),
+            "fn a() {}
+fn b() {}
+",
+            &light,
+        )
+        .expect("cache");
+        assert_eq!(grown.theme_identity, light.identity());
+        assert_eq!(grown.highlighted_lines.len(), 3);
+        assert_eq!(
+            grown.highlighted_lines[..2],
+            light_cache.highlighted_lines[..2],
+            "the rebuilt lines are the ones the later delta extends"
+        );
+    }
+
+    #[test]
+    fn switching_the_theme_rebuilds_the_streaming_highlight_cache() {
+        let dark = Theme::builtin("dark", ColorMode::Color256).expect("dark theme");
+        let light = Theme::builtin("light", ColorMode::Color256).expect("light theme");
+        let args = serde_json::json!({"file_path": "src/a.rs", "content": "fn a() {}\n"});
+        let mut renderer = WriteRenderers::default();
+        let dark_component = renderer
+            .render_call(&dark, &context(&args, false))
+            .expect("call");
+        let dark_cache = renderer.cache.as_ref().expect("streaming cache");
+        assert_eq!(dark_cache.theme_identity, dark.identity());
+        let dark_lines = dark_cache.highlighted_lines.clone();
+        assert!(!render_text(&dark_component).is_empty());
+
+        let light_component = renderer
+            .render_call(&light, &context(&args, false))
+            .expect("call");
+        let light_cache = renderer.cache.as_ref().expect("streaming cache");
+        assert_eq!(light_cache.theme_identity, light.identity());
+        assert_ne!(
+            light_cache.highlighted_lines, dark_lines,
+            "another theme re-highlights the streaming lines instead of reusing the old colors"
+        );
+        assert!(!render_text(&light_component).is_empty());
+    }
+
+    #[test]
+    fn complete_arguments_drop_the_streaming_highlight_cache_and_render_the_diff() {
+        let dark = Theme::builtin("dark", ColorMode::Color256).expect("dark theme");
+        let args = serde_json::json!({"file_path": "src/a.rs", "content": "fn a() {}\n"});
+        let mut renderer = WriteRenderers::default();
+        let _ = renderer
+            .render_call(&dark, &context(&args, false))
+            .expect("call");
+        assert!(
+            renderer.cache.is_some(),
+            "streaming arguments keep the highlight cache"
+        );
+
+        let complete = renderer
+            .render_call(&dark, &context(&args, true))
+            .expect("call");
+        assert!(
+            renderer.cache.is_none(),
+            "complete arguments drop the streaming highlight cache"
+        );
+        let text = maho_tui::utils::strip_terminal_sequences(&render_text(&complete));
+        assert!(
+            text.contains("1 fn a() {}"),
+            "the complete call renders through the diff view: {text:?}"
+        );
+    }
+}

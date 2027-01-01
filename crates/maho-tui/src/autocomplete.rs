@@ -1152,7 +1152,9 @@ impl CombinedAutocompleteProvider {
                 base_dir: base_dir.to_string(),
                 query: query.to_string(),
                 entries: deep.entries.clone(),
-                at,
+                // The reuse window counts from when the walk finished, so a long walk is still
+                // reusable right after it returns.
+                at: Instant::now(),
             });
         }
         // A walk that fails lists nothing; what was already offered stays.

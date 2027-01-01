@@ -1396,6 +1396,7 @@ fn recursive_at_walk_offers_the_first_match_of_a_long_walk() {
         );
         let signal = AutocompleteSignal::new();
         let (partial_sender, partial_receiver) = std::sync::mpsc::channel::<Vec<String>>();
+        let requested_at = std::time::Instant::now();
         let SuggestionRequest::Pending(receiver) = provider.request_suggestions_with_partial(
             &["@a.ts".to_string()],
             0,
@@ -1415,10 +1416,32 @@ fn recursive_at_walk_offers_the_first_match_of_a_long_walk() {
             panic!("the @ file search must run on a worker thread");
         };
         fd.await_started();
+        // No partial list before the partial-results delay passes, even with a shallow match.
+        let before_due =
+            std::time::Duration::from_millis(500).saturating_sub(requested_at.elapsed());
+        assert!(
+            matches!(
+                partial_receiver.recv_timeout(before_due),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ),
+            "no partial list arrives before the partial-results delay"
+        );
+        // Once the delay has passed, an entry the ranking drops does not count as something to show:
+        // the offer stays empty and waits for the next find.
+        let after_due =
+            std::time::Duration::from_millis(1300).saturating_sub(requested_at.elapsed());
+        assert!(
+            matches!(
+                partial_receiver.recv_timeout(after_due),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ),
+            "an unranked entry offers no empty partial list"
+        );
+
         fd.step();
         let partial = partial_receiver
             .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("the first match is offered while the walk goes on");
+            .expect("the first match is offered as soon as it arrives after the delay");
         assert_eq!(partial, vec!["@deep/a.ts".to_string()]);
 
         fd.step();
@@ -1434,6 +1457,79 @@ fn recursive_at_walk_offers_the_first_match_of_a_long_walk() {
         assert_eq!(values, vec!["@deep/a.ts", "@deep/data.ts"]);
         assert!(partial_receiver.try_recv().is_err());
     }
+}
+
+// A deep walk that fails lists nothing, so the entries it already offered must stay in the list.
+#[cfg(unix)]
+#[test]
+fn recursive_at_walk_keeps_offered_entries_when_the_deep_walk_fails() {
+    let root = temp_dir();
+    let base = root.path().join("cwd");
+    std::fs::create_dir_all(&base).expect("mkdir");
+    let call_log = root.path().join("calls");
+    let started = root.path().join("started");
+    let steps = root.path().join("steps");
+    std::fs::write(&call_log, "").expect("log");
+    for fifo in [&started, &steps] {
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(fifo)
+                .status()
+                .expect("mkfifo")
+                .success()
+        );
+    }
+    let walk_script = format!(
+        "exec 3<> '{}'\necho ready > '{}'\necho 'deep/a.ts'\nread _ <&3\nexit 1",
+        steps.display(),
+        started.display()
+    );
+    let path = fake_fd(root.path(), &call_log, &walk_script, "", "");
+    let fd = SteppedFd {
+        path,
+        started,
+        steps,
+    };
+    let mut provider =
+        CombinedAutocompleteProvider::new(vec![], &base.to_string_lossy(), Some(fd.path.clone()));
+    let signal = AutocompleteSignal::new();
+    let (partial_sender, partial_receiver) = std::sync::mpsc::channel::<Vec<String>>();
+    let SuggestionRequest::Pending(receiver) = provider.request_suggestions_with_partial(
+        &["@a.ts".to_string()],
+        0,
+        5,
+        false,
+        &signal,
+        Some(Box::new(move |suggestions| {
+            let _ = partial_sender.send(
+                suggestions
+                    .items
+                    .into_iter()
+                    .map(|item| item.value)
+                    .collect(),
+            );
+        })),
+    ) else {
+        panic!("the @ file search must run on a worker thread");
+    };
+    fd.await_started();
+    let partial = partial_receiver
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the find is offered after the partial-results delay");
+    assert_eq!(partial, vec!["@deep/a.ts".to_string()]);
+
+    fd.step();
+    let suggestions = receiver
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the failed walk still ends")
+        .expect("the offered entry stays in the final list");
+    let values: Vec<String> = suggestions
+        .items
+        .into_iter()
+        .map(|item| item.value)
+        .collect();
+    assert_eq!(values, vec!["@deep/a.ts".to_string()]);
+    assert!(partial_receiver.try_recv().is_err());
 }
 
 #[cfg(unix)]

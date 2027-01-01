@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 use std::fs::OpenOptions;
 use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
@@ -38,7 +39,14 @@ struct LockOwner {
     nonce: String,
 }
 
-fn read_lock_owner(lock_path: &str) -> io::Result<Option<LockOwner>> {
+/// The rotation lock's path for a log file: `<file>.rotate-lock`.
+fn lock_path_for(file_path: &Path) -> PathBuf {
+    let mut lock_path = file_path.as_os_str().to_owned();
+    lock_path.push(".rotate-lock");
+    PathBuf::from(lock_path)
+}
+
+fn read_lock_owner(lock_path: &Path) -> io::Result<Option<LockOwner>> {
     let text = match std::fs::read_to_string(lock_path) {
         Ok(text) => text,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -72,7 +80,7 @@ fn is_process_alive(pid: u64) -> bool {
 /// Clears a stale rotation lock only once its owner is gone (senpi#2981): a stale lock whose owner still runs belongs
 /// to a paused holder, and clearing it would let two processes rotate together. The owner is read again before the
 /// removal, so a fresh lock taken meanwhile survives. An ownerless lock (an older release) falls back to staleness.
-fn clear_stale_lock(lock_path: &str) -> io::Result<()> {
+fn clear_stale_lock(lock_path: &Path) -> io::Result<()> {
     let age = match std::fs::metadata(lock_path) {
         Ok(metadata) => metadata
             .modified()
@@ -118,6 +126,27 @@ fn private_mode(_path: &str) -> io::Result<()> {
 /// and stderr of this process and its children point at while the terminal UI runs; after a rename
 /// they would fill a file that nobody caps. The content moves to the generation and the log stays
 /// the same file, except for a line another process adds in between, which is lost.
+#[cfg(unix)]
+fn move_content(file_path: &str, generation: &str) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    // The generation holds the same private log content as the source, so it must never exist with
+    // the default umask mode: an existing file is tightened first and a new one is created 0o600.
+    if std::fs::metadata(generation).is_ok() {
+        private_mode(generation)?;
+    }
+    let mut source = std::fs::File::open(file_path)?;
+    let mut target = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(generation)?;
+    std::io::copy(&mut source, &mut target)?;
+    target.sync_all()?;
+    OpenOptions::new().write(true).open(file_path)?.set_len(0)
+}
+
+#[cfg(not(unix))]
 fn move_content(file_path: &str, generation: &str) -> io::Result<()> {
     std::fs::copy(file_path, generation)?;
     private_mode(generation)?;
@@ -125,7 +154,7 @@ fn move_content(file_path: &str, generation: &str) -> io::Result<()> {
 }
 
 fn rotate_log(file_path: &str, incoming_bytes: u64, max_bytes: u64) -> io::Result<()> {
-    let lock_path = format!("{file_path}.rotate-lock");
+    let lock_path = lock_path_for(Path::new(file_path));
     let nonce = uuid::Uuid::new_v4().to_string();
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -190,7 +219,7 @@ impl Drop for FinishRotation {
 
 /// Removes the rotation lock only while it still records our own nonce: another process may have
 /// cleared ours and taken a fresh one while we held it.
-fn clear_owned_lock(lock_path: &str, nonce: &str) -> io::Result<()> {
+fn clear_owned_lock(lock_path: &Path, nonce: &str) -> io::Result<()> {
     match read_lock_owner(lock_path) {
         Ok(Some(owner)) if owner.nonce == nonce => match std::fs::remove_file(lock_path) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
@@ -199,6 +228,50 @@ fn clear_owned_lock(lock_path: &str, nonce: &str) -> io::Result<()> {
         Ok(_) => Ok(()),
         Err(error) => Err(error),
     }
+}
+
+/// A held rotation lock, released when dropped.
+pub struct LogFileLock {
+    lock_path: PathBuf,
+    nonce: String,
+}
+
+impl Drop for LogFileLock {
+    fn drop(&mut self) {
+        let _ = clear_owned_lock(&self.lock_path, &self.nonce);
+    }
+}
+
+/// Takes the rotation lock for `file_path` without waiting: `Ok(None)` while another process holds
+/// it or a stale one is being cleared. A caller that rewrites the same log beside a rotation holds
+/// this so the two never interleave, and simply tries again later when it is busy.
+pub fn try_lock_log_file(file_path: &Path) -> io::Result<Option<LogFileLock>> {
+    let lock_path = lock_path_for(file_path);
+    let nonce = uuid::Uuid::new_v4().to_string();
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut lock = match options.open(&lock_path) {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            clear_stale_lock(&lock_path)?;
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    if let Err(error) = lock.write_all(format!("{}:{nonce}", std::process::id()).as_bytes()) {
+        drop(lock);
+        if matches!(read_lock_owner(&lock_path), Ok(None)) {
+            let _ = std::fs::remove_file(&lock_path);
+        }
+        return Err(error);
+    }
+    drop(lock);
+    Ok(Some(LogFileLock { lock_path, nonce }))
 }
 
 /// Schedules a rotation of `file_path` to `file_path.1` once appending `incoming_bytes` would pass `max_bytes`. The
@@ -338,12 +411,12 @@ mod tests {
         let other = format!("{}:{other_nonce}", std::process::id());
         let (_, lock) = locked_log(&dir, Some(&other), Duration::ZERO);
         let ours = uuid::Uuid::new_v4().to_string();
-        assert!(clear_owned_lock(&lock, &ours).is_ok());
+        assert!(clear_owned_lock(Path::new(&lock), &ours).is_ok());
         assert_eq!(
             std::fs::read_to_string(&lock).ok().as_deref(),
             Some(other.as_str())
         );
-        assert!(clear_owned_lock(&lock, &other_nonce).is_ok());
+        assert!(clear_owned_lock(Path::new(&lock), &other_nonce).is_ok());
         assert!(!std::path::Path::new(&lock).exists());
     }
 
@@ -383,6 +456,42 @@ mod tests {
             Some(owner.as_str())
         );
         assert!(!std::path::Path::new(&format!("{log}.1")).exists());
+    }
+
+    #[test]
+    fn the_log_lock_is_exclusive_and_released_on_drop() {
+        let Some(dir) = tempfile::tempdir().ok() else {
+            panic!("tempdir")
+        };
+        let log = dir.path().join("app.log");
+        let held = try_lock_log_file(&log).expect("lock").expect("first lock");
+        assert!(try_lock_log_file(&log).expect("try").is_none());
+        drop(held);
+        assert!(try_lock_log_file(&log).expect("try").is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rotated_generation_is_private_even_when_it_already_exists() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(dir) = tempfile::tempdir().ok() else {
+            panic!("tempdir")
+        };
+        let log = dir.path().join("app.log").to_string_lossy().into_owned();
+        let generation = format!("{log}.1");
+        assert!(std::fs::write(&log, "x".repeat(100)).is_ok());
+        assert!(std::fs::write(&generation, "old").is_ok());
+        assert!(
+            std::fs::set_permissions(&generation, std::fs::Permissions::from_mode(0o644)).is_ok()
+        );
+        assert!(rotate_log_if_needed(&log, 5, 10).is_ok());
+        settled_log_rotations();
+        assert_eq!(
+            std::fs::metadata(&generation)
+                .ok()
+                .map(|metadata| metadata.permissions().mode() & 0o777),
+            Some(0o600)
+        );
     }
 
     #[test]

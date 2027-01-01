@@ -44,6 +44,9 @@ maho-test-support = { path = "../maho-test-support", features = ["sdk"] }
 maho-ext-host = { path = "../maho-ext-host" }
 maho-ext-builtin-loose = { path = "../builtins/maho-ext-builtin-loose" }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { version = "=1.1.6", features = ["pty"] }
+
 [lints]
 workspace = true
 

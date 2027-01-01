@@ -79,8 +79,8 @@ mod native_output {
     struct Capture {
         stdout: Option<StdoutFdRedirect<StdoutSlot>>,
         stderr: Option<StderrFdRedirect<StderrSlot>>,
-        /// Dropping it ends the size checks.
-        _cap: Option<Sender<()>>,
+        /// Dropping it stops and joins the size checks.
+        cap: Option<RepeatingCheck>,
     }
 
     static CAPTURE: Mutex<Option<Capture>> = Mutex::new(None);
@@ -117,16 +117,19 @@ mod native_output {
         *capture = Some(Capture {
             stdout,
             stderr,
-            _cap: repeat_until_dropped(HIDDEN_OUTPUT_CAP_CHECK, move || {
+            cap: repeat_until_dropped(HIDDEN_OUTPUT_CAP_CHECK, move || {
                 // Best effort: a failed check is tried again at the next one.
                 let _ = cap_hidden_output_log(&capped, HIDDEN_OUTPUT_LOG_MAX_BYTES);
             }),
         });
     }
 
-    /// Puts both descriptors back; does nothing when they are.
+    /// Puts both descriptors back; does nothing when they are. The capture lock stays held until the
+    /// descriptors are back and the size checks have stopped, so no other thread can save a
+    /// redirected descriptor as the original.
     pub(super) fn restore() {
-        let Some(mut released) = capture().take() else {
+        let mut capture = capture();
+        let Some(mut released) = capture.take() else {
             return;
         };
         if let Some(stdout) = &mut released.stdout {
@@ -135,15 +138,32 @@ mod native_output {
         if let Some(stderr) = &mut released.stderr {
             stderr.restore();
         }
+        // Stops and joins the cap thread before the lock is released.
+        drop(released);
     }
 
-    /// Runs `work` every `period` on a thread of its own until the returned sender is dropped.
+    /// A repeating background check; dropping it stops the thread and joins it.
+    pub(super) struct RepeatingCheck {
+        stop: Option<Sender<()>>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for RepeatingCheck {
+        fn drop(&mut self) {
+            self.stop.take();
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    /// Runs `work` every `period` on a thread of its own until the returned check is dropped.
     pub(super) fn repeat_until_dropped(
         period: Duration,
         mut work: impl FnMut() + Send + 'static,
-    ) -> Option<Sender<()>> {
+    ) -> Option<RepeatingCheck> {
         let (running, stopped) = channel();
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("hidden-output-cap".to_owned())
             .spawn(move || {
                 while stopped.recv_timeout(period) == Err(RecvTimeoutError::Timeout) {
@@ -151,12 +171,23 @@ mod native_output {
                 }
             })
             .ok()?;
-        Some(running)
+        Some(RepeatingCheck {
+            stop: Some(running),
+            handle: Some(handle),
+        })
     }
 
     /// senpi `capHiddenOutputLog`: past `max_bytes` the log is cut back to its most recent tail behind
     /// one marker line. The descriptors on it append, so they go on at the new end. Returns whether it cut.
+    /// The rotation lock is taken first so a rotation and this rewrite never interleave; when another
+    /// holder has it, this round is skipped and the next check tries again.
     pub(super) fn cap_hidden_output_log(log: &Path, max_bytes: u64) -> io::Result<bool> {
+        let _lock = match maho_core::log_file_rotation::try_lock_log_file(log) {
+            Ok(Some(lock)) => lock,
+            Ok(None) => return Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
         let mut file = match OpenOptions::new().read(true).append(true).open(log) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
             opened => opened?,
@@ -371,5 +402,160 @@ mod native_output_tests {
         // The thread drops its end of the channel when it stops.
         let end = std::iter::repeat_with(|| checks.recv_timeout(limit)).find_map(Result::err);
         assert_eq!(end, Some(RecvTimeoutError::Disconnected));
+    }
+}
+
+/// The terminal stdout path: with fd 1 on a real PTY, the redirect keeps the renderer's writer on
+/// the terminal while native writes and children go to the debug log, and the saved terminal
+/// duplicate never leaks to a child.
+#[cfg(all(test, target_os = "linux"))]
+mod native_stdout_tty_tests {
+    use super::{
+        get_debug_log_path, native_output::*, restore_interactive_stderr,
+        take_over_interactive_stderr,
+    };
+    use maho_tui::{
+        fd_redirect::redirected_stdout_is_terminal,
+        process_stdio::{stdout_is_terminal, stdout_write},
+    };
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+    use std::{
+        ffi::OsStr,
+        fs::{File, OpenOptions},
+        io::{IsTerminal, Read, Write},
+        os::unix::ffi::OsStrExt,
+        path::Path,
+        process::{Command, Stdio},
+    };
+
+    const CHILD: &str = "MHC_NATIVE_STDOUT_TTY_TEST_CHILD";
+
+    fn is_child() -> bool {
+        std::env::var_os(CHILD).is_some()
+    }
+
+    fn open_pty_pair() -> (File, File) {
+        let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)
+            .expect("open PTY master");
+        grantpt(&master).expect("grant PTY slave");
+        unlockpt(&master).expect("unlock PTY slave");
+        let name = ptsname(&master, Vec::new()).expect("get PTY slave path");
+        let slave = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(Path::new(OsStr::from_bytes(name.as_bytes())))
+            .expect("open PTY slave");
+        (File::from(master), slave)
+    }
+
+    fn read_all(mut file: File) -> String {
+        let mut output = Vec::new();
+        let mut buffer = [0u8; 4096];
+        loop {
+            match file.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => output.extend_from_slice(&buffer[..read]),
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&output).into_owned()
+    }
+
+    fn run_child() {
+        let terminal = std::fs::read_link("/proc/self/fd/1")
+            .expect("stdout link")
+            .to_string_lossy()
+            .into_owned();
+        assert!(std::io::stdout().is_terminal(), "the child runs on a PTY");
+        assert!(stdout_is_terminal());
+        assert_eq!(redirected_stdout_is_terminal(), None);
+        println!("tty-before");
+
+        take_over_interactive_stderr();
+        assert!(
+            stdout_is_terminal(),
+            "the redirect keeps reporting a terminal stdout"
+        );
+        assert_eq!(redirected_stdout_is_terminal(), Some(true));
+
+        // Native fd 1 and inherited children go to the log; the renderer writer stays on screen.
+        std::io::stdout()
+            .write_all(b"native-hidden\n")
+            .expect("native write");
+        let status = Command::new("/bin/sh")
+            .args(["-c", "echo child-hidden-out"])
+            .status()
+            .expect("run sh");
+        assert!(status.success());
+        stdout_write("renderer-visible\n");
+
+        // The saved terminal duplicate is close-on-exec: no child inherits the terminal.
+        let listing = Command::new("/bin/sh")
+            .args(["-c", "for f in /proc/self/fd/*; do readlink \"$f\"; done"])
+            .output()
+            .expect("list child descriptors");
+        let descriptors = String::from_utf8_lossy(&listing.stdout);
+        assert!(
+            !descriptors.contains(&terminal),
+            "a child inherited the terminal {terminal}: {descriptors}"
+        );
+
+        // What std::io::stdout still buffers belongs to the log, so restoring flushes it there.
+        std::io::stdout()
+            .write_all(b"buffered-hidden")
+            .expect("buffered write");
+        restore_interactive_stderr();
+        assert!(stdout_is_terminal());
+        assert_eq!(redirected_stdout_is_terminal(), None);
+
+        // Native writes reach the terminal again once it is released.
+        std::io::stdout()
+            .write_all(b"tty-after\n")
+            .expect("native write after release");
+
+        let log = std::fs::read_to_string(get_debug_log_path()).expect("debug log");
+        for hidden in ["native-hidden", "child-hidden-out", "buffered-hidden"] {
+            assert!(log.contains(hidden), "{hidden}: {log}");
+        }
+        for visible in ["tty-before", "renderer-visible", "tty-after"] {
+            assert!(!log.contains(visible), "{visible}: {log}");
+        }
+    }
+
+    #[test]
+    fn native_stdout_goes_to_the_log_while_a_terminal_stays_the_renderers_target() {
+        if is_child() {
+            run_child();
+            return;
+        }
+        let (master, slave) = open_pty_pair();
+        let home = tempfile::tempdir().expect("home");
+        let (_, module) = module_path!().split_once("::").expect("module path");
+        let mut child = Command::new(std::env::current_exe().expect("test binary"))
+            .arg(format!(
+                "{module}::native_stdout_goes_to_the_log_while_a_terminal_stays_the_renderers_target"
+            ))
+            .args(["--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .env("HOME", home.path())
+            .env("MAHO_CODING_AGENT_DIR", home.path().join("agent"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(slave))
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn PTY child");
+        let mut stderr = child.stderr.take().expect("child stderr");
+        let status = child.wait().expect("wait for PTY child");
+        let rendered = read_all(master);
+        let mut errors = String::new();
+        let _ = stderr.read_to_string(&mut errors);
+        assert!(status.success(), "{rendered}\n{errors}");
+        for visible in ["tty-before", "renderer-visible", "tty-after"] {
+            assert!(rendered.contains(visible), "{visible}: {rendered}");
+        }
+        for hidden in ["native-hidden", "child-hidden-out", "buffered-hidden"] {
+            assert!(!rendered.contains(hidden), "{hidden}: {rendered}");
+        }
     }
 }

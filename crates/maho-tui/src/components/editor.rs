@@ -3094,9 +3094,21 @@ impl Editor {
         } else {
             AutocompleteState::Regular
         };
-        self.apply_autocomplete_suggestions(&partial, state, None);
+        // A row the user moved to in an earlier partial list stays selected when a later partial
+        // replaces the list; the default only follows the list while the user has not moved.
+        let chosen = in_flight
+            .partial_default
+            .as_ref()
+            .and_then(|partial_default| {
+                self.selected_autocomplete_item()
+                    .filter(|selected| selected.value != partial_default.value)
+            });
+        let user_moved = chosen.is_some();
+        self.apply_autocomplete_suggestions(&partial, state, chosen.as_ref());
         let default = self.selected_autocomplete_item();
-        if let Some(in_flight) = &mut self.autocomplete_in_flight {
+        if let Some(in_flight) = &mut self.autocomplete_in_flight
+            && !user_moved
+        {
             in_flight.partial_default = default;
         }
         self.tui.request_render();
