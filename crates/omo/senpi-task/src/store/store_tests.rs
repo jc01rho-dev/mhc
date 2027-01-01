@@ -168,20 +168,28 @@ fn forgetting_a_task_wakes_its_waiter_without_waiting_out_the_timeout() {
             ..record.clone()
         })
         .expect("commit");
-    let since = store.task_change_seq(&record.task_id);
     let waiter = store.clone();
     let (observed, observed_rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    let handle = std::thread::spawn(move || {
         observed
-            .send(waiter.wait_task_change("st_00000001", since, std::time::Duration::from_secs(30)))
+            .send(waiter.wait_task_change("st_00000001", 0, std::time::Duration::from_secs(30)))
             .expect("report wake");
     });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !store.waits_on(&record.task_id) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the waiter never parked on the task"
+        );
+        std::thread::yield_now();
+    }
     store.remove(&record.task_id).expect("remove");
     assert!(
         observed_rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("forget must end the wait")
     );
+    handle.join().expect("waiter thread");
 }
 
 /// A task forgotten between capturing the baseline and parking must end the wait at once rather
