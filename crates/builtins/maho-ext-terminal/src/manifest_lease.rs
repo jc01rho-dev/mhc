@@ -328,13 +328,15 @@ pub fn reclaim_lock_state(lock: &Path, probes: &mut LeaseProbes<'_>) -> std::io:
             LockState::Held(None)
         });
     };
-    // A matching per-boot identifier proves the same boot across a wall-clock step; a legacy
-    // record without one keeps the boot-instant rule, so a real reboot can never be read as the
-    // same boot (senpi#9680).
-    let same_boot_id = holder.boot_id.as_deref().is_some_and(|recorded| {
-        maho_support::process_probe::boot_id().as_deref() == Some(recorded)
-    });
-    let this_boot = same_boot_as_own(Some(holder.boot_at_ms)) || same_boot_id;
+    // The per-boot identifier decides whenever both sides have one, so a real reboot is never read
+    // as the same boot even if the boot instants land inside the tolerance; a legacy record
+    // without one keeps the boot-instant rule (senpi#9680).
+    let current_boot_id = maho_support::process_probe::boot_id();
+    let this_boot = match (holder.boot_id.as_deref(), current_boot_id.as_deref()) {
+        (Some(recorded), Some(current)) => recorded == current,
+        (Some(_), None) => false,
+        (None, _) => same_boot_as_own(Some(holder.boot_at_ms)),
+    };
     if holder.pid == f64::from(std::process::id()) {
         // Our own pid: held only by this very process, never by a crashed earlier one wearing it.
         return Ok(
@@ -503,9 +505,11 @@ pub fn classify_lease(
         // holder's start measured from its boot stays where the record has it (senpi#9680). Only a
         // matching per-boot identifier proves the same boot; a legacy record without one keeps the
         // one-sided rule so a real reboot is still read as reuse.
-        let same_boot = existing.boot_id.as_deref().is_some_and(|recorded_boot| {
-            maho_support::process_probe::boot_id().as_deref() == Some(recorded_boot)
-        });
+        let current_boot_id = maho_support::process_probe::boot_id();
+        let same_boot = match (existing.boot_id.as_deref(), current_boot_id.as_deref()) {
+            (Some(recorded_boot), Some(current)) => recorded_boot == current,
+            _ => false,
+        };
         let stepped = same_boot
             && existing.boot_at_ms.is_some_and(|boot| {
                 same_start_since_boot(recorded, boot, observed, own_boot_at_ms(true))
@@ -1740,6 +1744,46 @@ mod tests {
             boot_at_ms: Some(holder.boot_at_ms),
             process_started_at_ms: Some(recorded_start),
             acquired_at_ms: Some(recorded_start),
+            boot_id: holder.boot_id.clone(),
+        };
+        assert_eq!(
+            classify_lease(&lease, own_pid(), &mut probes).unwrap(),
+            LeaseClassification::Reused
+        );
+    }
+
+    /// senpi#9680: a mismatched per-boot identifier is decisive even when the boot instant and the
+    /// process start both match.
+    #[test]
+    fn a_record_with_a_different_boot_id_is_not_the_holder_even_when_the_boot_instant_matches() {
+        let holder = ReclaimLockHolder {
+            pid: 424_242.0,
+            boot_at_ms: process_boot_at_ms(None),
+            process_started_at_ms: HOLDER_START,
+            boot_id: Some("previous-boot".into()),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join("s.lease.lock");
+        let raw = serde_json::to_vec(&holder).unwrap();
+        std::fs::write(&lock_path, &raw).unwrap();
+        let mut is_process_alive = |_: f64| Ok::<_, std::io::Error>(true);
+        let mut read_process_start_ms = |_: f64| Some(HOLDER_START);
+        let mut probes = LeaseProbes {
+            is_process_alive: &mut is_process_alive,
+            read_process_start_ms: &mut read_process_start_ms,
+        };
+        assert_eq!(
+            reclaim_lock_state(&lock_path, &mut probes).unwrap(),
+            LockState::Stale(raw)
+        );
+        let lease = LeaseRecord {
+            v: Some(LEASE_RECORD_VERSION),
+            token: Some("holder-token".into()),
+            pid: holder.pid,
+            started_at_ms: HOLDER_START,
+            boot_at_ms: Some(holder.boot_at_ms),
+            process_started_at_ms: Some(HOLDER_START),
+            acquired_at_ms: Some(HOLDER_START),
             boot_id: holder.boot_id.clone(),
         };
         assert_eq!(

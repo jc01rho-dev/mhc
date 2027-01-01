@@ -530,13 +530,15 @@ pub(crate) async fn reclaim_lock_state(
             });
         }
     };
-    // A matching per-boot identifier proves the same boot across a wall-clock step; a legacy
-    // record without one keeps the boot-instant rule, so a real reboot can never be read as the
-    // same boot (senpi#9680).
-    let same_boot_id = holder.boot_id.as_deref().is_some_and(|recorded| {
-        maho_support::process_probe::boot_id().as_deref() == Some(recorded)
-    });
-    let this_boot = same_boot_as_own(holder.boot_at_ms, probes) || same_boot_id;
+    // The per-boot identifier decides whenever both sides have one, so a real reboot is never read
+    // as the same boot even if the boot instants land inside the tolerance; a legacy record
+    // without one keeps the boot-instant rule (senpi#9680).
+    let current_boot_id = maho_support::process_probe::boot_id();
+    let this_boot = match (holder.boot_id.as_deref(), current_boot_id.as_deref()) {
+        (Some(recorded), Some(current)) => recorded == current,
+        (Some(_), None) => false,
+        (None, _) => same_boot_as_own(holder.boot_at_ms, probes),
+    };
     let own = probes.own_identity();
     if holder.pid == own.pid {
         return Ok(
@@ -1134,6 +1136,58 @@ mod holder_tests {
         )?;
         assert!(
             live_session_holder_pids(&file, "session", &SameRelativeStartProbes)
+                .await?
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    /// senpi#9680: a mismatched per-boot identifier is decisive even when the boot instants and
+    /// the process start both match.
+    #[tokio::test]
+    async fn holder_with_a_different_boot_id_is_stale_even_when_the_boot_instant_matches()
+    -> Result<()> {
+        struct MatchingInstantProbes;
+        #[async_trait::async_trait]
+        impl ProcessProbes for MatchingInstantProbes {
+            fn own_identity(&self) -> RunnerIdentity {
+                RunnerIdentity {
+                    pid: 202,
+                    process_started_at_ms: 2_000_000,
+                }
+            }
+            fn boot_at_ms(&self) -> u64 {
+                100_000
+            }
+            fn own_boot_at_ms(&self, _fresh: bool) -> u64 {
+                100_000
+            }
+            fn now(&self) -> u64 {
+                2_000_000
+            }
+            fn pid_alive(&self, pid: u32) -> Result<bool> {
+                Ok(pid == 101)
+            }
+            fn delivery_group_alive(&self, _: u32) -> Result<bool> {
+                Ok(false)
+            }
+            async fn process_start_ms(&self, pid: u32) -> Result<Option<u64>> {
+                Ok((pid == 101).then_some(1_000_000))
+            }
+        }
+
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("session.jsonl");
+        let other_boot = Holder {
+            pid: 101,
+            boot_at_ms: 100_000,
+            process_started_at_ms: 1_000_000,
+            boot_id: Some("previous-boot".into()),
+        };
+        let _hold =
+            hold_session_file_with_identity(&file, "session", "/work", false, other_boot, 0, None)?;
+        assert!(
+            live_session_holder_pids(&file, "session", &MatchingInstantProbes)
                 .await?
                 .is_empty()
         );
