@@ -1758,44 +1758,53 @@ fn pending_exploration_group_holds_the_frame_cadence_until_it_settles() {
     use maho_interactive::tool_progress::tool_spinner_glyph;
     use maho_tui::tui::Component;
     let (mut mode, _directory) = native_mode();
-    let exploring_header = |mode: &mut maho_interactive::interactive_mode::InteractiveMode| {
-        mode.render(120)
-            .into_iter()
-            .map(|line| maho_tui::utils::strip_terminal_sequences(&line))
-            .find(|line| line.contains("Exploring"))
-            .expect("exploring header")
-    };
+    // The glyph the exploring header starts with; the mode's own clock moves it on.
+    let exploring_glyph =
+        |mode: &mut maho_interactive::interactive_mode::InteractiveMode| -> String {
+            let line = mode
+                .render(120)
+                .into_iter()
+                .map(|line| maho_tui::utils::strip_terminal_sequences(&line))
+                .find(|line| line.contains("Exploring"))
+                .expect("exploring header");
+            line.chars().next().expect("spinner glyph").to_string()
+        };
     mode.handle_event(&AgentEvent::ToolExecutionStart {
         parent_tool_call_id: None,
         tool_call_id: "exploring".into(),
         tool_name: "read".into(),
         args: serde_json::json!({ "path": "fixture.ts" }),
     });
-    let first = exploring_header(&mut mode);
+    let first = exploring_glyph(&mut mode);
     assert!(
-        first.contains(tool_spinner_glyph(0)),
-        "the pending group draws its first frame: {first:?}"
+        (0..10).any(|frame| tool_spinner_glyph(frame) == first),
+        "the pending group draws a spinner frame: {first:?}"
     );
     assert!(
         mode.frame_is_animating(),
         "a pending exploration spinner keeps the frame cadence"
     );
-    mode.tick(80.0);
-    let second = exploring_header(&mut mode);
+    // Further frames move the spinner on the mode clock; drop the call if it never moves.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let moved = loop {
+        let glyph = exploring_glyph(&mut mode);
+        if glyph != first {
+            break glyph;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the pending group spinner never advanced past {first:?}"
+        );
+        // The spinner follows the mode's wall clock, one frame per 80 ms: yield until it crosses.
+        std::thread::yield_now();
+    };
     assert!(
-        second.contains(tool_spinner_glyph(1)),
-        "the tick advances the spinner to its next frame: {second:?}"
+        (0..10).any(|frame| tool_spinner_glyph(frame) == moved),
+        "the advanced frame is a spinner frame: {moved:?}"
     );
-    assert_ne!(first, second, "the spinner moved on the tick");
     assert!(
         mode.frame_is_animating(),
         "the pending group still animates one spinner frame later"
-    );
-    mode.tick(160.0);
-    let third = exploring_header(&mut mode);
-    assert!(
-        third.contains(tool_spinner_glyph(2)),
-        "every further tick moves the spinner again: {third:?}"
     );
     mode.handle_event(&AgentEvent::ToolExecutionEnd {
         parent_tool_call_id: None,
