@@ -236,15 +236,23 @@ impl TeamMemberLivenessNotifier {
         }
     }
     /// A flushed delivery confirms the notice persisted (omo 21fd42d88): record its epoch now
-    /// instead of waiting for the next session-file marker check.
+    /// instead of waiting for the next session-file marker check. A delivery that came back after a
+    /// rejected one is not marked: that rejection left persistence unconfirmed, and the key stays
+    /// accounted so the notice is not queued again.
     pub fn acknowledge(self: &Arc<Self>, key: &str) {
-        let record = {
+        let (record, retried) = {
             let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.pending.get(key).cloned()
+            let Some(record) = state.pending.get(key).cloned() else {
+                return;
+            };
+            (record, state.retries.contains_key(key))
         };
-        let Some(record) = record else {
+        if retried {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.pending.remove(key);
+            state.retries.remove(key);
             return;
-        };
+        }
         (self.deps.mark_delivered)(&record);
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.pending.remove(key);
