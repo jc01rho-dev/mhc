@@ -3,7 +3,9 @@ use crate::{
     runtime::GoalRuntime,
     types::{Goal, GoalStatus},
 };
-use maho_ext_api::{ExtensionApi, ExtensionContext, ExtensionEvent, ExtensionFailure};
+use maho_ext_api::{
+    ExtensionApi, ExtensionContext, ExtensionEvent, ExtensionFailure, ExtensionFuture,
+};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -436,11 +438,7 @@ impl GoalDelivery {
     }
     /// Records the wait a turn's messages now stand in front of, so a restart still finds it past them
     /// (senpi dbe3480ea).
-    fn record_parked_wait(
-        &self,
-        ctx: &ExtensionContext,
-        goal: &Goal,
-    ) -> Result<(), ExtensionFailure> {
+    fn record_parked_wait(&self, goal: &Goal) -> Result<(), ExtensionFailure> {
         let data = {
             let monitor = self.runtime.monitor.lock().map_err(failure)?;
             let state = monitor.goal_wake_state();
@@ -520,9 +518,7 @@ impl GoalDelivery {
                                     .monitor
                                     .lock()
                                     .map_err(failure)?
-                                    .note_monitor_wake_admitted_for(
-                                        due.wait_look.then_some(due.delay_ms),
-                                    );
+                                    .note_monitor_wake_admitted();
                             }
                             let limit_wait = Self::is_provider_recovery_limit_wait(&ctx, due.path);
                             owner
@@ -543,10 +539,10 @@ impl GoalDelivery {
                     let owner = reports_weak.upgrade();
                     let ctx = reports_context.clone();
                     Box::pin(async move {
-                        if let Some(owner) = owner {
-                            owner.reconcile(&ctx).await?;
+                        match owner {
+                            Some(owner) => reconcile_after_report_grace(owner, ctx).await,
+                            None => Ok(()),
                         }
-                        Ok(())
                     })
                 }),
             )
@@ -877,8 +873,7 @@ impl GoalDelivery {
                                 &ctx.session_manager.get_branch(),
                                 &goal.id,
                             );
-                            self.backstop(ctx, goal, parked.and_then(|wait| wait.timer).as_ref())
-                                .await?;
+                            self.backstop(ctx, goal, parked.as_ref()).await?;
                         } else {
                             // senpi#4085: refused limit wakes ran no turn, so they are not part of the
                             // unattended loop this flood guard bounds; the newest refused wake instead
@@ -1034,7 +1029,7 @@ impl GoalDelivery {
                         self.backstop(ctx, goal, None).await?;
                         // The turn's messages follow the wait's own entry, so a restart would no longer find it
                         // (senpi dbe3480ea).
-                        self.record_parked_wait(ctx, goal)?;
+                        self.record_parked_wait(goal)?;
                     } else {
                         self.queue(ctx, goal, GoalContinuationPath::Immediate)
                             .await?;
@@ -1243,7 +1238,7 @@ impl GoalDelivery {
                     .monitor
                     .lock()
                     .map_err(failure)?
-                    .note_monitor_wake_admitted_for(due.wait_look.then_some(due.delay_ms));
+                    .note_monitor_wake_admitted();
             }
             let limit_wait = Self::is_provider_recovery_limit_wait(ctx, due.path);
             let goal = due.goal.clone();
@@ -1255,6 +1250,17 @@ impl GoalDelivery {
 }
 fn failure(error: impl std::fmt::Display) -> ExtensionFailure {
     ExtensionFailure::new(error.to_string())
+}
+/// Runs the reconcile after a restored wait's report grace expired. Boxed so the reconcile future's
+/// `Send` check does not depend on the callback's own future (senpi dbe3480ea).
+fn reconcile_after_report_grace(
+    owner: Arc<GoalDelivery>,
+    ctx: ExtensionContext,
+) -> ExtensionFuture<'static, ()> {
+    Box::pin(async move {
+        owner.reconcile(&ctx).await?;
+        Ok(())
+    })
 }
 /// The newest part of the branch the `agent_end` checks read: back to the newest user message,
 /// where the deadline-stop and repeated-stall scans stop, and, with `todo_state`, back to the

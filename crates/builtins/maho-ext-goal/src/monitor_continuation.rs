@@ -473,6 +473,13 @@ impl MonitorAwareGoalContinuation {
         }
         let timed_look =
             timer.kind == GoalWaitKind::Monitor && !timer.drain_fire && !self.question_pending();
+        let delay_ms = schedule
+            .as_ref()
+            .map_or(timer.total_ms, |schedule| schedule.delay_ms);
+        if timed_look {
+            // The next turn answers this timed re-check: its reply may move the quiet wait to the next step.
+            self.answering_wait_check_ms = Some(delay_ms);
+        }
         Some(DueGoalContinuation {
             goal: goal.clone(),
             path: match timer.kind {
@@ -482,9 +489,7 @@ impl MonitorAwareGoalContinuation {
                 }
                 GoalWaitKind::UserGrace => crate::continuation::GoalContinuationPath::UserGrace,
             },
-            delay_ms: schedule
-                .as_ref()
-                .map_or(timer.total_ms, |schedule| schedule.delay_ms),
+            delay_ms,
             schedule,
             waited_ms,
             drain_fire: timer.drain_fire,
@@ -631,9 +636,19 @@ impl MonitorAwareGoalContinuation {
         // instead of scheduled (senpi d5c7a6d8b).
         if self.policy_suppresses_monitor() {
             self.park_requested_monitor();
+            self.watch_channels(now);
             return None;
         }
-        self.schedule_monitor_wait(goal, parked, now, backstop_seconds, question_idle_ms, cache)
+        let schedule = self.schedule_monitor_wait(
+            goal,
+            parked,
+            now,
+            backstop_seconds,
+            question_idle_ms,
+            cache,
+        );
+        self.watch_channels(now);
+        schedule
     }
     /// The wait on a live wake source that is not a question: the configured period, or one that grows
     /// while it is quiet (senpi dbe3480ea).
@@ -735,6 +750,7 @@ impl MonitorAwareGoalContinuation {
         }
         if self.policy_suppresses_monitor() {
             self.park_requested_monitor();
+            self.watch_channels(now);
             return (true, None);
         }
         let schedule = self.schedule_monitor_wait(
@@ -949,13 +965,6 @@ impl MonitorAwareGoalContinuation {
     /// Marks that the next turn answers an admitted monitor-delayed continuation (senpi#5160).
     pub fn note_monitor_wake_admitted(&mut self) {
         self.awaiting_monitor_wake_reply = true;
-    }
-    /// The same, and how long the wait the timed look answers was scheduled for (senpi dbe3480ea).
-    pub fn note_monitor_wake_admitted_for(&mut self, wait_look_delay_ms: Option<f64>) {
-        self.awaiting_monitor_wake_reply = true;
-        if let Some(delay_ms) = wait_look_delay_ms {
-            self.answering_wait_check_ms = Some(delay_ms);
-        }
     }
     /// A wake-source drain resets the idle count and clears the waiting-for-a-wake flag (senpi#5160).
     pub fn note_wake_drain(&mut self) {

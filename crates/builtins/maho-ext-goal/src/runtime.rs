@@ -471,6 +471,12 @@ impl GoalRuntime {
                                 .any(crate::continuation::is_monitor_notification);
                         monitor.awaiting_monitor_wake_reply = false;
                         let checked_after_ms = monitor.take_answering_wait_check_ms();
+                        // Only a turn that answered a monitor wake is a re-check of the wait.
+                        let checked_after_ms = if answered_monitor_wake {
+                            checked_after_ms
+                        } else {
+                            None
+                        };
                         monitor.record_assistant_output(
                             &crate::lifecycle_helpers::last_assistant_text(messages),
                             used_tools,
