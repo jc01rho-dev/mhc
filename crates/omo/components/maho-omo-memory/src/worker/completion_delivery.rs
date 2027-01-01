@@ -87,6 +87,7 @@ pub fn consume_pending_reflection_completions(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(ArtifactError::Io(error).into()),
     };
+    let pending_by_name = super::health::cached_pending_by_name(dir);
     let mut names = Vec::new();
     for entry in entries {
         let entry = entry.map_err(ArtifactError::Io)?;
@@ -97,6 +98,14 @@ pub fn consume_pending_reflection_completions(
     names.sort();
     let mut pending: Vec<_> = names
         .iter()
+        // One the health reader cannot read is still tried here, such as an outcome a newer version wrote.
+        .filter(|path| {
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            pending_by_name.get(&name) != Some(&false)
+        })
         .filter_map(|path| read_completion_record(path))
         .filter(|record| {
             record.identity == identity && record.delivery.status == DeliveryStatus::Pending
@@ -524,5 +533,27 @@ mod tests {
         let mut empty = record("run-empty", "agent-test", "2026-08-16T12:00:00.000Z");
         empty.outcome = "no_changes".into();
         assert!(render_reflection_completion_spec(&empty).is_none());
+    }
+
+    #[test]
+    fn a_pending_record_whose_outcome_health_does_not_know_is_still_delivered() {
+        let root = tempfile::tempdir().unwrap();
+        let mut unknown = record("run-postponed", "agent-test", "2026-08-16T12:00:00.000Z");
+        unknown.outcome = "postponed".into();
+        write_completion_record(root.path(), &unknown).unwrap();
+        let mut live = Live::default();
+
+        consume_pending_reflection_completions(
+            root.path(),
+            "agent-test",
+            &mut live,
+            parsed_time("2026-08-16T13:00:00.000Z").unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(live.entries.len(), 1);
+        assert_eq!(live.entries[0].0, REFLECTION_COMPLETION_ENTRY_TYPE);
+        assert_eq!(live.entries[0].1["runId"], "run-postponed");
+        assert_eq!(live.entries[0].1["outcome"], "postponed");
     }
 }

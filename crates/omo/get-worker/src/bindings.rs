@@ -311,7 +311,7 @@ pub struct FetchError {
     pub message: String,
 }
 
-/// The outbound `fetch` seam used by the npm dist-tag fallback and the rollup query.
+/// The outbound `fetch` seam used by the rollup query.
 pub trait HttpFetcher {
     fn fetch(&self, request: FetchRequest) -> Result<FetchResponse, FetchError>;
 }

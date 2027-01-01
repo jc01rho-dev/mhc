@@ -70,6 +70,7 @@ impl Fixture {
             target_cwd: &self.receiver,
             ledger: &self.ledger,
             session_dir: Some(&self.receiver),
+            sessions_root: None,
             from: Some("sender"),
             read_identity: Some(&identity),
         })
@@ -202,6 +203,7 @@ async fn import_fault_boundaries_reconcile_from_file_and_never_land_twice() {
                 target_cwd: &other,
                 ledger: &f.ledger,
                 session_dir: Some(&other),
+                sessions_root: None,
                 from: None,
                 read_identity: Some(&identity)
             })
@@ -616,6 +618,7 @@ async fn payload_changed_after_verification_never_reaches_receiver_state() {
         target_cwd: &f.receiver,
         ledger: &f.ledger,
         session_dir: Some(&f.receiver),
+        sessions_root: None,
         from: None,
         read_identity: Some(&mutate),
     })
@@ -661,6 +664,7 @@ async fn a_never_readied_move_is_declined_chunk_without_ready_before_the_bundle_
             target_cwd: &f.receiver,
             ledger: &never_readied,
             session_dir: Some(&f.receiver),
+            sessions_root: None,
             from: None,
             read_identity: Some(reader),
         })
@@ -829,6 +833,7 @@ async fn prepare_naming(
             session_id: "s1",
             session_file_name: "session.jsonl",
             session_dir,
+            sessions_root: None,
         }),
     })
     .await
@@ -843,10 +848,99 @@ async fn import_into(f: &Fixture, landing_dir: &Path) -> Result<PathBuf, String>
         target_cwd: &f.receiver,
         ledger: &ledger,
         session_dir: Some(landing_dir),
+        sessions_root: None,
         from: Some("sender"),
         read_identity: Some(&identity),
     })
     .await
+}
+
+/// senpi#10114: an id a writable session file in any project's folder already carries is refused
+/// `move_target_occupied`, even when the landing file's own name does not show it; a sealed copy does not refuse.
+#[tokio::test]
+async fn refuse_second_session_refuses_an_id_another_project_folder_carries() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let sessions_root = root.path().join("sessions");
+    let other_project = sessions_root.join("--other--");
+    let landing_dir = sessions_root.join("--target--");
+    std::fs::create_dir_all(&other_project).expect("other project");
+    std::fs::create_dir_all(&landing_dir).expect("landing dir");
+    let other = other_project.join("2026-01-01T00-00-00-000Z_dup.jsonl");
+    write_session_file(&other, "dup", None);
+    let target = landing_dir.join("session.jsonl");
+    let refused =
+        landing_occupied::refuse_second_session(&target, "dup", &landing_dir, Some(&sessions_root))
+            .await
+            .expect_err("a second session with the id is refused");
+    assert!(refused.contains("move_target_occupied"), "{refused}");
+    assert!(
+        refused.contains(&other.to_string_lossy().into_owned()),
+        "{refused}"
+    );
+    // The landing file itself is never a second session.
+    let own = landing_dir.join("2026-01-01T00-00-00-000Z_own.jsonl");
+    write_session_file(&own, "own", None);
+    landing_occupied::refuse_second_session(&own, "own", &landing_dir, Some(&sessions_root))
+        .await
+        .expect("the landing file itself does not refuse");
+    // A sealed copy of the id is not a writable session, so it does not refuse.
+    write_session_file(&other, "dup", Some("move-earlier"));
+    landing_occupied::refuse_second_session(&target, "dup", &landing_dir, Some(&sessions_root))
+        .await
+        .expect("a sealed copy does not refuse");
+}
+
+/// senpi#10114: both the prepare that names the session and the import look in every project's folder for a
+/// writable session carrying the bundle's id.
+#[tokio::test]
+async fn prepare_and_import_refuse_an_id_another_project_folder_carries() {
+    let f = Fixture::new().await;
+    let repo = f._root.path().join("checkout");
+    let repository = checkout_identity(&repo);
+    let sessions_root = f._root.path().join("sessions");
+    let other_project = sessions_root.join("--other--");
+    std::fs::create_dir_all(&other_project).expect("other project");
+    write_session_file(
+        &other_project.join("2026-01-01T00-00-00-000Z_s1.jsonl"),
+        "s1",
+        None,
+    );
+    let landing_dir = f._root.path().join("landing");
+    std::fs::create_dir_all(&landing_dir).expect("landing dir");
+    let prepare_ledger = MoveLedger::new(f._root.path().join("prepare-ledger"));
+    let refused = prepare::prepare_move(prepare::PrepareMoveOptions {
+        ledger: &prepare_ledger,
+        move_id: "m1",
+        cwd: Some(&repo),
+        repository: Some(&repository),
+        landing: Some(prepare::PrepareLanding {
+            session_id: "s1",
+            session_file_name: "session.jsonl",
+            session_dir: &landing_dir,
+            sessions_root: Some(&sessions_root),
+        }),
+    })
+    .await
+    .expect_err("prepare refuses a second session");
+    assert!(refused.contains("move_target_occupied"), "{refused}");
+    let import_ledger = MoveLedger::new(f._root.path().join("import-ledger"));
+    import_ledger.prepare("m1").await.expect("ready import");
+    let refused = import::import_moved_session(import::ImportMovedSessionOptions {
+        bundle_dir: &f.bundle,
+        target_cwd: &f.receiver,
+        ledger: &import_ledger,
+        session_dir: Some(&landing_dir),
+        sessions_root: Some(&sessions_root),
+        from: Some("sender"),
+        read_identity: Some(&identity),
+    })
+    .await
+    .expect_err("import refuses a second session");
+    assert!(refused.contains("move_target_occupied"), "{refused}");
+    assert!(
+        !landing_dir.join("session.jsonl").exists(),
+        "a refused import lands nothing"
+    );
 }
 
 #[tokio::test]

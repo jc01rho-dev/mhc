@@ -56,6 +56,13 @@ const DROPPING_LIBRARIES: [(&str, Toolkit); 8] = [
 /// Shared-object name prefixes of toolkits that dispatch sent events.
 const ACCEPTING_LIBRARIES: [&str; 4] = ["libXt.so", "libXm.so", "libtk8", "libtk9"];
 
+/// Window properties only GTK sets, for apps whose `WM_CLASS` is their own name.
+pub const GTK_PROPERTIES: [&str; 3] = [
+    "_GTK_APPLICATION_ID",
+    "_GTK_FRAME_EXTENTS",
+    "_GTK_THEME_VARIANT",
+];
+
 /// The filtering toolkit a raw `WM_CLASS` value names, if any.
 pub fn filtering_toolkit(wm_class: &[u8]) -> Option<Toolkit> {
     let class = String::from_utf8_lossy(wm_class).to_ascii_lowercase();

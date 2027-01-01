@@ -11,10 +11,16 @@ use crate::reasoning_level::split_reasoning_suffix;
 
 pub const DEFAULT_PROVIDER_ID: &str = "opencode";
 
-/// Unlike `parse_variant_from_model_id`, the `:level` suffix is tried first and a bare `:max`
-/// stays attached (no provider prefix at this point).
+/// Unlike `parse_variant_from_model_id`, the `:level` suffix is tried first, and a bare `:max`
+/// counts as a level: the provider prefix was already split off above, and the config schema
+/// itself writes `model:max` (omo d205115baa).
 fn parse_variant_from_model(raw_model: &str) -> ParsedVariant {
-    let parsed = split_reasoning_suffix(raw_model, SplitReasoningSuffixOptions::default());
+    let parsed = split_reasoning_suffix(
+        raw_model,
+        SplitReasoningSuffixOptions {
+            allow_max_suffix: Some(true),
+        },
+    );
     if parsed.level.is_some() {
         return ParsedVariant {
             model_id: parsed.base,
@@ -173,5 +179,60 @@ pub fn build_fallback_chain_from_models(
         None
     } else {
         Some(parsed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(providers: &[&str], model: &str, variant: Option<&str>) -> FallbackEntry {
+        FallbackEntry {
+            providers: providers
+                .iter()
+                .map(|provider| (*provider).to_owned())
+                .collect(),
+            model: model.to_owned(),
+            variant: variant.map(str::to_owned),
+            ..FallbackEntry::default()
+        }
+    }
+
+    /// omo d205115baa: `:max` is a reasoning level here too, with and without a provider prefix.
+    #[test]
+    fn parses_the_colon_level_suffix_with_and_without_a_provider_prefix() {
+        for level in ["low", "xhigh", "max"] {
+            let expected = entry(&["anthropic"], "claude-opus-5-6", Some(level));
+            assert_eq!(
+                parse_fallback_model_entry(
+                    &format!("anthropic/claude-opus-5-6:{level}"),
+                    None,
+                    DEFAULT_PROVIDER_ID,
+                ),
+                Some(expected.clone()),
+                "{level}"
+            );
+            assert_eq!(
+                parse_fallback_model_entry(
+                    &format!("claude-opus-5-6:{level}"),
+                    Some("anthropic"),
+                    DEFAULT_PROVIDER_ID,
+                ),
+                Some(expected),
+                "{level}"
+            );
+        }
+    }
+
+    #[test]
+    fn keeps_a_tag_that_is_not_a_reasoning_level_in_the_model_name() {
+        assert_eq!(
+            parse_fallback_model_entry(
+                "ollama/deepseek-v4.1-flash:1214",
+                None,
+                DEFAULT_PROVIDER_ID
+            ),
+            Some(entry(&["ollama"], "deepseek-v4.1-flash:1214", None))
+        );
     }
 }

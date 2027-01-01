@@ -33,8 +33,23 @@ static CAUSE_SHAPED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:[A-Z][A-Za-z]*(?:Error|Exception)|E[A-Z]{2,}|[Ee]rror|[Ww]arning|[Ff]atal)\b")
         .expect("valid cause pattern")
 });
+/// Supervisor logs may contain source or arbitrary startup output with no actual failure line.
+/// Unlike child detail, they must never fall back to that unstructured output or to a warning.
+static STRUCTURED_FAILURE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:[A-Z][A-Za-z]*(?:Error|Exception)|E[A-Z]{2,}|[Ee]rror|[Ff]atal):\s*\S")
+        .expect("valid structured failure pattern")
+});
 
 pub fn child_failure_cause(detail: Option<&str>) -> Option<String> {
+    failure_cause(detail, false)
+}
+
+/// The cause of a supervisor failure: only a structured error line counts, never a warning or bare output.
+pub fn supervisor_failure_cause(detail: Option<&str>) -> Option<String> {
+    failure_cause(detail, true)
+}
+
+fn failure_cause(detail: Option<&str>, structured_only: bool) -> Option<String> {
     let lines: Vec<String> = detail?
         .split('\n')
         .map(|line| {
@@ -43,10 +58,15 @@ pub fn child_failure_cause(detail: Option<&str>) -> Option<String> {
         })
         .filter(|line| !line.is_empty() && !MACHINERY.iter().any(|pattern| pattern.is_match(line)))
         .collect();
+    let pattern = if structured_only {
+        &*STRUCTURED_FAILURE
+    } else {
+        &*CAUSE_SHAPED
+    };
     let cause = lines
         .iter()
-        .find(|line| CAUSE_SHAPED.is_match(line))
-        .or_else(|| lines.first())?;
+        .find(|line| pattern.is_match(line))
+        .or_else(|| if structured_only { None } else { lines.first() })?;
     if cause.chars().count() <= FAILURE_CAUSE_MAX_CHARS {
         return Some(cause.clone());
     }
