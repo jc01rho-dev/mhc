@@ -34,20 +34,9 @@ pub use maho_agent::shell_lookup::{
 
 /// `isWslLauncherPath`: Windows' own launcher (`System32`, `Sysnative`) or the Store WSL app
 /// execution alias (`Microsoft\WindowsApps`), which runs the same legacy entry point and takes its
-/// command on stdin.
+/// command on stdin. Delegates to the one implementation in `maho_agent::shell_lookup`.
 fn is_legacy_wsl_bash_path(path: &str) -> bool {
-    let normalized = path.replace('/', "\\").to_lowercase();
-    let anchored = normalized
-        .as_bytes()
-        .first()
-        .is_some_and(u8::is_ascii_alphabetic)
-        && normalized.get(1..).is_some_and(|rest| {
-            matches!(
-                rest,
-                ":\\windows\\system32\\bash.exe" | ":\\windows\\sysnative\\bash.exe"
-            )
-        });
-    anchored || normalized.ends_with("\\microsoft\\windowsapps\\bash.exe")
+    is_wsl_launcher(path)
 }
 
 /// Classify a shell executable by its basename so non-bash shells get correct args.

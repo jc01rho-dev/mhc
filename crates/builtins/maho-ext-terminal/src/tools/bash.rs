@@ -1401,6 +1401,55 @@ mod tests {
         .unwrap();
         manager.lock().unwrap().teardown().unwrap();
     }
+    /// senpi#9454: a timeout whose stop lost track of the shell's programs says so.
+    #[tokio::test]
+    async fn a_timed_out_command_reports_programs_that_may_remain() {
+        let manager = Arc::new(Mutex::new(TerminalManager::default()));
+        let running = manager.clone();
+        let (sender, mut ready) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            execute_bash(
+                running,
+                ToolCall {
+                    id: "timeout-doubt",
+                    params: json!({"command":"stty -echo; sleep 30","timeout":1}),
+                    signal: Default::default(),
+                    on_update: Some(Arc::new(move |update| {
+                        sender.send(update).unwrap();
+                        Ok(())
+                    })),
+                    context: None,
+                },
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(15), async {
+            assert!(
+                ready.recv().await.unwrap().content.is_empty(),
+                "first update is the subscription marker"
+            );
+            let (pid, command) = {
+                let mut manager = manager.lock().unwrap();
+                let runtime = manager.get("bash_1").unwrap();
+                runtime.doubt_stop_for_test("listing the running programs failed");
+                (runtime.pid(), runtime.command.clone())
+            };
+            let result = task.await.unwrap().unwrap();
+            assert_eq!(result.is_error, Some(true));
+            let warning = format!(
+                "Programs it started may still be running: its shell (process id {}) was ended, but senpi could not look for the programs that shell started, or could not end them (listing the running programs failed). The command was: {command}",
+                pid.unwrap()
+            );
+            assert!(
+                result.content.iter().any(|part| part.text.contains(&warning)),
+                "missing programs-may-remain warning: {:?}",
+                result.content.iter().map(|part| part.text.clone()).collect::<Vec<_>>()
+            );
+        })
+        .await
+        .unwrap();
+        manager.lock().unwrap().teardown().unwrap();
+    }
     /// terminal-bash-abort.test.ts: a descendant that escaped the group kill (its own session)
     /// keeps the PTY slave open and chattering; abort and timeout must still release the tool.
     /// Linux only: `setsid` is a util-linux binary absent on macOS.

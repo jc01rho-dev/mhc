@@ -329,12 +329,18 @@ fn git_root(dir: &str) -> Option<&str> {
     (name.eq_ignore_ascii_case("cmd") || name.eq_ignore_ascii_case("bin")).then_some(root)
 }
 
-/// The `bash.exe` files Windows ships to start WSL.
+/// The `bash.exe` files Windows ships to start WSL: its own launcher (`System32`, `Sysnative`)
+/// or the Store WSL app execution alias (`Microsoft\WindowsApps`), which runs the same legacy
+/// entry point (senpi f25589123a, senpi#9822).
 pub fn is_wsl_launcher(path: &str) -> bool {
-    let normalized = path.replace('/', "\\").to_ascii_lowercase();
-    normalized.contains(r"\windows\system32\")
-        || normalized.contains(r"\windows\sysnative\")
-        || normalized.contains(r"\microsoft\windowsapps\")
+    let normalized = path
+        .strip_prefix(r"\\?\")
+        .unwrap_or(path)
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    normalized.contains(r"\windows\system32\bash.exe")
+        || normalized.contains(r"\windows\sysnative\bash.exe")
+        || normalized.ends_with(r"\microsoft\windowsapps\bash.exe")
 }
 
 #[cfg(test)]
@@ -602,6 +608,47 @@ mod tests {
         ] {
             assert!(!is_cygwin_shell_on(shell, true), "{shell}");
         }
+    }
+
+    /// senpi f25589123a, senpi#9822: the Store WSL alias is a WSL launcher like the ones Windows
+    /// ships, also behind an extended-length prefix; a real bash that only looks similar is not.
+    #[test]
+    fn the_store_wsl_alias_is_a_wsl_launcher() {
+        for launcher in [
+            r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\bash.exe",
+            r"C:/Users/me/AppData/Local/Microsoft/WindowsApps/bash.exe",
+            r"\\?\C:\Users\me\AppData\Local\Microsoft\WindowsApps\bash.exe",
+            SYSTEM32_BASH,
+            r"c:/windows/sysnative/bash.exe",
+        ] {
+            assert!(is_wsl_launcher(launcher), "{launcher}");
+        }
+        for real in [
+            r"C:\Program Files\Git\bin\bash.exe",
+            r"/bin/bash",
+            r"C:\Users\me\AppData\Local\Programs\Git\bin\bash.exe",
+        ] {
+            assert!(!is_wsl_launcher(real), "{real}");
+        }
+    }
+
+    /// A Store WSL alias on `PATH` before a real bash is skipped, and the real bash is chosen.
+    #[test]
+    fn a_store_alias_on_path_is_skipped_for_a_real_bash() {
+        let real = r"D:\msys64\usr\bin\bash.exe";
+        assert_eq!(
+            found(
+                &[(
+                    "PATH",
+                    r"C:\Users\me\AppData\Local\Microsoft\WindowsApps;D:\msys64\usr\bin"
+                )],
+                &[
+                    r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\bash.exe",
+                    real
+                ],
+            ),
+            Some((real.to_owned(), BashSource::Path))
+        );
     }
 
     #[test]

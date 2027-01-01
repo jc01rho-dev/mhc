@@ -292,21 +292,10 @@ fn path_exists(path: &str) -> bool {
 }
 
 /// `isWslLauncherPath(path)`: Windows' own launcher (`System32`, `Sysnative`) or the Store WSL app
-/// execution alias (`Microsoft\WindowsApps`), which runs the same legacy entry point.
+/// execution alias (`Microsoft\WindowsApps`), which runs the same legacy entry point. Delegates to
+/// the one implementation in [`crate::shell_lookup::is_wsl_launcher`].
 pub fn is_legacy_wsl_bash_path(path: &str) -> bool {
-    let normalized = path.replace('/', "\\").to_lowercase();
-    let bytes = normalized.as_bytes();
-    if bytes.len() < 4 || bytes[1] != b':' || bytes[2] != b'\\' {
-        return false;
-    }
-    if !(bytes[0].is_ascii_alphabetic()) {
-        return false;
-    }
-    let rest = &normalized[3..];
-    let rest = rest.strip_prefix("windows\\").unwrap_or(rest);
-    rest == "system32\\bash.exe"
-        || rest == "sysnative\\bash.exe"
-        || normalized.ends_with("\\microsoft\\windowsapps\\bash.exe")
+    crate::shell_lookup::is_wsl_launcher(path)
 }
 
 /// `ShellConfig`.
