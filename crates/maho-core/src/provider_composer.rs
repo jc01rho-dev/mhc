@@ -119,8 +119,25 @@ fn exact_catalog_window(id: &str) -> Option<u64> {
         .copied()
 }
 
-/// A models.json model's context window: what the user wrote, else what discovery advertised, else the catalog's
-/// own for that model or for the exact id; `None` when nothing names one (the caller falls back to 128000).
+/// GPT-6 Astra models, whose prompt budget senpi sets itself.
+static GPT_6_ASTRA_ID: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"^gpt-6(?:\.\d+)?-astra(?:-fast)?$")
+        .unwrap_or_else(|e| panic!("gpt-6 astra id pattern: {e}"))
+});
+
+/// senpi sets the prompt budget of GPT-6 Astra itself. What a router's model list says of it neither
+/// narrows nor widens that budget; a route that takes less states its limit when it refuses
+/// (`RouteInputLimits`).
+fn own_prompt_budget(id: &str) -> Option<u64> {
+    GPT_6_ASTRA_ID
+        .is_match(id)
+        .then(|| exact_catalog_window(id))
+        .flatten()
+}
+
+/// A models.json model's context window: what the user wrote, else GPT-6 Astra's own budget, else what
+/// discovery advertised, else the catalog's own for that model or for the exact id; `None` when nothing
+/// names one (the caller falls back to 128000).
 fn resolve_context_window(
     definition: &ModelsJsonModel,
     catalog_window: Option<u64>,
@@ -128,6 +145,7 @@ fn resolve_context_window(
     definition
         .context_window
         .map(|window| window as u64)
+        .or_else(|| own_prompt_budget(&definition.id))
         .or(definition.discovered_context_window)
         .or(catalog_window)
         .or_else(|| exact_catalog_window(&definition.id))
@@ -1344,6 +1362,32 @@ mod tests {
             [
                 "Unknown context size for proxy/nobody-has-this-model-id; using 128000 tokens. Set contextWindow in models.json."
             ]
+        );
+    }
+
+    /// senpi#10143: GPT-6 Astra models use senpi's own 600K budget on custom providers, whatever the
+    /// provider's model list says, unless the user sets contextWindow.
+    #[test]
+    fn gpt_6_astra_keeps_its_own_budget_over_the_providers_listing() {
+        let window = |entry: &str| {
+            let config = ModelConfig::parse(
+                &format!(
+                    r#"{{"providers":{{"codex":{{"api":"openai-completions","baseUrl":"http://router.test/v1","models":[{entry}]}}}}}}"#
+                ),
+                "memory",
+            );
+            compose_models("codex", &[], config.get_provider("codex"), None).expect("compose")[0]
+                .context_window
+        };
+        assert_eq!(
+            window(r#"{"id":"gpt-6.3-astra","discoveredContextWindow":272000}"#),
+            600_000
+        );
+        assert_eq!(
+            window(
+                r#"{"id":"gpt-6.3-astra","contextWindow":256000,"discoveredContextWindow":272000}"#
+            ),
+            256_000
         );
     }
 

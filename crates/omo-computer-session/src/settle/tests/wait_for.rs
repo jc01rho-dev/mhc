@@ -332,3 +332,383 @@ fn a_wait_for_a_window_outside_the_scope_is_refused_before_it_waits() {
         "the scope bind at open and the read admission; the wait never ran"
     );
 }
+
+/// A label that counts up is the same element: it is gone when it left, not at its first change.
+#[test]
+fn an_element_with_a_new_label_is_not_gone() {
+    let loading = |title: &str| {
+        json!({"role": "window", "title": "Untitled - Notes", "children": [{
+            "role": "button", "native_role": "AXButton", "native_id": "progress", "title": title,
+        }]})
+    };
+    let empty = || json!({"role": "window", "title": "Untitled - Notes", "children": []});
+    let timeline = json!([
+        {"t_ms": 1_100, "window": "101", "kind": "AXValueChanged"},
+        {"t_ms": 1_200, "window": "101", "kind": "AXValueChanged"},
+    ]);
+    for (last, outcome) in [
+        (loading("Loading 5%"), WaitOutcome::Timeout),
+        (empty(), WaitOutcome::Matched),
+    ] {
+        let mut rig = Rig::new(json!({
+            "ax": {"101": loading("Loading 3%"), "102": empty()},
+            "ax_versions": {"101": [loading("Loading 4%"), last]},
+            "ax_notification_timeline": timeline,
+        }));
+        let tree = rig
+            .session
+            .observe(params(json!({"target": "101"})))
+            .expect("observe")
+            .tree;
+        let tree = tree.expect("tree");
+        let line = tree
+            .lines()
+            .find(|line| line.contains("Loading"))
+            .expect("line");
+        let reference = line
+            .split("[ref=")
+            .nth(1)
+            .and_then(|rest| rest.split(']').next())
+            .expect("ref");
+        let result = rig
+            .session
+            .wait_for(params(json!({
+                "target": "101",
+                "predicate": {"ref": reference, "state": "gone"},
+                "timeout": 5000
+            })))
+            .expect("waitFor");
+        assert_eq!(result.outcome, outcome);
+    }
+}
+
+/// A lookalike that took the element's number is not the element the wait follows.
+#[test]
+fn a_wait_never_moves_to_a_lookalike() {
+    let button = |title: &str, object: Option<u64>, native_id: Option<&str>| {
+        let mut node = json!({"role": "button", "native_role": "AXButton", "title": title});
+        if let Some(object) = object {
+            node["object"] = json!(object);
+        }
+        if let Some(id) = native_id {
+            node["native_id"] = json!(id);
+        }
+        node
+    };
+    let window = |children: Vec<serde_json::Value>| json!({"role": "window", "title": "Untitled - Notes", "children": children});
+    let cases = [
+        (
+            "a twin",
+            window(vec![button("Loading 3%", None, Some("progress"))]),
+            window(vec![
+                button("Loading 4%", None, Some("progress")),
+                button("Loading 5%", None, Some("progress")),
+            ]),
+            WaitOutcome::Matched,
+        ),
+        (
+            "another native object",
+            window(vec![button("Loading 3%", Some(10), Some("progress"))]),
+            window(vec![button("Loading 4%", Some(11), Some("progress"))]),
+            WaitOutcome::Matched,
+        ),
+        (
+            // No object, native id or label difference: the evidence tuple re-identifies it as
+            // the same element, so a gone wait keeps waiting instead of calling it gone.
+            "an element re-identified by evidence is the element",
+            window(vec![button("Delete", None, None)]),
+            window(vec![button("Delete", None, None)]),
+            WaitOutcome::Timeout,
+        ),
+        (
+            "the same native object with a new label",
+            window(vec![button("Loading 3%", Some(10), Some("progress"))]),
+            window(vec![button("Loading 4%", Some(10), Some("progress"))]),
+            WaitOutcome::Timeout,
+        ),
+    ];
+    for (why, first, next, outcome) in cases {
+        let mut rig = Rig::new(json!({
+            "ax": {"101": first, "102": window(Vec::new())},
+            "ax_versions": {"101": [next]},
+        }));
+        let tree = rig
+            .session
+            .observe(params(json!({"target": "101"})))
+            .expect("observe")
+            .tree
+            .expect("tree");
+        let reference = tree
+            .lines()
+            .find(|line| line.contains("Loading") || line.contains("Delete"))
+            .and_then(|line| line.split("[ref=").nth(1))
+            .and_then(|rest| rest.split(']').next())
+            .expect("ref");
+        let result = rig
+            .session
+            .wait_for(params(json!({
+                "target": "101",
+                "predicate": {"ref": reference, "state": "gone"},
+                "timeout": 1000
+            })))
+            .expect("waitFor");
+        assert_eq!(result.outcome, outcome, "{why}");
+    }
+}
+
+/// A different-role element that took the element's number is a lookalike, not the element the
+/// wait follows: a visible/enabled wait must not match it, while a gone wait sees the element
+/// itself leave.
+#[test]
+fn a_different_role_element_that_took_the_number_is_not_the_element() {
+    let node = |role: &str, title: &str| {
+        json!({
+            "role": role,
+            "native_role": "AXButton",
+            "title": title,
+            "object": 10,
+        })
+    };
+    let window = |child: serde_json::Value| json!({"role": "window", "title": "Untitled - Notes", "children": [child]});
+    let cases = [
+        (
+            "a different role took the number",
+            "text",
+            "enabled",
+            WaitOutcome::Timeout,
+        ),
+        (
+            "the same role with a new label",
+            "button",
+            "enabled",
+            WaitOutcome::Matched,
+        ),
+        (
+            "a different role took the number (gone)",
+            "text",
+            "gone",
+            WaitOutcome::Matched,
+        ),
+    ];
+    for (why, role, state, outcome) in cases {
+        let mut rig = Rig::new(json!({
+            "ax": {
+                "101": window(node("button", "Loading 3%")),
+                "102": json!({"role": "window", "title": "Untitled - Notes", "children": []}),
+            },
+            "ax_versions": {"101": [window(node(role, "Loading 4%"))]},
+        }));
+        let tree = rig
+            .session
+            .observe(params(json!({"target": "101"})))
+            .expect("observe")
+            .tree
+            .expect("tree");
+        let reference = tree
+            .lines()
+            .find(|line| line.contains("Loading"))
+            .and_then(|line| line.split("[ref=").nth(1))
+            .and_then(|rest| rest.split(']').next())
+            .expect("ref");
+        let result = rig
+            .session
+            .wait_for(params(json!({
+                "target": "101",
+                "predicate": {"ref": reference, "state": state},
+                "timeout": 1000
+            })))
+            .expect("waitFor");
+        assert_eq!(result.outcome, outcome, "{why}");
+    }
+}
+
+/// The same native object that moved among its siblings and changed its label is still the
+/// element: a gone wait must not report it gone.
+#[test]
+fn a_same_object_that_moved_and_relabelled_is_not_gone() {
+    let button = |title: &str, object: Option<u64>| {
+        let mut node = json!({
+            "role": "button",
+            "native_role": "AXButton",
+            "native_id": "progress",
+            "title": title,
+        });
+        if let Some(object) = object {
+            node["object"] = json!(object);
+        }
+        node
+    };
+    let window = |children: Vec<serde_json::Value>| json!({"role": "window", "title": "Untitled - Notes", "children": children});
+    let mut rig = Rig::new(json!({
+        "ax": {
+            "101": window(vec![button("Loading 3%", Some(10))]),
+            "102": window(Vec::new()),
+        },
+        "ax_versions": {"101": [window(vec![
+            button("Inserted", None),
+            button("Loading 4%", Some(10)),
+        ])]},
+    }));
+    let tree = rig
+        .session
+        .observe(params(json!({"target": "101"})))
+        .expect("observe")
+        .tree
+        .expect("tree");
+    let reference = tree
+        .lines()
+        .find(|line| line.contains("Loading"))
+        .and_then(|line| line.split("[ref=").nth(1))
+        .and_then(|rest| rest.split(']').next())
+        .expect("ref");
+    let result = rig
+        .session
+        .wait_for(params(json!({
+            "target": "101",
+            "predicate": {"ref": reference, "state": "gone"},
+            "timeout": 1000
+        })))
+        .expect("waitFor");
+    assert_eq!(
+        result.outcome,
+        WaitOutcome::Timeout,
+        "the same native object stayed in the tree"
+    );
+}
+
+/// A partial observation cannot prove an element gone: a cut read is not a vanished element.
+#[test]
+fn a_gone_wait_is_not_matched_by_an_incomplete_observation() {
+    let target = json!({
+        "role": "window",
+        "title": "Untitled - Notes",
+        "children": [{"role": "button", "title": "Target"}],
+    });
+    let filler: Vec<_> = (0..2_100)
+        .map(|i| json!({"role": "button", "title": format!("F{i}")}))
+        .collect();
+    let dense = json!({"role": "window", "title": "Untitled - Notes", "children": filler});
+    let mut rig = Rig::new(json!({
+        "ax": {
+            "101": target,
+            "102": json!({"role": "window", "title": "Untitled - Notes", "children": []}),
+        },
+        "ax_versions": {"101": [dense]},
+    }));
+    let tree = rig
+        .session
+        .observe(params(json!({"target": "101"})))
+        .expect("observe")
+        .tree
+        .expect("tree");
+    let reference = tree
+        .lines()
+        .find(|line| line.contains("Target"))
+        .and_then(|line| line.split("[ref=").nth(1))
+        .and_then(|rest| rest.split(']').next())
+        .expect("ref");
+    let result = rig
+        .session
+        .wait_for(params(json!({
+            "target": "101",
+            "predicate": {"ref": reference, "state": "gone"},
+            "timeout": 1000
+        })))
+        .expect("waitFor");
+    assert_eq!(
+        result.outcome,
+        WaitOutcome::Timeout,
+        "an incomplete observation cannot prove the element gone"
+    );
+}
+
+/// An ambiguous reference is waited out, not refused; a refusal other than timeout or
+/// ambiguity is answered as the refusal it is.
+#[test]
+fn an_ambiguous_ref_keeps_waiting_and_other_refusals_are_answered() {
+    let send = || json!({"role": "button", "native_role": "AXButton", "title": "Send"});
+    let window = |children: Vec<serde_json::Value>| json!({"role": "window", "title": "Untitled - Notes", "children": children});
+    let mut ambiguous = Rig::new(json!({
+        "ax": {
+            "101": window(vec![send()]),
+            "102": window(Vec::new()),
+        },
+        "ax_versions": {"101": [window(vec![send(), send()])]},
+    }));
+    let tree = ambiguous
+        .session
+        .observe(params(json!({"target": "101"})))
+        .expect("observe")
+        .tree
+        .expect("tree");
+    let reference = tree
+        .lines()
+        .find(|line| line.contains("Send"))
+        .and_then(|line| line.split("[ref=").nth(1))
+        .and_then(|rest| rest.split(']').next())
+        .expect("ref");
+    let result = ambiguous
+        .session
+        .wait_for(params(json!({
+            "target": "101",
+            "predicate": {"ref": reference, "state": "gone"},
+            "timeout": 1000
+        })))
+        .expect("an ambiguous ref is waited out, not refused");
+    assert_eq!(result.outcome, WaitOutcome::Timeout);
+
+    let ok = || json!({"role": "button", "native_role": "AXButton", "title": "OK"});
+    let mut refused = Rig::new(json!({
+        "ax": {
+            "101": window(vec![ok(), ok()]),
+            "102": window(Vec::new()),
+        },
+        "ax_versions": {"101": [window(vec![send()])]},
+    }));
+    let tree = refused
+        .session
+        .observe(params(json!({"target": "101"})))
+        .expect("observe")
+        .tree
+        .expect("tree");
+    let reference = tree
+        .lines()
+        .find(|line| line.contains("OK"))
+        .and_then(|line| line.split("[ref=").nth(1))
+        .and_then(|rest| rest.split(']').next())
+        .expect("ref");
+    let refused = refused
+        .session
+        .wait_for(params(json!({
+            "target": "101",
+            "predicate": {"ref": reference, "state": "gone"},
+            "timeout": 1000
+        })))
+        .expect_err("a non-timeout refusal is answered");
+    assert_eq!(
+        (refused.refusal.code, refused.refusal.reason),
+        (
+            omo_computer_core::error::EngineCode::StaleRef,
+            Some(Reason::NotUniqueAtCapture)
+        )
+    );
+}
+
+/// The wait ends at its deadline while observer events keep coming.
+#[test]
+fn a_wait_ends_at_its_deadline_while_events_keep_coming() {
+    for predicate in [
+        json!({"text": "never"}),
+        json!({"window": {"state": "appeared", "title": "never"}}),
+    ] {
+        let mut rig = Rig::new(json!({}));
+        rig.flood();
+        let result = rig
+            .session
+            .wait_for(params(
+                json!({"target": "101", "predicate": predicate, "timeout": 1_000}),
+            ))
+            .expect("waitFor");
+        assert_eq!(result.outcome, WaitOutcome::Timeout, "{predicate}");
+    }
+}

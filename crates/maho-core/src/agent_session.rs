@@ -15712,13 +15712,18 @@ impl AgentSession {
         // A fixed-overhead refusal cannot be compacted away: retrying or compacting it would loop (senpi#8071).
         // A policy refusal is not an overflow either: the turn ends and the refused exchange leaves the
         // context (senpi#7989), so it never compacts.
-        !maho_ai::utils::overflow::is_non_recoverable_fixed_overhead_overflow(message)
-            && ((maho_ai::utils::overflow::is_context_overflow(
-                message,
-                Some(model.context_window),
-            ) && (same_model || current_context_needs_compaction))
-                || recoverable_length
-                || Self::is_cursor_payload_overflow(message))
+        let overflow =
+            !maho_ai::utils::overflow::is_non_recoverable_fixed_overhead_overflow(message)
+                && ((maho_ai::utils::overflow::is_context_overflow(
+                    message,
+                    Some(model.context_window),
+                ) && (same_model || current_context_needs_compaction))
+                    || recoverable_length
+                    || Self::is_cursor_payload_overflow(message));
+        if overflow && same_model && message.stop_reason == StopReason::Error {
+            self.learn_route_input_limit(&model, message.error_message.as_deref().unwrap_or(""));
+        }
+        overflow
     }
 
     /// senpi `_truncateAgentMessagesToLastUserTurn`.
@@ -16094,6 +16099,10 @@ impl AgentSession {
         let same_model = message.provider == model.provider
             && (message.model == model.id
                 || upstream_model_id.as_deref() == Some(message.model.as_str()));
+        if message.stop_reason == StopReason::Error && same_model {
+            self.learn_route_input_limit(&model, message.error_message.as_deref().unwrap_or(""));
+        }
+        let model = self.model();
         let settings = self.threshold_compaction_settings(&model)?;
         let current_context_needs_compaction = self
             .get_context_usage()
@@ -25688,6 +25697,41 @@ impl AgentSession {
             .info("cursor_context_window_observed", Some(&data));
     }
 
+    /// A refusal that names the route's limit sizes every later turn, so the route is not asked past it
+    /// again (senpi#10143).
+    fn learn_route_input_limit(&self, model: &Model, error_message: &str) {
+        let Some(limit) = maho_ai::utils::overflow::stated_input_limit(error_message) else {
+            return;
+        };
+        let previous = model.context_window;
+        let mut model = model.clone();
+        if !self
+            .model_runtime()
+            .route_input_limits()
+            .learn(&mut model, limit)
+        {
+            return;
+        }
+        let mut data = Map::new();
+        data.insert("provider".to_owned(), Value::String(model.provider.clone()));
+        data.insert("modelId".to_owned(), Value::String(model.id.clone()));
+        data.insert("previous".to_owned(), serde_json::json!(previous));
+        data.insert("limit".to_owned(), serde_json::json!(limit));
+        self.session_logger
+            .info("route_input_limit_learned", Some(&data));
+        self.agent.set_model(model);
+    }
+
+    /// Gives the live model the window its route takes, which another process may have learned.
+    fn apply_route_input_limit(&self) {
+        let mut model = self.model();
+        let before = model.context_window;
+        self.model_runtime().route_input_limits().apply(&mut model);
+        if model.context_window != before {
+            self.agent.set_model(model);
+        }
+    }
+
     /// Cursor request admission (upstream `_installAgentNextTurnRefresh` transformContext): per-result
     /// caps, then blanking the oldest tool result bodies while the history exceeds the window.
     fn admit_cursor_context(&self, transformed: Vec<AgentMessage>) -> Vec<AgentMessage> {
@@ -26241,6 +26285,7 @@ impl AgentSession {
                     // The idle path tokenizes the runtime messages in place; every provider request
                     // re-hydrates here so tokens never reach a model.
                     let messages = session.readable_request_messages(messages).await;
+                    session.apply_route_input_limit();
                     // Every provider request passes here, so a filled value is masked once more right before
                     // the model sees it, whatever route the message took to the transcript (senpi#7945). This
                     // runs after resident materialization, which can replace the messages from the store.
