@@ -192,15 +192,19 @@ fn exe(root: &Path, name: &str) -> PathBuf {
     root.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
 }
 
-/// Downloads, verifies and extracts the release into `workspace`, then validates the staged package.
+/// Downloads the release into the staging directory, then verifies, extracts and validates it there. The
+/// update lease and the staging directory move into the uninterruptible step: a cancelled caller neither
+/// removes the staging directory under an extraction still running nor releases the lease first.
 pub async fn stage(
     release: &Release,
-    workspace: &Path,
+    update: lease::UpdateLease,
+    staging: tempfile::TempDir,
     allow_unsigned: bool,
-) -> Result<PathBuf, String> {
+) -> Result<(lease::UpdateLease, tempfile::TempDir, PathBuf), String> {
     stage_with_key(
         release,
-        workspace,
+        update,
+        staging,
         allow_unsigned,
         signature::RELEASE_PUBKEY,
     )
@@ -209,31 +213,45 @@ pub async fn stage(
 
 async fn stage_with_key(
     release: &Release,
-    workspace: &Path,
+    update: lease::UpdateLease,
+    staging: tempfile::TempDir,
     allow_unsigned: bool,
     pubkey: Option<&str>,
-) -> Result<PathBuf, String> {
+) -> Result<(lease::UpdateLease, tempfile::TempDir, PathBuf), String> {
     if pubkey.is_none() {
         return Err(signature::SignatureError::NoTrustRoot.to_string());
     }
+    let workspace = staging.path().to_path_buf();
     let archive_path = workspace.join(&release.asset_name);
     let signature_text = download::verified_archive(release, &archive_path).await?;
     let (pubkey, version) = (pubkey.map(str::to_owned), release.version.clone());
     let extraction = workspace.join("extracted");
     let zipped = release.asset_name.ends_with(".zip");
     uninterrupted(move || async move {
-        signature::verify_archive(
-            pubkey.as_deref(),
-            &archive_path,
-            signature_text.as_deref(),
-            &version,
-            allow_unsigned,
-        )
-        .map_err(|error| error.to_string())?;
-        let candidate = archive::extract(&archive_path, &extraction, zipped)?;
-        manifest::validate(&candidate)?;
-        check_version(&exe(&candidate, "mhc"), &version).await?;
-        Ok(candidate)
+        let staged = async {
+            signature::verify_archive(
+                pubkey.as_deref(),
+                &archive_path,
+                signature_text.as_deref(),
+                &version,
+                allow_unsigned,
+            )
+            .map_err(|error| error.to_string())?;
+            let candidate = archive::extract(&archive_path, &extraction, zipped)?;
+            manifest::validate(&candidate)?;
+            check_version(&exe(&candidate, "mhc"), &version).await?;
+            Ok::<PathBuf, String>(candidate)
+        }
+        .await;
+        match staged {
+            Ok(candidate) => Ok((update, staging, candidate)),
+            Err(error) => {
+                // Clean the staging directory here, while the lease still keeps other updaters out.
+                let _ = staging.close();
+                drop(update);
+                Err(error)
+            }
+        }
     })
     .await
 }
@@ -568,7 +586,11 @@ pub(super) async fn refresh_launcher(root: &Path) -> Result<bool, String> {
         let current = || -> Result<PathBuf, String> {
             Ok(root.join("versions").join(pointer::read(&root)?.current))
         };
-        if has_launcher_of(&root, &current()?)? {
+        // A launcher that another updater briefly moved aside is not an error of this quick path.
+        if current()
+            .and_then(|package| has_launcher_of(&root, &package))
+            .unwrap_or(false)
+        {
             return Ok(false);
         }
         let _update = match lease::UpdateLease::acquire(&root) {
@@ -677,14 +699,7 @@ async fn install_locked(
         let (root, version) = (root.to_path_buf(), version.clone());
         blocking(move || prepare(&root, &version)).await?
     };
-    let candidate = match stage(release, staging.path(), allow_unsigned).await {
-        Ok(candidate) => candidate,
-        Err(error) => {
-            // Nothing is installed yet; the next update removes what this cannot.
-            let _ = blocking(move || staging.close().map_err(|error| error.to_string())).await;
-            return Err(error);
-        }
-    };
+    let (update, staging, candidate) = stage(release, update, staging, allow_unsigned).await?;
     activate(
         root.to_path_buf(),
         update,
@@ -1127,6 +1142,20 @@ mod tests {
         assert_eq!(restored.as_deref(), Some("0.9.0"));
         assert_eq!(pointer::read(root.path())?, old);
         resume.send(())?;
+        let ended = tokio::time::timeout(Duration::from_secs(20), publishes.recv()).await?;
+        assert_eq!(
+            ended, None,
+            "the cancelled update ends and drops its publisher"
+        );
+        let mut released = false;
+        for _ in 0..1000 {
+            if lease::UpdateLease::acquire(root.path()).is_ok() {
+                released = true;
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(released, "the cancelled update releases the lease");
         Ok(())
     }
 

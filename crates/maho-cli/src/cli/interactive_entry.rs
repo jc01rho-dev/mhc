@@ -166,6 +166,11 @@ impl InputWait {
     /// `None` when the input handle cannot be waited on; the loop then blocks in `pump`.
     fn new() -> Option<Self> {
         use std::os::windows::io::AsHandle;
+        // A redirected stdin, a pipe or NUL is no console input handle, and WaitForMultipleObjects
+        // reports it as signalled at once, which would turn every wait into a busy frame.
+        if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+            return None;
+        }
         Self::on(std::io::stdin().as_handle().try_clone_to_owned().ok()?)
     }
 
