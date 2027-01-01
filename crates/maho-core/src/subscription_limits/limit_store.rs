@@ -25,8 +25,12 @@ pub struct AccountLimits {
     pub provider: String,
     pub account: String,
     pub windows: Vec<LimitWindow>,
-    /// ISO time of the response that reported them.
+    /// ISO time of the last account reading, or of the model reading when there is no account window.
     pub reported_at: String,
+    /// ISO report time of each window whose own time differs from `reported_at`. A partial response updates only the
+    /// windows it names, so an older window kept beside them must not pass for as fresh as `reported_at` (senpi#6970).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_reported_at: Option<std::collections::BTreeMap<String, String>>,
     /// The plan the provider's usage endpoint names (`pro`, `max`, ...), when it names one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<String>,
@@ -148,6 +152,17 @@ impl SubscriptionLimitStore {
         } else {
             changed_at.clone()
         };
+        let named: std::collections::BTreeSet<&str> =
+            windows.iter().map(|window| window.id.as_str()).collect();
+        let window_reported_at = differing_times(
+            merged.iter().map(|window| window.id.as_str()),
+            &reported_at,
+            |id| match previous.as_ref() {
+                None => changed_at.clone(),
+                Some(_) if named.contains(id) => changed_at.clone(),
+                Some(previous) => window_time_of(&previous.limits, id),
+            },
+        );
         let plan = previous.as_ref().and_then(|p| p.limits.plan.clone());
         let error = if model_only {
             previous.as_ref().and_then(|p| p.limits.error.clone())
@@ -163,6 +178,7 @@ impl SubscriptionLimitStore {
             account: account.to_owned(),
             windows: merged,
             reported_at,
+            window_reported_at,
             plan,
             codex_plan_allowed: false,
             error,
@@ -217,6 +233,7 @@ impl SubscriptionLimitStore {
                         account: account.to_owned(),
                         windows: Vec::new(),
                         reported_at: reported_at.clone(),
+                        window_reported_at: None,
                         plan: None,
                         codex_plan_allowed: false,
                         error: None,
@@ -243,6 +260,7 @@ impl SubscriptionLimitStore {
                     account: account.to_owned(),
                     windows,
                     reported_at: reported_at.clone(),
+                    window_reported_at: None,
                     plan,
                     codex_plan_allowed,
                     error: None,
@@ -300,6 +318,21 @@ impl SubscriptionLimitStore {
                 None => merged.windows.push(window.clone()),
             }
         }
+        let taken: std::collections::BTreeSet<&str> =
+            newer.iter().map(|window| window.id.as_str()).collect();
+        let reported_at = merged.reported_at.clone();
+        let held_limits = &previous.limits;
+        merged.window_reported_at = differing_times(
+            merged.windows.iter().map(|window| window.id.as_str()),
+            &reported_at,
+            |id| {
+                if taken.contains(id) {
+                    at.to_owned()
+                } else {
+                    window_time_of(held_limits, id)
+                }
+            },
+        );
         note_times(&mut state, key, &newer, at);
         Some(merged)
     }
@@ -480,6 +513,29 @@ impl SubscriptionLimitStore {
     }
 }
 
+/// The ISO time a window was reported: its own time when it differs from the record's, else `reported_at`.
+fn window_time_of(limits: &AccountLimits, id: &str) -> String {
+    limits
+        .window_reported_at
+        .as_ref()
+        .and_then(|times| times.get(id))
+        .cloned()
+        .unwrap_or_else(|| limits.reported_at.clone())
+}
+
+/// `window_reported_at`: only the windows whose time is not the record's own, absent when none is.
+fn differing_times<'a>(
+    ids: impl Iterator<Item = &'a str>,
+    reported_at: &str,
+    time_of: impl Fn(&str) -> String,
+) -> Option<std::collections::BTreeMap<String, String>> {
+    let times: std::collections::BTreeMap<String, String> = ids
+        .map(|id| (id.to_owned(), time_of(id)))
+        .filter(|(_, time)| time != reported_at)
+        .collect();
+    (!times.is_empty()).then_some(times)
+}
+
 fn note_times(state: &mut StoreState, key: &(String, String), windows: &[LimitWindow], at: &str) {
     let times = state.window_times.entry(key.clone()).or_default();
     for window in windows {
@@ -560,6 +616,7 @@ fn combine_concurrent(a: &MirroredLimits, b: &MirroredLimits) -> MirroredLimits 
         return concurrent_record(
             a,
             newer.limits.windows.clone(),
+            newer.limits.window_reported_at.clone(),
             newer.limits.plan.clone(),
             error,
             newer.limits.reported_at.clone(),
@@ -577,10 +634,30 @@ fn combine_concurrent(a: &MirroredLimits, b: &MirroredLimits) -> MirroredLimits 
             None => windows.push(window.clone()),
         }
     }
+    let time_in = |record: &MirroredLimits, id: &str| -> Option<String> {
+        record
+            .limits
+            .windows
+            .iter()
+            .any(|window| window.id == id)
+            .then(|| window_time_of(&record.limits, id))
+    };
+    let window_reported_at = differing_times(
+        windows.iter().map(|window| window.id.as_str()),
+        &a.limits.reported_at,
+        |id| {
+            let first = time_in(a, id);
+            let second = time_in(b, id);
+            later(first.as_ref(), second.as_ref())
+                .cloned()
+                .unwrap_or_else(|| a.limits.reported_at.clone())
+        },
+    );
     let plan = later(a.limits.plan.as_ref(), b.limits.plan.as_ref()).cloned();
     concurrent_record(
         a,
         windows,
+        window_reported_at,
         plan,
         error,
         a.limits.reported_at.clone(),
@@ -601,6 +678,7 @@ fn later<'a, T: serde::Serialize>(x: Option<&'a T>, y: Option<&'a T>) -> Option<
 fn concurrent_record(
     a: &MirroredLimits,
     mut windows: Vec<LimitWindow>,
+    window_reported_at: Option<std::collections::BTreeMap<String, String>>,
     plan: Option<String>,
     error: Option<String>,
     reported_at: String,
@@ -616,6 +694,7 @@ fn concurrent_record(
             account: a.limits.account.clone(),
             windows,
             reported_at,
+            window_reported_at,
             plan,
             codex_plan_allowed,
             error,
@@ -845,6 +924,7 @@ mod tests {
                 account: "a".into(),
                 windows,
                 reported_at: reported_at.into(),
+                window_reported_at: None,
                 plan: None,
                 codex_plan_allowed: false,
                 error: error.map(str::to_owned),

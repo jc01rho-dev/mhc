@@ -1535,6 +1535,7 @@ mod tests {
             account: "shown".into(),
             windows: Vec::new(),
             reported_at: "2026-01-01T00:00:00Z".into(),
+            window_reported_at: None,
             plan: None,
             codex_plan_allowed: false,
             error: None,

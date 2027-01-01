@@ -309,6 +309,7 @@ mod tests {
                     resets_at: None,
                 }],
                 reported_at: "2026-10-30T00:00:00.000Z".into(),
+                window_reported_at: None,
                 plan: None,
                 codex_plan_allowed: false,
                 error: None,
