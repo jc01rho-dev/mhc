@@ -388,12 +388,18 @@ fn flushed_delivery_acknowledges_the_liveness_epoch() {
     let captured = callbacks.clone();
     let delivered_epochs = Arc::new(Mutex::new(Vec::<i64>::new()));
     let epochs = delivered_epochs.clone();
+    let was_delivered_epochs = delivered_epochs.clone();
     let notifier = create_team_member_liveness_notifier(TeamMemberLivenessDeps {
         deliver: Arc::new(move |_, _, callback| {
             captured.lock().expect("callbacks").push(callback);
             Ok(())
         }),
-        was_delivered: Arc::new(|_| false),
+        was_delivered: Arc::new(move |record| {
+            was_delivered_epochs
+                .lock()
+                .expect("epochs")
+                .contains(&record.notification.run_epoch)
+        }),
         mark_delivered: Arc::new(move |record| {
             epochs
                 .lock()

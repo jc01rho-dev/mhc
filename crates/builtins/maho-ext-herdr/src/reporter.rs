@@ -317,7 +317,11 @@ pub fn schedule_shared_poll(
         poll.ticks.push((id, tick));
         return SharedPollRegistration { key, id, in_flight };
     }
-    let task = tokio::spawn(run_shared_poll(key, period));
+    // Anchor the interval at creation time rather than at the spawned task's first poll.
+    let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    // A late wake (a stopped process, a slow report) re-runs once, not once per missed tick.
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let task = tokio::spawn(run_shared_poll(key, interval));
     polls.insert(
         key,
         SharedPoll {
@@ -333,10 +337,7 @@ pub fn schedule_shared_poll(
     }
 }
 
-async fn run_shared_poll(key: SharedPollKey, period: std::time::Duration) {
-    let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-    // A late wake (a stopped process, a slow report) re-runs once, not once per missed tick.
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+async fn run_shared_poll(key: SharedPollKey, mut interval: tokio::time::Interval) {
     loop {
         interval.tick().await;
         let ticks = {
