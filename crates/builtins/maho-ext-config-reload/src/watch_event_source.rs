@@ -681,7 +681,11 @@ fn notify_error_code(error: &notify::Error) -> Option<String> {
         _ => {}
     }
     let text = error.to_string();
-    let mut needles = vec![
+    #[cfg(unix)]
+    let os_error_needles = [("os error 28", "ENOSPC"), ("os error 24", "EMFILE")];
+    #[cfg(not(unix))]
+    let os_error_needles: [(&str, &str); 0] = [];
+    let needles = [
         ("ENOSPC", "ENOSPC"),
         ("No space left", "ENOSPC"),
         ("watch limit", "ENOSPC"),
@@ -689,9 +693,9 @@ fn notify_error_code(error: &notify::Error) -> Option<String> {
         ("Too many open files", "EMFILE"),
         ("ENOENT", "ENOENT"),
         ("No such file", "ENOENT"),
-    ];
-    #[cfg(unix)]
-    needles.extend([("os error 28", "ENOSPC"), ("os error 24", "EMFILE")]);
+    ]
+    .into_iter()
+    .chain(os_error_needles);
     for (needle, code) in needles {
         if text.contains(needle) {
             return Some(code.to_owned());
@@ -1429,7 +1433,7 @@ mod tests {
         let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
         let source = FsWatchEventSource::with_platform_factory(
             "win32",
-            Arc::new(move |_, _, listener| {
+            Arc::new(move |_, _, mut listener| {
                 listener(Err(notify::Error::new(notify::ErrorKind::MaxFilesWatch)));
                 Ok(Box::new(Handle {
                     dropped: dropped_tx.clone(),
