@@ -1,17 +1,147 @@
 //! Port of omo-senpi `components/js-kernel-guard/{index,prelude,no-eval-guidance}.test.ts`. The
 //! prelude runs in Bun, the eval kernel's runtime: against stand-in `process` objects as upstream
 //! does, and once against Bun's own `process`.
-use maho_ext_api::{
-    BeforeAgentStartEvent, BuildSystemPromptOptions, EventBus, EventKind, Extension, ExtensionApi,
-    ExtensionRuntime, ExtensionSessionProfile, LoadedExtension, SourceInfo, ToolExecutionMode,
-    ToolExposure,
-};
-use maho_omo_js_kernel_guard::{
-    JS_KERNEL_GUARD_TOOL_NAME, JsKernelGuardComponent,
-    no_eval_guidance::{NO_EVAL, append_no_eval_guidance},
-    prelude::{JS_KERNEL_GUARD_GLOBAL, PROCESS_EXIT_IN_CELL, js_kernel_guard_prelude_source},
-};
+use maho_ext_api::*;
 use serde_json::{Value, json};
+use std::{path::Path, sync::Arc};
+
+struct TestSession;
+
+impl ToolSessionManager for TestSession {
+    fn session_id(&self) -> &str {
+        "session"
+    }
+    fn session_file(&self) -> Option<&Path> {
+        None
+    }
+}
+
+impl SessionManager for TestSession {
+    fn get_entries(&self) -> Vec<SessionEntry> {
+        Vec::new()
+    }
+    fn get_branch(&self) -> Vec<SessionEntry> {
+        Vec::new()
+    }
+    fn get_leaf_id(&self) -> Option<String> {
+        None
+    }
+    fn get_session_name(&self) -> Option<String> {
+        None
+    }
+}
+
+struct TestRegistry;
+
+impl ModelRegistry for TestRegistry {
+    fn get_all(&self) -> Vec<Model> {
+        Vec::new()
+    }
+    fn get_available(&self) -> Vec<Model> {
+        Vec::new()
+    }
+    fn find(&self, _: &str, _: &str) -> Option<Model> {
+        None
+    }
+    fn has_configured_auth(&self, _: &Model) -> bool {
+        false
+    }
+    fn get_api_key_for_provider<'a>(&'a self, _: &'a str) -> ExtensionFuture<'a, Option<String>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+struct TestUi;
+
+impl ExtensionUi for TestUi {
+    fn select<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a [String],
+        _: ExtensionUiDialogOptions,
+    ) -> UiFuture<'a, Option<String>> {
+        Box::pin(async { None })
+    }
+    fn confirm<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: ExtensionUiDialogOptions,
+    ) -> UiFuture<'a, bool> {
+        Box::pin(async { false })
+    }
+    fn input<'a>(
+        &'a self,
+        _: &'a str,
+        _: Option<&'a str>,
+        _: ExtensionUiDialogOptions,
+    ) -> UiFuture<'a, Option<String>> {
+        Box::pin(async { None })
+    }
+    fn notify(&self, _: &str, _: NotificationType) {}
+    fn set_status(&self, _: &str, _: Option<&str>) {}
+    fn set_widget(&self, _: &str, _: Option<WidgetContent>, _: ExtensionWidgetOptions) {}
+    fn set_header(&self, _: Option<ComponentFactory>) {}
+    fn set_footer(&self, _: Option<ComponentFactory>) {}
+    fn set_title(&self, _: &str) {}
+    fn paste_to_editor(&self, _: &str) {}
+    fn set_editor_text(&self, _: &str) {}
+    fn get_editor_text(&self) -> String {
+        String::new()
+    }
+    fn custom(&self, _: ComponentFactory, _: CustomUiOptions) -> ExtensionFuture<'_, JsonValue> {
+        Box::pin(async { Err("UI not available".into()) })
+    }
+    fn theme(&self) -> Theme {
+        Theme::default()
+    }
+}
+
+fn context() -> ExtensionContext {
+    ExtensionContext {
+        ui: Arc::new(TestUi),
+        mode: ExtensionMode::Print,
+        has_ui: false,
+        cwd: "/tmp".into(),
+        agent_dir: "/tmp/agent".into(),
+        session_manager: Arc::new(TestSession),
+        model_registry: Arc::new(TestRegistry),
+        model: None,
+        thinking_level: None,
+        service_tier: None,
+        effective_service_tier: None,
+        scoped_models: Vec::new(),
+        goal_store_file: None,
+        loaded_extension_paths: Vec::new(),
+        signal: None,
+        steering_signal: None,
+        is_idle_fn: Arc::new(|| true),
+        wait_for_idle_fn: Arc::new(|| Box::pin(async {})),
+        is_project_trusted_fn: Arc::new(|| true),
+        is_compacting_fn: Arc::new(|| false),
+        get_system_prompt_fn: Arc::new(|| "base".into()),
+        get_system_prompt_options_fn: Arc::new(|| BuildSystemPromptOptions {
+            cwd: "/tmp".into(),
+            ..Default::default()
+        }),
+        registered_mcp_servers: Vec::new(),
+        update_tool_hook_status: None,
+        idle_coordinator: None,
+        logger: None,
+        defer_macrotask: None,
+        compaction_signal: Default::default(),
+    }
+}
+
+fn ready<F: std::future::Future>(future: F) -> F::Output {
+    let mut future = std::pin::pin!(future);
+    let waker = std::task::Waker::noop();
+    let mut context = std::task::Context::from_waker(waker);
+    match std::future::Future::poll(future.as_mut(), &mut context) {
+        std::task::Poll::Ready(output) => output,
+        std::task::Poll::Pending => panic!("the handler must finish without waiting"),
+    }
+}
 
 /// Runs `script` with Bun, `PRELUDE` and `GLOBAL` bound, and returns its exit code and printed JSON.
 fn run_in_bun(prelude: &str, script: &str) -> (Option<i32>, Value) {
@@ -117,6 +247,41 @@ fn the_component_registers_a_preview_safe_no_eval_guidance_hook() {
         api.registered.handler_options[&EventKind::BeforeAgentStart][0].preview_safe,
         "no-eval guidance hook must be preview-safe"
     );
+}
+
+#[test]
+fn the_registered_before_agent_start_handler_answers_with_and_without_guidance() {
+    let mut api = ExtensionApi::new(
+        LoadedExtension::new(
+            "js-kernel-guard",
+            "/workspace".into(),
+            SourceInfo::default(),
+        ),
+        ExtensionSessionProfile::default(),
+        EventBus::default(),
+        ExtensionRuntime::default(),
+    );
+    JsKernelGuardComponent.register(&mut api);
+    let handler = api.registered.handlers[&EventKind::BeforeAgentStart][0].clone();
+    let ctx = context();
+
+    let mut event =
+        ExtensionEvent::BeforeAgentStart(before_agent_start(&["js_kernel_guard"], "senpi base"));
+    let result = ready(handler(&mut event, &ctx)).expect("handler");
+    let EventResult::BeforeAgentStart(result) = result else {
+        panic!("expected a system prompt result");
+    };
+    assert_eq!(
+        result.system_prompt,
+        Some(format!("senpi base\n\n{NO_EVAL}"))
+    );
+
+    let mut event = ExtensionEvent::BeforeAgentStart(before_agent_start(
+        &["eval", "js_kernel_guard"],
+        "senpi base",
+    ));
+    let result = ready(handler(&mut event, &ctx)).expect("handler");
+    assert!(matches!(result, EventResult::None));
 }
 
 #[test]

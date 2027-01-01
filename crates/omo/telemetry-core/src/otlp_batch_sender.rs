@@ -124,19 +124,16 @@ impl BatchSender {
 
     // A pause longer than the cap means the clock was set back; it must not hold the spool for that long.
     fn is_paused(&self) -> bool {
-        let paused_until = self
-            .pause
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .paused_until;
-        if paused_until == 0 {
+        let mut pause = self.pause.lock().unwrap_or_else(PoisonError::into_inner);
+        if pause.paused_until == 0 {
             return false;
         }
         let now = (self.input.ctx.now_ms)();
-        if paused_until <= now {
+        if pause.paused_until <= now || pause.paused_until - now > MAX_OUTAGE_PAUSE_MS {
+            pause.paused_until = 0;
             return false;
         }
-        paused_until - now <= MAX_OUTAGE_PAUSE_MS
+        true
     }
 
     fn pending(&self) -> Vec<SpoolEntry> {
@@ -597,5 +594,132 @@ mod tests {
         assert_eq!(accepted.load(Ordering::SeqCst), 1);
         let names = spool_names(&dir);
         assert_eq!(names, vec![format!("batch-logs-{stuck}.otlp")]);
+    }
+
+    #[tokio::test]
+    async fn a_paused_timer_cycle_sends_nothing_and_a_clock_rollback_clears_the_pause() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = temp.path().join("spool");
+        let id = create_batch_id(1_000_000);
+        sealed_batch(&dir, &id, 4_242, &"a".repeat(32));
+        let now = Arc::new(AtomicU64::new(1_000_000));
+        let calls = Arc::new(AtomicU64::new(0));
+        let accepted = Arc::new(AtomicU64::new(0));
+        let sender = sender(
+            &dir,
+            Arc::clone(&now),
+            status_fetch(Arc::clone(&calls), |_| 500),
+            Arc::clone(&accepted),
+        );
+
+        sender.pump().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(sender.is_paused());
+
+        now.store(1_030_000, Ordering::SeqCst);
+        sender.next_cycle();
+        sender.pump().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        now.store(0, Ordering::SeqCst);
+        assert!(
+            !sender.is_paused(),
+            "a clock set back past the cap ends the pause"
+        );
+        now.store(1_050_000, Ordering::SeqCst);
+        assert!(
+            !sender.is_paused(),
+            "the rolled-back pause stays cleared inside its old window"
+        );
+        sender.next_cycle();
+        sender.pump().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn the_pause_caps_at_fifteen_minutes() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = temp.path().join("spool");
+        let id = create_batch_id(1_000_000);
+        sealed_batch(&dir, &id, 4_242, &"a".repeat(32));
+        let now = Arc::new(AtomicU64::new(1_000_000));
+        let calls = Arc::new(AtomicU64::new(0));
+        let accepted = Arc::new(AtomicU64::new(0));
+        let sender = sender(
+            &dir,
+            Arc::clone(&now),
+            status_fetch(Arc::clone(&calls), |_| 500),
+            Arc::clone(&accepted),
+        );
+
+        let mut now_ms = 1_000_000u64;
+        for (index, pause) in [60_000u64, 120_000, 240_000, 480_000, 900_000]
+            .into_iter()
+            .enumerate()
+        {
+            if index > 0 {
+                now.store(now_ms, Ordering::SeqCst);
+                sender.next_cycle();
+                sender.pump().await;
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), index as u64 + 1);
+            let paused_until = now_ms + pause;
+            now.store(paused_until - 1, Ordering::SeqCst);
+            assert!(sender.is_paused(), "failure {} keeps the pause", index + 1);
+            now.store(paused_until, Ordering::SeqCst);
+            assert!(
+                !sender.is_paused(),
+                "failure {} ends at {pause}ms",
+                index + 1
+            );
+            now_ms = paused_until;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rejected_batch_resets_the_outage_run_and_pause() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = temp.path().join("spool");
+        let stuck = create_batch_id(1_000_000);
+        let rejected = create_batch_id(1_001_000);
+        sealed_batch(&dir, &stuck, 4_242, &"a".repeat(32));
+        sealed_batch(&dir, &rejected, 4_243, &"b".repeat(32));
+        let now = Arc::new(AtomicU64::new(1_000_000));
+        let calls = Arc::new(AtomicU64::new(0));
+        let accepted = Arc::new(AtomicU64::new(0));
+        let sender = sender(
+            &dir,
+            Arc::clone(&now),
+            status_fetch(Arc::clone(&calls), |call| match call {
+                0 => 500,
+                1 => 400,
+                _ => 500,
+            }),
+            Arc::clone(&accepted),
+        );
+
+        sender.pump().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(sender.is_paused());
+
+        now.store(1_060_000, Ordering::SeqCst);
+        sender.next_cycle();
+        sender.pump().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        {
+            let pause = sender.pause.lock().unwrap_or_else(PoisonError::into_inner);
+            assert_eq!(pause.outages, 0);
+            assert_eq!(pause.paused_until, 0);
+        }
+        assert!(!sender.is_paused());
+
+        now.store(1_100_000, Ordering::SeqCst);
+        sender.next_cycle();
+        sender.pump().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        now.store(1_159_999, Ordering::SeqCst);
+        assert!(sender.is_paused());
+        now.store(1_160_000, Ordering::SeqCst);
+        assert!(!sender.is_paused());
     }
 }

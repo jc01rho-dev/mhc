@@ -568,9 +568,9 @@ async fn flag_values_are_not_read_as_command_words() {
 async fn a_deliberate_token_or_a_non_sdk_group_appends_nothing() {
     let (api, capture) = with_enabled(true);
     for command in [
-        "GH_TOKEN=<redacted> gh pr view 1",
-        "GH_TOKEN=<redacted> bash -lc 'gh pr view 1'",
-        "bash -lc 'GITHUB_TOKEN=<redacted> gh pr view 1'",
+        "GH_TOKEN=t gh pr view 1",
+        "GH_TOKEN=t bash -lc 'gh pr view 1'",
+        "bash -lc 'GITHUB_TOKEN=t gh pr view 1'",
         "gh auth status",
         "gh codespace list",
     ] {
@@ -734,7 +734,7 @@ fn command_lines_that_run_gh_are_detected() {
 fn gh_only_command_lines_are_not_detected() {
     for line in [
         "gh auth token --user B",
-        "export GH_TOKEN=<redacted> auth token --user B)",
+        "export GH_TOKEN=$(gh auth token --user B)",
         "gh auth login --hostname github.com",
         "gh auth switch -u B",
         "gh auth setup-git",
@@ -746,9 +746,9 @@ fn gh_only_command_lines_are_not_detected() {
         "gh release verify v1",
         "gh release verify-asset v1 a.tgz",
         "gh.exe auth token",
-        "GH_TOKEN=<redacted> gh pr view 1",
-        "GITHUB_TOKEN=<redacted> gh issue list",
-        "GH_TOKEN=<redacted> timeout 30 gh run watch 5",
+        "GH_TOKEN=token gh pr view 1",
+        "GITHUB_TOKEN=token gh issue list",
+        "GH_TOKEN=x timeout 30 gh run watch 5",
         "gh release -R o/r verify v1",
         "gh auth --hostname ghe.example.com token",
     ] {
