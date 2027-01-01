@@ -875,8 +875,8 @@ mod tests {
         assert_eq!(locked(&store.cleared).as_slice(), [path]);
     }
 
-    // senpi#9943: a park held by a draining predecessor's own generation (a host child of this endpoint) is
-    // family, not a standalone terminal, so the successor reopens it instead of dropping the park.
+    // senpi#9943: a park held by this endpoint's own generation (its host child) is family, not a standalone
+    // terminal, so the successor reopens it instead of dropping the park.
     #[tokio::test]
     async fn a_park_held_by_this_endpoints_own_generation_is_reopened() {
         let temp = tempfile::tempdir().unwrap();
@@ -886,13 +886,20 @@ mod tests {
         let foreign = crate::session_held::test_support::plant_foreign_holder(&path, WORK_ID).await;
         let socket = agent_dir.join("host.sock").to_string_lossy().into_owned();
         let paths = crate::host_daemon_paths::create_host_daemon_paths(&socket, &agent_dir);
-        let generation = crate::host_daemon_paths::generation_paths(&paths, "predecessor");
+        let generation = crate::host_daemon_paths::generation_paths(&paths, "successor");
         std::fs::create_dir_all(&generation.dir).unwrap();
+        let os_start = match crate::host_child_observation::observe_process(foreign.pid()) {
+            crate::host_child_observation::ProcessObservation::Present { os_start, .. } => {
+                Some(os_start)
+            }
+            _ => None,
+        };
         std::fs::write(
             &generation.child_pid_file,
             serde_json::json!({
                 "pid": foreign.pid(),
                 "processStartTime": crate::host_reservations::read_process_start_time(foreign.pid()),
+                "osStart": os_start,
             })
             .to_string(),
         )
