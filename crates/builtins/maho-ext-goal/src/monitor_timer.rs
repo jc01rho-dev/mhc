@@ -46,11 +46,17 @@ impl GoalContinuationTimer {
                 Box::pin(async move {
                     let idle = ctx.is_idle();
                     let pending = ctx.has_pending_messages()?;
+                    let stop_held = crate::stop_pause::stop_hold_live(&ctx);
                     let due = {
                         let mut monitor = monitor
                             .lock()
                             .map_err(|error| ExtensionFailure::new(error.to_string()))?;
-                        monitor.take_current_continuation(expected, now(), idle, pending)
+                        // A lanes-mode monitor wait never fires while the user's Stop holds the goal (senpi d5c7a6d8b).
+                        if monitor.cancel_lanes_monitor_under_stop(expected.kind, stop_held) {
+                            None
+                        } else {
+                            monitor.take_current_continuation(expected, now(), idle, pending)
+                        }
                     };
                     if let Some(due) = due {
                         delivery(due).await?;

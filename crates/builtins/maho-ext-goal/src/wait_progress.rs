@@ -8,6 +8,13 @@ pub enum GoalWaitKind {
     UserGrace,
     ProviderRetry,
 }
+pub fn wait_kind_name(kind: GoalWaitKind) -> &'static str {
+    match kind {
+        GoalWaitKind::Monitor => "monitor",
+        GoalWaitKind::UserGrace => "userGrace",
+        GoalWaitKind::ProviderRetry => "providerRetry",
+    }
+}
 pub struct GoalWaitLabelInput {
     pub kind: GoalWaitKind,
     pub remaining_ms: f64,

@@ -19,6 +19,8 @@ pub struct GoalRuntime {
     owner: std::sync::Mutex<Option<std::sync::Weak<GoalRuntime>>>,
     state: tokio::sync::Mutex<State>,
     pub monitor: Arc<Mutex<MonitorAwareGoalContinuation>>,
+    /// Whether this generation actually showed the `/goal-wake lanes` footer.
+    wake_footer: Arc<Mutex<crate::ui::GoalWakeFooterState>>,
     reference: GoalStoreReference,
     now: Arc<dyn Fn() -> f64 + Send + Sync>,
 }
@@ -39,9 +41,56 @@ impl GoalRuntime {
                 subscriptions: Vec::new(),
             }),
             monitor: Arc::new(Mutex::new(Default::default())),
+            wake_footer: Arc::new(Mutex::new(Default::default())),
             reference,
             now,
         }
+    }
+    /// Shows or clears the `/goal-wake lanes` footer for the monitor's current state (senpi d5c7a6d8b).
+    pub fn render_goal_wake_ui(&self, context: &ExtensionContext) {
+        let state = match self.monitor.lock() {
+            Ok(monitor) => monitor.goal_wake_state(),
+            Err(error) => error.into_inner().goal_wake_state(),
+        };
+        let mut footer = self
+            .wake_footer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::ui::update_goal_wake_ui(context, &state, &mut footer);
+    }
+    pub fn clear_goal_wake_footer(&self, context: &ExtensionContext) {
+        let mut footer = self
+            .wake_footer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::ui::clear_goal_wake_ui(context, &mut footer);
+    }
+    /// Re-reads the session's `/goal-wake` mode from its history (a reload, resume or fork restores it).
+    pub async fn sync_goal_wake_mode(
+        &self,
+        context: &ExtensionContext,
+    ) -> Result<crate::goal_wake::GoalWakeMode, ExtensionFailure> {
+        let mode = crate::goal_wake::read_goal_wake_mode(context.session_manager.as_ref());
+        self.monitor
+            .lock()
+            .map_err(|error| ExtensionFailure::new(error.to_string()))?
+            .set_goal_wake_mode(mode, false);
+        self.render_goal_wake_ui(context);
+        Ok(mode)
+    }
+    /// `/goal-wake status`: the live wake state of the goal the store holds now.
+    pub async fn goal_wake_snapshot(
+        &self,
+        context: &ExtensionContext,
+    ) -> Result<crate::goal_wake::GoalWakeState, ExtensionFailure> {
+        let reference = (self.reference)(context);
+        let goal = crate::store::read_goal(&reference).map_err(failure)?;
+        let mut monitor = self
+            .monitor
+            .lock()
+            .map_err(|error| ExtensionFailure::new(error.to_string()))?;
+        monitor.sync_goal(goal.as_ref());
+        Ok(monitor.goal_wake_state())
     }
     pub async fn start_channels(
         &self,
@@ -60,27 +109,18 @@ impl GoalRuntime {
         let hold_monitor = self.monitor.clone();
         let wake_now = self.now.clone();
         let hold_now = self.now.clone();
+        let wake_footer = self.wake_footer.clone();
+        let wake_context = context.clone();
         state.subscriptions = crate::channel_state_subscriptions::subscribe_goal_channel_state(
             events,
             Arc::new(move |source, count, event| {
-                let deadlines = event
-                    .and_then(|data| data.get("items"))
-                    .and_then(serde_json::Value::as_array)
-                    .map_or_else(Vec::new, |items| {
-                        items
-                            .iter()
-                            .filter_map(|item| {
-                                item.get("deadlineAtMs").and_then(serde_json::Value::as_f64)
-                            })
-                            .collect::<Vec<_>>()
-                    });
                 let mut monitor = wake_monitor
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let change = monitor.set_wake_source_count(
+                let change = monitor.set_wake_source_report(
                     source,
                     count,
-                    &deadlines,
+                    event,
                     wake_now(),
                     question_idle_ms,
                 );
@@ -88,6 +128,11 @@ impl GoalRuntime {
                     // senpi#5160: a wake-source drain resets the idle count.
                     monitor.note_wake_drain();
                 }
+                let state = monitor.goal_wake_state();
+                let mut footer = wake_footer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                crate::ui::update_goal_wake_ui(&wake_context, &state, &mut footer);
             }),
             Arc::new(move |source, active| {
                 let mut monitor = hold_monitor
@@ -117,7 +162,9 @@ impl GoalRuntime {
         state
             .accounting
             .refresh_ui(&mut state.ticker, context, goal)
-            .await
+            .await?;
+        self.render_goal_wake_ui(context);
+        Ok(())
     }
     pub async fn create(
         &self,
@@ -265,6 +312,8 @@ impl GoalRuntime {
         };
         match event {
             ExtensionEvent::SessionStart(_) => {
+                // A reset or session switch replaces the UI surface; clear a footer this generation showed.
+                self.clear_goal_wake_footer(context);
                 state.accounting.clear();
                 state.input.reset();
                 state.subscriptions.clear();
@@ -294,6 +343,10 @@ impl GoalRuntime {
                 {
                     state.accounting.begin(goal, now);
                 }
+                self.sync_goal_wake_mode(context).await?;
+            }
+            ExtensionEvent::SessionTree { .. } | ExtensionEvent::SessionCompact(_) => {
+                self.sync_goal_wake_mode(context).await?;
             }
             ExtensionEvent::AgentStart => state.accounting.agent_start(goal.as_ref(), now),
             ExtensionEvent::MessageStart {
@@ -640,6 +693,7 @@ impl GoalRuntime {
                 if let Some(unsubscribe) = state.wait_interrupt_unsubscribe.take() {
                     unsubscribe();
                 }
+                self.clear_goal_wake_footer(context);
                 state.context = None;
                 state.subscriptions.clear();
                 self.monitor

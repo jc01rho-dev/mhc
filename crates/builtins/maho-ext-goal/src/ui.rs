@@ -5,7 +5,63 @@ use crate::{
 };
 use maho_ext_api::ExtensionContext;
 pub const STATUS_KEY: &str = "goal";
+pub const GOAL_WAKE_STATUS_KEY: &str = "goal-wake";
 pub const OBJECTIVE_PREVIEW_MAX_LENGTH: usize = 32;
+/// Tracks whether this generation actually displayed the goal-wake footer (senpi d5c7a6d8b).
+#[derive(Default)]
+pub struct GoalWakeFooterState {
+    pub shown: bool,
+}
+fn goal_wake_status_text(state: &crate::goal_wake::GoalWakeState) -> Option<String> {
+    if state.mode == crate::goal_wake::GoalWakeMode::Default {
+        return None;
+    }
+    if !state.goal_active {
+        return Some("Goal wake: lanes".into());
+    }
+    if state.child_count <= 0.0 {
+        return Some("Goal wake: lanes (no lanes)".into());
+    }
+    if state.question_pending {
+        return Some("Goal wake: lanes (question)".into());
+    }
+    let count = if state.child_count.fract() == 0.0 {
+        format!("{}", state.child_count as u64)
+    } else {
+        format!("{}", state.child_count)
+    };
+    Some(format!("Goal wake: lanes ({count} waiting)"))
+}
+pub fn update_goal_wake_ui(
+    ctx: &ExtensionContext,
+    state: &crate::goal_wake::GoalWakeState,
+    footer: &mut GoalWakeFooterState,
+) {
+    let text = goal_wake_status_text(state);
+    // Default mode never touched the footer before an explicit lanes opt-in. Clearing an unshown key
+    // still emits a host status event on every default session start.
+    if text.is_none() && !footer.shown {
+        return;
+    }
+    if !ctx.has_ui {
+        footer.shown = false;
+        return;
+    }
+    ctx.ui.set_status(GOAL_WAKE_STATUS_KEY, text.as_deref());
+    footer.shown = text.is_some();
+}
+/// Clear a footer this generation actually showed on a mode reset, session switch or shutdown.
+pub fn clear_goal_wake_ui(ctx: &ExtensionContext, footer: &mut GoalWakeFooterState) {
+    if !footer.shown {
+        return;
+    }
+    if !ctx.has_ui {
+        footer.shown = false;
+        return;
+    }
+    ctx.ui.set_status(GOAL_WAKE_STATUS_KEY, None);
+    footer.shown = false;
+}
 pub fn truncate_goal_objective(objective: &str, max_length: usize) -> String {
     let normalized = objective
         .split(js_whitespace)
@@ -110,6 +166,58 @@ mod tests {
         context.has_ui = false;
         update_goal_ui(&context, Some(&goal(GoalStatus::Active, 0.0)), None);
         assert_eq!(ui.statuses.lock().unwrap().len(), 2);
+    }
+    #[test]
+    fn goal_wake_footer_shows_lanes_and_clears_once() {
+        let ui = std::sync::Arc::new(crate::test_context::Ui::default());
+        let mut context = crate::test_context::context();
+        context.ui = ui.clone();
+        let mut footer = GoalWakeFooterState::default();
+        let state = crate::goal_wake::GoalWakeState {
+            mode: crate::goal_wake::GoalWakeMode::Default,
+            goal_active: true,
+            child_count: 1.0,
+            wake_source_count: 1.0,
+            question_pending: false,
+            scheduled: None,
+            effective: false,
+            parked: false,
+        };
+        update_goal_wake_ui(&context, &state, &mut footer);
+        assert!(
+            ui.statuses.lock().unwrap().is_empty(),
+            "default never touches the footer"
+        );
+        let lanes = crate::goal_wake::GoalWakeState {
+            mode: crate::goal_wake::GoalWakeMode::Lanes,
+            ..state.clone()
+        };
+        update_goal_wake_ui(&context, &lanes, &mut footer);
+        {
+            let calls = ui.statuses.lock().unwrap();
+            assert_eq!(
+                calls.last().cloned(),
+                Some((
+                    GOAL_WAKE_STATUS_KEY.into(),
+                    Some("Goal wake: lanes (1 waiting)".into())
+                ))
+            );
+        }
+        update_goal_wake_ui(&context, &state, &mut footer);
+        {
+            let calls = ui.statuses.lock().unwrap();
+            assert_eq!(
+                calls.last().cloned(),
+                Some((GOAL_WAKE_STATUS_KEY.into(), None))
+            );
+        }
+        assert!(!footer.shown);
+        clear_goal_wake_ui(&context, &mut footer);
+        assert_eq!(
+            ui.statuses.lock().unwrap().len(),
+            2,
+            "an unshown footer is not cleared again"
+        );
     }
     fn goal(status: GoalStatus, seconds: f64) -> Goal {
         serde_json::from_value(serde_json::json!({"id":"g","threadId":"s","objective":"Ship the feature","status":status,"tokensUsed":0,"timeUsedSeconds":seconds,"createdAt":1,"updatedAt":1})).unwrap()

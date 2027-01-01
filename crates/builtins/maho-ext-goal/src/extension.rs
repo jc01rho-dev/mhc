@@ -41,6 +41,34 @@ impl GoalExtension {
         ));
         let queue = continuation.queue_callback();
         runtime.register_command(api, queue);
+        crate::goal_wake_command::register_goal_wake_command(
+            api,
+            Arc::new(crate::goal_wake_command::GoalWakeCommandDeps {
+                sync_mode: Arc::new({
+                    let runtime = runtime.clone();
+                    move |context| {
+                        let runtime = runtime.clone();
+                        Box::pin(async move { runtime.sync_goal_wake_mode(context).await })
+                    }
+                }),
+                set_mode: Arc::new({
+                    let continuation = continuation.clone();
+                    move |context, mode| {
+                        let continuation = continuation.clone();
+                        Box::pin(
+                            async move { continuation.set_goal_wake_mode(context, mode).await },
+                        )
+                    }
+                }),
+                snapshot: Arc::new({
+                    let runtime = runtime.clone();
+                    move |context| {
+                        let runtime = runtime.clone();
+                        Box::pin(async move { runtime.goal_wake_snapshot(context).await })
+                    }
+                }),
+            }),
+        );
         api.register_entry_renderer(
             crate::cache_warm::GOAL_CACHE_WARMUP_ENTRY_TYPE,
             crate::cache_warm_renderer::render_goal_cache_warmup_entry(),
@@ -168,6 +196,7 @@ impl GoalExtension {
         for kind in [
             EventKind::SessionStart,
             EventKind::SessionTree,
+            EventKind::SessionCompact,
             EventKind::AgentStart,
             EventKind::MessageStart,
             EventKind::MessageEnd,

@@ -1,3 +1,4 @@
+use crate::goal_wake::{GoalWakeMode, GoalWakeState};
 use crate::wait_progress::GoalWaitKind;
 use std::collections::{BTreeMap, BTreeSet};
 pub const GOAL_CONTINUATION_SCHEDULED_EVENT: &str = "goal_continuation_scheduled";
@@ -71,6 +72,19 @@ pub struct MonitorAwareGoalContinuation {
     limit_wakes: u32,
     /// The goal a limit that outlasted its re-checks just parked, until `take_limit_wait_parked` announces it.
     limit_wait_parked: Option<String>,
+    /// `/goal-wake lanes`: periodic monitor turns are parked while a child lane is live (senpi d5c7a6d8b).
+    goal_wake_mode: GoalWakeMode,
+    /// A monitor wait this generation requested while the mode paused it.
+    suppressed_monitor_wait: bool,
+    /// Sources whose channels are notifying child lanes.
+    child_sources: BTreeSet<String>,
+    /// The backstop period of the last monitor schedule, in seconds.
+    backstop_seconds: f64,
+    /// The cache metrics of the last monitor schedule.
+    last_cache: Option<crate::cache_warm::GoalCacheWarmMetrics>,
+    /// A monitor schedule produced inside a wake-source report (a released policy park), for the
+    /// delivery owner to publish, with whether its card is appended.
+    pending_schedule: Option<(crate::cache_warm::GoalCacheWarmScheduleData, bool)>,
 }
 #[derive(Clone)]
 pub struct PendingGoalRecovery {
@@ -187,6 +201,7 @@ impl MonitorAwareGoalContinuation {
     ) {
         self.note_continuation_started();
         self.pending_provider_recovery = None;
+        self.cancel_suppressed_monitor_wait();
         self.sync_goal(goal);
         if let Some(goal) = goal.filter(|goal| goal.status == crate::types::GoalStatus::Active)
             && !event.will_retry
@@ -209,6 +224,7 @@ impl MonitorAwareGoalContinuation {
     ) -> Option<crate::cache_warm::GoalCacheWarmScheduleData> {
         self.note_continuation_started();
         self.pending_system_recovery = None;
+        self.cancel_suppressed_monitor_wait();
         self.sync_goal(goal);
         let goal = goal.filter(|goal| goal.status == crate::types::GoalStatus::Active)?;
         if event.will_retry {
@@ -311,6 +327,7 @@ impl MonitorAwareGoalContinuation {
         self.deadline_timer = None;
         self.held_timer = None;
         self.scheduled_cache = None;
+        self.suppressed_monitor_wait = false;
     }
     /// `#armLimitWait`: arms the next re-check of a limit wait, never sooner than the provider backoff. A limit
     /// that outlasts `GOAL_LIMIT_WAIT_WAKE_LIMIT` re-checks parks the goal, still active, until input; `false`
@@ -387,8 +404,22 @@ impl MonitorAwareGoalContinuation {
         if goal.status != crate::types::GoalStatus::Active || !idle || pending_messages {
             return None;
         }
+        self.suppressed_monitor_wait = false;
+        // A wait the lanes mode paused stays parked instead of delivering while a child lane is live
+        // (senpi d5c7a6d8b). A drain fire still delivers what the sources left behind.
+        if timer.kind == GoalWaitKind::Monitor
+            && !timer.drain_fire
+            && self.policy_suppresses_monitor()
+        {
+            self.park_requested_monitor();
+            return None;
+        }
         // A wake source armed during the grace owns the resumption; park on it instead of re-prompting (#5160).
         if timer.kind == GoalWaitKind::UserGrace && self.has_active_wake_sources() {
+            if self.policy_suppresses_monitor() {
+                self.park_requested_monitor();
+                return None;
+            }
             self.arm_timer(GoalWaitKind::Monitor, 1_000., 1_000., true, now);
             return None;
         }
@@ -456,6 +487,23 @@ impl MonitorAwareGoalContinuation {
         question_idle_ms: f64,
         cache: Option<crate::cache_warm::GoalCacheWarmMetrics>,
     ) -> Option<crate::cache_warm::GoalCacheWarmScheduleData> {
+        // `/goal-wake lanes`: while a notifying child lane is live the periodic monitor turns are parked
+        // instead of scheduled (senpi d5c7a6d8b).
+        if self.policy_suppresses_monitor() {
+            self.park_requested_monitor();
+            return None;
+        }
+        self.schedule_monitor_wait(goal, parked, now, backstop_seconds, question_idle_ms, cache)
+    }
+    fn schedule_monitor_wait(
+        &mut self,
+        goal: &crate::types::Goal,
+        parked: Option<&crate::parked_wait::ParkedGoalWait>,
+        now: f64,
+        backstop_seconds: f64,
+        question_idle_ms: f64,
+        cache: Option<crate::cache_warm::GoalCacheWarmMetrics>,
+    ) -> Option<crate::cache_warm::GoalCacheWarmScheduleData> {
         if goal.status != crate::types::GoalStatus::Active
             || !self.has_active_wake_sources()
             || self.armed_timer.is_some()
@@ -464,6 +512,8 @@ impl MonitorAwareGoalContinuation {
             return None;
         }
         self.goal = Some(goal.clone());
+        self.backstop_seconds = backstop_seconds;
+        self.last_cache = cache.clone();
         let best_effort = cache
             .as_ref()
             .is_some_and(|metrics| metrics.cache_lifetime.as_deref() == Some("best-effort"));
@@ -507,7 +557,161 @@ impl MonitorAwareGoalContinuation {
         self.deadline_timer.map(|timer| timer.kind)
     }
     pub fn scheduled_continuation(&self) -> Option<GoalWaitKind> {
-        self.armed_timer.map(|timer| timer.kind)
+        self.armed_timer.map(|timer| timer.kind).or_else(|| {
+            self.suppressed_monitor_wait
+                .then_some(GoalWaitKind::Monitor)
+        })
+    }
+    pub fn goal_wake_mode(&self) -> GoalWakeMode {
+        self.goal_wake_mode
+    }
+    /// The monitor schedule a wake-source report produced (a released policy park), for the delivery
+    /// owner to publish, with whether its cache-warm card is appended.
+    pub fn take_pending_schedule(
+        &mut self,
+    ) -> Option<(crate::cache_warm::GoalCacheWarmScheduleData, bool)> {
+        self.pending_schedule.take()
+    }
+    pub fn goal_wake_state(&self) -> GoalWakeState {
+        let goal_active = self
+            .goal
+            .as_ref()
+            .is_some_and(|goal| goal.status == crate::types::GoalStatus::Active);
+        GoalWakeState {
+            mode: self.goal_wake_mode,
+            goal_active,
+            child_count: self.live_child_count(),
+            wake_source_count: self.wake_sources.values().sum(),
+            question_pending: self.question_pending(),
+            scheduled: self.scheduled_continuation(),
+            effective: self.policy_suppresses_monitor() && goal_active,
+            parked: self.suppressed_monitor_wait,
+        }
+    }
+    /// `/goal-wake` mode; restoring the default releases a monitor wait the lanes mode parked (senpi
+    /// d5c7a6d8b). Answers whether the caller should re-arm that wait now.
+    pub fn set_goal_wake_mode(&mut self, mode: GoalWakeMode, stop_held: bool) -> bool {
+        if self.goal_wake_mode == mode {
+            return false;
+        }
+        let was_lanes = self.goal_wake_mode == GoalWakeMode::Lanes;
+        self.goal_wake_mode = mode;
+        if self.policy_suppresses_monitor() {
+            self.park_monitor_for_policy();
+            return false;
+        }
+        let goal_active = self
+            .goal
+            .as_ref()
+            .is_some_and(|goal| goal.status == crate::types::GoalStatus::Active);
+        let has_live_sources = self.has_active_wake_sources();
+        let parked_monitor_wait = self.logical_monitor_wait() && self.suppressed_monitor_wait;
+        // Extension slash commands dispatch before input events, so a command does not cancel the
+        // timer itself. A real user prompt's admission calls noteUserPrompt -> cancelTimer, which
+        // clears the wait; default mode must not re-arm from live sources alone.
+        if was_lanes && goal_active && has_live_sources && parked_monitor_wait && !stop_held {
+            self.suppressed_monitor_wait = false;
+            return true;
+        }
+        if self.suppressed_monitor_wait {
+            self.cancel_timer();
+        }
+        false
+    }
+    /// A parked monitor wait belongs to the idle state it was parked in; a turn that ends in provider
+    /// failure, retry, deadline stop or pending input must not leave it behind (senpi d5c7a6d8b).
+    pub fn cancel_suppressed_monitor_wait(&mut self) {
+        if self.suppressed_monitor_wait {
+            self.cancel_timer();
+        }
+    }
+    /// A lanes-mode monitor wait never fires while the user's Stop holds the goal (senpi d5c7a6d8b).
+    pub fn cancel_lanes_monitor_under_stop(&mut self, kind: GoalWaitKind, stop_held: bool) -> bool {
+        if !stop_held || kind != GoalWaitKind::Monitor || self.goal_wake_mode != GoalWakeMode::Lanes
+        {
+            return false;
+        }
+        self.cancel_timer();
+        true
+    }
+    fn live_child_count(&self) -> f64 {
+        self.wake_sources
+            .iter()
+            .filter(|(source, _)| self.child_sources.contains(*source))
+            .map(|(_, count)| *count)
+            .sum()
+    }
+    fn question_pending(&self) -> bool {
+        self.wake_sources.get("ask-user").copied().unwrap_or(0.0) > 0.0
+    }
+    fn policy_suppresses_monitor(&self) -> bool {
+        self.goal_wake_mode == GoalWakeMode::Lanes
+            && self.live_child_count() > 0.0
+            && !self.question_pending()
+    }
+    fn logical_monitor_wait(&self) -> bool {
+        self.logical_wait_kind() == Some(GoalWaitKind::Monitor)
+    }
+    fn logical_wait_kind(&self) -> Option<GoalWaitKind> {
+        self.armed_timer
+            .map(|timer| timer.kind)
+            .or_else(|| self.held_timer.map(|timer| timer.kind))
+            .or_else(|| {
+                self.suppressed_monitor_wait
+                    .then_some(GoalWaitKind::Monitor)
+            })
+    }
+    /// Parks a monitor wait this generation requested (senpi d5c7a6d8b).
+    fn park_requested_monitor(&mut self) {
+        if self
+            .logical_wait_kind()
+            .is_some_and(|kind| kind != GoalWaitKind::Monitor)
+        {
+            return;
+        }
+        self.armed_timer = None;
+        self.deadline_timer = None;
+        self.held_timer = None;
+        self.scheduled_cache = None;
+        self.suppressed_monitor_wait = true;
+    }
+    /// A source snapshot may park an existing monitor wait, but never invent one during active execution.
+    fn park_monitor_for_policy(&mut self) {
+        if self.logical_monitor_wait() {
+            self.park_requested_monitor();
+        }
+    }
+    fn wake_source_wait_seconds(&self) -> f64 {
+        if self.backstop_seconds > 0.0 {
+            self.backstop_seconds
+        } else {
+            crate::cache_warm::GOAL_MONITOR_BACKSTOP_DEFAULT_DELAY_MS / 1000.0
+        }
+    }
+    fn release_policy_park(&mut self, next_total: f64, now: f64, idle_timeout_ms: f64) {
+        if !self.suppressed_monitor_wait {
+            return;
+        }
+        // Leave the logical monitor parked: the all-zero branch below arms the guarded 1 s drain.
+        if next_total == 0.0 {
+            return;
+        }
+        self.suppressed_monitor_wait = false;
+        let Some(goal) = self
+            .goal
+            .clone()
+            .filter(|goal| goal.status == crate::types::GoalStatus::Active)
+        else {
+            self.cancel_timer();
+            return;
+        };
+        let backstop_seconds = self.wake_source_wait_seconds();
+        let cache = self.last_cache.clone();
+        if let Some(schedule) =
+            self.schedule_monitor_wait(&goal, None, now, backstop_seconds, idle_timeout_ms, cache)
+        {
+            self.pending_schedule = Some((schedule, true));
+        }
     }
     /// Marks that the next turn answers an admitted monitor-delayed continuation (senpi#5160).
     pub fn note_monitor_wake_admitted(&mut self) {
@@ -603,6 +807,7 @@ impl MonitorAwareGoalContinuation {
         self.deadline_timer = None;
         self.held_timer = None;
         self.scheduled_cache = None;
+        self.suppressed_monitor_wait = false;
         self.ended_turn_was_user_initiated = true;
         self.reset_continuation_state();
     }
@@ -727,6 +932,7 @@ impl MonitorAwareGoalContinuation {
         self.deadline_timer = None;
         self.held_timer = None;
         self.scheduled_cache = None;
+        self.suppressed_monitor_wait = false;
     }
     pub fn reset_continuation_state(&mut self) {
         self.pending_system_recovery = None;
@@ -745,6 +951,7 @@ impl MonitorAwareGoalContinuation {
         self.idle_reply_streak = 0;
         self.ask_user_wait_wakes = 0;
         self.awaiting_monitor_wake_reply = false;
+        self.suppressed_monitor_wait = false;
         self.toolless_streak_goal_id = None;
     }
     /// `#recordToolEffect`: a tool turn is progress only when its calls and outcomes differ from
@@ -859,18 +1066,66 @@ impl MonitorAwareGoalContinuation {
         now: f64,
         idle_timeout_ms: f64,
     ) -> WakeSourceChange {
+        let children = source == "senpi-task";
+        self.apply_wake_source_report(source, count, deadlines, children, now, idle_timeout_ms)
+    }
+    /// A producer snapshot: a child source is a notifying lane; anything else is background work
+    /// (senpi d5c7a6d8b).
+    pub fn set_wake_source_report(
+        &mut self,
+        source: &str,
+        count: f64,
+        event: Option<&serde_json::Value>,
+        now: f64,
+        idle_timeout_ms: f64,
+    ) -> WakeSourceChange {
+        let deadlines = event
+            .and_then(|data| data.get("items"))
+            .and_then(serde_json::Value::as_array)
+            .map_or_else(Vec::new, |items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.get("deadlineAtMs").and_then(serde_json::Value::as_f64))
+                    .collect::<Vec<_>>()
+            });
+        let kind = event
+            .and_then(|data| data.get("kind"))
+            .and_then(serde_json::Value::as_str);
+        let children = kind == Some("children") || (kind.is_none() && source == "senpi-task");
+        self.apply_wake_source_report(source, count, &deadlines, children, now, idle_timeout_ms)
+    }
+    fn apply_wake_source_report(
+        &mut self,
+        source: &str,
+        count: f64,
+        deadlines: &[f64],
+        children: bool,
+        now: f64,
+        idle_timeout_ms: f64,
+    ) -> WakeSourceChange {
         let previous = self.wake_sources.values().sum::<f64>();
         let deadline = self.ask_user_deadline_at_ms;
+        let was_suppressed = self.policy_suppresses_monitor();
         if source == "ask-user" {
             self.note_ask_user_wait(count, deadlines, now, idle_timeout_ms);
         }
-        self.wake_sources.insert(source.into(), count);
-        if previous > 0.0 && self.wake_sources.values().sum::<f64>() == 0.0 {
-            let kind = self
-                .armed_timer
-                .map(|timer| timer.kind)
-                .or_else(|| self.held_timer.map(|timer| timer.kind));
+        self.wake_sources.insert(source.into(), count.max(0.0));
+        if children {
+            self.child_sources.insert(source.into());
+        } else {
+            self.child_sources.remove(source);
+        }
+        let next_total = self.wake_sources.values().sum::<f64>();
+        let now_suppressed = self.policy_suppresses_monitor();
+        if now_suppressed {
+            self.park_monitor_for_policy();
+        } else if was_suppressed || self.suppressed_monitor_wait {
+            self.release_policy_park(next_total, now, idle_timeout_ms);
+        }
+        if previous > 0.0 && next_total == 0.0 {
+            let kind = self.logical_wait_kind();
             if kind == Some(GoalWaitKind::Monitor) {
+                self.suppressed_monitor_wait = false;
                 self.arm_timer(GoalWaitKind::Monitor, 1000.0, 1000.0, true, now);
             } else {
                 self.cache_warm_iteration = 0.0;
@@ -1664,5 +1919,263 @@ mod tests {
             monitor.armed_timer.unwrap().due_at_ms,
             crate::provider_retry::PROVIDER_RETRY_BASE_MS as f64
         );
+    }
+    // senpi d5c7a6d8b: /goal-wake lanes parks the periodic monitor while a notifying child lane is live.
+    fn child_source_event() -> serde_json::Value {
+        serde_json::json!({"source": "senpi-task", "activeCount": 1, "kind": "children"})
+    }
+    #[test]
+    fn lanes_parks_the_monitor_while_a_notifying_child_is_live_and_drains_once_it_ends() {
+        let goal = active_goal();
+        let mut monitor = MonitorAwareGoalContinuation::default();
+        monitor.sync_goal(Some(&goal));
+        assert!(!monitor.set_goal_wake_mode(GoalWakeMode::Lanes, false));
+        monitor.set_wake_source_report(
+            "senpi-task",
+            1.0,
+            Some(&child_source_event()),
+            0.0,
+            30_000.0,
+        );
+        assert!(
+            monitor
+                .rearm_monitor_backstop(&goal, None, 0.0, 270.0, 30_000.0, None)
+                .is_none()
+        );
+        assert!(monitor.armed_timer.is_none());
+        let state = monitor.goal_wake_state();
+        assert!(state.effective && state.parked);
+        assert_eq!(state.child_count, 1.0);
+        assert_eq!(state.scheduled, Some(GoalWaitKind::Monitor));
+        assert!(
+            crate::goal_wake::format_goal_wake_status(&state)
+                .contains("parked by /goal-wake lanes")
+        );
+        // The last child ends: the guarded one-second drain delivers once.
+        assert_eq!(
+            monitor.set_wake_source_report(
+                "senpi-task",
+                0.0,
+                Some(&serde_json::json!({"source":"senpi-task","activeCount":0,"kind":"children"})),
+                10_000.0,
+                30_000.0,
+            ),
+            WakeSourceChange::Drained
+        );
+        let timer = monitor.armed_timer.unwrap();
+        assert_eq!(
+            (timer.kind, timer.drain_fire),
+            (GoalWaitKind::Monitor, true)
+        );
+        assert!(
+            monitor
+                .take_due_continuation(10_999.0, true, false)
+                .is_none()
+        );
+        let due = monitor
+            .take_due_continuation(11_000.0, true, false)
+            .unwrap();
+        assert!(due.drain_fire);
+        assert!(
+            monitor
+                .take_due_continuation(11_000.0, true, false)
+                .is_none()
+        );
+    }
+    #[test]
+    fn lanes_keeps_the_backstop_without_a_child_lane_and_in_default_mode() {
+        let goal = active_goal();
+        let mut monitor = MonitorAwareGoalContinuation::default();
+        monitor.sync_goal(Some(&goal));
+        monitor.set_wake_source_report(
+            "terminal-monitors",
+            1.0,
+            Some(&serde_json::json!({"source":"terminal-monitors","activeCount":1})),
+            0.0,
+            30_000.0,
+        );
+        assert!(!monitor.set_goal_wake_mode(GoalWakeMode::Lanes, false));
+        let schedule = monitor
+            .rearm_monitor_backstop(&goal, None, 0.0, 270.0, 30_000.0, None)
+            .unwrap();
+        assert_eq!(schedule.delay_ms, 270_000.0);
+        assert!(!monitor.goal_wake_state().parked);
+        // A child source in default mode keeps today's 270 s backstop too.
+        let mut monitor = MonitorAwareGoalContinuation::default();
+        monitor.sync_goal(Some(&goal));
+        monitor.set_wake_source_report(
+            "senpi-task",
+            1.0,
+            Some(&child_source_event()),
+            0.0,
+            30_000.0,
+        );
+        assert!(
+            monitor
+                .rearm_monitor_backstop(&goal, None, 0.0, 270.0, 30_000.0, None)
+                .is_some()
+        );
+        assert!(!monitor.goal_wake_state().effective);
+    }
+    #[test]
+    fn a_pending_question_releases_the_lanes_park_on_its_own_deadline() {
+        let goal = active_goal();
+        let mut monitor = MonitorAwareGoalContinuation::default();
+        monitor.sync_goal(Some(&goal));
+        monitor.set_goal_wake_mode(GoalWakeMode::Lanes, false);
+        monitor.set_wake_source_report(
+            "senpi-task",
+            1.0,
+            Some(&child_source_event()),
+            0.0,
+            1_800_000.0,
+        );
+        assert!(
+            monitor
+                .rearm_monitor_backstop(&goal, None, 0.0, 270.0, 1_800_000.0, None)
+                .is_none()
+        );
+        assert!(monitor.suppressed_monitor_wait);
+        // A question arrives while the child lane is still live: its deadline owns the wait again.
+        let question = serde_json::json!({"source":"ask-user","activeCount":1,"items":[{"id":"q","deadlineAtMs":1_800_000}]});
+        monitor.set_wake_source_report("ask-user", 1.0, Some(&question), 1_000.0, 1_800_000.0);
+        let (schedule, append_card) = monitor.take_pending_schedule().expect("released wait");
+        assert!(append_card);
+        assert_eq!(schedule.delay_ms, 1_799_000.0);
+        assert!(!monitor.suppressed_monitor_wait);
+        assert_eq!(monitor.armed_timer.unwrap().due_at_ms, 1_800_000.0);
+    }
+    #[test]
+    fn switching_back_to_default_releases_the_parked_monitor_wait() {
+        let goal = active_goal();
+        let mut monitor = MonitorAwareGoalContinuation::default();
+        monitor.sync_goal(Some(&goal));
+        monitor.set_goal_wake_mode(GoalWakeMode::Lanes, false);
+        monitor.set_wake_source_report(
+            "senpi-task",
+            1.0,
+            Some(&child_source_event()),
+            0.0,
+            30_000.0,
+        );
+        monitor.rearm_monitor_backstop(&goal, None, 0.0, 270.0, 30_000.0, None);
+        assert!(monitor.suppressed_monitor_wait);
+        assert!(
+            monitor.set_goal_wake_mode(GoalWakeMode::Default, false),
+            "the caller re-arms the released wait"
+        );
+        assert!(!monitor.suppressed_monitor_wait);
+        assert!(
+            monitor.armed_timer.is_none(),
+            "the delivery owner arms the released wait"
+        );
+        // A stopped goal never revives the parked wait.
+        let mut stopped = MonitorAwareGoalContinuation::default();
+        stopped.sync_goal(Some(&goal));
+        stopped.set_goal_wake_mode(GoalWakeMode::Lanes, false);
+        stopped.set_wake_source_report(
+            "senpi-task",
+            1.0,
+            Some(&child_source_event()),
+            0.0,
+            30_000.0,
+        );
+        stopped.rearm_monitor_backstop(&goal, None, 0.0, 270.0, 30_000.0, None);
+        assert!(!stopped.set_goal_wake_mode(GoalWakeMode::Default, true));
+        assert!(!stopped.suppressed_monitor_wait);
+    }
+    #[test]
+    fn a_fresh_source_snapshot_after_a_stop_does_not_revive_the_parked_wait() {
+        let goal = active_goal();
+        let mut monitor = MonitorAwareGoalContinuation::default();
+        monitor.sync_goal(Some(&goal));
+        monitor.set_goal_wake_mode(GoalWakeMode::Lanes, false);
+        monitor.set_wake_source_report(
+            "senpi-task",
+            1.0,
+            Some(&child_source_event()),
+            0.0,
+            30_000.0,
+        );
+        monitor.rearm_monitor_backstop(&goal, None, 0.0, 270.0, 30_000.0, None);
+        monitor.cancel_wait();
+        monitor.set_wake_source_report(
+            "senpi-task",
+            1.0,
+            Some(&child_source_event()),
+            1_000.0,
+            30_000.0,
+        );
+        let state = monitor.goal_wake_state();
+        assert!(!state.parked);
+        assert_eq!(state.scheduled, None);
+    }
+    #[test]
+    fn a_due_user_grace_parks_on_a_live_child_in_lanes_mode_instead_of_arming_a_drain() {
+        let goal = active_goal();
+        let mut monitor = MonitorAwareGoalContinuation::default();
+        monitor.sync_goal(Some(&goal));
+        monitor.set_goal_wake_mode(GoalWakeMode::Lanes, false);
+        monitor.set_wake_source_report(
+            "senpi-task",
+            1.0,
+            Some(&child_source_event()),
+            0.0,
+            30_000.0,
+        );
+        monitor.arm_timer(GoalWaitKind::UserGrace, 10_000.0, 10_000.0, false, 0.0);
+        assert!(
+            monitor
+                .take_due_continuation(10_000.0, true, false)
+                .is_none()
+        );
+        let state = monitor.goal_wake_state();
+        assert!(state.parked);
+        assert!(
+            monitor.armed_timer.is_none(),
+            "the parked wait is not a drain fire"
+        );
+        // When the child ends, the guarded drain still delivers once.
+        assert_eq!(
+            monitor.set_wake_source_report(
+                "senpi-task",
+                0.0,
+                Some(&serde_json::json!({"source":"senpi-task","activeCount":0,"kind":"children"})),
+                20_000.0,
+                30_000.0,
+            ),
+            WakeSourceChange::Drained
+        );
+        assert!(monitor.armed_timer.is_some_and(|timer| timer.drain_fire));
+        assert!(
+            monitor
+                .take_due_continuation(21_000.0, true, false)
+                .is_some()
+        );
+    }
+    #[test]
+    fn a_lanes_monitor_wait_never_fires_while_stop_holds_the_goal() {
+        let goal = active_goal();
+        let mut monitor = MonitorAwareGoalContinuation::default();
+        monitor.sync_goal(Some(&goal));
+        monitor.set_goal_wake_mode(GoalWakeMode::Lanes, false);
+        monitor.set_wake_source_report(
+            "terminal-monitors",
+            1.0,
+            Some(&serde_json::json!({"source":"terminal-monitors","activeCount":1})),
+            0.0,
+            30_000.0,
+        );
+        monitor.arm_timer(GoalWaitKind::Monitor, 1_000.0, 1_000.0, false, 0.0);
+        assert!(!monitor.cancel_lanes_monitor_under_stop(GoalWaitKind::Monitor, false));
+        assert!(monitor.armed_timer.is_some());
+        assert!(monitor.cancel_lanes_monitor_under_stop(GoalWaitKind::Monitor, true));
+        assert!(monitor.armed_timer.is_none());
+        // A provider retry is never what this guard is about.
+        let mut default = MonitorAwareGoalContinuation::default();
+        default.sync_goal(Some(&goal));
+        default.arm_timer(GoalWaitKind::ProviderRetry, 1_000.0, 1_000.0, false, 0.0);
+        assert!(!default.cancel_lanes_monitor_under_stop(GoalWaitKind::ProviderRetry, true));
+        assert!(default.armed_timer.is_some());
     }
 }

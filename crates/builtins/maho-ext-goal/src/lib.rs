@@ -16,6 +16,8 @@ pub mod errors;
 pub mod extension;
 pub mod format;
 pub mod goal_file_lock;
+pub mod goal_wake;
+pub mod goal_wake_command;
 pub mod index;
 pub mod input_hooks;
 pub mod last_assistant_message;
