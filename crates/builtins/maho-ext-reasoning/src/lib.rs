@@ -75,7 +75,11 @@ pub fn completions<'a>(values: &'a [&str], prefix: &str) -> Option<Vec<&'a str>>
 
 use maho_core::thinking_levels::{ReasoningCapabilityKind, classify_reasoning_capability};
 use maho_ext_api::*;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+
+/// senpi#9837: OpenAI's persistent mode is not built yet, so the level runs as max.
+const PERSISTENT_RUNS_AS_MAX: &str = "Senpi does not support OpenAI's persistent mode yet. This session runs with max reasoning instead.";
 #[derive(Default)]
 pub struct ThinkingPreferences {
     pub last_on: Option<ModelThinkingLevel>,
@@ -151,19 +155,48 @@ fn complete(
 impl Extension for Reasoning {
     fn register(&self, api: &mut ExtensionApi) {
         let current = Arc::new(Mutex::new(None::<Model>));
-        for kind in [EventKind::SessionStart, EventKind::ModelSelect] {
+        let persistent_notice_shown = Arc::new(AtomicBool::new(false));
+        for kind in [
+            EventKind::SessionStart,
+            EventKind::ModelSelect,
+            EventKind::ThinkingLevelSelect,
+        ] {
             let current = current.clone();
+            let host = self.host.clone();
+            let persistent_notice_shown = persistent_notice_shown.clone();
             api.on(
                 kind,
                 Arc::new(move |event, ctx| {
                     let current = current.clone();
+                    let host = host.clone();
+                    let persistent_notice_shown = persistent_notice_shown.clone();
                     Box::pin(async move {
-                        *current
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) = match event {
-                            ExtensionEvent::ModelSelect(event) => Some(event.model.clone()),
-                            _ => ctx.model.clone(),
+                        if matches!(event, ExtensionEvent::SessionStart(_)) {
+                            persistent_notice_shown.store(false, Ordering::SeqCst);
+                        }
+                        let (model_update, level) = match event {
+                            ExtensionEvent::ModelSelect(event) => {
+                                (Some(Some(event.model.clone())), None)
+                            }
+                            ExtensionEvent::SessionStart(_) => (Some(ctx.model.clone()), None),
+                            ExtensionEvent::ThinkingLevelSelect { level, .. } => {
+                                (None, Some(*level))
+                            }
+                            _ => (None, None),
                         };
+                        if let Some(model) = model_update {
+                            *current
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = model;
+                        }
+                        let level = level
+                            .unwrap_or_else(|| host.level(ctx).unwrap_or(ModelThinkingLevel::Off));
+                        if level == ModelThinkingLevel::Persistent
+                            && !persistent_notice_shown.swap(true, Ordering::SeqCst)
+                        {
+                            ctx.ui
+                                .notify(PERSISTENT_RUNS_AS_MAX, NotificationType::Info);
+                        }
                         Ok(EventResult::None)
                     })
                 }),

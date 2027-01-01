@@ -23961,6 +23961,7 @@ impl AgentSession {
                 error_message: None,
                 thought_signature: None,
                 namespace: None,
+                open_ai_completions_google_thought_signature: None,
             },
             result,
             is_error,

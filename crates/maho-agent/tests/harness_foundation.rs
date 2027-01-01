@@ -79,6 +79,7 @@ fn failed_assistant(stop_reason: StopReason, tool_call_id: &str) -> AgentMessage
                 error_message: None,
                 thought_signature: None,
                 namespace: None,
+                open_ai_completions_google_thought_signature: None,
             }),
         ],
         api: "anthropic-messages".to_string(),
@@ -134,6 +135,7 @@ fn kept_assistant(tool_call_id: &str) -> AgentMessage {
         error_message: None,
         thought_signature: None,
         namespace: None,
+        open_ai_completions_google_thought_signature: None,
     })];
     AgentMessage::Llm(Message::Assistant(message))
 }

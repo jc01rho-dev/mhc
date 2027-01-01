@@ -11,6 +11,7 @@ use memory_core::support::time::format_rfc3339_millis;
 use memory_core::sync::redact::contains_secret_like_material;
 
 use crate::kibitzer_events_text::{utf16_head, utf16_len};
+use crate::kibitzer_sidecar_model::KibitzerSessionModelNotice;
 use crate::kibitzer_sidecar_outcome::{
     KibitzerWakeCause, KibitzerWakeConfiguration, KibitzerWakeConfigurationCause,
     KibitzerWakeOutcome, KibitzerWakeStatus, KibitzerWakeUsage,
@@ -113,6 +114,25 @@ impl WakeReporter {
         append_entry(UNAVAILABLE_ENTRY_TYPE, unavailable_entry(configuration));
     }
 
+    /// `onSessionModel` (`observe.ts`): said once per session, like the unavailable notice it
+    /// replaces, and sharing that once-per-session slot.
+    pub fn on_session_model(
+        &self,
+        session_id: &str,
+        notice: &KibitzerSessionModelNotice,
+        append_entry: &AppendEntry,
+    ) {
+        if !self
+            .unavailable_sent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(session_id.to_owned())
+        {
+            return;
+        }
+        append_entry(UNAVAILABLE_ENTRY_TYPE, session_model_entry(notice));
+    }
+
     pub fn forget(&self, session_id: &str) {
         self.streaks
             .lock()
@@ -161,6 +181,24 @@ fn unavailable_entry(configuration: &KibitzerWakeConfiguration) -> serde_json::V
         "cause": configuration_cause_str(configuration.cause),
     });
     if let Some(missing) = &configuration.missing_providers {
+        entry
+            .as_object_mut()
+            .expect("object literal")
+            .insert("missingProviders".into(), capped_providers(missing).into());
+    }
+    entry
+}
+
+/// The `cause: "session_model"` unavailable entry: the session's own model answered for a
+/// category that had none.
+pub fn session_model_entry(notice: &KibitzerSessionModelNotice) -> serde_json::Value {
+    let mut entry = serde_json::json!({
+        "version": 1,
+        "category": cap(&notice.category, NOTICE_TEXT_MAX_CHARS),
+        "cause": "session_model",
+        "model": cap(&notice.model, NOTICE_TEXT_MAX_CHARS),
+    });
+    if let Some(missing) = &notice.missing_providers {
         entry
             .as_object_mut()
             .expect("object literal")

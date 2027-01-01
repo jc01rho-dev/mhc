@@ -356,6 +356,7 @@ fn request_context() -> Context {
                     error_message: None,
                     thought_signature: None,
                     namespace: None,
+                    open_ai_completions_google_thought_signature: None,
                 }),
             ]))),
             Message::ToolResult(maho_ai::types::ToolResultMessage {
