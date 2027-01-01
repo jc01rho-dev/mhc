@@ -363,6 +363,13 @@ function __runError(reason, message) {
 globalThis.assert = function(cond, msg) {
     if (!cond) throw __runError('assertion', msg ?? "Assertion failed");
 };
+function __assertValidFilter(filter) {
+    for (const key of Object.keys(filter)) {
+        if (key !== 'id' && key !== 'app' && key !== 'title') {
+            throw __runError('assertion', "unknown filter key '" + key + "' - expected 'id', 'app', or 'title'");
+        }
+    }
+}
 globalThis.wait = async function(msOrPredicate, options) {
     if (typeof msOrPredicate === 'number') {
         await new Promise(r => setTimeout(r, msOrPredicate));
@@ -503,18 +510,22 @@ globalThis.desktop = {
     capabilities: async () => tool.desktop_call({ method: 'capabilities', params: {} }),
     displays: async () => tool.desktop_call({ method: 'displays', params: {} }),
     windows: async (filter = {}) => {
+        if (typeof filter === 'object' && filter !== null) __assertValidFilter(filter);
+        const f = filter ?? {};
         const list = await tool.desktop_call({ method: 'windows', params: {} });
-        return list.filter(w => (!filter.app || w.app.toLocaleLowerCase().includes(filter.app.toLocaleLowerCase())) && (!filter.title || w.title.toLocaleLowerCase().includes(filter.title.toLocaleLowerCase())));
+        return list.filter(w => (!f.id || w.id === f.id) && (!f.app || w.app.toLocaleLowerCase().includes(f.app.toLocaleLowerCase())) && (!f.title || w.title.toLocaleLowerCase().includes(f.title.toLocaleLowerCase())));
     },
     focusedWindow: async () => __wrapWindow((await desktop.windows()).find(w => w.focused)),
     ref: async (ref) => __wrapElement(await tool.desktop_call({ method: 'ax.node', params: { ref } })),
     window: async (selector) => {
+        if (typeof selector !== 'string' && selector !== null && typeof selector === 'object') __assertValidFilter(selector);
         const list = await tool.desktop_call({ method: 'windows', params: {} });
         let found = null;
         if (typeof selector === 'string') {
             found = (list || []).filter(w => w.id === selector);
         } else if (typeof selector === 'object' && selector !== null) {
             found = (list || []).filter(w => {
+                if (selector.id && w.id !== selector.id) return false;
                 if (selector.title && !w.title.toLocaleLowerCase().includes(selector.title.toLocaleLowerCase())) return false;
                 if (selector.app && !w.app.toLowerCase().includes(selector.app.toLowerCase())) return false;
                 return true;

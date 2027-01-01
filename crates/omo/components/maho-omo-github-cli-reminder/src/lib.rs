@@ -12,6 +12,6 @@ pub use detect::{
     tool_call_runs_gh,
 };
 pub use index::{
-    GITHUB_CLI_REMINDER_CONFIG_KEY, GithubCliReminderComponent, GithubCliReminderComponentOptions,
-    LoadEnabled, default_load_enabled,
+    GITHUB_CLI_REMINDER_CONFIG_KEY, GITHUB_CLI_REMINDER_TYPE, GithubCliReminderComponent,
+    GithubCliReminderComponentOptions, LoadEnabled, default_load_enabled,
 };

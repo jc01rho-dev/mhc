@@ -1,12 +1,16 @@
-//! Port of omo-senpi `components/js-kernel-guard/{index,prelude}.test.ts`. The prelude runs in Bun,
-//! the eval kernel's runtime: against stand-in `process` objects as upstream does, and once against
-//! Bun's own `process`.
+//! Port of omo-senpi `components/js-kernel-guard/{index,prelude,no-eval-guidance}.test.ts`. The
+//! prelude runs in Bun, the eval kernel's runtime: against stand-in `process` objects as upstream
+//! does, and once against Bun's own `process`.
+mod support;
+
 use maho_ext_api::{
-    EventBus, Extension, ExtensionApi, ExtensionRuntime, ExtensionSessionProfile, LoadedExtension,
+    BeforeAgentStartEvent, BuildSystemPromptOptions, EventBus, EventKind, EventResult, Extension,
+    ExtensionApi, ExtensionEvent, ExtensionRuntime, ExtensionSessionProfile, LoadedExtension,
     SourceInfo, ToolExecutionMode, ToolExposure,
 };
 use maho_omo_js_kernel_guard::{
     JS_KERNEL_GUARD_TOOL_NAME, JsKernelGuardComponent,
+    no_eval_guidance::NO_EVAL,
     prelude::{JS_KERNEL_GUARD_GLOBAL, PROCESS_EXIT_IN_CELL, js_kernel_guard_prelude_source},
 };
 use serde_json::{Value, json};
@@ -76,6 +80,73 @@ fn the_registered_tool_is_eval_only_and_its_prelude_rejects_process_exit() {
     assert_eq!(code, Some(0));
     assert_eq!(printed["guard"], true);
     assert_eq!(printed["cellError"]["name"], PROCESS_EXIT_IN_CELL);
+}
+
+async fn before_agent_start(tools: &[&str], system_prompt: &str) -> EventResult {
+    let mut api = ExtensionApi::new(
+        LoadedExtension::new(
+            "js-kernel-guard",
+            "/workspace".into(),
+            SourceInfo::default(),
+        ),
+        ExtensionSessionProfile::default(),
+        EventBus::default(),
+        ExtensionRuntime::default(),
+    );
+    JsKernelGuardComponent.register(&mut api);
+    let handlers = api
+        .registered
+        .handlers
+        .get(&EventKind::BeforeAgentStart)
+        .expect("before_agent_start handler registered");
+    assert_eq!(handlers.len(), 1);
+    assert!(
+        api.registered.handler_options[&EventKind::BeforeAgentStart][0].preview_safe,
+        "no-eval guidance hook must be preview-safe"
+    );
+    let mut event = ExtensionEvent::BeforeAgentStart(BeforeAgentStartEvent {
+        prompt: "go".into(),
+        trigger: "prompt".into(),
+        preview: false,
+        images: None,
+        system_prompt: system_prompt.into(),
+        system_prompt_options: BuildSystemPromptOptions {
+            tools: tools.iter().map(|tool| (*tool).to_owned()).collect(),
+            ..Default::default()
+        },
+    });
+    let ctx = support::context();
+    handlers[0](&mut event, &ctx).await.expect("handler")
+}
+
+#[tokio::test]
+async fn a_session_without_an_eval_tool_is_told_once_what_the_cell_form_means() {
+    let result = before_agent_start(&["js_kernel_guard"], "senpi base").await;
+    let EventResult::BeforeAgentStart(answer) = result else {
+        panic!("expected a system prompt update");
+    };
+    let prompt = answer.system_prompt.expect("system prompt");
+    assert_eq!(prompt, format!("senpi base\n\n{NO_EVAL}"));
+    assert_eq!(prompt.matches("tool.<name>(...)").count(), 1);
+}
+
+#[tokio::test]
+async fn a_session_with_an_eval_tool_keeps_its_instructions() {
+    let result = before_agent_start(&["eval", "read"], "senpi base").await;
+    assert!(matches!(result, EventResult::None));
+}
+
+#[tokio::test]
+async fn a_session_without_cell_only_tools_gets_no_guidance() {
+    let result = before_agent_start(&[], "senpi base").await;
+    assert!(matches!(result, EventResult::None));
+}
+
+#[tokio::test]
+async fn the_guidance_is_not_appended_twice() {
+    let prompt = format!("senpi base\n\n{NO_EVAL}");
+    let result = before_agent_start(&["js_kernel_guard"], &prompt).await;
+    assert!(matches!(result, EventResult::None));
 }
 
 #[test]

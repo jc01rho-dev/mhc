@@ -1,4 +1,5 @@
 use crate::constants::{AGENT_ROW_CAP, TOOL_ROW_CAP};
+use std::collections::HashMap;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PanelChildStatus {
     Queued,
@@ -63,6 +64,10 @@ pub struct PanelState {
     pub children: Vec<PanelChild>,
     pub tools: Vec<PanelToolCall>,
     pub child_spend: f64,
+    /// Finished rows the cap pushed out, kept as each child's previous state so a re-upsert is not a new one.
+    evicted: HashMap<String, PanelChild>,
+    /// Spend lives apart from the capped rows: dropping a row must not forget, or recount, its cost.
+    spend: HashMap<String, f64>,
 }
 impl From<PanelChild> for PanelChildUpdate {
     fn from(child: PanelChild) -> Self {
@@ -86,7 +91,11 @@ impl From<PanelChild> for PanelChildUpdate {
 }
 impl PanelState {
     pub fn merge_child(&mut self, update: PanelChildUpdate, now: u64) -> bool {
-        let previous = self.children.iter().find(|child| child.id == update.id);
+        let previous = self
+            .children
+            .iter()
+            .find(|child| child.id == update.id)
+            .or_else(|| self.evicted.get(&update.id));
         let status = update
             .status
             .or_else(|| previous.map(|child| child.status))
@@ -145,19 +154,28 @@ impl PanelState {
         self.upsert_child(child)
     }
     pub fn upsert_child(&mut self, child: PanelChild) -> bool {
-        let previous = self.children.iter().position(|c| c.id == child.id);
-        if previous.is_some_and(|i| self.children[i] == child) {
+        let previous = self
+            .children
+            .iter()
+            .find(|c| c.id == child.id)
+            .or_else(|| self.evicted.get(&child.id));
+        if previous == Some(&child) {
             return false;
         }
-        if child.status.terminal() && !previous.is_some_and(|i| self.children[i].status.terminal())
+        let previous_index = self.children.iter().position(|c| c.id == child.id);
+        // A stopped child's cost is counted once per child: a later record replaces it, never adds to it.
+        if child.status.terminal()
+            && let Some(cost) = child.cost
         {
-            self.child_spend += child.cost.unwrap_or(0.0);
+            self.spend.insert(child.id.clone(), cost);
         }
-        if let Some(i) = previous {
+        self.evicted.remove(&child.id);
+        if let Some(i) = previous_index {
             self.children[i] = child;
         } else {
             self.children.push(child);
         }
+        self.child_spend = self.spend.values().copied().sum();
         while self.children.len() > AGENT_ROW_CAP {
             let oldest = self
                 .children
@@ -167,7 +185,8 @@ impl PanelState {
                 .min_by_key(|(_, c)| c.finished_at.unwrap_or(c.started_at))
                 .map(|(i, _)| i);
             if let Some(i) = oldest {
-                self.children.remove(i);
+                let removed = self.children.remove(i);
+                self.evicted.insert(removed.id.clone(), removed);
             } else {
                 break;
             }
@@ -224,6 +243,66 @@ mod tests {
             30
         ));
         assert!((state.child_spend - 0.5).abs() < f64::EPSILON);
+    }
+    #[test]
+    fn a_child_cost_is_counted_once_even_after_the_cap_drops_its_row() {
+        let mut state = PanelState::default();
+        let records: Vec<PanelChild> = (0..AGENT_ROW_CAP + 3)
+            .map(|index| PanelChild {
+                id: format!("c{index}"),
+                name: String::new(),
+                status: PanelChildStatus::Finished,
+                started_at: index as u64,
+                finished_at: Some(index as u64 + 1),
+                activity: None,
+                cost: Some(1.0),
+                card: Vec::new(),
+                category: None,
+                model: None,
+                parked_reason: None,
+                host: None,
+                turns: None,
+                tokens: None,
+            })
+            .collect();
+        for record in &records {
+            state.upsert_child(record.clone());
+        }
+        let mut changes = 0;
+        for _ in 0..2 {
+            for record in &records {
+                if state.upsert_child(record.clone()) {
+                    changes += 1;
+                }
+            }
+        }
+        assert_eq!(state.child_spend, (AGENT_ROW_CAP + 3) as f64);
+        assert_eq!(state.children.len(), AGENT_ROW_CAP);
+        assert_eq!(changes, 0);
+    }
+    #[test]
+    fn a_later_record_replaces_a_finished_childs_cost() {
+        let mut state = PanelState::default();
+        state.merge_child(
+            PanelChildUpdate {
+                id: "a".into(),
+                status: Some(PanelChildStatus::Finished),
+                started_at: Some(1),
+                finished_at: Some(2),
+                cost: Some(0.25),
+                ..Default::default()
+            },
+            0,
+        );
+        state.merge_child(
+            PanelChildUpdate {
+                id: "a".into(),
+                cost: Some(0.4),
+                ..Default::default()
+            },
+            3,
+        );
+        assert!((state.child_spend - 0.4).abs() < 1e-9);
     }
     #[test]
     fn capacity_never_evicts_running_children() {

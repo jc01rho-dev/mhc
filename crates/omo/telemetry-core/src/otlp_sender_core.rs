@@ -650,7 +650,7 @@ impl OtlpSender {
                 move || {
                     let sender = Arc::clone(&sender);
                     async move {
-                        sender.flush().await;
+                        sender.flush_from_timer().await;
                     }
                 },
                 flush_interval,
@@ -697,6 +697,14 @@ impl OtlpSender {
     // Boxed so the timer started by `ensure_started` can hold a `Send` future that
     // re-enters `flush` without forming an infinitely sized async state machine.
     fn flush(self: &Arc<Self>) -> BoxFuture<'_, ()> {
+        self.flush_with_cycle(true)
+    }
+
+    fn flush_from_timer(self: &Arc<Self>) -> BoxFuture<'_, ()> {
+        self.flush_with_cycle(false)
+    }
+
+    fn flush_with_cycle(self: &Arc<Self>, explicit: bool) -> BoxFuture<'_, ()> {
         async move {
             if self.stopped() {
                 return;
@@ -709,7 +717,11 @@ impl OtlpSender {
             if self.stopped() {
                 return;
             }
-            self.batches.new_cycle();
+            if explicit {
+                self.batches.new_cycle();
+            } else {
+                self.batches.next_cycle();
+            }
             self.report_drops();
             self.seal_providers();
             self.batches.pump().await;

@@ -3468,8 +3468,8 @@
       },
       {
         "path": "SKILL.md",
-        "bytes": 26040,
-        "sha256": "eccb4244cb9b2d91cd8d0e04dacd6e18341da4dc161ba4ed36a7e5c58e077b98",
+        "bytes": 26224,
+        "sha256": "2885990ada7a14505667679a5412d556aef119d1b0701ee75766beb5e153b6f2",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/init-deep/SKILL.md"
       },
       {
@@ -4238,8 +4238,8 @@
       },
       {
         "path": "scripts/typescript/check-no-excuse-rules.ts",
-        "bytes": 15752,
-        "sha256": "b6fd35e57d9f331b5e63c94ebbe8f2715409eafc4b300dc09f7d94a499183649",
+        "bytes": 16195,
+        "sha256": "c8a95ad3375386fdd3e55f4b0f3f7ed8e984cfa39cfcd82a0faf6c198bf1c232",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/programming/scripts/typescript/check-no-excuse-rules.ts"
       },
       {
