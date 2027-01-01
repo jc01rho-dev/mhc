@@ -547,6 +547,7 @@ fn subscribe_in(
                         if start_poller {
                             state.fallback = true;
                         }
+                        start_poller
                     };
                     if start_poller {
                         match spawn_directory_poller(
