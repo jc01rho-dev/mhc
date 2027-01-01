@@ -564,18 +564,20 @@ fn remove_if_present(file: &Path) -> std::io::Result<()> {
     }
 }
 /// Windows does not delete the lock file while this run holds it open, so the lock file and the directory go after the
-/// release ([`remove_released_directory`]). The state goes first, and the record naming the socket before its secret:
-/// without the record gc never reads this directory as an endpoint, while a record left behind without its secret
-/// would be kept as `credential_unavailable` for good. The secret goes under the lock, because an ensure that takes
-/// the endpoint next reuses the one it finds.
+/// release ([`remove_released_directory`]). The first lock ever taken on the file also keeps SQLite's rollback journal
+/// open beside it, which the release deletes. The state goes first, and the record naming the socket before its
+/// secret: without the record gc never reads this directory as an endpoint, while a record left behind without its
+/// secret would be kept as `credential_unavailable` for good. The secret goes under the lock, because an ensure that
+/// takes the endpoint next reuses the one it finds.
 #[cfg(windows)]
 fn clear_endpoint_directory(socket: &str, dir: &Path) -> std::io::Result<()> {
     let paths = crate::host_daemon_paths::host_daemon_directory_paths(dir);
+    let journal = paths.lock_file.with_extension("lock-journal");
     // Listed first: deleting while enumerating can skip entries on Windows.
     let entries: Vec<_> = std::fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
     for entry in entries {
         let path = entry.path();
-        if path == paths.lock_file || path == paths.endpoint_file {
+        if path == paths.lock_file || path == journal || path == paths.endpoint_file {
             continue;
         }
         if entry.file_type()?.is_dir() {

@@ -155,17 +155,66 @@ pub struct LoadedCodemodeSettings {
 // or the kernel's isolation, whatever the trust decision, and applies the user's values instead.
 pub const USER_ONLY_SETTINGS: &[&str] = &["environments", "isolation"];
 
+/// The project's codemode settings file, absolute so that it is recognized however the working
+/// directory or another settings directory is spelled (senpi#9778).
+pub fn project_codemode_file(cwd: &Path) -> PathBuf {
+    absolute_lexical(cwd).join(".omo/codemode.json")
+}
+
+/// `path` made absolute and normalized without touching the filesystem (Node's `path.resolve`).
+fn absolute_lexical(path: &Path) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut normalized = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+/// The user's `codemode.json` candidates: the session's active agent directory first, then the
+/// brand's default agent directory (senpi#9778).
+fn user_settings_files(home_dir: &Path, agent_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = agent_dir.filter(|dir| !dir.as_os_str().is_empty()) {
+        files.push(absolute_lexical(dir).join("codemode.json"));
+    }
+    let default_file = absolute_lexical(&home_dir.join(".omo/agent")).join("codemode.json");
+    if !files.contains(&default_file) {
+        files.push(default_file);
+    }
+    files
+}
+
 /// The session's codemode settings (senpi `loadCodemodeSettingsFromDisk`) under the caller's decided project trust for
 /// 243828491f: the project's `codemode.json` is project content, so an untrusted project does not read it and
-/// falls back to the user's own file.
+/// falls back to the user's own file. `agent_dir` is the session's active agent directory; its
+/// `codemode.json` comes before the default agent directory's (senpi#9778).
 pub async fn load_codemode_settings_for_project(
     cwd: &Path,
     home_dir: &Path,
+    agent_dir: Option<&Path>,
     project_trusted: bool,
 ) -> Result<LoadedCodemodeSettings, std::io::Error> {
     // The native user configuration home is .omo; project artifacts remain .omo.
-    let project_file = cwd.join(".omo/codemode.json");
-    let user_file = home_dir.join(".omo/agent/codemode.json");
+    let project_file = project_codemode_file(cwd);
+    let user_files = user_settings_files(home_dir, agent_dir);
+    let user_file = user_files
+        .iter()
+        .find(|candidate| std::fs::metadata(candidate).is_ok())
+        .cloned()
+        .unwrap_or_else(|| user_files[0].clone());
     let project = if project_trusted {
         read_settings_file(&project_file, Some(&user_file)).await?
     } else {

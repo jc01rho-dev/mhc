@@ -214,7 +214,7 @@ impl GoalDelivery {
                 &branch,
             )),
         );
-        let (hashes, streak, lengths, idle_streak, ask_waits) = {
+        let (hashes, streak, lengths, idle_streak, ask_waits, new_tool_effect) = {
             let monitor = self.runtime.monitor.lock().map_err(failure)?;
             (
                 monitor.recent_normalized_output_hashes.clone(),
@@ -226,6 +226,7 @@ impl GoalDelivery {
                     .unwrap_or(0),
                 monitor.idle_reply_streak(),
                 monitor.ask_user_wait_wakes(),
+                monitor.last_turn_new_tool_effect,
             )
         };
         let input = GoalContinuationInput {
@@ -240,6 +241,7 @@ impl GoalDelivery {
             consecutive_continuations: goal.consecutive_continuations.unwrap_or(0),
             last_continuation_signature: goal.last_continuation_signature.as_deref(),
             current_signature: Some(&signature),
+            new_tool_effect,
             consecutive_length_recoveries: lengths,
             recent_normalized_output_hashes: &hashes,
             idle_reply_streak: idle_streak,
@@ -3857,6 +3859,71 @@ mod tests {
             assert_blocked_no_progress(&harness.goal());
             harness.finish().await;
         }
+        /// senpi ea2d418a8d (#10156): the stale check compares the todo counts and the closing text, and a first
+        /// tool turn only seeds the progress guard, so a turn that edited a file must still go on; the same edit
+        /// with the same outcome is nothing new.
+        #[tokio::test]
+        async fn a_first_turn_that_edits_a_file_is_not_stale_behind_the_idle_turn_before() {
+            const CLOSING: &str = "Continuing.";
+            let edit_turn_closing = |turn: usize| {
+                let serde_json::Value::Object(arguments) = serde_json::json!({
+                    "path": format!("src/step-{turn}.ts"),
+                    "newText": format!("export const step = {turn};")
+                }) else {
+                    panic!("arguments must be an object")
+                };
+                let call = maho_ai::providers::faux::faux_assistant_message(
+                    vec![maho_ai::providers::faux::faux_tool_call(
+                        "edit",
+                        arguments,
+                        Some("call"),
+                    )],
+                    maho_ai::providers::faux::FauxAssistantMessageOptions {
+                        stop_reason: Some(StopReason::ToolUse),
+                        ..Default::default()
+                    },
+                );
+                let result: maho_ai::types::ToolResultMessage =
+                    serde_json::from_value(serde_json::json!({
+                        "role": "toolResult", "toolCallId": "call", "toolName": "edit",
+                        "content": [{"type": "text", "text": format!("Edited src/step-{turn}.ts")}],
+                        "isError": false, "timestamp": 0
+                    }))
+                    .unwrap();
+                let mut messages = vec![
+                    AgentMessage::Llm(Message::Assistant(std::sync::Arc::new(call))),
+                    AgentMessage::Llm(Message::ToolResult(result)),
+                ];
+                messages.extend(narration(CLOSING));
+                messages
+            };
+            let harness = Harness::start().await;
+            harness.turn(narration(CLOSING)).await;
+            assert_eq!(harness.sent(), 1);
+
+            harness.turn(edit_turn_closing(1)).await;
+            assert_eq!(
+                harness.sent(),
+                2,
+                "a first tool turn is new work, not a stale signature"
+            );
+            assert_eq!(harness.goal().continuation_stopped_at, None);
+
+            harness.turn(edit_turn_closing(1)).await;
+            assert_eq!(
+                harness.sent(),
+                2,
+                "the same edit with the same outcome is nothing new"
+            );
+            assert_eq!(
+                harness
+                    .goal()
+                    .continuation_stopped_detail
+                    .map(|detail| detail.reason),
+                Some("stale".into())
+            );
+            harness.finish().await;
+        }
     }
     /// Port of regressions/5160-goal-idle-reply-loop.test.ts cases added with senpi a451f43b48: a goal parked
     /// on a still-pending ask-user question pauses after two wake windows instead of waking the model again
@@ -4251,6 +4318,7 @@ mod tests {
                 consecutive_continuations: stale_active.consecutive_continuations.unwrap_or(0),
                 last_continuation_signature: stale_active.last_continuation_signature.as_deref(),
                 current_signature: Some("stale-wake-signature"),
+                new_tool_effect: false,
                 consecutive_length_recoveries: 0,
                 recent_normalized_output_hashes: &[],
                 idle_reply_streak: 0,
