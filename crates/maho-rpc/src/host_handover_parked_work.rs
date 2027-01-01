@@ -287,12 +287,13 @@ mod tests {
     async fn a_record_past_the_horizon_or_unreadable_counts_by_its_age() {
         let temp = tempfile::tempdir().unwrap();
         let dir = endpoint_dir(temp.path());
-        let now = chrono::Utc::now().timestamp_millis();
         // A corrupt record within the horizon counts as work; past it, nothing is kept.
         let file = dir.join("handover-parked").join("c.json");
         std::fs::write(&file, "{not json").unwrap();
-        assert!(holds_parked_work(&dir, now).await);
-        assert!(!holds_parked_work(&dir, now + PARKED_WORK_HORIZON_MS + 1).await);
+        // The age is read from the file itself, so the boundary does not race the wall clock.
+        let recorded_at = changed_at(&file).unwrap().unwrap();
+        assert!(holds_parked_work(&dir, recorded_at + PARKED_WORK_HORIZON_MS).await);
+        assert!(!holds_parked_work(&dir, recorded_at + PARKED_WORK_HORIZON_MS + 1).await);
     }
 
     #[tokio::test]

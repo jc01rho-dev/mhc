@@ -65,10 +65,17 @@ fn compact_delta(value: &Value) -> Option<(&str, f64, &str)> {
         event["delta"].as_str()?,
     ))
 }
+/// The content block at `index` of a message, when it has one.
+fn content_at(message: Option<&Value>, index: usize) -> Option<&Value> {
+    message
+        .and_then(|message| message.get("content"))
+        .and_then(Value::as_array)
+        .and_then(|content| content.get(index))
+}
 /// senpi `supersededUpdate` (session-event-writer-compaction.ts): what an update still says once a newer one of the
 /// same message carries the whole message: its own event without the cumulative copies (oh-my-openagent#18035).
 /// Every update carries those copies, so keeping them all grows with the square of the blocks. A tool call's start
-/// names its call from the partial it loses.
+/// names its call from the partial it loses, or from the message when the partial is gone.
 pub fn superseded_update(value: &Value) -> Option<Value> {
     if value.get("type").and_then(Value::as_str) != Some("message_update")
         || value.get("message").is_none_or(|message| message.is_null())
@@ -81,11 +88,9 @@ pub fn superseded_update(value: &Value) -> Option<Value> {
         (content_index >= 0.0 && content_index.fract() == 0.0)
             .then_some(content_index as usize)
             .and_then(|index| {
-                event
-                    .get("partial")
-                    .and_then(|partial| partial.get("content"))
-                    .and_then(Value::as_array)
-                    .and_then(|content| content.get(index))
+                // A start whose partial is gone still names its call from the message it carries.
+                content_at(event.get("partial"), index)
+                    .or_else(|| content_at(value.get("message"), index))
             })
     } else {
         None
@@ -106,8 +111,8 @@ pub fn superseded_update(value: &Value) -> Option<Value> {
     superseded_event.entry("partial").or_insert(Value::Null);
     if let Some(call) = call.and_then(Value::as_object) {
         for (key, name) in [("id", "id"), ("name", "toolName")] {
-            if let Some(value) = call.get(key) {
-                superseded_event.insert(name.into(), value.clone());
+            if let Some(text) = call.get(key).and_then(Value::as_str) {
+                superseded_event.insert(name.into(), Value::String(text.into()));
             }
         }
     }
@@ -766,6 +771,28 @@ mod tests {
         assert!(superseded_update(&json!({"type":"message_update","message":null,"assistantMessageEvent":{"type":"text_end","contentIndex":0}})).is_none());
         assert!(superseded_update(&json!({"type":"message_update","message":{},"assistantMessageEvent":{"type":"text_end"}})).is_none());
         assert!(superseded_update(&json!({"type":"agent_end","message":{}})).is_none());
+    }
+    #[test]
+    fn superseded_update_names_a_toolcall_from_the_message_and_keeps_only_text_fields() {
+        // A start whose partial is missing or null still names its call from the message it carries.
+        for event in [
+            json!({"type":"toolcall_start","contentIndex":0}),
+            json!({"type":"toolcall_start","contentIndex":0,"partial":null}),
+        ] {
+            let start = json!({"type":"message_update","message":{"content":[{"type":"toolCall","id":"call1","name":"bash"}]},"assistantMessageEvent":event});
+            let superseded = superseded_update(&start).unwrap();
+            assert_eq!(superseded["assistantMessageEvent"]["id"], "call1");
+            assert_eq!(superseded["assistantMessageEvent"]["toolName"], "bash");
+        }
+        // A field that is not text is not copied into the event.
+        let start = json!({"type":"message_update","message":{"content":[]},"assistantMessageEvent":{"type":"toolcall_start","contentIndex":0,"partial":{"content":[{"type":"toolCall","id":null,"name":7}]}}});
+        let superseded = superseded_update(&start).unwrap();
+        assert!(superseded["assistantMessageEvent"].get("id").is_none());
+        assert!(
+            superseded["assistantMessageEvent"]
+                .get("toolName")
+                .is_none()
+        );
     }
     #[test]
     fn compact_snapshots_merge_deltas_but_keep_latest_full() {

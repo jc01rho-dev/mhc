@@ -802,6 +802,26 @@ mod tests {
         assert_eq!(result.removed[0].reason, "socket_absent");
         assert!(!paths.dir.exists());
     }
+    // senpi#9728: reading the parked sessions takes time, and a host bound meanwhile keeps its endpoint.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_host_bound_while_the_park_is_read_keeps_its_endpoint() {
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("live.sock");
+        let _listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let paths = endpoint(temp.path(), &socket.to_string_lossy());
+        let judged = judge_evidence(
+            &socket.to_string_lossy(),
+            &paths.dir,
+            &paths,
+            EndpointEvidence::Silent("socket_absent"),
+            None,
+            false,
+        )
+        .await;
+        assert!(matches!(judged, Ok(Judged::Kept("reachable"))));
+        assert!(paths.dir.exists());
+    }
     #[cfg(unix)]
     #[tokio::test]
     async fn a_listening_socket_keeps_its_endpoint_as_reachable() {

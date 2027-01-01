@@ -1011,7 +1011,6 @@ impl ConnectionTargets {
 struct SnapshotRecord {
     line: String,
     placeholder_line: Option<String>,
-    has_message: bool,
     may_carry_media: bool,
     rendered: bool,
     /// senpi `supersededLine`: the update without its cumulative copies, kept so a newer record of the same message
@@ -1023,7 +1022,6 @@ fn superseded_record(superseded_line: String) -> SnapshotRecord {
     SnapshotRecord {
         line: superseded_line.clone(),
         placeholder_line: Some(superseded_line),
-        has_message: false,
         may_carry_media: false,
         rendered: false,
         superseded_line: None,
@@ -1132,20 +1130,19 @@ impl SessionSnapshots {
         let record = SnapshotRecord {
             line,
             placeholder_line,
-            has_message: value
-                .get("message")
-                .is_some_and(|message| !message.is_null()),
             may_carry_media,
             rendered: value[RENDERED_COMPONENT_RECORD] == true,
             superseded_line,
         };
-        let has_message = record.has_message;
+        // Only a message record carries the whole message: another record may hold a text `message` field.
+        let carries_message = matches!(kind, Some("message_start" | "message_update"))
+            && value.get("message").is_some_and(Value::is_object);
         if kind == Some("message_start")
             || (kind == Some("message_update")
                 && value["assistantMessageEvent"]["type"] == "text_start")
         {
             self.snapshots.insert(session_id.into(), vec![record]);
-            if has_message {
+            if carries_message {
                 self.snapshot_at.insert(session_id.into(), 0);
             } else {
                 self.snapshot_at.remove(session_id);
@@ -1153,7 +1150,7 @@ impl SessionSnapshots {
         } else if let Some(records) = self.snapshots.get_mut(session_id) {
             // A newer record that carries the message replaces the previous update with its superseded form: every
             // event stays in order, only the newest keeps the cumulative copies.
-            if has_message
+            if carries_message
                 && let Some(at) = self.snapshot_at.get(session_id).copied()
                 && let Some(previous) = records.get_mut(at)
                 && let Some(superseded_line) = previous.superseded_line.take()
@@ -1161,7 +1158,7 @@ impl SessionSnapshots {
                 *previous = superseded_record(superseded_line);
             }
             records.push(record);
-            if has_message {
+            if carries_message {
                 self.snapshot_at
                     .insert(session_id.into(), records.len() - 1);
             }
@@ -1392,6 +1389,39 @@ mod tests {
             snapshots.replay("s", false, false, 0.).unwrap()[2],
             second_line
         );
+    }
+    #[test]
+    fn a_non_message_record_with_a_text_message_never_supersedes_an_update() {
+        let mut snapshots = SessionSnapshots::default();
+        let start = json!({"type":"message_start","message":{"role":"assistant","content":[]}});
+        snapshots.remember(
+            "s",
+            &start,
+            crate::jsonl::serialize_json_line(&start).unwrap(),
+            None,
+            false,
+        );
+        let first = json!({"type":"message_update","message":{"content":[{"type":"text","text":"a"}]},"assistantMessageEvent":{"type":"text_end","contentIndex":0,"partial":{"content":[{"type":"text","text":"a"}]},"content":"a"},"sessionId":"s"});
+        let first_line = crate::jsonl::serialize_json_line(&first).unwrap();
+        snapshots.remember("s", &first, first_line.clone(), None, false);
+        // A record that is not a message update keeps its own text `message` and leaves the update whole.
+        let notice = json!({"type":"extension_event","message":"notice","sessionId":"s"});
+        let notice_line = crate::jsonl::serialize_json_line(&notice).unwrap();
+        snapshots.remember("s", &notice, notice_line.clone(), None, false);
+        let replay = snapshots.replay("s", false, false, 0.).unwrap();
+        assert_eq!(replay.len(), 3);
+        assert_eq!(replay[1], first_line);
+        // The next real update still supersedes the update, not the notice.
+        let second = json!({"type":"message_update","message":{"content":[{"type":"text","text":"ab"}]},"assistantMessageEvent":{"type":"text_delta","contentIndex":0,"partial":{"content":[{"type":"text","text":"ab"}]},"delta":"b"},"sessionId":"s"});
+        let second_line = crate::jsonl::serialize_json_line(&second).unwrap();
+        snapshots.remember("s", &second, second_line.clone(), None, false);
+        let replay = snapshots.replay("s", false, false, 0.).unwrap();
+        assert_eq!(replay.len(), 4);
+        let superseded: Value = serde_json::from_str(&replay[1]).unwrap();
+        assert!(superseded["message"].is_null());
+        assert!(superseded["assistantMessageEvent"]["partial"].is_null());
+        assert_eq!(replay[2], notice_line);
+        assert_eq!(replay[3], second_line);
     }
     #[test]
     fn pending_questions_replay_in_registration_order_after_update() {
