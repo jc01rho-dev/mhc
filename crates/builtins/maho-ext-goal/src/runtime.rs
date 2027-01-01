@@ -347,6 +347,8 @@ impl GoalRuntime {
             }
             ExtensionEvent::SessionTree { .. } | ExtensionEvent::SessionCompact(_) => {
                 self.sync_goal_wake_mode(context).await?;
+                // A tree or compact repaints no goal footer: this event never refreshed the UI before.
+                return Ok(goal);
             }
             ExtensionEvent::AgentStart => {
                 state.accounting.agent_start(goal.as_ref(), now);
