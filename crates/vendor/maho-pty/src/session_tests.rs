@@ -48,18 +48,22 @@ fn assert_exit_beside_a_program_that_holds_the_output(name: &str, start: &str) {
     let dir = std::env::temp_dir().join(format!("maho-pty-held-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = |file: &str| dir.join(file).display().to_string();
-    let (keep, alive) = (path("keep"), path("alive"));
+    let (keep, alive, work_script) = (path("keep"), path("alive"), path("work.sh"));
     let cleanup = HeldOutputDir {
         dir: dir.clone(),
         keep: keep.clone(),
     };
+    std::fs::write(
+        &work_script,
+        format!(
+            "i=0\nwhile [ -e '{keep}' ] && [ \"$i\" -lt 400 ]; do\n  i=$((i+1))\n  echo late\n  echo x >> '{alive}'\n  sleep 0.05\ndone\n"
+        ),
+    )
+    .unwrap();
     std::fs::write(&keep, "").unwrap();
-    let work = format!(
-        "i=0; while [ -e '{keep}' ] && [ \"$i\" -lt 400 ]; do i=$((i+1)); echo late; echo x >> '{alive}'; sleep 0.05; done"
-    );
     let script = format!(
         "{} while [ ! -s '{alive}' ]; do sleep 0.02; done; echo done; exit 3",
-        start.replace("WORK", &work)
+        start.replace("WORK", &format!("sh '{work_script}'"))
     );
     let output = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&output);
