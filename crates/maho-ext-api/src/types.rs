@@ -2190,6 +2190,12 @@ pub trait ExtensionContextActions: Send + Sync {
     fn interrupt_for_stream_rule(&self, _rule: &str) {
         self.abort(Some(AbortSource::System));
     }
+    /// senpi `ctx.endResponse` (senpi#10148): from a `message_update` handler, end the response that update
+    /// belongs to as a completed reply; the run goes on, unlike `abort`. `false` when that response is
+    /// already over, was aborted or holds a tool call.
+    fn end_response(&self) -> bool {
+        false
+    }
     fn has_pending_messages(&self) -> bool;
     /// Person input releases holds; extension-originated messages do not.
     fn has_queued_person_input(&self) -> bool {
@@ -3231,6 +3237,12 @@ impl ExtensionContext {
     pub fn interrupt_for_stream_rule(&self, rule: &str) -> Result<(), ExtensionFailure> {
         self.actions()?.interrupt_for_stream_rule(rule);
         Ok(())
+    }
+    /// senpi `ctx.endResponse` (senpi#10148): from a `message_update` handler, end the response that update
+    /// belongs to as a completed reply. The run goes on, unlike `abort`. `false` when that response is already
+    /// over, was aborted or holds a tool call.
+    pub fn end_response(&self) -> Result<bool, ExtensionFailure> {
+        Ok(self.actions()?.end_response())
     }
     pub fn has_queued_person_input(&self) -> Result<bool, ExtensionFailure> {
         Ok(self.actions()?.has_queued_person_input())
@@ -5016,6 +5028,27 @@ pub fn normalize_tool_exposure(tool: &ToolDefinition, source_info: SourceInfo) -
         eval_only: false,
     }
 }
+/// senpi `ToolSearchCatalogEntry.source` (senpi#9784): where a discoverable tool comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolSearchCatalogSource {
+    Mcp,
+    Extension,
+}
+/// senpi `ToolSearchCatalogEntry` (senpi#9784): a read-only snapshot of a discoverable entry in the session's
+/// `tool_search` catalog.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolSearchCatalogEntry {
+    pub name: String,
+    pub label: String,
+    pub source: ToolSearchCatalogSource,
+    pub group: String,
+    pub owner_label: String,
+    pub aliases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
 #[derive(Clone, Debug, Default)]
 pub struct MessageRenderOptions {
     pub expanded: bool,
@@ -6094,6 +6127,11 @@ struct RuntimeState {
     eval_handle_host: Option<SharedEvalHandleHost>,
     /// `registerSecretResolver` registrations (senpi#7945), resolved through `ctx.resolve_secret_for_fill`.
     secret_resolvers: crate::secret_fill::SecretResolvers,
+    /// senpi `getToolSearchCatalog` (senpi#9784): the read-only `tool_search` catalog reader the built-in
+    /// `tool-search` extension bound for this extension load, with the registration scope that bound it so
+    /// another extension's failed load or unload never clears it.
+    tool_search_catalog: Option<(u64, ToolSearchCatalogReader)>,
+    next_catalog_owner_id: u64,
 }
 pub type LiveCommandRegistrations = (
     Vec<RegisteredCommand>,
@@ -6104,6 +6142,10 @@ pub type ProviderLoginStartHook =
     Arc<dyn Fn(ProviderLoginStartEvent) -> ExtensionFuture<'static, ()> + Send + Sync>;
 pub type ProviderLoginStartHookWeak =
     std::sync::Weak<dyn Fn(ProviderLoginStartEvent) -> ExtensionFuture<'static, ()> + Send + Sync>;
+/// senpi `ExtensionRuntimeState.getToolSearchCatalog`: the read-only `tool_search` catalog reader. The
+/// runtime hands it its bound actions at call time, so the reader holds no reference back to the runtime.
+pub type ToolSearchCatalogReader =
+    Arc<dyn Fn(Option<&dyn ExtensionActions>) -> Vec<ToolSearchCatalogEntry> + Send + Sync>;
 
 #[derive(Clone, Default)]
 pub struct ExtensionRuntime {
@@ -6111,6 +6153,8 @@ pub struct ExtensionRuntime {
     registration_stale: Arc<Mutex<Option<String>>>,
     registration_pending: Arc<Mutex<Option<RegistrationPending>>>,
     registration_classifiers: Arc<Mutex<Vec<u64>>>,
+    /// The `tool_search` catalog owner this registration scope bound, when it bound one.
+    registration_catalog_owner: Arc<Mutex<Option<u64>>>,
     person_answer_pending: Arc<std::sync::atomic::AtomicBool>,
     subscriptions: Arc<Mutex<TrackedSubscriptions>>,
     provider_login_start: Arc<Mutex<Option<ProviderLoginStartHookWeak>>>,
@@ -6148,6 +6192,7 @@ impl ExtensionRuntime {
             registration_stale: Arc::new(Mutex::new(None)),
             registration_pending: Arc::new(Mutex::new(Some(RegistrationPending::default()))),
             registration_classifiers: Arc::default(),
+            registration_catalog_owner: Arc::default(),
             person_answer_pending: self.person_answer_pending.clone(),
             subscriptions: self.subscriptions.clone(),
             provider_login_start: self.provider_login_start.clone(),
@@ -6358,11 +6403,26 @@ impl ExtensionRuntime {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        self.state
+        let owned_catalog = self
+            .registration_catalog_owner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .read_classifiers
-            .retain(|(id, _)| !owned.contains(id));
+            .take();
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.read_classifiers.retain(|(id, _)| !owned.contains(id));
+            if owned_catalog.is_some_and(|owner| {
+                state
+                    .tool_search_catalog
+                    .as_ref()
+                    .is_some_and(|(bound, _)| *bound == owner)
+            }) {
+                state.tool_search_catalog = None;
+            }
+        }
     }
     pub fn registration_checkpoint(&self) -> RuntimeRegistrationCheckpoint {
         RuntimeRegistrationCheckpoint(
@@ -6541,6 +6601,7 @@ impl ExtensionRuntime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.stale.get_or_insert_with(|| message.into());
+        state.tool_search_catalog = None;
         state.read_classifiers.clear();
         state.memory_reporters.clear();
         state.pending_providers.clear();
@@ -7028,6 +7089,54 @@ impl ExtensionRuntime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .actions = Some(actions);
+    }
+    /// senpi `bindToolSearchCatalogForExtensionLoad` (senpi#9784): bind the read-only `tool_search` catalog
+    /// reader onto the runtime owned by this extension load.
+    pub fn bind_tool_search_catalog(&self, read_catalog: ToolSearchCatalogReader) {
+        if self
+            .registration_stale
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+        {
+            return;
+        }
+        let mut owner_slot = self
+            .registration_catalog_owner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.stale.is_some() {
+            return;
+        }
+        let owner = state.next_catalog_owner_id;
+        state.next_catalog_owner_id = owner.wrapping_add(1);
+        state.tool_search_catalog = Some((owner, read_catalog));
+        *owner_slot = Some(owner);
+    }
+    /// senpi `getToolSearchCatalog` (senpi#9784): a read-only snapshot of the discoverable entries in the
+    /// session's `tool_search` catalog, or `[]` when it is inactive.
+    pub fn tool_search_catalog(&self) -> Result<Vec<ToolSearchCatalogEntry>, ExtensionFailure> {
+        self.assert_active()?;
+        let (reader, actions) = {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                state
+                    .tool_search_catalog
+                    .as_ref()
+                    .map(|(_, reader)| Arc::clone(reader)),
+                state.actions.clone(),
+            )
+        };
+        Ok(reader
+            .map(|read| read(actions.as_deref()))
+            .unwrap_or_default())
     }
     fn actions(&self) -> Result<Arc<dyn ExtensionActions>, ExtensionFailure> {
         self.assert_active()?;
@@ -8247,6 +8356,11 @@ impl ExtensionApi {
     pub fn get_all_tools(&self) -> Result<Vec<ToolInfo>, ExtensionFailure> {
         self.runtime.actions()?.get_all_tools()
     }
+    /// senpi `pi.getToolSearchCatalog()` (senpi#9784): a read-only snapshot of the discoverable entries in the
+    /// session's `tool_search` catalog, or `[]` when it is inactive.
+    pub fn get_tool_search_catalog(&self) -> Result<Vec<ToolSearchCatalogEntry>, ExtensionFailure> {
+        self.runtime.tool_search_catalog()
+    }
 
     pub fn has_tool(&self, name: &str) -> Result<bool, ExtensionFailure> {
         self.runtime.actions()?.has_tool(name)
@@ -8838,6 +8952,63 @@ mod memory_reporter_tests {
         // Then
         assert!(weak.upgrade().is_none());
         assert!(runtime.memory_reporters("<memory-test>").is_empty());
+    }
+
+    /// senpi#9784: another extension's failed load or unload must not clear the `tool_search` catalog
+    /// its owner bound; only the owner's own invalidation clears it.
+    #[test]
+    fn a_failed_registration_keeps_another_extensions_tool_search_catalog() {
+        let runtime = ExtensionRuntime::default();
+        let owner = api_for_path("tool-search", runtime.registration_scope());
+        owner.runtime.bind_tool_search_catalog(Arc::new(|_| {
+            vec![ToolSearchCatalogEntry {
+                name: "read_docs".into(),
+                label: "Read docs".into(),
+                source: ToolSearchCatalogSource::Extension,
+                group: "docs".into(),
+                owner_label: "builtin:docs".into(),
+                aliases: vec![],
+                description: None,
+            }]
+        }));
+        owner.runtime.commit_registration().expect("commit owner");
+        let other = api_for_path("other", runtime.registration_scope());
+        other.runtime.invalidate_registration("factory failed");
+        assert_eq!(
+            runtime.tool_search_catalog().expect("catalog").len(),
+            1,
+            "another extension's failure leaves the bound catalog"
+        );
+        owner.runtime.invalidate_registration("unloaded");
+        assert!(runtime.tool_search_catalog().expect("catalog").is_empty());
+        // A binding into an already stale runtime is ignored.
+        let stale = api_for_path("stale", runtime.registration_scope());
+        stale.runtime.invalidate_registration("factory failed");
+        stale
+            .runtime
+            .bind_tool_search_catalog(Arc::new(|_| Vec::<ToolSearchCatalogEntry>::new()));
+        assert!(
+            runtime
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .tool_search_catalog
+                .is_none()
+        );
+        // A whole-generation retire still clears the catalog unconditionally and refuses rebinding.
+        let next = api_for_path("tool-search", runtime.registration_scope());
+        next.runtime
+            .bind_tool_search_catalog(Arc::new(|_| Vec::<ToolSearchCatalogEntry>::new()));
+        runtime.invalidate("reloaded");
+        runtime.bind_tool_search_catalog(Arc::new(|_| Vec::<ToolSearchCatalogEntry>::new()));
+        assert!(
+            runtime
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .tool_search_catalog
+                .is_none()
+        );
     }
 
     fn api_for_path(path: &str, runtime: ExtensionRuntime) -> ExtensionApi {
