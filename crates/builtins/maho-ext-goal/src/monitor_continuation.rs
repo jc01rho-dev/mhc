@@ -2461,6 +2461,33 @@ mod tests {
     fn watched_monitor_event() -> serde_json::Value {
         serde_json::json!({"source":"terminal-monitors","activeCount":1,"stalled":[]})
     }
+    /// A successful tool turn of one call: `bash <command>` answering `output`.
+    fn tool_turn(name: &str, command: &str, output: &str) -> Vec<maho_agent::types::AgentMessage> {
+        let mut assistant = maho_ai::providers::faux::faux_assistant_message(
+            vec![maho_ai::providers::faux::faux_tool_call(
+                name,
+                serde_json::Map::from_iter([("command".to_owned(), serde_json::json!(command))]),
+                Some("c1"),
+            )],
+            Default::default(),
+        );
+        assistant.stop_reason = maho_ai::types::StopReason::ToolUse;
+        let result: maho_ai::types::ToolResultMessage = serde_json::from_value(serde_json::json!({
+            "role": "toolResult",
+            "toolCallId": "c1",
+            "toolName": name,
+            "content": [{"type": "text", "text": output}],
+            "isError": false,
+            "timestamp": 0
+        }))
+        .unwrap();
+        vec![
+            maho_agent::types::AgentMessage::Llm(maho_ai::types::Message::Assistant(
+                std::sync::Arc::new(assistant),
+            )),
+            maho_agent::types::AgentMessage::Llm(maho_ai::types::Message::ToolResult(result)),
+        ]
+    }
     #[test]
     fn a_quiet_wait_grows_after_rechecks_that_changed_nothing_and_restarts_after_work() {
         let goal = active_goal();
@@ -2502,21 +2529,7 @@ mod tests {
         monitor.note_channels_after_turn(&[], false, false, false, Some(due.delay_ms));
         assert_eq!(monitor.quiet_wait_ms, Some(7_200_000.0));
         // A new tool call in the look is work: the wait starts over with the early re-check.
-        let mut ran = maho_ai::providers::faux::faux_assistant_message(
-            vec![maho_ai::providers::faux::faux_tool_call(
-                "bash",
-                serde_json::Map::from_iter([(
-                    "command".to_owned(),
-                    serde_json::json!("npm run build"),
-                )]),
-                Some("c1"),
-            )],
-            Default::default(),
-        );
-        ran.stop_reason = maho_ai::types::StopReason::ToolUse;
-        let messages = vec![maho_agent::types::AgentMessage::Llm(
-            maho_ai::types::Message::Assistant(std::sync::Arc::new(ran)),
-        )];
+        let messages = tool_turn("bash", "npm run build", "built");
         let effect = monitor.record_tool_effect(&messages);
         assert!(effect.new_call);
         monitor.note_channels_after_turn(
@@ -2575,38 +2588,9 @@ mod tests {
         let goal = active_goal();
         let mut monitor = MonitorAwareGoalContinuation::default();
         monitor.sync_goal(Some(&goal));
-        let turn = |output: &str| {
-            let assistant = maho_ai::providers::faux::faux_assistant_message(
-                vec![maho_ai::providers::faux::faux_tool_call(
-                    "bash",
-                    serde_json::Map::from_iter([(
-                        "command".to_owned(),
-                        serde_json::json!("npm run build"),
-                    )]),
-                    Some("c1"),
-                )],
-                Default::default(),
-            );
-            let result: maho_ai::types::ToolResultMessage =
-                serde_json::from_value(serde_json::json!({
-                    "role": "toolResult",
-                    "toolCallId": "c1",
-                    "toolName": "bash",
-                    "content": [{"type": "text", "text": output}],
-                    "isError": false,
-                    "timestamp": 0
-                }))
-                .unwrap();
-            vec![
-                maho_agent::types::AgentMessage::Llm(maho_ai::types::Message::Assistant(
-                    std::sync::Arc::new(assistant),
-                )),
-                maho_agent::types::AgentMessage::Llm(maho_ai::types::Message::ToolResult(result)),
-            ]
-        };
-        let first = monitor.record_tool_effect(&turn("built"));
+        let first = monitor.record_tool_effect(&tool_turn("bash", "npm run build", "built"));
         assert!(first.new_call && first.new_effect);
-        let same = monitor.record_tool_effect(&turn("built again"));
+        let same = monitor.record_tool_effect(&tool_turn("bash", "npm run build", "built"));
         assert!(!same.new_call, "reading the same thing again is not work");
         assert!(!same.new_effect);
         monitor.record_assistant_output("Still waiting.", false, false);
