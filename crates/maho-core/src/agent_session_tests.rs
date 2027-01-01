@@ -26591,6 +26591,7 @@ async fn fallback_reduction_retains_selected_branch_not_abandoned_tail() {
                 live_context_tokens: measured,
                 token_scale: None,
             },
+            true,
         )
         .expect("fallback reduction");
     session
@@ -26700,6 +26701,7 @@ async fn fallback_reduction_cuts_at_the_earliest_user_turn_when_the_oldest_turn_
                 live_context_tokens: measured,
                 token_scale: None,
             },
+            true,
         )
         .expect("fallback reduction")
         .live_context_tokens;
@@ -26754,6 +26756,7 @@ async fn fallback_reduction_refuses_a_slice_that_keeps_only_the_failed_request()
                 live_context_tokens: measured,
                 token_scale: None,
             },
+            true,
         )
         .expect("a refused reduction is not an error")
         .live_context_tokens;
