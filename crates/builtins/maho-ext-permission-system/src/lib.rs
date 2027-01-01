@@ -340,37 +340,21 @@ async fn authorize_tool_call(
                 && let Some(policy) = lock_state(state).as_mut()
             {
                 // An "Always" answer takes effect for other open sessions at once: it is appended to the
-                // approved store now, not at session shutdown (senpi#2465). The service then drops its own
-                // copies, so the shutdown append finds only answers the store did not take, and a rule a
-                // person removes from the store asks again here too (senpi#8870).
-                let always = (reply.reply == crate::types::Reply::Always).then(|| {
-                    reply
-                        .always
-                        .clone()
-                        .unwrap_or_else(|| request.always.clone())
-                });
-                policy.service.reply(reply);
-                if let Some(patterns) = always {
-                    let rules: maho_core::permission_rules::Ruleset = patterns
-                        .iter()
-                        .map(|pattern| maho_core::permission_rules::Rule {
-                            preset: false,
-                            narrow_only: false,
-                            permission: request.permission.clone(),
-                            pattern: pattern.clone(),
-                            action: maho_core::permission_rules::Action::Allow,
-                        })
-                        .collect();
-                    if !rules.is_empty() {
-                        match storage::append_approved(&ctx.agent_dir, &ctx.cwd, &rules) {
-                            Ok(stored) => policy.service.answers_stored(&stored),
-                            // A failed write (EACCES, ENOSPC, or another process is changing the store)
-                            // must not abort the tool call after the ask resolved; the service keeps the
-                            // rule, so the shutdown append retries it.
-                            Err(error) => maho_ext_api::diagnostic(&format!(
-                                "permission: failed to persist an Always answer; it will be retried at shutdown ({error})"
-                            )),
-                        }
+                // approved store now, not at session shutdown (senpi#2465). Only the rules the service
+                // actually accepted are stored, so a late answer for a settled request writes nothing.
+                // The service then drops its own copies, so the shutdown append finds only answers the
+                // store did not take, and a rule a person removes from the store asks again here too
+                // (senpi#8870).
+                let rules = policy.service.reply(reply);
+                if !rules.is_empty() {
+                    match storage::append_approved(&ctx.agent_dir, &ctx.cwd, &rules) {
+                        Ok(stored) => policy.service.answers_stored(&stored),
+                        // A failed write (EACCES, ENOSPC, or another process is changing the store)
+                        // must not abort the tool call after the ask resolved; the service keeps the
+                        // rule, so the shutdown append retries it.
+                        Err(error) => maho_ext_api::diagnostic(&format!(
+                            "permission: failed to persist an Always answer; it will be retried at shutdown ({error})"
+                        )),
                     }
                 }
             }

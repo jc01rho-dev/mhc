@@ -169,10 +169,9 @@ pub fn load_approved(agent_dir: &Path, project_dir: &Path) -> Ruleset {
         let mut release: Option<StoreLock> = None;
         let settled = (|| -> io::Result<Option<Ruleset>> {
             fs::create_dir_all(store.parent().expect("store parent"))?;
-            let lock = StoreLock::acquire(&store)?;
+            release = Some(StoreLock::acquire(&store)?);
             // Another process settled the old file first, perhaps without a rule a person just removed.
             if marker.exists() || store.exists() {
-                release = Some(lock);
                 return Ok(Some(read_stored(&store, true)));
             }
             let mut file = fs::File::create(&store)?;
@@ -186,7 +185,6 @@ pub fn load_approved(agent_dir: &Path, project_dir: &Path) -> Ruleset {
             if imported.len() == legacy_line_count {
                 let _ = fs::remove_file(&legacy);
             }
-            release = Some(lock);
             Ok(None)
         })();
         match settled {
@@ -630,6 +628,110 @@ mod remembered_permission_tests {
         let error = list_remembered_permissions(agent.path(), project.path())
             .expect_err("a non-file store is refused");
         assert!(error.to_string().contains("not a file"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_legacy_import_does_not_overwrite_a_store_another_process_settled_first() {
+        use nix::sys::stat::Mode;
+        use nix::unistd::mkfifo;
+        use std::thread;
+
+        let agent = tempfile::tempdir().expect("agent dir");
+        let project = tempfile::tempdir().expect("project dir");
+        let store = approved_store_path(agent.path(), project.path());
+        let marker = PathBuf::from(format!("{}.migrated", store.display()));
+        let legacy = project.path().join(LEGACY_FILE);
+        fs::create_dir_all(legacy.parent().expect("legacy parent")).expect("legacy dir");
+        mkfifo(&legacy, Mode::S_IRUSR | Mode::S_IWUSR).expect("legacy fifo");
+        let legacy_content = format!(
+            "{}\n",
+            serde_json::to_string(&StoredRule {
+                permission: "bash".into(),
+                pattern: "legacy-rule".into(),
+                action: Action::Allow,
+                source: None,
+            })
+            .expect("legacy rule")
+        );
+        let settled = rule("bash", "settled-rule");
+        let writer = {
+            let store = store.clone();
+            let marker = marker.clone();
+            let legacy = legacy.clone();
+            let legacy_content = legacy_content.clone();
+            let settled = settled.clone();
+            thread::spawn(move || {
+                // Opening the legacy FIFO for writing blocks until load_approved opens it for its
+                // first read, which is after its early check saw neither store nor marker.
+                let mut first = fs::OpenOptions::new()
+                    .write(true)
+                    .open(&legacy)
+                    .expect("first legacy write");
+                fs::create_dir_all(store.parent().expect("store parent")).expect("store dir");
+                let mut file = fs::File::create(&store).expect("settled store");
+                let mut stored = StoredRule::from(&settled);
+                stored.source = Some(USER_ANSWER_SOURCE.to_owned());
+                serde_json::to_writer(&mut file, &stored).expect("write settled");
+                file.write_all(b"\n").expect("newline");
+                drop(file);
+                fs::write(&marker, b"").expect("marker");
+                first
+                    .write_all(legacy_content.as_bytes())
+                    .expect("legacy content");
+                drop(first);
+                let mut second = fs::OpenOptions::new()
+                    .write(true)
+                    .open(&legacy)
+                    .expect("second legacy write");
+                second
+                    .write_all(legacy_content.as_bytes())
+                    .expect("legacy content again");
+            })
+        };
+        let loaded = load_approved(agent.path(), project.path());
+        writer.join().expect("writer");
+        assert_eq!(loaded, vec![settled]);
+        assert!(marker.exists());
+        assert!(legacy.exists(), "the legacy file is left to its owner");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_legacy_import_rolls_back_and_retries_on_the_next_load() {
+        use std::os::unix::fs::symlink;
+
+        let agent = tempfile::tempdir().expect("agent dir");
+        let project = tempfile::tempdir().expect("project dir");
+        let store = approved_store_path(agent.path(), project.path());
+        let marker = PathBuf::from(format!("{}.migrated", store.display()));
+        let legacy = project.path().join(LEGACY_FILE);
+        fs::create_dir_all(legacy.parent().expect("legacy parent")).expect("legacy dir");
+        let legacy_rule = rule("bash", "git *");
+        let mut stored = StoredRule::from(&legacy_rule);
+        stored.source = Some(USER_ANSWER_SOURCE.to_owned());
+        fs::write(
+            &legacy,
+            format!("{}\n", serde_json::to_string(&stored).expect("legacy")),
+        )
+        .expect("legacy file");
+        fs::create_dir_all(store.parent().expect("store parent")).expect("store parent");
+        // A dangling link into a missing folder makes writing the marker fail after the store is written.
+        symlink(project.path().join("missing/marker"), &marker).expect("dangling marker link");
+        assert!(!marker.exists());
+        let first = load_approved(agent.path(), project.path());
+        assert_eq!(first, vec![legacy_rule.clone()]);
+        assert!(!store.exists(), "the partial store is removed");
+        assert!(!marker.exists(), "the failed marker is removed");
+        assert!(legacy.exists(), "the legacy file stays for the retry");
+        let second = load_approved(agent.path(), project.path());
+        assert_eq!(second, vec![legacy_rule]);
+        assert!(store.exists());
+        assert!(marker.exists());
+        assert!(
+            !legacy.exists(),
+            "a complete import removes the legacy file"
+        );
     }
 
     #[test]

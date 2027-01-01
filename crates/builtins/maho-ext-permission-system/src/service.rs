@@ -747,13 +747,15 @@ impl PermissionService {
             maho_ext_api::diagnostic("Permission requester dropped before rejection");
         }
     }
-    pub fn reply(&mut self, input: ReplyInput) {
+    /// Applies a reply to the matching pending request and returns the rules an accepted "Always"
+    /// added to the session; a reply for a request that was already settled adds nothing.
+    pub fn reply(&mut self, input: ReplyInput) -> Ruleset {
         let Some(index) = self
             .pending
             .iter()
             .position(|entry| entry.info.id == input.request_id)
         else {
-            return;
+            return Vec::new();
         };
         let entry = self.pending.remove(index);
         let decision = match input.reply {
@@ -789,21 +791,26 @@ impl PermissionService {
                         index += 1;
                     }
                 }
+                Vec::new()
             }
             Reply::Once => {
                 if entry.sender.send(Ok(())).is_err() {
                     maho_ext_api::diagnostic("Permission requester dropped before approval");
                 }
+                Vec::new()
             }
             Reply::Always => {
+                let mut accepted = Vec::new();
                 for pattern in input.always.as_ref().unwrap_or(&entry.info.always) {
-                    self.approved.borrow_mut().push(Rule {
+                    let rule = Rule {
                         preset: false,
                         narrow_only: false,
                         permission: entry.info.permission.clone(),
                         pattern: pattern.clone(),
                         action: Action::Allow,
-                    });
+                    };
+                    self.approved.borrow_mut().push(rule.clone());
+                    accepted.push(rule);
                 }
                 if entry.sender.send(Ok(())).is_err() {
                     maho_ext_api::diagnostic("Permission requester dropped before approval");
@@ -829,6 +836,7 @@ impl PermissionService {
                         index += 1;
                     }
                 }
+                accepted
             }
         }
     }
