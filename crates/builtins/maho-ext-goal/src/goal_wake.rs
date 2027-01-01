@@ -219,7 +219,7 @@ mod tests {
     fn a_fork_that_copies_the_parents_entry_reads_default() {
         let parent = entry(goal_wake_mode_entry_data(GoalWakeMode::Lanes, "parent"));
         assert_eq!(
-            read_goal_wake_mode_from_entries(&[parent.clone()], "parent"),
+            read_goal_wake_mode_from_entries(std::slice::from_ref(&parent), "parent"),
             GoalWakeMode::Lanes
         );
         assert_eq!(
