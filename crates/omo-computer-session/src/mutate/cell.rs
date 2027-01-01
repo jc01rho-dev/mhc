@@ -90,10 +90,14 @@ impl Session {
 
     /// The window whose observation could clear a stop after a call that sent nothing on
     /// `target`. No target, a desktop or a display names none, and neither does a window the
-    /// backend does not list: a stop on those would wedge the session. A listing that fails
-    /// proves nothing, so the window still counts.
+    /// backend neither lists nor reports as exited: a stop on those would wedge the session. A
+    /// closed window still counts: observing it answers `WindowNotFound`, which ends its stop.
+    /// A listing that fails proves nothing, so the window still counts.
     fn observable<'a>(&mut self, target: Option<&'a str>) -> Option<&'a str> {
         let window = target.filter(|id| !is_global_target(Some(id)))?;
+        if crate::liveness::exited(self.backend.as_ref(), Some(window)).is_some() {
+            return Some(window);
+        }
         let unlisted = self
             .backend
             .windows(&WindowFilter::default())
