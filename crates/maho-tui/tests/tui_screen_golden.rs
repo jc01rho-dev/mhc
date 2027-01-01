@@ -4116,10 +4116,20 @@ mod alt_screen_viewport {
 
     #[test]
     fn discards_the_fitted_rows_when_the_width_changes() {
+        struct WideLines(Vec<String>);
+        impl Component for WideLines {
+            fn render(&mut self, _width: usize) -> Vec<String> {
+                self.0.clone()
+            }
+            fn invalidate(&mut self) {}
+        }
+
         let mut alt = Alt::new(10, 3);
-        alt.tui
-            .base
-            .add_child(text("abcdefghijklmnopqrst\nshort\nabcdefghijklmnopqrst"));
+        alt.tui.base.add_child(Rc::new(RefCell::new(WideLines(vec![
+            "abcdefghijklmnopqrst".to_owned(),
+            "short".to_owned(),
+            "abcdefghijklmnopqrst".to_owned(),
+        ]))));
         alt.start();
         assert_eq!(alt.viewport(), ["abcdefghij", "short", "abcdefghij"]);
         alt.terminal.vt.resize(20, 3);
