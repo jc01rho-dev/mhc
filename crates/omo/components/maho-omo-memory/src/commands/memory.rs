@@ -9,7 +9,7 @@ use memory_core::memfs::parse_memory_file;
 use super::repo::{has_git_repo, open_repo, short_sha};
 use super::types::{
     CommandContext, CommandResponse, MemoryCommandDeps, MemoryCommandIdentity, NotifyLevel,
-    command_context_from, finish, require_identity, respond,
+    command_context_from, display_line, finish, require_identity, respond,
 };
 
 fn is_system_markdown(path: &str) -> bool {
@@ -49,7 +49,7 @@ fn render_system_section(
             Err(_) => (format!("### {path} — (invalid frontmatter)"), raw),
         };
         lines.push(String::new());
-        lines.push(heading);
+        lines.push(display_line(&heading));
         lines.push(String::new());
         lines.push(body.trim_end().to_owned());
     }
@@ -63,7 +63,11 @@ fn render_name_section(title: &str, paths: &[String]) -> Vec<String> {
     let mut sorted: Vec<&String> = paths.iter().collect();
     sorted.sort();
     let mut lines = vec![String::new(), format!("## {title}")];
-    lines.extend(sorted.into_iter().map(|path| format!("- {path}")));
+    lines.extend(
+        sorted
+            .into_iter()
+            .map(|path| format!("- {}", display_line(path))),
+    );
     lines
 }
 
@@ -379,5 +383,24 @@ mod tests {
 
         assert!(response.text.contains("not bound"));
         assert_eq!(context.ui.last_level(), Some(NotifyLevel::Error));
+    }
+
+    #[tokio::test]
+    async fn memory_view_preserves_lines_and_indentation_while_displaying_plain_text() {
+        let (_root, identity) = temp_identity();
+        let body = "[\u{202e}project] \u{001b}[32m확인\u{001b}[0m\n  다음 줄\u{0007}";
+        let content = format!("---\ndescription: Notes\n---\n\n{body}\n");
+        let repo = seeded_repo(&identity, vec![seed("system/notes.md", &content)]);
+        let fake = fake_deps(Some(identity), FakeDepsOverrides::default());
+        let context = fake_command_context(FakeContextOptions::default());
+
+        let response = handle_memory(&fake.deps, &context.ctx, "").await;
+
+        assert!(response.text.contains("[project] 확인\n  다음 줄"));
+        assert!(!response.text.contains('\u{001b}'));
+        assert!(!response.text.contains('\u{0007}'));
+        assert!(!response.text.contains('\u{202e}'));
+        assert_eq!(context.ui.last_level(), Some(NotifyLevel::Info));
+        assert_eq!(repo.show("HEAD", "system/notes.md").expect("show"), content);
     }
 }
