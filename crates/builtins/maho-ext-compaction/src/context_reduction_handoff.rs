@@ -4,7 +4,6 @@ use maho_ext_api::{
     ExtensionApi, ExtensionContext, ExtensionFailure, NotificationType, SendMessageOptions,
     ToolContent,
 };
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -20,12 +19,24 @@ const RETRY_DELAYS: [Duration; 3] = [
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ActiveHandoff {
-    /// The request generation; a late callback or retry of an earlier one is ignored.
+    /// The request generation; a late callback from an earlier one is ignored.
     id: usize,
-    /// The activity generation when the request started; another turn or compaction cancels a retry.
-    activity: usize,
     session_id: String,
     leaf: Option<String>,
+}
+
+/// Every piece of handoff state under one lock, so a retry cannot race a reset, a new request or
+/// another turn's activity.
+struct HandoffState {
+    active: Option<ActiveHandoff>,
+    /// Handoffs that failed in a row.
+    failures: usize,
+    /// Counts requests, so a retry knows a later one took over.
+    requests: usize,
+    /// Counts turns and compactions, so a retry waits for none that started while it waited.
+    activity: usize,
+    /// A retry timer is waiting to resume the paused task.
+    retry_scheduled: bool,
 }
 
 /// Owns only the current branch's in-flight handoff, never a persisted request.
@@ -33,15 +44,7 @@ struct ActiveHandoff {
 pub struct ReductionHandoff {
     api: Arc<ExtensionApi>,
     custom_instructions: String,
-    active: Arc<Mutex<Option<ActiveHandoff>>>,
-    /// Handoffs that failed in a row.
-    failures: Arc<AtomicUsize>,
-    /// Counts requests, so a retry knows a later one took over.
-    requests: Arc<AtomicUsize>,
-    /// Counts turns and compactions other than our own resume, so a retry waits for none.
-    activity: Arc<AtomicUsize>,
-    /// A retry timer is waiting to resume the paused task.
-    retry_scheduled: Arc<AtomicBool>,
+    state: Arc<Mutex<HandoffState>>,
 }
 
 pub fn create_reduction_handoff(
@@ -51,42 +54,47 @@ pub fn create_reduction_handoff(
     ReductionHandoff {
         api,
         custom_instructions: custom_instructions.to_owned(),
-        active: Arc::default(),
-        failures: Arc::default(),
-        requests: Arc::default(),
-        activity: Arc::default(),
-        retry_scheduled: Arc::default(),
+        state: Arc::new(Mutex::new(HandoffState {
+            active: None,
+            failures: 0,
+            requests: 0,
+            activity: 0,
+            retry_scheduled: false,
+        })),
     }
 }
 
 impl ReductionHandoff {
     pub fn is_pending(&self) -> bool {
-        self.active
+        self.state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .active
             .is_some()
     }
 
     pub fn reset(&self) {
-        let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
-        self.requests.fetch_add(1, Ordering::SeqCst);
-        self.failures.store(0, Ordering::SeqCst);
-        self.retry_scheduled.store(false, Ordering::SeqCst);
-        *active = None;
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.requests += 1;
+        state.failures = 0;
+        state.retry_scheduled = false;
+        state.active = None;
     }
 
     /// A turn or compaction ran while a failed handoff waited to retry: the task is no longer
     /// stopped where the handoff left it, so the pending retry is cancelled.
     pub fn note_turn_activity(&self) {
-        self.activity.fetch_add(1, Ordering::SeqCst);
-        if self.retry_scheduled.swap(false, Ordering::SeqCst) {
-            self.failures.store(0, Ordering::SeqCst);
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.activity += 1;
+        if state.retry_scheduled {
+            state.retry_scheduled = false;
+            state.failures = 0;
         }
     }
 
-    /// The compaction that paused the task failed: resumes the task after a wait, unless the user
-    /// cancelled it. After the last retry the user is told that the task is stopped.
-    fn retry(
+    /// The compaction that paused the task failed: clears the latch and either schedules a retry,
+    /// tells the user the task stopped, or resumes nothing for a user cancel.
+    fn fail(
         &self,
         context: &ExtensionContext,
         request: &ActiveHandoff,
@@ -95,30 +103,29 @@ impl ReductionHandoff {
         enum Next {
             Done,
             Stop,
-            Wait(Duration),
+            Wait { delay: Duration, activity: usize },
         }
-        // Decided under the active latch so a reset cannot land between the checks and the count.
         let next = {
-            let _active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
-            if self.requests.load(Ordering::SeqCst) != request.id {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.active.as_ref() != Some(request) {
+                return;
+            }
+            state.active = None;
+            if failure.code.as_deref() == Some(COMPACTION_USER_ABORT_CODE) {
+                state.failures = 0;
+                state.retry_scheduled = false;
                 Next::Done
-            } else if self.activity.load(Ordering::SeqCst) != request.activity
-                || failure.code.as_deref() == Some(COMPACTION_USER_ABORT_CODE)
-            {
-                self.failures.store(0, Ordering::SeqCst);
-                Next::Done
-            } else {
-                let failed = self.failures.fetch_add(1, Ordering::SeqCst);
-                match RETRY_DELAYS.get(failed).copied() {
-                    Some(delay) => {
-                        self.retry_scheduled.store(true, Ordering::SeqCst);
-                        Next::Wait(delay)
-                    }
-                    None => {
-                        self.failures.store(0, Ordering::SeqCst);
-                        Next::Stop
-                    }
+            } else if let Some(delay) = RETRY_DELAYS.get(state.failures).copied() {
+                state.failures += 1;
+                state.retry_scheduled = true;
+                Next::Wait {
+                    delay,
+                    activity: state.activity,
                 }
+            } else {
+                state.failures = 0;
+                state.retry_scheduled = false;
+                Next::Stop
             }
         };
         match next {
@@ -130,16 +137,30 @@ impl ReductionHandoff {
                 ),
                 NotificationType::Error,
             ),
-            Next::Wait(delay) => {
+            Next::Wait { delay, activity } => {
                 let (handoff, context, request) = (self.clone(), context.clone(), request.clone());
                 tokio::spawn(async move {
                     tokio::time::sleep(delay).await;
-                    // A turn that runs, or ran into another handoff or compaction, already went on with the task.
-                    if handoff.requests.load(Ordering::SeqCst) == request.id
-                        && handoff.activity.load(Ordering::SeqCst) == request.activity
-                        && handoff.retry_scheduled.swap(false, Ordering::SeqCst)
-                        && (context.is_idle_fn)()
-                    {
+                    // A turn or compaction that ran during the wait already went on with the task.
+                    let resume_now = {
+                        let mut state =
+                            handoff.state.lock().unwrap_or_else(PoisonError::into_inner);
+                        if state.requests != request.id || !state.retry_scheduled {
+                            false
+                        } else if state.activity != activity {
+                            state.retry_scheduled = false;
+                            state.failures = 0;
+                            false
+                        } else if (context.is_idle_fn)() {
+                            state.retry_scheduled = false;
+                            true
+                        } else {
+                            state.retry_scheduled = false;
+                            state.failures = 0;
+                            false
+                        }
+                    };
+                    if resume_now {
                         resume(&handoff.api, &context, &request);
                     }
                 });
@@ -149,53 +170,43 @@ impl ReductionHandoff {
 
     pub fn request(&self, context: &ExtensionContext) -> Result<(), ExtensionFailure> {
         let request = {
-            let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
-            if active.is_some() {
-                drop(active);
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.active.is_some() {
+                drop(state);
                 return context.abort(Some(AbortSource::System));
             }
+            state.requests += 1;
+            if state.retry_scheduled {
+                state.retry_scheduled = false;
+                state.failures = 0;
+            }
             let request = ActiveHandoff {
-                id: self.requests.fetch_add(1, Ordering::SeqCst) + 1,
-                activity: self.activity.load(Ordering::SeqCst),
+                id: state.requests,
                 session_id: context.session_manager.session_id().to_owned(),
                 leaf: context.session_manager.get_leaf_id(),
             };
-            *active = Some(request.clone());
+            state.active = Some(request.clone());
             request
         };
         let on_error = {
             let (handoff, request, context) = (self.clone(), request.clone(), context.clone());
             Arc::new(move |failure: ExtensionFailure| {
-                {
-                    let mut active = handoff
-                        .active
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    if active.as_ref() != Some(&request) {
-                        return;
-                    }
-                    *active = None;
-                }
-                handoff.retry(&context, &request, &failure);
+                handoff.fail(&context, &request, &failure);
             })
         };
         let on_complete = {
-            let (attempts, active, api, context) = (
-                Arc::clone(&self.failures),
-                Arc::clone(&self.active),
-                Arc::clone(&self.api),
-                context.clone(),
-            );
+            let (handoff, request, context) = (self.clone(), request.clone(), context.clone());
             Arc::new(move |_: maho_ext_api::CompactionResult| {
                 {
-                    let mut active = active.lock().unwrap_or_else(PoisonError::into_inner);
-                    if active.as_ref() != Some(&request) {
+                    let mut state = handoff.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    if state.active.as_ref() != Some(&request) {
                         return;
                     }
-                    *active = None;
+                    state.active = None;
+                    state.failures = 0;
+                    state.retry_scheduled = false;
                 }
-                attempts.store(0, Ordering::SeqCst);
-                resume(&api, &context, &request);
+                resume(&handoff.api, &context, &request);
             })
         };
         let result = context.compact(CompactOptions {

@@ -13884,7 +13884,8 @@ impl AgentSession {
         self.abort_compaction_now();
     }
 
-    /// The user's or the host's explicit stop: ends any rerun an internal state change asked for.
+    /// The user's explicit cancel: stops the compaction and reports it as a user abort, so the
+    /// paused task resumes nothing.
     pub fn abort_compaction(&self) {
         self.compaction_user_aborts.fetch_add(1, Ordering::SeqCst);
         self.cancel_compaction();

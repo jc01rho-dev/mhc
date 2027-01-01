@@ -1108,3 +1108,116 @@ async fn a_turn_during_a_retry_wait_cancels_it_and_a_stale_callback_is_ignored()
     wait(60).await;
     assert!(sent().is_empty());
 }
+
+/// The lifecycle handlers drive the handoff through real events: a turn starting while the
+/// compaction is pending must not suppress its retries or stop notice, a turn during the wait
+/// cancels it, and only an accepted compaction cancels a waiting retry.
+#[tokio::test(start_paused = true)]
+async fn lifecycle_turn_and_compaction_events_drive_handoff_retries() {
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let settings = ResolvedCompactionSettings {
+        enabled: true,
+        tool_admission_enabled: false,
+        ..default_settings()
+    };
+    let actions = Arc::new(Actions::new(settings, 2_001, 2_000, Arc::clone(&order)));
+    let session = Arc::new(Session {
+        actions: Arc::clone(&actions),
+        branch: Vec::new(),
+    });
+    let registry = Arc::new(Registry::new(order, Vec::new()));
+    let model: Model = serde_json::from_value(serde_json::json!({"id":"claude-sonnet-4-5","name":"claude-sonnet-4-5","api":"anthropic-messages","provider":"anthropic","baseUrl":"https://api.anthropic.com","reasoning":false,"input":["text"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":2000,"maxTokens":2000})).expect("small-window model");
+    let ctx = context(session, registry, Some(model));
+    let api = register(no_tools());
+    let sent = || SENT.with_borrow_mut(std::mem::take);
+    let wait =
+        |seconds: u64| tokio::time::sleep(std::time::Duration::from_millis(seconds * 1000 + 1));
+    let user = |text: &str, timestamp: u64| serde_json::json!({"role":"user","content":[{"type":"text","text":text}],"timestamp":timestamp});
+    let hard_limit_event = || {
+        let messages: Vec<AgentMessage> = [
+            user("Run a command", 1),
+            serde_json::json!({"role":"assistant","content":[{"type":"toolCall","id":"call-1","name":"bash","arguments":{"command":"produce output"}}],"api":"anthropic-messages","provider":"anthropic","model":"claude-sonnet-4-5","usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"toolUse","timestamp":2}),
+            serde_json::json!({"role":"toolResult","toolCallId":"call-1","toolName":"bash","content":[{"type":"text","text":"A".repeat(20_000)}],"isError":false,"timestamp":3}),
+            user("Continue from this result", 4),
+        ]
+        .into_iter()
+        .map(|message| serde_json::from_value::<AgentMessage>(message).expect("context message"))
+        .collect();
+        ExtensionEvent::Context {
+            messages,
+            entry_ids: ContextEntryIds::default(),
+            source: ContextEventSource::Agent,
+        }
+    };
+
+    // A turn starting while the compaction is pending must not suppress retries or the stop notice.
+    for delay in [2, 10, 30] {
+        dispatch(&api, hard_limit_event(), &ctx).await;
+        let request = lock(&actions.requested).pop().expect("compaction request");
+        dispatch(&api, ExtensionEvent::AgentStart, &ctx).await;
+        request.on_error.expect("error callback")(ExtensionFailure::new("503"));
+        wait(delay - 1).await;
+        assert!(sent().is_empty());
+        wait(1).await;
+        assert_eq!(sent(), ["senpi.context-reduction.resume"]);
+    }
+    dispatch(&api, hard_limit_event(), &ctx).await;
+    let request = lock(&actions.requested).pop().expect("compaction request");
+    dispatch(&api, ExtensionEvent::AgentStart, &ctx).await;
+    request.on_error.expect("error callback")(ExtensionFailure::new("503"));
+    let told = sent();
+    assert!(told.len() == 1 && told[0].contains("503"), "{told:?}");
+    wait(60).await;
+    assert!(sent().is_empty());
+
+    // A turn during the retry wait cancels it and resets the failure streak.
+    dispatch(&api, hard_limit_event(), &ctx).await;
+    let request = lock(&actions.requested).pop().expect("compaction request");
+    request.on_error.expect("error callback")(ExtensionFailure::new("503"));
+    dispatch(&api, ExtensionEvent::AgentStart, &ctx).await;
+    wait(60).await;
+    assert!(sent().is_empty(), "the new turn went on");
+
+    // A rejected compaction does not cancel a waiting retry; an accepted one does.
+    dispatch(&api, hard_limit_event(), &ctx).await;
+    let request = lock(&actions.requested).pop().expect("compaction request");
+    request.on_error.expect("error callback")(ExtensionFailure::new("503"));
+    dispatch(
+        &api,
+        ExtensionEvent::SessionCompact(SessionCompactEvent::Rejected {
+            reason: CompactionReason::Manual,
+            request_id: "rejected".into(),
+            rejection_cause: CompactionRejectionCause::ExternalOwner,
+        }),
+        &ctx,
+    )
+    .await;
+    wait(1).await;
+    assert!(sent().is_empty());
+    wait(1).await;
+    assert_eq!(sent(), ["senpi.context-reduction.resume"]);
+
+    dispatch(&api, hard_limit_event(), &ctx).await;
+    let request = lock(&actions.requested).pop().expect("compaction request");
+    request.on_error.expect("error callback")(ExtensionFailure::new("503"));
+    dispatch(
+        &api,
+        ExtensionEvent::SessionCompact(SessionCompactEvent::Accepted {
+            reason: CompactionReason::Manual,
+            request_id: "accepted".into(),
+            compaction_entry: SessionEntry {
+                id: "compact".into(),
+                parent_id: None,
+                timestamp: String::new(),
+                kind: "compaction".into(),
+                data: serde_json::json!({"firstKeptEntryId": "keep"}),
+            },
+            from_extension: true,
+            will_retry: false,
+        }),
+        &ctx,
+    )
+    .await;
+    wait(60).await;
+    assert!(sent().is_empty(), "the compaction already went on");
+}
