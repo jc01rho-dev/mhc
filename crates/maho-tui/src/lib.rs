@@ -44,6 +44,7 @@ pub mod process_stdio; // todo 6
 pub mod program_resume; // ledger row 239 (senpi#7494)
 pub mod program_resume_reporter; // ledger row 239 (senpi#7494)
 pub mod program_status; // ledger sync-5152
+pub mod scroll_region; // senpi scroll-region.ts
 pub mod slash_command_autocomplete; // todo 8
 pub mod stderr_observer; // todo 6
 pub mod stdin_buffer; // todo 6

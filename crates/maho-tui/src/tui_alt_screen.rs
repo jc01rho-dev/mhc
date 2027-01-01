@@ -7,6 +7,7 @@
 //! only hit-tests scrollbar geometry for drag/click handling.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::alt_screen_search::{
@@ -27,6 +28,7 @@ use crate::mouse_input::{
     MouseTracking, SgrMouseEvent, ToTuiMouseEventExtra, WheelEvent, decode_mouse_button,
     is_mouse_sequence, parse_sgr_mouse_event, parse_wheel_event, to_tui_mouse_event,
 };
+use crate::scroll_region::{RegionScroll, ScrollRows, scroll_region};
 use crate::terminal::Terminal;
 use crate::tui::{
     CURSOR_MARKER, Component, Container, MouseBlocker, OverlayAnchor, OverlayHandle, OverlayMargin,
@@ -470,6 +472,14 @@ struct CachedKittyImage {
     estimated_decoded_bytes: u64,
 }
 
+/// How the frame width fitted one row of the last frame (senpi `#fittedRows`).
+enum FittedRow {
+    /// The row already fit the width and is written as it came.
+    Fits,
+    /// The row was cut to the frame width.
+    Sliced(String),
+}
+
 /// TUI implementation that switches the terminal to the alternate screen buffer and owns the
 /// whole viewport: renders one Component tree as `layout_root`, scrolls it, and layers text
 /// selection, a scrollbar, and a find-in-transcript search overlay on top.
@@ -529,6 +539,11 @@ pub struct TuiAltScreen {
     previous_screen: Vec<String>,
     previous_screen_width: usize,
     previous_screen_height: usize,
+    /// Rows of the last frame as the width fitted them; a scroll shows most of them again
+    /// (senpi `#fittedRows`).
+    fitted_rows: HashMap<String, FittedRow>,
+    /// Scroll position of the primary scroll view in the frame the terminal shows (senpi `#paintedScroll`).
+    painted_scroll: Option<(Rc<RefCell<ScrollView>>, usize)>,
     /// Cursor position sequence and visibility the last written frame left the terminal in.
     cursor_position: Option<String>,
     cursor_visible: Option<bool>,
@@ -630,6 +645,8 @@ impl TuiAltScreen {
             previous_screen: Vec::new(),
             previous_screen_width: 0,
             previous_screen_height: 0,
+            fitted_rows: HashMap::new(),
+            painted_scroll: None,
             cursor_position: None,
             cursor_visible: None,
             last_document: Vec::new(),
@@ -872,16 +889,46 @@ impl TuiAltScreen {
 
         let cursor_pos = self.base.extract_cursor_position(&mut screen, height);
         screen = TuiBase::apply_line_reset_result(&mut self.base.state.borrow_mut(), &screen).lines;
+        let mut last_fitted = if self.previous_screen_width == width {
+            std::mem::take(&mut self.fitted_rows)
+        } else {
+            HashMap::new()
+        };
+        let mut fitted = HashMap::with_capacity(screen.len());
         screen = screen
             .into_iter()
             .map(|line| {
-                if image_stub::is_image_line(&line) || visible_width(&line) <= width {
-                    line
-                } else {
-                    slice_by_column(&line, 0, width, true)
+                if image_stub::is_image_line(&line) {
+                    return line;
                 }
+                if let Some((key, row)) = last_fitted.remove_entry(&line) {
+                    return match row {
+                        FittedRow::Fits => {
+                            fitted.insert(key, FittedRow::Fits);
+                            line
+                        }
+                        FittedRow::Sliced(row) => {
+                            fitted.insert(key, FittedRow::Sliced(row.clone()));
+                            row
+                        }
+                    };
+                }
+                if let Some(row) = fitted.get(&line) {
+                    return match row {
+                        FittedRow::Fits => line,
+                        FittedRow::Sliced(row) => row.clone(),
+                    };
+                }
+                if visible_width(&line) <= width {
+                    fitted.insert(line.clone(), FittedRow::Fits);
+                    return line;
+                }
+                let row = slice_by_column(&line, 0, width, true);
+                fitted.insert(line, FittedRow::Sliced(row.clone()));
+                row
             })
             .collect();
+        self.fitted_rows = fitted;
 
         let full_redraw = self.previous_screen.is_empty()
             || self.previous_screen_width != width
@@ -971,16 +1018,25 @@ impl TuiAltScreen {
                 }
             }
         }
+        let scroll = if full_redraw || images_need_redraw || had_uploaded_kitty_images {
+            None
+        } else {
+            self.scroll_painted(&next_layout, &screen)
+        };
+        if let Some(scroll) = &scroll {
+            buffer.push_str(&scroll.sequence);
+        }
+        let shown: &[String] = scroll
+            .as_ref()
+            .map_or(self.previous_screen.as_slice(), |scroll| {
+                scroll.screen.as_slice()
+            });
         // Full redraws retain the established byte stream. On differential frames, a later row
         // can omit a redundant reset when its predecessor left the terminal in the default state.
         let mut default_state = false;
         for row in 0..height {
             let line = screen.get(row).map(String::as_str).unwrap_or("");
-            let previous = self
-                .previous_screen
-                .get(row)
-                .map(String::as_str)
-                .unwrap_or("");
+            let previous = shown.get(row).map(String::as_str).unwrap_or("");
             if !full_redraw && !images_need_redraw && line == previous {
                 continue;
             }
@@ -1066,6 +1122,10 @@ impl TuiAltScreen {
             terminal.write(&format!("{BEGIN_SYNCHRONIZED_OUTPUT}{buffer}"));
         }
 
+        self.painted_scroll = next_layout.primary_scroll_view.as_ref().map(|view| {
+            let top = view.borrow().scroll_top();
+            (Rc::clone(view), top)
+        });
         self.previous_screen = screen;
         self.previous_screen_width = width;
         self.previous_screen_height = height;
@@ -1309,9 +1369,42 @@ impl TuiAltScreen {
         self.previous_screen.clear();
         self.previous_screen_width = 0;
         self.previous_screen_height = 0;
+        self.fitted_rows.clear();
+        self.painted_scroll = None;
         self.current_layout = None;
         self.cursor_position = None;
         self.cursor_visible = None;
+    }
+
+    /// Has the terminal scroll the rows the primary scroll view moved since the last frame, when
+    /// that saves writes (senpi `scrollPainted`).
+    fn scroll_painted(&self, layout: &LayoutFrame, screen: &[String]) -> Option<RegionScroll> {
+        let view = layout.primary_scroll_view.as_ref()?;
+        let (painted_view, painted_top) = self.painted_scroll.as_ref()?;
+        if !Rc::ptr_eq(painted_view, view) {
+            return None;
+        }
+        let rect = get_scroll_view_box(layout, view)?.clip;
+        if rect.x != 0
+            || rect.width != layout.width
+            || rect.y < 0
+            || (rect.y as usize)
+                .checked_add(rect.height)
+                .is_none_or(|bottom| bottom > layout.height)
+        {
+            return None;
+        }
+        let top = view.borrow().scroll_top();
+        let lines = top as isize - *painted_top as isize;
+        scroll_region(
+            &self.previous_screen,
+            screen,
+            ScrollRows {
+                top: rect.y as usize,
+                height: rect.height,
+            },
+            lines,
+        )
     }
 
     fn delete_alt_screen_kitty_images(&self) -> String {
@@ -3372,4 +3465,114 @@ fn get_selection_columns(
         };
     }
     (start_col.max(min_column), end_col.min(max_column))
+}
+
+#[cfg(test)]
+mod fitted_rows_tests {
+    use super::*;
+    use crate::terminal::{InputHandler, ResizeHandler, TerminalError};
+
+    struct StubTerminal {
+        columns: u16,
+        rows: u16,
+    }
+
+    impl Terminal for StubTerminal {
+        fn start(&mut self, _on_input: InputHandler, _on_resize: ResizeHandler) {}
+        fn stop(&mut self) -> Result<(), TerminalError> {
+            Ok(())
+        }
+        fn drain_input(&mut self, _max_ms: u64, _idle_ms: u64) {}
+        fn write(&mut self, _data: &str) {}
+        fn columns(&self) -> u16 {
+            self.columns
+        }
+        fn rows(&self) -> u16 {
+            self.rows
+        }
+        fn kitty_protocol_active(&self) -> bool {
+            false
+        }
+        fn move_by(&mut self, _lines: i64) {}
+        fn hide_cursor(&mut self) {}
+        fn show_cursor(&mut self) {}
+        fn clear_line(&mut self) {}
+        fn clear_from_cursor(&mut self) {}
+        fn clear_screen(&mut self) {}
+        fn set_title(&mut self, _title: &str) {}
+        fn set_progress(&mut self, _active: bool) {}
+    }
+
+    struct Lines(Vec<String>);
+
+    impl Component for Lines {
+        fn render(&mut self, _width: usize) -> Vec<String> {
+            self.0.clone()
+        }
+        fn invalidate(&mut self) {}
+    }
+
+    fn started_screen(columns: u16, rows: u16, lines: &[&str]) -> (TuiAltScreen, StubTerminal) {
+        let mut terminal = StubTerminal { columns, rows };
+        let mut tui = TuiAltScreen::new();
+        tui.base.add_child(Rc::new(RefCell::new(Lines(
+            lines.iter().map(|line| (*line).to_owned()).collect(),
+        ))));
+        tui.base.prepare_start();
+        tui.alt_screen_active = true;
+        tui.reset_render_state();
+        tui.do_render(&mut terminal);
+        (tui, terminal)
+    }
+
+    fn fitted<'a>(tui: &'a TuiAltScreen, raw: &str) -> Option<&'a FittedRow> {
+        tui.fitted_rows
+            .iter()
+            .find(|(line, _)| line.starts_with(raw))
+            .map(|(_, row)| row)
+    }
+
+    #[test]
+    fn caches_fitting_rows_and_reuses_them_at_the_same_width() {
+        let (mut tui, mut terminal) = started_screen(
+            10,
+            3,
+            &["abcdefghijklmnopqrst", "short", "abcdefghijklmnopqrst"],
+        );
+        assert_eq!(tui.fitted_rows.len(), 2);
+        assert!(matches!(fitted(&tui, "short"), Some(FittedRow::Fits)));
+        assert!(matches!(
+            fitted(&tui, "abcdefghijklmnopqrst"),
+            Some(FittedRow::Sliced(row)) if strip_terminal_sequences(row) == "abcdefghij"
+        ));
+
+        tui.do_render(&mut terminal);
+        assert_eq!(tui.fitted_rows.len(), 2);
+        assert!(matches!(fitted(&tui, "short"), Some(FittedRow::Fits)));
+        assert!(matches!(
+            fitted(&tui, "abcdefghijklmnopqrst"),
+            Some(FittedRow::Sliced(row)) if strip_terminal_sequences(row) == "abcdefghij"
+        ));
+    }
+
+    #[test]
+    fn slices_a_fitting_row_again_when_the_width_shrinks() {
+        let (mut tui, mut terminal) = started_screen(
+            20,
+            3,
+            &["abcdefghijklmnopqrst", "short", "abcdefghijklmnopqrst"],
+        );
+        assert!(matches!(
+            fitted(&tui, "abcdefghijklmnopqrst"),
+            Some(FittedRow::Fits)
+        ));
+
+        terminal.columns = 10;
+        tui.do_render(&mut terminal);
+        assert!(matches!(fitted(&tui, "short"), Some(FittedRow::Fits)));
+        assert!(matches!(
+            fitted(&tui, "abcdefghijklmnopqrst"),
+            Some(FittedRow::Sliced(row)) if strip_terminal_sequences(row) == "abcdefghij"
+        ));
+    }
 }
