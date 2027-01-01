@@ -265,6 +265,14 @@ signal!(
     is_gemini4_argon_model,
     r"(?:^|[/@:._-])gemini[._-]?4[._-]argon(?:$|[/@:._-])"
 );
+// Neon id shapes in the generated catalogs (2026-12-29): gemini-4-neon with its -fast and :batch rows, the
+// google/ and chat: prefixed forms, their display names, and OpenRouter's rolling gemini-neon-latest,
+// which serves Gemini 4 Neon.
+signal!(
+    has_gemini4_neon_signal,
+    is_gemini4_neon_model,
+    r"(?:^|[/@:._-])gemini[._-]?(?:4[._-]neon|neon[._-]latest)(?:$|[/@:._-])"
+);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClaudeOpusVersion {
@@ -389,5 +397,41 @@ mod tests {
         assert!(!is_claude_opus55_model("claude-opus-5-6"));
         assert!(is_claude_sonnet55_model("Claude Sonnet 5.5"));
         assert!(!is_claude_haiku55_model("claude-haiku-4-5"));
+    }
+
+    /// senpi#8279: the generated Neon predicate accepts its catalog ids and display name, nothing else.
+    #[test]
+    fn gemini_4_neon_matcher_accepts_its_catalog_ids_and_display_name() {
+        for id in [
+            "gemini-4-neon",
+            "google/gemini-4-neon:batch",
+            "chat:gemini-4-neon",
+            "gemini-4-neon-fast",
+            "gemini-4-neon-high",
+            "~google/gemini-neon-latest",
+            "Google: Gemini 4 Neon (batch)",
+        ] {
+            assert!(has_gemini4_neon_signal(id), "{id}");
+            assert!(is_gemini4_neon_model(model(id, "google")), "{id}");
+        }
+        for id in [
+            "gemini-4",
+            "gemini-4-neonx",
+            "gemini-5-neon",
+            "gemini-4-carbon",
+            "gemini-4-hydrogen",
+            "neon",
+        ] {
+            assert!(!has_gemini4_neon_signal(id), "{id}");
+            assert!(!is_gemini4_neon_model(model(id, "google")), "{id}");
+        }
+        assert!(is_gemini4_neon_model(ModelMetadata {
+            id: "custom-id",
+            provider: "google",
+            name: Some("Gemini 4 Neon"),
+            prompt_preset: None,
+        }));
+        assert!(is_gemini4_argon_model(model("gemini-4-argon", "google")));
+        assert!(!is_gemini4_argon_model(model("gemini-4-neon", "google")));
     }
 }
