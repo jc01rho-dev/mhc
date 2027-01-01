@@ -243,7 +243,8 @@ mod tests {
             sink.lock().unwrap().push(event);
         });
         let source = registry.rpc_source();
-        let mut start: Option<crate::rpc_monitor_watch::BoxFuture<Vec<String>>> = None;
+        let mut start: Option<crate::rpc_monitor_watch::BoxFuture<Result<Vec<String>, String>>> =
+            None;
         let result = {
             let mut arm = |mut options: RegisterRpcMonitorOptions| {
                 // No host answers, so the saved session reads as unreachable: exactly one line.
@@ -269,7 +270,7 @@ mod tests {
             )
         };
         assert_eq!(result.outcome, RestoreOutcome::Muted);
-        start.take().expect("armed join").await;
+        assert_eq!(start.take().expect("armed join").await, Ok(vec![]));
         assert!(events.lock().unwrap().is_empty());
         let snapshot = registry.snapshot();
         assert!(snapshot[0].paused);
