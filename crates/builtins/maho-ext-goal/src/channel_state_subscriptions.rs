@@ -147,6 +147,59 @@ mod tests {
         assert_eq!(*seen.lock().unwrap(), [("task".into(), 1.5, Some(payload))]);
     }
     #[test]
+    fn paused_monitors_become_stalled_channels_in_the_monitor_event() {
+        let monitors = serde_json::json!([
+            {"id":"m1","description":"build","paused":true},
+            {"id":"m2","description":"tests","paused":false},
+            {"description":"no id","paused":true}
+        ]);
+        assert_eq!(
+            paused_monitor_stalls(&monitors),
+            vec![serde_json::json!({
+                "id": "m1",
+                "description": "build",
+                "reason": "the monitor is paused and drops its output"
+            })]
+        );
+        let events = EventBus::default();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&seen);
+        let _subscriptions = subscribe_goal_channel_state(
+            &events,
+            Arc::new(move |_, _, event| captured.lock().unwrap().push(event.cloned())),
+            Arc::new(|_, _| {}),
+        );
+        events.emit(
+            "terminal_monitor_state",
+            &serde_json::json!({
+                "activeCount": 2,
+                "monitors": [
+                    {"id":"m1","description":"build","paused":true},
+                    {"id":"m2","paused":false}
+                ]
+            }),
+        );
+        events.emit(
+            "terminal_monitor_state",
+            &serde_json::json!({
+                "activeCount": 1,
+                "monitors": [{"id":"m2","paused":false}]
+            }),
+        );
+        let seen = seen.lock().unwrap();
+        let paused = seen[0].as_ref().expect("paused event");
+        assert_eq!(
+            paused["stalled"],
+            serde_json::json!([{
+                "id": "m1",
+                "description": "build",
+                "reason": "the monitor is paused and drops its output"
+            }])
+        );
+        let normal = seen[1].as_ref().expect("normal event");
+        assert_eq!(normal["stalled"], serde_json::json!([]));
+    }
+    #[test]
     fn hold_requires_boolean_not_truthy_string() {
         let events = EventBus::default();
         let seen = Arc::new(Mutex::new(Vec::new()));

@@ -200,6 +200,37 @@ mod tests {
         assert!(!replaces(&entry("a"), &entry("g")));
     }
     #[test]
+    fn a_quiet_wait_entry_renders_no_card() {
+        let mut api = maho_ext_api::ExtensionApi::new(
+            maho_ext_api::LoadedExtension::new("goal", "/tmp".into(), Default::default()),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        );
+        let extension = crate::GoalExtension::new(std::sync::Arc::new(|_| crate::GoalStoreRef {
+            base_dir: "/tmp".into(),
+            thread_id: "s".into(),
+        }));
+        maho_ext_api::Extension::register(&extension, &mut api);
+        let entry = maho_ext_api::SessionEntry {
+            id: "quiet".into(),
+            parent_id: None,
+            timestamp: String::new(),
+            kind: "custom".into(),
+            data: serde_json::json!({
+                "customType": crate::cache_warm::GOAL_CACHE_WARMUP_ENTRY_TYPE,
+                "data": {"phase":"scheduled","goalId":"g","delayMs":1000,"activeMonitorCount":1,"quiet":true}
+            }),
+        };
+        let renderer =
+            &api.registered.entry_renderers[crate::cache_warm::GOAL_CACHE_WARMUP_ENTRY_TYPE];
+        let theme = maho_ext_api::Theme::default();
+        assert!(
+            renderer(&entry, &Default::default(), &theme).is_none(),
+            "a quiet wait is recorded for a restart only and stands for no card"
+        );
+    }
+    #[test]
     fn same_nonempty_goal_id_replaces_card() {
         assert!(is_same_goal_cache_warm_card(
             Some(&data("g")),

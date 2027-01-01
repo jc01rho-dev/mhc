@@ -137,7 +137,7 @@ impl GoalDelivery {
         goal: &Goal,
         path: GoalContinuationPath,
     ) -> Result<(), ExtensionFailure> {
-        self.queue_limit_wait(ctx, goal, path, false, false).await
+        self.queue_limit_wait(ctx, goal, path, false, None).await
     }
     /// senpi `resumeProviderRetryAfterRestart` (senpi#7449): a restart reopened a goal whose newest run ended on a
     /// provider error, so the goal waits out that run's retry backoff instead of asking the provider again during
@@ -187,8 +187,9 @@ impl GoalDelivery {
         goal: &Goal,
         path: GoalContinuationPath,
         limit_wait: bool,
-        wait_look: bool,
+        wait_look_ms: Option<f64>,
     ) -> Result<(), ExtensionFailure> {
+        let wait_look = wait_look_ms.is_some();
         let _admission = self.admission.lock().await;
         let current = crate::store::read_goal(&(self.reference)(ctx)).map_err(failure)?;
         let Some(goal) = current
@@ -288,6 +289,14 @@ impl GoalDelivery {
                 self.pending.store(false, Ordering::Release);
                 return Err(error);
             }
+            // Only a timed look whose prompt was actually queued is answered by the next turn.
+            if let Some(delay_ms) = wait_look_ms {
+                self.runtime
+                    .monitor
+                    .lock()
+                    .map_err(failure)?
+                    .answering_wait_check_ms = Some(delay_ms);
+            }
         }
         self.runtime
             .sync_continuation_goal(ctx, recorded.as_ref())
@@ -308,7 +317,7 @@ impl GoalDelivery {
             goal,
             GoalContinuationPath::SessionStart,
             trailing.waiting_out_limit,
-            false,
+            None,
         )
         .await
     }
@@ -527,7 +536,7 @@ impl GoalDelivery {
                                     &due.goal,
                                     due.path,
                                     limit_wait,
-                                    due.wait_look,
+                                    due.wait_look.then_some(due.delay_ms),
                                 )
                                 .await?;
                             owner.wait.lock().await.stop().await?;
@@ -897,7 +906,7 @@ impl GoalDelivery {
                                     goal,
                                     GoalContinuationPath::SessionStart,
                                     trailing.waiting_out_limit,
-                                    false,
+                                    None,
                                 )
                                 .await?;
                             }
@@ -1242,8 +1251,14 @@ impl GoalDelivery {
             }
             let limit_wait = Self::is_provider_recovery_limit_wait(ctx, due.path);
             let goal = due.goal.clone();
-            self.queue_limit_wait(ctx, &goal, due.path, limit_wait, due.wait_look)
-                .await?;
+            self.queue_limit_wait(
+                ctx,
+                &goal,
+                due.path,
+                limit_wait,
+                due.wait_look.then_some(due.delay_ms),
+            )
+            .await?;
         }
         self.reconcile(ctx).await
     }
@@ -4528,10 +4543,15 @@ mod tests {
                     &stale_active,
                     crate::continuation::GoalContinuationPath::MonitorDelayed,
                     false,
-                    false,
+                    Some(270_000.0),
                 )
                 .await
                 .unwrap();
+            assert_eq!(
+                harness.monitor().answering_wait_check_ms,
+                None,
+                "a denied timed look leaves no answer for the next turn"
+            );
             assert_eq!(harness.sent(), ASK_USER_WAIT_WAKE_LIMIT);
             assert_eq!(harness.goal(), paused);
             harness.finish().await;
@@ -4617,6 +4637,183 @@ mod tests {
             assert_eq!(goal.status, GoalStatus::Active);
             assert_eq!(goal.continuation_stopped_at, None);
             assert!(harness.tripped.lock().unwrap().is_empty());
+            harness.finish().await;
+        }
+        #[tokio::test]
+        async fn a_lanes_parked_wait_restores_its_report_grace() {
+            let harness = Harness::start().await;
+            let goal = harness.goal();
+            harness.owner.api.events.emit(
+                "wake_source_state",
+                &serde_json::json!({"source":"ask-user","activeCount":0,"items":[]}),
+            );
+            harness.owner.api.events.emit(
+                "wake_source_state",
+                &serde_json::json!({"source":"senpi-task","activeCount":1,"kind":"children"}),
+            );
+            {
+                let mut monitor = harness.monitor();
+                monitor.sync_goal(Some(&goal));
+                monitor.set_goal_wake_mode(crate::goal_wake::GoalWakeMode::Lanes, false);
+                assert!(
+                    monitor
+                        .rearm_monitor_backstop(
+                            &goal,
+                            None,
+                            harness.clock.now(),
+                            Some(270.0),
+                            30_000.0,
+                            None,
+                        )
+                        .is_none()
+                );
+                assert!(monitor.goal_wake_state().parked);
+            }
+            harness.owner.record_parked_wait(&goal).unwrap();
+            let entries = harness.entries();
+            let (custom_type, data) = entries
+                .iter()
+                .rev()
+                .find(|(custom_type, _)| {
+                    custom_type == crate::parked_wait::GOAL_WAIT_PARKED_ENTRY_TYPE
+                })
+                .cloned()
+                .expect("the lanes wait is recorded");
+            harness.branch.entries.lock().unwrap().push(SessionEntry {
+                id: "parked".into(),
+                parent_id: None,
+                timestamp: String::new(),
+                kind: "custom".into(),
+                data: serde_json::json!({"customType": custom_type, "data": data}),
+            });
+            // A new host: the monitor state starts empty while the session stays in lanes mode.
+            *harness.monitor() =
+                crate::monitor_continuation::MonitorAwareGoalContinuation::default();
+            {
+                let mut monitor = harness.monitor();
+                monitor.set_goal_wake_mode(crate::goal_wake::GoalWakeMode::Lanes, false);
+            }
+            let restored = harness
+                .owner
+                .restore_parked_wait(&harness.context, &goal)
+                .await
+                .unwrap();
+            assert!(restored, "the lanes wait is restored");
+            {
+                let monitor = harness.monitor();
+                assert!(monitor.armed_timer.is_none());
+                assert!(monitor.suppressed_monitor_wait);
+                let report = monitor
+                    .report_timer
+                    .expect("a restored lanes wait still gives its sources the report grace");
+                assert_eq!(
+                    report.due_at_ms,
+                    harness.clock.now() + crate::cache_warm::GOAL_REPORT_GRACE_MS
+                );
+            }
+            harness.finish().await;
+        }
+        #[tokio::test]
+        async fn a_parked_wait_whose_sources_drained_before_restore_keeps_the_loss_notice() {
+            let harness = Harness::start().await;
+            let goal = harness.goal();
+            harness.owner.api.events.emit(
+                "wake_source_state",
+                &serde_json::json!({"source":"ask-user","activeCount":0,"items":[]}),
+            );
+            harness.owner.api.events.emit(
+                "wake_source_state",
+                &serde_json::json!({"source":"terminal-monitors","activeCount":1}),
+            );
+            {
+                let mut monitor = harness.monitor();
+                monitor.sync_goal(Some(&goal));
+                monitor
+                    .rearm_monitor_backstop(&goal, None, harness.clock.now(), None, 30_000.0, None)
+                    .unwrap();
+            }
+            harness.owner.record_parked_wait(&goal).unwrap();
+            let entries = harness.entries();
+            let (custom_type, data) = entries
+                .iter()
+                .rev()
+                .find(|(custom_type, _)| {
+                    custom_type == crate::parked_wait::GOAL_WAIT_PARKED_ENTRY_TYPE
+                })
+                .cloned()
+                .expect("the wait is recorded");
+            harness.branch.entries.lock().unwrap().push(SessionEntry {
+                id: "parked".into(),
+                parent_id: None,
+                timestamp: String::new(),
+                kind: "custom".into(),
+                data: serde_json::json!({"customType": custom_type, "data": data}),
+            });
+            *harness.monitor() =
+                crate::monitor_continuation::MonitorAwareGoalContinuation::default();
+            // The awaited source and an unrelated one both report `0` before restore runs.
+            harness.owner.api.events.emit(
+                "wake_source_state",
+                &serde_json::json!({"source":"terminal-monitors","activeCount":0}),
+            );
+            harness.owner.api.events.emit(
+                "wake_source_state",
+                &serde_json::json!({"source":"custom","activeCount":0}),
+            );
+            let restored = harness
+                .owner
+                .restore_parked_wait(&harness.context, &goal)
+                .await
+                .unwrap();
+            assert!(!restored, "no live channel is left to wait on");
+            let verdict = crate::monitor_continuation_types::ContinuingGoalContinuationVerdict {
+                prompt: crate::continuation::ContinuationPrompt::Full,
+                stall_notice: false,
+            };
+            let content = {
+                let mut monitor = harness.monitor();
+                assert!(
+                    monitor.armed_timer.is_none()
+                        && monitor.report_timer.is_none()
+                        && monitor.channel_timer.is_none()
+                );
+                monitor.build_continuation_content(
+                    &harness.owner.api,
+                    &harness.context,
+                    &goal,
+                    verdict,
+                    false,
+                )
+            };
+            assert!(
+                content.contains(
+                    "terminal-monitors went from 1 to 0 live channels and delivered nothing."
+                ),
+                "{content}"
+            );
+            harness.finish().await;
+        }
+        #[tokio::test]
+        async fn a_queued_timed_look_records_the_wait_for_the_next_turn() {
+            let harness = Harness::start().await;
+            let goal = harness.goal();
+            harness.owner.api.events.emit(
+                "wake_source_state",
+                &serde_json::json!({"source":"ask-user","activeCount":0,"items":[]}),
+            );
+            harness
+                .owner
+                .queue_limit_wait(
+                    &harness.context,
+                    &goal,
+                    crate::continuation::GoalContinuationPath::MonitorDelayed,
+                    false,
+                    Some(270_000.0),
+                )
+                .await
+                .unwrap();
+            assert_eq!(harness.sent(), 1);
+            assert_eq!(harness.monitor().answering_wait_check_ms, Some(270_000.0));
             harness.finish().await;
         }
     }

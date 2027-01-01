@@ -207,7 +207,9 @@ impl WaitChannels {
         let before_stalled = before
             .as_ref()
             .map_or_else(BTreeSet::new, |before| before.stalled.clone());
-        if self.total() == 0.0 && !before_awaited {
+        // Only a report that actually drained a non-awaited live channel explains the earlier losses;
+        // an unrelated source reporting `0 -> 0` must not erase the loss of a restored wait.
+        if total_before > 0.0 && self.total() == 0.0 && !before_awaited {
             self.losses.clear();
         } else if some_vanished(before_live, &before_stalled, live, &stalled_ids) {
             if self.losses.is_empty() {
@@ -546,6 +548,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_unrelated_zero_report_does_not_erase_the_loss_of_a_restored_wait() {
+        let mut channels = WaitChannels::default();
+        let parked = ResumptionChannelCounts::from([("terminal-monitors".to_owned(), 1.0)]);
+        channels.expect(&parked, &[]);
+        channels.report(
+            "terminal-monitors",
+            0.0,
+            Some(&json!({"source":"terminal-monitors","activeCount":0})),
+        );
+        assert!(channels.has_loss());
+        channels.report(
+            "custom",
+            0.0,
+            Some(&json!({"source":"custom","activeCount":0})),
+        );
+        assert!(
+            channels.has_loss(),
+            "an unrelated `0 -> 0` report is not the report that drained the wait"
+        );
+        assert_eq!(
+            channels.take_notices(),
+            ["terminal-monitors went from 1 to 0 live channels and delivered nothing."]
+        );
+    }
     #[test]
     fn silent_channels_are_told_with_their_instant() {
         let mut channels = WaitChannels::default();
