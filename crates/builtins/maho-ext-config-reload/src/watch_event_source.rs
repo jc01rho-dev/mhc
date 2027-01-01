@@ -312,6 +312,11 @@ impl WatchSubscription {
         if self.direct.take().is_some() {
             return Ok(None);
         }
+        // senpi deb548609: a watch closed right before the process exits makes the exit wait for the
+        // OS watcher to answer, so the exit itself ends the watch: the worker is left alone.
+        if maho_core::fs_watch_exit::watches_end_with_process() {
+            return Ok(None);
+        }
         let worker = {
             let mut registry = self.registry.lock().map_err(|error| error.to_string())?;
             if let Some(worker) = &registry.worker {
@@ -383,7 +388,9 @@ fn subscribe_in(
         drop(registry);
         let active = Arc::new(AtomicBool::new(true));
         let native_active = Arc::new(AtomicBool::new(true));
-        let watcher_slot: Arc<Mutex<Option<Box<dyn Send>>>> = Arc::new(Mutex::new(None));
+        let watcher_slot: Arc<
+            Mutex<Option<maho_core::fs_watch_exit::LeavableWatcher<Box<dyn Send>>>>,
+        > = Arc::new(Mutex::new(None));
         let poller_slot: Arc<Mutex<Option<EntryPoller>>> = Arc::new(Mutex::new(None));
         let subscription = Subscription {
             canonical_path: std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone()),
@@ -542,7 +549,9 @@ fn subscribe_in(
             }
         };
         match watcher_slot.lock() {
-            Ok(mut slot) => *slot = Some(watcher),
+            Ok(mut slot) => {
+                *slot = Some(maho_core::fs_watch_exit::LeavableWatcher::new(watcher));
+            }
             Err(_) => return Err("Config watcher slot lock was poisoned".to_owned()),
         }
         if catch_up {
@@ -804,7 +813,7 @@ fn spawn_directory_poller(
     Ok((stop, join))
 }
 struct DirectWatch {
-    watcher: Arc<Mutex<Option<Box<dyn Send>>>>,
+    watcher: Arc<Mutex<Option<maho_core::fs_watch_exit::LeavableWatcher<Box<dyn Send>>>>>,
     poller: Arc<Mutex<Option<EntryPoller>>>,
 }
 impl Drop for DirectWatch {
@@ -936,7 +945,13 @@ fn run_worker_with_factory(
     sender: mpsc::Sender<Command>,
     factory: WatcherFactory,
 ) {
-    let mut subscriptions: BTreeMap<u64, (Subscription, Box<dyn Send>)> = BTreeMap::new();
+    let mut subscriptions: BTreeMap<
+        u64,
+        (
+            Subscription,
+            maho_core::fs_watch_exit::LeavableWatcher<Box<dyn Send>>,
+        ),
+    > = BTreeMap::new();
     let mut polled: BTreeMap<u64, (mpsc::Sender<()>, thread::JoinHandle<()>)> = BTreeMap::new();
     while let Ok(command) = receiver.recv() {
         let shutdown = matches!(command, Command::Shutdown);
@@ -969,7 +984,13 @@ fn run_worker_with_factory(
                         if subscription.active.load(Ordering::SeqCst) {
                             let catch_up = subscription.catch_up;
                             let listener = Arc::clone(&subscription.listener);
-                            subscriptions.insert(id, (subscription, watcher));
+                            subscriptions.insert(
+                                id,
+                                (
+                                    subscription,
+                                    maho_core::fs_watch_exit::LeavableWatcher::new(watcher),
+                                ),
+                            );
                             if catch_up {
                                 listener("change", None);
                             }
@@ -1118,7 +1139,13 @@ fn run_worker_with_factory(
                     }),
                 ) {
                     Ok(watcher) => {
-                        subscriptions.insert(id, (subscription, watcher));
+                        subscriptions.insert(
+                            id,
+                            (
+                                subscription,
+                                maho_core::fs_watch_exit::LeavableWatcher::new(watcher),
+                            ),
+                        );
                     }
                     Err(error) => {
                         (subscription.on_error)(WatchError::from_notify(&error, subscription.path))

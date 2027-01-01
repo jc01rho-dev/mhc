@@ -51,6 +51,7 @@ pub mod dynamic_prompt;
 pub mod event_bus;
 pub mod exec;
 pub mod frontmatter;
+pub mod fs_watch_exit;
 pub mod high_reasoning_warning;
 pub mod idle_hold_watch;
 pub mod keybindings;

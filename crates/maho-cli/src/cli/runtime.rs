@@ -1402,6 +1402,9 @@ pub async fn run(mut parsed: Args, resume_token: Option<String>) -> Result<(), S
         .unwrap_or(maho_core::settings_manager::DEFAULT_SESSION_SHUTDOWN_QUIT_BUDGET_MS);
     let quit_cleanup_cap =
         std::time::Duration::from_millis(quit_budget_ms).saturating_add(QUIT_TEARDOWN_GRACE);
+    // senpi `leaveWatchesToProcessExit` (senpi deb548609): the process exits right after this cleanup,
+    // so the exit ends every file watch at once instead of closing each one first.
+    maho_core::fs_watch_exit::leave_watches_to_process_exit();
     let quit_cleanup = async {
         // senpi `dispose({ processExit: true, endActiveRun: true })` (interactive-mode.ts): a person's quit ends the
         // active run within the same quit budget the handlers share, and a quit that outlives it persists the message

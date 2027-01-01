@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 /// Native watcher on a watched file's parent directory. An event naming the watched basename (or
 /// naming nothing) wakes the watch; a watcher error is kept for the watch to settle with.
 pub struct ParentWatcher {
-    _watcher: notify::RecommendedWatcher,
+    _watcher: maho_core::fs_watch_exit::LeavableWatcher<notify::RecommendedWatcher>,
     wake: Arc<tokio::sync::Notify>,
     error: Arc<Mutex<Option<String>>>,
 }
@@ -71,7 +71,7 @@ impl ParentWatcher {
             .watch(parent, notify::RecursiveMode::NonRecursive)
             .map_err(std::io::Error::other)?;
         Ok(Self {
-            _watcher: watcher,
+            _watcher: maho_core::fs_watch_exit::LeavableWatcher::new(watcher),
             wake,
             error,
         })
