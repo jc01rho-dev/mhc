@@ -1463,7 +1463,7 @@ mod tests {
             GOAL_MONITOR_STALL_EVENT,
             std::sync::Arc::new(move |data| captured.lock().unwrap().push(data.clone())),
         );
-        let monitor = MonitorAwareGoalContinuation {
+        let mut monitor = MonitorAwareGoalContinuation {
             toolless_continuation_streak: 3,
             ..Default::default()
         };
@@ -1476,7 +1476,8 @@ mod tests {
                 &api,
                 &crate::test_context::context(),
                 &goal,
-                verdict
+                verdict,
+                false
             ),
             crate::prompt::build_truncation_recovery_prompt()
         );
@@ -1489,6 +1490,7 @@ mod tests {
                 stall_notice: true,
                 ..verdict
             },
+            false,
         );
         assert!(content.starts_with("<goal_stall_check>"));
         assert!(content.ends_with(&crate::prompt::build_truncation_recovery_prompt()));

@@ -146,7 +146,7 @@ mod tests {
             serde_json::json!({"customType":GOAL_WAIT_PARKED_ENTRY_TYPE,"data":{"goalId":goal_id,"wakeSources":{"senpi-task":1},"toldNotices":["stalled:terminal-monitors:m1"]}}),
         );
         for (key, value) in data.as_object().expect("object") {
-            entry.data["data"][key] = value.clone();
+            entry.data["data"][key.as_str()] = value.clone();
         }
         entry
     }
