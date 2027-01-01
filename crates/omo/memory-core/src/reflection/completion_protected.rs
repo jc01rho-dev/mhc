@@ -10,6 +10,7 @@ use crate::git::exec::GitExec;
 use crate::memfs::split_frontmatter;
 
 const FACTS_DIR: &str = "notes/facts/";
+const BOUNDARIES_PATH: &str = "system/boundaries.md";
 
 fn is_blob_mode(mode: &str) -> bool {
     mode.starts_with("100") || mode.starts_with("120")
@@ -69,12 +70,26 @@ pub fn find_protected_notes(
             );
             continue;
         }
+        if path == BOUNDARIES_PATH && is_blob_mode(old_mode) && !is_blob_mode(new_mode) {
+            found.insert(
+                path.to_string(),
+                format!("{BOUNDARIES_PATH} may not be deleted or moved"),
+            );
+            continue;
+        }
         if !is_blob_mode(old_mode) || !path.ends_with(".md") {
             continue;
         }
         let before = match exec.run_in(dir, &["cat-file", "blob", old_id]) {
             Ok(result) if result.code == 0 => result.stdout,
-            Ok(_) => continue,
+            Ok(_) => {
+                let stderr = result.stderr.trim();
+                return Err(if stderr.is_empty() {
+                    format!("git cat-file blob {old_id} failed")
+                } else {
+                    stderr.to_string()
+                });
+            }
             Err(error) => return Err(error.to_string()),
         };
         if is_read_only_note(&before) {

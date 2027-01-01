@@ -408,6 +408,27 @@ fn journal_lock_release_preserves_a_replacement_owner() {
 }
 
 #[test]
+fn a_panicking_task_releases_the_journal_lock_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.lock");
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = with_local_journal_lock(
+            &path,
+            || -> Result<(), JournalError> { panic!("boom") },
+            None,
+        );
+    }));
+    assert!(panicked.is_err());
+    assert!(
+        !path.exists(),
+        "the lock file must not outlive a panicking holder"
+    );
+    let ran = with_local_journal_lock(&path, || Ok(7), None).unwrap();
+    assert_eq!(ran, 7);
+    assert!(!path.exists());
+}
+
+#[test]
 fn test_stale_lock_is_reclaimed_and_task_runs_when_lock_file_left_by_dead_process() {
     // given
     let temp_dir = tempfile::tempdir().unwrap();

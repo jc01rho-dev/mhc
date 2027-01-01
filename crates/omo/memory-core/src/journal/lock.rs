@@ -91,6 +91,40 @@ fn unlink_if_present(lock_path: &Path) -> io::Result<()> {
     }
 }
 
+fn sibling(lock_path: &Path, kind: &str) -> PathBuf {
+    let mut name = lock_path.as_os_str().to_owned();
+    name.push(format!(
+        ".{kind}-{}-{}",
+        std::process::id(),
+        crate::support::random::random_id()
+    ));
+    PathBuf::from(name)
+}
+
+/// Atomically removes `lock_path` only if its exact bytes equal `expected_raw`: rename-then-inspect
+/// restores a lock a third contender published meanwhile, so a stale reclaimer never deletes it.
+fn remove_journal_lock_if_matches(lock_path: &Path, expected_raw: &str) -> io::Result<bool> {
+    let tombstone = sibling(lock_path, "reaping");
+    match fs::rename(lock_path, &tombstone) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    }
+    let Some(moved) = read_raw_if_present(&tombstone)? else {
+        return Ok(true);
+    };
+    if moved == expected_raw {
+        let _ = unlink_if_present(&tombstone);
+        return Ok(true);
+    }
+    let restored = match fs::hard_link(&tombstone, lock_path) {
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(()),
+        result => result,
+    };
+    let _ = unlink_if_present(&tombstone);
+    restored.map(|()| false)
+}
+
 fn parse_owner(raw: &str) -> Option<OwnerPayload> {
     let mut lines = raw.trim_end().split('\n');
     let pid_text = lines.next()?.trim();
@@ -118,6 +152,25 @@ fn is_owner_dead(owner: &OwnerPayload) -> bool {
         return false;
     };
     actual != "unavailable" && start_identities_conflict(&owner.start_identity, &actual)
+}
+
+// Releases the lock file on every exit, including a task panic, when this holder still owns it.
+struct AcquiredOwner<'a> {
+    path: &'a Path,
+    file: Option<File>,
+}
+
+impl Drop for AcquiredOwner<'_> {
+    fn drop(&mut self) {
+        let Some(file) = self.file.take() else {
+            return;
+        };
+        let still_linked = link_count(&file) > 0;
+        drop(file);
+        if still_linked {
+            let _ = unlink_if_present(self.path);
+        }
+    }
 }
 
 enum DirectoryGuard {
@@ -230,10 +283,7 @@ pub fn try_reclaim_stale_lock(lock_path: &Path) {
             _ => {}
         }
     }
-    if read_raw_if_present(lock_path).ok().flatten().as_deref() != Some(snapshot.as_str()) {
-        return;
-    }
-    let _ = unlink_if_present(lock_path);
+    let _ = remove_journal_lock_if_matches(lock_path, &snapshot);
 }
 
 fn local_path_mutex(path: &Path) -> Arc<Mutex<()>> {
@@ -321,16 +371,16 @@ fn acquire_and_run<T>(
             std::thread::sleep(std::time::Duration::from_millis(RETRY_DELAY_MS));
             continue;
         }
+        let owner = AcquiredOwner {
+            path: lock_path,
+            file: Some(file),
+        };
         let outcome = if cancel.is_some_and(|c| c()) {
             Err(JournalError::Aborted)
         } else {
             task()
         };
-        let still_linked = link_count(&file) > 0;
-        drop(file);
-        if still_linked {
-            let _ = unlink_if_present(lock_path);
-        }
+        drop(owner);
         drop(guard);
         return outcome;
     }

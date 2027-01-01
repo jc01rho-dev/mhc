@@ -21,7 +21,6 @@ struct Roots {
 }
 
 const FACTS_DIR: &str = "notes/facts/";
-const NEVER_DELETED: [&str; 2] = ["system/agreements.md", "system/boundaries.md"];
 
 impl Roots {
     fn allows(&self, target: &Path) -> bool {
@@ -52,12 +51,6 @@ impl Roots {
 
     /// Why this run may not do that to a file it can reach, or None (#16207).
     fn protection(&self, action: &str, target: &Path) -> Option<String> {
-        if self.commit_message.as_deref() == Some(target) {
-            return (action == "delete").then(|| {
-                "The commit message file cannot be deleted or moved; overwrite it with `write`."
-                    .to_string()
-            });
-        }
         let path = self.repository_path(target);
         let lowered = path.to_lowercase();
         if !self.dream && lowered.starts_with(FACTS_DIR) {
@@ -72,9 +65,6 @@ impl Roots {
             return Some(format!(
                 "{path} already exists, and `write` only creates new files. Change it with `edit` or remove it with `apply_patch`."
             ));
-        }
-        if action == "delete" && NEVER_DELETED.contains(&lowered.as_str()) {
-            return Some(format!("{path} may not be deleted or moved."));
         }
         if std::fs::metadata(target).is_ok_and(|metadata| metadata.is_file())
             && std::fs::read_to_string(target).is_ok_and(|content| is_read_only_note(&content))

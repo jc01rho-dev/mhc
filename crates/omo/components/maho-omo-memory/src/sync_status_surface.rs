@@ -329,25 +329,26 @@ mod tests {
                     .await;
             })
         };
-        first_started_rx.await.unwrap();
-        let second = {
-            let notifier = notifier.clone();
-            let ui = ui.clone();
-            tokio::spawn(async move {
-                notifier
-                    .changed(Path::new("/repo"), Some(ui.as_ref()))
-                    .await;
-            })
-        };
-        tokio::task::yield_now().await;
-        assert_eq!(
-            *reads.lock().unwrap(),
-            1,
+        tokio::time::timeout(std::time::Duration::from_secs(2), first_started_rx)
+            .await
+            .expect("first read started")
+            .unwrap();
+        let mut second = Box::pin(notifier.changed(Path::new("/repo"), Some(ui.as_ref())));
+        let blocked =
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut second).await;
+        assert!(
+            blocked.is_err(),
             "second transition must wait for the first"
         );
+        assert_eq!(*reads.lock().unwrap(), 1);
         first_release_tx.send(()).unwrap();
-        first.await.unwrap();
-        second.await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), first)
+            .await
+            .expect("first finished")
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), second)
+            .await
+            .expect("second finished");
         assert_eq!(*reads.lock().unwrap(), 2);
         let notices = ui.notices.lock().unwrap().clone();
         assert_eq!(
@@ -390,7 +391,6 @@ mod tests {
                         }
                         Some(failing("offline", "older reason", "older action"))
                     }
-                    2 => Some(failing("offline", "newer reason", "newer action")),
                     _ => Some(failing("offline", "newer reason", "newer action")),
                 }
             })
@@ -406,22 +406,28 @@ mod tests {
                     .await;
             })
         };
-        older_started_rx.await.unwrap();
-        let second = {
-            let notifier = notifier.clone();
-            let ui = ui.clone();
-            tokio::spawn(async move {
-                notifier
-                    .changed(Path::new("/repo"), Some(ui.as_ref()))
-                    .await;
-            })
-        };
+        tokio::time::timeout(std::time::Duration::from_secs(2), older_started_rx)
+            .await
+            .expect("older read started")
+            .unwrap();
+        let mut second = Box::pin(notifier.changed(Path::new("/repo"), Some(ui.as_ref())));
+        let blocked =
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut second).await;
+        assert!(blocked.is_err(), "the newer change waits for the older one");
         older_release_tx.send(()).unwrap();
-        first.await.unwrap();
-        second.await.unwrap();
-        notifier
-            .changed(Path::new("/repo"), Some(ui.as_ref()))
-            .await;
+        tokio::time::timeout(std::time::Duration::from_secs(2), first)
+            .await
+            .expect("older finished")
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), second)
+            .await
+            .expect("newer finished");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            notifier.changed(Path::new("/repo"), Some(ui.as_ref())),
+        )
+        .await
+        .expect("repeat finished");
         let notices = ui.notices.lock().unwrap().clone();
         assert_eq!(notices.len(), 2);
         assert!(notices[0].0.contains("older reason"));
