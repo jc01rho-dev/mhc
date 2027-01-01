@@ -843,6 +843,13 @@ pub struct ToolCall {
     pub error_message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thought_signature: Option<String>,
+    /// Opaque `extra_content.google.thought_signature` from OpenAI Chat Completions.
+    #[serde(
+        rename = "openAICompletionsGoogleThoughtSignature",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub open_ai_completions_google_thought_signature: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
 }
