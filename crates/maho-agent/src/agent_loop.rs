@@ -3934,6 +3934,7 @@ mod audit_gap_tests {
                     error_message: None,
                     thought_signature: None,
                     namespace: None,
+                    open_ai_completions_google_thought_signature: None,
                 },
                 options,
             ),
@@ -4083,6 +4084,7 @@ mod audit_gap_tests {
             error_message: None,
             thought_signature: None,
             namespace: None,
+            open_ai_completions_google_thought_signature: None,
         };
         // When: two identical calls with the same provider ID run through the pipeline.
         run_tool_call(call.clone(), options()).await;
@@ -4120,6 +4122,7 @@ mod audit_gap_tests {
                 error_message: None,
                 thought_signature: None,
                 namespace: None,
+                open_ai_completions_google_thought_signature: None,
             },
             result,
             is_error: false,

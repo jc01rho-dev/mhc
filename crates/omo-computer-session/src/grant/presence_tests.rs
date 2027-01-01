@@ -359,3 +359,68 @@ fn a_lock_that_refuses_a_call_ends_the_lease_as_a_lock() {
         );
     }
 }
+
+/// What the host lacks is said before the user is asked for the grant, for a foreground call
+/// and for control.acquire alike.
+#[test]
+fn no_presence_surface_is_said_before_the_grant_is_asked() {
+    let sink = RecordingSink::default();
+    let mut s = session(&json!({ "presence_surface": false }), &sink, None);
+    let click = s.click(params(json!({ "target": "desktop", "x": 5, "y": 5 })));
+    assert_eq!(
+        reason(&click),
+        Some(("ControlRequired", Some("no_presence_surface")))
+    );
+    capture(&mut s, "1");
+    let hover = s.move_pointer(params(
+        json!({ "target": "1", "x": 5, "y": 5, "delivery": "foreground" }),
+    ));
+    assert_eq!(
+        reason(&hover),
+        Some(("ControlRequired", Some("no_presence_surface")))
+    );
+    assert_eq!(
+        reason(&s.control_acquire()),
+        Some(("ControlRequired", Some("no_presence_surface")))
+    );
+    assert!(!s.holds_lease());
+    assert!(sink.is_empty(), "{:?}", sink.lines());
+
+    let sink = RecordingSink::default();
+    let mut s = session(&json!({}), &sink, None);
+    assert_eq!(
+        reason(&s.click(params(json!({ "target": "desktop", "x": 5, "y": 5 })))),
+        Some(("ControlRequired", None)),
+        "with a presence surface the grant is asked for"
+    );
+    assert_eq!(
+        reason(&s.control_acquire()),
+        Some(("ControlRequired", None))
+    );
+    assert!(sink.is_empty(), "{:?}", sink.lines());
+}
+
+/// A window hover has no background route: only a host that can hold a lease names the prompt.
+#[test]
+fn a_refused_background_route_names_the_prompt_only_where_it_leads_to_a_lease() {
+    let acquire = json!({ "nextCall": "computer.control.acquire({ reason })" });
+    for (presence_surface, next) in [(false, None), (true, Some(acquire))] {
+        let sink = RecordingSink::default();
+        let mut s = session(
+            &json!({ "presence_surface": presence_surface }),
+            &sink,
+            None,
+        );
+        capture(&mut s, "1");
+        let refused = s
+            .move_pointer(params(json!({ "target": "1", "x": 5, "y": 5 })))
+            .expect_err("no background route serves a hover");
+        assert_eq!(refused.refusal.code.wire(), "BackgroundUnavailable");
+        assert_eq!(
+            refused.detail.map(|detail| *detail),
+            next,
+            "{presence_surface}"
+        );
+        assert!(sink.is_empty(), "{:?}", sink.lines());
+    }
+}

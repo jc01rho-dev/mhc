@@ -260,7 +260,10 @@ fn create_server_from_entry(
     ))
 }
 
-/// TS `mergeInitialization`: shallow merge, entry keys win.
+/// TS `mergeInitialization`: the entry's keys win. Where both sides hold an option object, the two
+/// merge key by key, so an entry that sets `tsserver.path` keeps the builtin
+/// `tsserver.useSyntaxServer` (omo #11762). An array, null or scalar replaces the builtin value
+/// whole.
 fn merge_initialization(
     builtin: Option<Map<String, Value>>,
     entry: Option<Map<String, Value>>,
@@ -268,11 +271,23 @@ fn merge_initialization(
     match (builtin, entry) {
         (None, entry) => entry,
         (builtin, None) => builtin,
-        (Some(mut builtin), Some(entry)) => {
-            builtin.extend(entry);
-            Some(builtin)
-        }
+        (Some(builtin), Some(entry)) => Some(merge_options(builtin, entry)),
     }
+}
+
+/// TS `mergeOptions`: own entries only, so a `__proto__` key in a config file stays plain data
+/// (a `serde_json::Map` has no prototype to touch).
+fn merge_options(mut builtin: Map<String, Value>, entry: Map<String, Value>) -> Map<String, Value> {
+    for (key, value) in entry {
+        let merged = match (builtin.get(&key), &value) {
+            (Some(Value::Object(inherited)), Value::Object(overrides)) => {
+                Value::Object(merge_options(inherited.clone(), overrides.clone()))
+            }
+            _ => value,
+        };
+        builtin.insert(key, merged);
+    }
+    builtin
 }
 
 fn parse_lsp_entry(value: &Value) -> Option<LspEntry> {

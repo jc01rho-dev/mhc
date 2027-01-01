@@ -137,6 +137,7 @@ pub fn apply_frame(output: &mut JsonObject, frame: &AssistantMessageFrame) -> Re
             name,
             arguments,
             thought_signature,
+            open_ai_completions_google_thought_signature,
             namespace,
         } => {
             let mut block = block(blocks, *content_index)?;
@@ -146,6 +147,13 @@ pub fn apply_frame(output: &mut JsonObject, frame: &AssistantMessageFrame) -> Re
             if let Some(signature) = thought_signature {
                 block.insert(
                     "thoughtSignature".into(),
+                    JsonValue::String(signature.as_str().into()),
+                );
+            }
+            block.remove("openAICompletionsGoogleThoughtSignature");
+            if let Some(signature) = open_ai_completions_google_thought_signature {
+                block.insert(
+                    "openAICompletionsGoogleThoughtSignature".into(),
                     JsonValue::String(signature.as_str().into()),
                 );
             }
