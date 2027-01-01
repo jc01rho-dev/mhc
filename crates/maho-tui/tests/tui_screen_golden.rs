@@ -5761,7 +5761,7 @@ mod alt_screen_controls {
         header.borrow_mut().set_text("header\nsecond");
         alt.render();
         let redraw = alt.terminal.writes[before..].to_owned();
-        let placement = redraw.find("\x1b_Ga=p,q=2").expect("placement-only redraw");
+        let placement = redraw.find("\x1b_Ga=p,q=1").expect("placement-only redraw");
         assert!(redraw.contains("\x1b_Ga=d,d=a,q=2\x1b\\"));
         assert!(placement > redraw.find("changed").expect("sibling repainted"));
         assert!(!redraw.contains("\x1b_Ga=T"));
@@ -5787,9 +5787,102 @@ mod alt_screen_controls {
         alt.tui.scroll_by(-1);
         alt.render();
         let reentry = &alt.terminal.writes[before..];
-        assert!(reentry.contains("\x1b_Ga=p,q=2"));
+        assert!(reentry.contains("\x1b_Ga=p,q=1"));
         assert!(!reentry.contains("\x1b_Ga=T"));
         assert!(!reentry.contains("\x1b_Ga=d,d=I,i=321,q=2\x1b\\"));
+    }
+
+    /// senpi tui-alt-screen.test.ts "keeps uploaded Kitty image data through a resize: no ED 2, and a placement by id".
+    #[test]
+    fn keeps_uploaded_kitty_image_data_through_a_resize_without_ed_2_and_places_by_id() {
+        let mut alt = Alt::new(20, 3);
+        let image = kitty_line(654, 2, 1, 100, 50, "AAAA");
+        alt.tui
+            .set_layout_root(Some(primary(lines(vec![image, "after".into()]))));
+        start_with_images(&mut alt, ImageProtocol::Kitty);
+        let before = alt.terminal.writes.len();
+        alt.terminal.vt.resize(20, 5);
+        alt.render();
+        let resized = &alt.terminal.writes[before..];
+        assert!(!resized.contains("\x1b[2J"), "{resized:?}");
+        assert!(!resized.contains("\x1b_Ga=T"), "{resized:?}");
+        assert!(resized.contains("\x1b_Ga=p,q=1"), "{resized:?}");
+        for row in 1..=5 {
+            assert!(
+                resized.contains(&format!("\x1b[{row};1H\x1b[2K")),
+                "row {row}: {resized:?}"
+            );
+        }
+        assert_eq!(alt.viewport()[1], "after");
+    }
+
+    /// A 1-row pane that shows an image after scrolling away and back: the image is placed by id, from the cache.
+    fn placed_by_id() -> (Alt, Rc<RefCell<Vec<String>>>) {
+        let mut alt = Alt::new(20, 1);
+        let image = kitty_line(777, 2, 1, 100, 50, "AAAA");
+        alt.tui
+            .set_layout_root(Some(primary(lines(vec![image, "after".into()]))));
+        let (sink, inputs) = key_sink("focus");
+        alt.tui.base.set_focus(Some(sink));
+        start_with_images(&mut alt, ImageProtocol::Kitty);
+        alt.tui.scroll_by(1);
+        alt.render();
+        alt.tui.scroll_by(-1);
+        alt.render();
+        (alt, inputs)
+    }
+
+    /// senpi tui-alt-screen.test.ts "an image the terminal no longer holds".
+    #[test]
+    fn a_lost_kitty_image_is_asked_for_with_its_placement_and_sent_again_when_the_terminal_answers()
+    {
+        let (mut alt, inputs) = placed_by_id();
+        assert!(alt.terminal.writes.contains("\x1b_Ga=p,q=1,"));
+        let before = alt.terminal.writes.len();
+        alt.key("\x1b_Gi=777;ENOENT: image not found\x1b\\");
+        assert!(
+            alt.terminal.writes[before..].contains("\x1b_Ga=T"),
+            "{:?}",
+            &alt.terminal.writes[before..]
+        );
+        // A second answer to an earlier placement arrives after the image was sent again.
+        let before_second = alt.terminal.writes.len();
+        alt.key("\x1b_Gi=777;ENOENT: image not found\x1b\\");
+        assert!(
+            !alt.terminal.writes[before_second..].contains("\x1b_Ga=T"),
+            "a late answer does not send the image again: {:?}",
+            &alt.terminal.writes[before_second..]
+        );
+        assert!(inputs.borrow().is_empty(), "{:?}", inputs.borrow());
+    }
+
+    #[test]
+    fn a_lost_kitty_image_is_asked_for_again_when_the_terminal_gets_the_focus_back() {
+        let (mut alt, inputs) = placed_by_id();
+        let before = alt.terminal.writes.len();
+        alt.key("\x1b[I");
+        let frame = &alt.terminal.writes[before..];
+        assert!(frame.contains("\x1b_Ga=p,q=1,"), "{frame:?}");
+        assert!(!frame.contains("\x1b_Ga=T"), "{frame:?}");
+        assert!(inputs.borrow().is_empty(), "{:?}", inputs.borrow());
+    }
+
+    #[test]
+    fn a_kitty_image_the_terminal_never_keeps_is_not_sent_on_every_frame() {
+        let (mut alt, _inputs) = placed_by_id();
+        let mut transmissions = 0;
+        for _ in 0..6 {
+            let before = alt.terminal.writes.len();
+            alt.key("\x1b_Gi=777;ENOENT: image not found\x1b\\");
+            alt.tui.scroll_by(1);
+            alt.render();
+            alt.tui.scroll_by(-1);
+            alt.render();
+            if alt.terminal.writes[before..].contains("\x1b_Ga=T") {
+                transmissions += 1;
+            }
+        }
+        assert_eq!(transmissions, 3);
     }
 
     #[test]
@@ -5833,6 +5926,35 @@ mod alt_screen_controls {
             alt.terminal
                 .writes
                 .contains("\x1b_Ga=d,d=I,i=600,q=2\x1b\\")
+        );
+    }
+
+    /// The offscreen decoded-image quota is 16 MiB: two 8 MiB images stay, a third evicts the oldest.
+    #[test]
+    fn evicts_offscreen_kitty_images_at_the_sixteen_megabyte_decoded_quota() {
+        let mut alt = Alt::new(20, 1);
+        let images: Vec<String> = (0..4)
+            .map(|index| kitty_line(660 + index, 2, 1, 2048, 1024, "AAAA"))
+            .collect();
+        let count = images.len();
+        alt.tui.set_layout_root(Some(primary(lines(images))));
+        start_with_images(&mut alt, ImageProtocol::Kitty);
+        for step in 1..count {
+            alt.tui.scroll_by(1);
+            alt.render();
+            if step < 3 {
+                assert!(
+                    !alt.terminal
+                        .writes
+                        .contains("\x1b_Ga=d,d=I,i=660,q=2\x1b\\"),
+                    "two offscreen images fit the quota: step {step}"
+                );
+            }
+        }
+        assert!(
+            alt.terminal
+                .writes
+                .contains("\x1b_Ga=d,d=I,i=660,q=2\x1b\\")
         );
     }
 
