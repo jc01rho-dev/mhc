@@ -103,12 +103,13 @@ fn upstream_explicit_shell_paths_resolve_by_kind() {
             &["-NoProfile", "-Command"],
         ),
         ("bash.exe", ShellKind::Bash, &["-c"]),
+        ("sh.exe", ShellKind::Sh, &["-c"]),
     ] {
         let path = directory.path().join(name);
         std::fs::write(&path, b"").unwrap();
         let config = get_shell_config(Some(path.to_str().unwrap())).unwrap();
         assert_eq!(config.kind, Some(kind), "{name}");
-        if cfg!(windows) && kind == ShellKind::Bash {
+        if cfg!(windows) && matches!(kind, ShellKind::Bash | ShellKind::Sh) {
             // senpi#9822: Git Bash on Windows reads its command from the environment.
             assert_eq!(
                 config.args,

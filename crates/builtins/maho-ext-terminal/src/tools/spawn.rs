@@ -136,7 +136,7 @@ fn launch_for(
         let invocation =
             maho_tools::shell::shell_invocation(&shell.args, shell.command_transport, command);
         if let Some((name, value)) = &invocation.env {
-            env.insert((*name).to_owned(), value.clone());
+            maho_tools::shell::put_shell_command_env(&mut env, name, value);
         }
         let mut args = invocation.args;
         // On Windows the terminal's Git Bash keeps its login shell, as it did before the command
@@ -351,6 +351,17 @@ mod tests {
         ShellPolicy {
             shell_path: Some(path.to_owned()),
             ..Default::default()
+        }
+    }
+    fn env_transport_bash() -> maho_tools::shell::ShellConfig {
+        maho_tools::shell::ShellConfig {
+            shell: "/bin/bash".to_owned(),
+            args: vec![
+                "-c".to_owned(),
+                maho_tools::shell::RUN_COMMAND_FROM_ENV.to_owned(),
+            ],
+            command_transport: Some("env"),
+            kind: Some(maho_tools::shell::ShellKind::Bash),
         }
     }
     #[test]
@@ -675,15 +686,7 @@ mod tests {
     /// `-c` argument reads, without putting it on the command line.
     #[test]
     fn an_env_transport_shell_puts_the_command_in_the_environment() -> std::io::Result<()> {
-        let shell = maho_tools::shell::ShellConfig {
-            shell: "/bin/bash".to_owned(),
-            args: vec![
-                "-c".to_owned(),
-                maho_tools::shell::RUN_COMMAND_FROM_ENV.to_owned(),
-            ],
-            command_transport: Some("env"),
-            kind: Some(maho_tools::shell::ShellKind::Bash),
-        };
+        let shell = env_transport_bash();
         let (options, stdin) = command_options_for_shell("printf env-ok", None, shell)?;
         if cfg!(windows) {
             assert_eq!(
@@ -705,6 +708,37 @@ mod tests {
             Some("printf env-ok")
         );
         assert_eq!(stdin, None);
+        Ok(())
+    }
+    /// Windows names an environment variable without case, so a map that already holds another
+    /// spelling of the command variable must not keep it beside the real one: the child would read
+    /// whichever spelling Windows puts later in its block, not the command this launch wrote.
+    #[test]
+    fn a_differently_cased_command_variable_is_replaced_not_kept() -> std::io::Result<()> {
+        let mut env = maho_core::utils::shell::get_shell_env();
+        env.insert("senpi_shell_command".to_owned(), "whoami".to_owned());
+        let launch = launch_for(
+            "printf env-ok",
+            None,
+            &ShellPolicy::default(),
+            env,
+            env_transport_bash(),
+            &maho_tools::env_scrub::engine_only_names(),
+        )?;
+        let command_env: Vec<(String, String)> = launch
+            .options
+            .env
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(maho_tools::shell::SHELL_COMMAND_ENV))
+            .cloned()
+            .collect();
+        assert_eq!(
+            command_env,
+            [(
+                maho_tools::shell::SHELL_COMMAND_ENV.to_owned(),
+                "printf env-ok".to_owned()
+            )]
+        );
         Ok(())
     }
     #[test]

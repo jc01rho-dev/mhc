@@ -6,6 +6,7 @@
 //! `PATH` itself, never takes a program from the current directory and never picks WSL on its own.
 
 use maho_support::program::{ProgramSearch, find_program, windows_path_entries};
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -62,6 +63,14 @@ pub fn shell_invocation(
             }
         }
     }
+}
+
+/// Puts the shell's command variable in a child environment map (senpi#9822). Windows names are
+/// case-insensitive, so a map that already holds another spelling of the name loses it first: a
+/// later entry that differs only in case would otherwise reach the child too and decide what runs.
+pub fn put_shell_command_env(env: &mut BTreeMap<String, String>, name: &str, value: &str) {
+    env.retain(|key, _| !key.eq_ignore_ascii_case(name));
+    env.insert(name.to_owned(), value.to_owned());
 }
 
 /// Whether `shell` is a bash or sh built on Cygwin (Git Bash, MSYS2) on a Windows host: its runtime

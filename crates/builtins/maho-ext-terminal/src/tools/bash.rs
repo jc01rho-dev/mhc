@@ -1333,6 +1333,74 @@ mod tests {
         }).await.unwrap();
         manager.lock().unwrap().teardown().unwrap();
     }
+    /// senpi#9454: an abort whose stop lost track of the shell's programs says so in the result
+    /// and names it in the details for a reader that only sees the structured content.
+    #[tokio::test]
+    async fn an_aborted_command_reports_programs_that_may_remain() {
+        let manager = Arc::new(Mutex::new(TerminalManager::default()));
+        let running = manager.clone();
+        let signal = maho_tools::definition::AbortSignal::default();
+        let cancel = signal.clone();
+        let (sender, mut ready) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            execute_bash(
+                running,
+                ToolCall {
+                    id: "doubt",
+                    params: json!({"command":"stty -echo; read start","timeout":10}),
+                    signal,
+                    on_update: Some(Arc::new(move |update| {
+                        sender.send(update).unwrap();
+                        Ok(())
+                    })),
+                    context: None,
+                },
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            // The first update is emitted only after the output subscription is installed, so
+            // receiving it proves the session is registered and the observer is attached.
+            assert!(
+                ready.recv().await.unwrap().content.is_empty(),
+                "first update is the subscription marker"
+            );
+            let (pid, command) = {
+                let mut manager = manager.lock().unwrap();
+                let runtime = manager.get("bash_1").unwrap();
+                runtime.doubt_stop_for_test("listing the running programs failed");
+                (runtime.pid(), runtime.command.clone())
+            };
+            cancel.abort();
+            let result = task.await.unwrap().unwrap();
+            assert_eq!(result.is_error, Some(true));
+            assert!(
+                result
+                    .content
+                    .iter()
+                    .any(|part| part.text.contains("Command aborted"))
+            );
+            let warning = format!(
+                "Programs it started may still be running: its shell (process id {}) was ended, but senpi could not look for the programs that shell started, or could not end them (listing the running programs failed). The command was: {command}",
+                pid.unwrap()
+            );
+            assert!(
+                result.content.iter().any(|part| part.text.contains(&warning)),
+                "{warning}"
+            );
+            assert_eq!(
+                result
+                    .details
+                    .as_ref()
+                    .and_then(|details| details.get("aborted_programs_may_remain"))
+                    .and_then(|value| value.as_str()),
+                Some(warning.as_str())
+            );
+        })
+        .await
+        .unwrap();
+        manager.lock().unwrap().teardown().unwrap();
+    }
     /// terminal-bash-abort.test.ts: a descendant that escaped the group kill (its own session)
     /// keeps the PTY slave open and chattering; abort and timeout must still release the tool.
     /// Linux only: `setsid` is a util-linux binary absent on macOS.

@@ -134,7 +134,7 @@ fn shell_process(
         process.args(invocation.args);
         if let Some((name, value)) = invocation.env {
             // The caller clears the process environment and lays `env` over it, so the command variable goes there.
-            env.insert(name.to_owned(), value);
+            maho_tools::shell::put_shell_command_env(env, name, &value);
         }
         return (process, false);
     }

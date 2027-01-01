@@ -1774,8 +1774,11 @@ mod registry_tests {
             .unwrap();
         let summary = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
-                if let Some(MonitorEvent::Summary { summary, .. }) = events.recv().await {
-                    return summary;
+                match events.recv().await {
+                    Some(MonitorEvent::Summary { summary, .. }) => return summary,
+                    // A closed channel would otherwise leave this loop waiting for the timeout.
+                    None => panic!("the monitor event channel closed before a summary arrived"),
+                    Some(MonitorEvent::Line { .. }) => {}
                 }
             }
         })
@@ -1817,15 +1820,23 @@ mod registry_tests {
                 ),
             )
             .unwrap();
-        let summary = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let (summary, lines) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut lines = 0;
             loop {
-                if let Some(MonitorEvent::Summary { summary, .. }) = events.recv().await {
-                    return summary;
+                match events.recv().await {
+                    Some(MonitorEvent::Line { .. }) => lines += 1,
+                    Some(MonitorEvent::Summary { summary, .. }) => return (summary, lines),
+                    // A closed channel would otherwise leave this loop waiting for the timeout.
+                    None => panic!("the monitor event channel closed before a summary arrived"),
                 }
             }
         })
         .await
         .unwrap();
+        assert!(
+            lines > 0,
+            "the watch must deliver the line before its deadline summary"
+        );
         assert!(
             summary.starts_with(
                 "watcher killed at deadline (timed_out). Programs it started may still be running:"

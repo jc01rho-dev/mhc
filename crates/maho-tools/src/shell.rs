@@ -28,7 +28,8 @@ pub struct ShellConfig {
 
 pub use maho_agent::shell_lookup::{
     GIT_BASH_PATH_ENV, RUN_COMMAND_FROM_ENV, SHELL_COMMAND_ENV, SYSTEM_SHELL,
-    find_system_windows_bash, is_cygwin_shell, is_wsl_launcher, shell_invocation,
+    find_system_windows_bash, is_cygwin_shell, is_wsl_launcher, put_shell_command_env,
+    shell_invocation,
 };
 
 /// `isWslLauncherPath`: Windows' own launcher (`System32`, `Sysnative`) or the Store WSL app

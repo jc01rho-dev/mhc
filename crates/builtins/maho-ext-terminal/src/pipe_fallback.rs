@@ -133,8 +133,15 @@ fn stop_child_tree(
                 reason
             }
         },
-        None => "the command runs without a job object, so a program whose parent has ended is not found"
-            .to_owned(),
+        None => {
+            let missing = "the command runs without a job object, so a program whose parent has ended is not found"
+                .to_owned();
+            // Recorded before the walk so a waiter that settles meanwhile cannot miss it.
+            if let Some(doubt) = doubt {
+                note_stop_doubt(doubt, missing.clone());
+            }
+            missing
+        }
     };
     Ok(Some(match maho_pty::terminate_process_tree(tree.pid) {
         Some(reason) => format!("{missing}; {reason}"),
@@ -318,14 +325,6 @@ impl PipeFallbackSession {
                         .flatten();
                     // Record the doubt before the stop: the waiter can settle as soon as the shell ends,
                     // and a reader of the summary must not miss what the timeout could not look for.
-                    #[cfg(windows)]
-                    if tree.job.is_none() {
-                        note_stop_doubt(
-                            &stop_doubt,
-                            "the command runs without a job object, so a program whose parent has ended is not found"
-                                .to_owned(),
-                        );
-                    }
                     match stop_child_tree(&tree, "SIGTERM", Some(&stop_doubt)) {
                         Ok(None) => {}
                         Ok(Some(reason)) => note_stop_doubt(&stop_doubt, reason),
@@ -399,14 +398,6 @@ impl PipeFallbackSession {
         }
         self.kill_requested.store(true, Ordering::SeqCst);
         // Recorded before the stop so a waiter that settles during the walk cannot miss it.
-        #[cfg(windows)]
-        if self.tree.job.is_none() {
-            note_stop_doubt(
-                &self.stop_doubt,
-                "the command runs without a job object, so a program whose parent has ended is not found"
-                    .to_owned(),
-            );
-        }
         if let Some(reason) = stop_child_tree(&self.tree, signal, Some(&self.stop_doubt))? {
             note_stop_doubt(&self.stop_doubt, reason);
         }
