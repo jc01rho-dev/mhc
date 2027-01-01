@@ -20,6 +20,7 @@ pub enum FactsFinalizeError {
     Git(GitError),
     Artifact(ArtifactError),
     Terminal(FactsTerminalError),
+    Stranded(String),
 }
 pub fn finalize_claimed_facts_run(
     run_dir: &Path,
@@ -157,6 +158,9 @@ pub fn finalize_claimed_facts_run(
     }
     let applied = match apply(&records, &agreements) {
         Ok(applied) => applied,
+        Err(error) if crate::facts_batch_apply::is_stranded_waiting(&error) => {
+            return Err(FactsFinalizeError::Stranded(error));
+        }
         Err(error) => {
             match crate::facts_batch_apply::secret_rejection_reason(&error) {
                 Some(reason) => fail(
@@ -242,6 +246,40 @@ mod tests {
         FactsQueueEntry,
         failures_store::{FactsFailureStore, FactsFailureStoreOptions},
     };
+    #[test]
+    fn a_stranded_waiting_apply_is_left_for_the_next_pass_without_failing_the_run() {
+        let root = tempfile::tempdir().unwrap();
+        let (repo, ledger, failures) = setup(root.path(), false, 0);
+        std::fs::write(
+            root.path().join("extraction.jsonl"),
+            r#"{"scope":"project","text":"A brand new fact","date":"2026-08-12"}"#,
+        )
+        .unwrap();
+        let mut io = Io { consumed: 0 };
+        let result = finalize_claimed_facts_run(
+            root.path(),
+            &repo,
+            &ledger,
+            &mut FactsTerminalWrites {
+                failures: &failures,
+                io: &mut io,
+            },
+            &mut |_, _| {
+                Err(format!(
+                    "{}another process is working in the memory repository",
+                    crate::facts_batch_apply::STRANDED_WAITING_PREFIX
+                ))
+            },
+        );
+        assert!(
+            matches!(&result, Err(FactsFinalizeError::Stranded(_))),
+            "{result:?}"
+        );
+        assert!(failures.read_failures().unwrap().entries.is_empty());
+        assert!(!root.path().join("final.json").exists());
+        assert!(root.path().join("facts-payload.json").exists());
+    }
+
     #[test]
     fn extraction_replaces_non_utf8_bytes_before_parsing() {
         let root = tempfile::tempdir().unwrap();

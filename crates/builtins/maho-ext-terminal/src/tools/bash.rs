@@ -590,15 +590,40 @@ pub async fn execute_configured_bash_with_launch(
     let runtime = manager.get(&id).ok_or("terminal session missing")?;
     let formatted =
         format_terminal_tool_output(&runtime.full_output().map_err(|error| error.to_string())?);
+    // senpi#9454: a command stopped by an abort or a timeout says when its programs may still be running.
+    let programs_warning = runtime.programs_may_remain().map(|reason| {
+        crate::tools::kill_bash::programs_may_remain_text(
+            &crate::manager::ProgramsMayRemain {
+                id: id.clone(),
+                pid: runtime.pid(),
+                command: runtime.command.clone(),
+                reason,
+            },
+            "was ended",
+        )
+    });
     if call.signal.is_aborted() {
-        return Ok(error_result(format!(
+        let aborted = format!(
             "{}Command aborted",
             if formatted.text.is_empty() {
                 String::new()
             } else {
                 format!("{}\n\n", formatted.text)
             }
-        )));
+        );
+        return Ok(match programs_warning {
+            Some(warning) => {
+                let mut result = error_result(format!("{aborted}\n\n{warning}"));
+                result.details = json!({
+                    "bash_id": id,
+                    "aborted_programs_may_remain": warning
+                })
+                .as_object()
+                .cloned();
+                result
+            }
+            None => error_result(aborted),
+        });
     }
     // `${output ? `${output}\n\n` : ""}`: an empty output adds no leading blank lines.
     let output_prefix = if formatted.text.is_empty() {
@@ -607,10 +632,14 @@ pub async fn execute_configured_bash_with_launch(
         format!("{}\n\n", formatted.text)
     };
     let timed_out_after = || {
-        error_result(format!(
+        let timed_out = format!(
             "{output_prefix}Command timed out after {} seconds",
             call.params.get("timeout").unwrap_or(&Value::Null)
-        ))
+        );
+        match &programs_warning {
+            Some(warning) => error_result(format!("{timed_out}\n\n{warning}")),
+            None => error_result(timed_out),
+        }
     };
     if timed_out_grace {
         return Ok(timed_out_after());
@@ -1302,6 +1331,123 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(5),async {while exit.borrow_and_update().is_none() {exit.changed().await.unwrap();}}).await.unwrap();
             assert!(exit.borrow().is_some(),"the aborted shell must be killed and reaped");
         }).await.unwrap();
+        manager.lock().unwrap().teardown().unwrap();
+    }
+    /// senpi#9454: an abort whose stop lost track of the shell's programs says so in the result
+    /// and names it in the details for a reader that only sees the structured content.
+    #[tokio::test]
+    async fn an_aborted_command_reports_programs_that_may_remain() {
+        let manager = Arc::new(Mutex::new(TerminalManager::default()));
+        let running = manager.clone();
+        let signal = maho_tools::definition::AbortSignal::default();
+        let cancel = signal.clone();
+        let (sender, mut ready) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            execute_bash(
+                running,
+                ToolCall {
+                    id: "doubt",
+                    params: json!({"command":"stty -echo; read start","timeout":10}),
+                    signal,
+                    on_update: Some(Arc::new(move |update| {
+                        sender.send(update).unwrap();
+                        Ok(())
+                    })),
+                    context: None,
+                },
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            // The first update is emitted only after the output subscription is installed, so
+            // receiving it proves the session is registered and the observer is attached.
+            assert!(
+                ready.recv().await.unwrap().content.is_empty(),
+                "first update is the subscription marker"
+            );
+            let (pid, command) = {
+                let mut manager = manager.lock().unwrap();
+                let runtime = manager.get("bash_1").unwrap();
+                runtime.doubt_stop_for_test("listing the running programs failed");
+                (runtime.pid(), runtime.command.clone())
+            };
+            cancel.abort();
+            let result = task.await.unwrap().unwrap();
+            assert_eq!(result.is_error, Some(true));
+            assert!(
+                result
+                    .content
+                    .iter()
+                    .any(|part| part.text.contains("Command aborted"))
+            );
+            let warning = format!(
+                "Programs it started may still be running: its shell (process id {}) was ended, but senpi could not look for the programs that shell started, or could not end them (listing the running programs failed). The command was: {command}",
+                pid.unwrap()
+            );
+            assert!(
+                result.content.iter().any(|part| part.text.contains(&warning)),
+                "{warning}"
+            );
+            assert_eq!(
+                result
+                    .details
+                    .as_ref()
+                    .and_then(|details| details.get("aborted_programs_may_remain"))
+                    .and_then(|value| value.as_str()),
+                Some(warning.as_str())
+            );
+        })
+        .await
+        .unwrap();
+        manager.lock().unwrap().teardown().unwrap();
+    }
+    /// senpi#9454: a timeout whose stop lost track of the shell's programs says so.
+    #[tokio::test]
+    async fn a_timed_out_command_reports_programs_that_may_remain() {
+        let manager = Arc::new(Mutex::new(TerminalManager::default()));
+        let running = manager.clone();
+        let (sender, mut ready) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            execute_bash(
+                running,
+                ToolCall {
+                    id: "timeout-doubt",
+                    params: json!({"command":"stty -echo; sleep 30","timeout":1}),
+                    signal: Default::default(),
+                    on_update: Some(Arc::new(move |update| {
+                        sender.send(update).unwrap();
+                        Ok(())
+                    })),
+                    context: None,
+                },
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(15), async {
+            assert!(
+                ready.recv().await.unwrap().content.is_empty(),
+                "first update is the subscription marker"
+            );
+            let (pid, command) = {
+                let mut manager = manager.lock().unwrap();
+                let runtime = manager.get("bash_1").unwrap();
+                runtime.doubt_stop_for_test("listing the running programs failed");
+                (runtime.pid(), runtime.command.clone())
+            };
+            let result = task.await.unwrap().unwrap();
+            assert_eq!(result.is_error, Some(true));
+            let warning = format!(
+                "Programs it started may still be running: its shell (process id {}) was ended, but senpi could not look for the programs that shell started, or could not end them (listing the running programs failed). The command was: {command}",
+                pid.unwrap()
+            );
+            assert!(
+                result.content.iter().any(|part| part.text.contains(&warning)),
+                "missing programs-may-remain warning: {:?}",
+                result.content.iter().map(|part| part.text.clone()).collect::<Vec<_>>()
+            );
+        })
+        .await
+        .unwrap();
         manager.lock().unwrap().teardown().unwrap();
     }
     /// terminal-bash-abort.test.ts: a descendant that escaped the group kill (its own session)

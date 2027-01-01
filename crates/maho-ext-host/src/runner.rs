@@ -1021,6 +1021,10 @@ impl ExtensionContextActions for ContextSessionManager {
         self.active();
         self.actions.interrupt_for_stream_rule(rule);
     }
+    fn end_response(&self) -> bool {
+        self.active();
+        self.actions.end_response()
+    }
     fn has_pending_messages(&self) -> bool {
         self.active();
         self.actions.has_pending_messages()

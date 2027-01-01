@@ -1312,6 +1312,11 @@ fn replay_reflection_run(
     let value = json!({"version":1,"runId":name,"kind":"reflection","trigger":"manual","startedAt":"now","hardDeadlineAt":100,"terminationGraceMs":5,"deadlineAt":105,"mergePolicy":"auto","worktreeDir":worktree.dir,"worktreeBranch":worktree.branch,"baseSha":worktree.base_commit_sha,"gitFilePath":worktree.git_file_path,"gitFileSnapshot":worktree.git_file_snapshot,"commonConfigPath":worktree.common_config_path,"commonConfigSnapshot":worktree.common_config_snapshot});
     let run = root.join(format!("reflection-{name}"));
     std::fs::create_dir_all(&run).unwrap_or_else(|error| panic!("run dir: {error}"));
+    std::fs::write(
+        run.join(maho_omo_memory::child_write_confinement::CHILD_CONFINEMENT_LOADED_FILENAME),
+        "",
+    )
+    .unwrap_or_else(|error| panic!("guard marker: {error}"));
     write_run_json_atomic(&run.join("ledger.json"), &value, 0o600)
         .unwrap_or_else(|error| panic!("ledger: {error:?}"));
     let ledger =

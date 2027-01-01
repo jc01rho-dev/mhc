@@ -83,6 +83,7 @@ export class JsWorkerRuntime {
 			moveChild: (child) => this.#movedChildren.add(child),
 			releaseGroup: (pid, scopeId) => this.#onChildEvent?.({ pid, scopeId, state: "group-released" }),
 			scopeRoot: options.scopeRoot,
+			report: this.#reportTreeKill,
 		});
 	}
 
@@ -199,7 +200,7 @@ export class JsWorkerRuntime {
 		const roots = children.map(child => child.pid).filter(pid => Number.isInteger(pid) && pid > 0);
 		if (roots.length) {
 			const settled = Promise.allSettled(children.map(child => child.exited));
-			closing.push(terminateProcessTrees(roots, { graceMs: CHILD_TERMINATION_GRACE_MS, settled }));
+			closing.push(terminateProcessTrees(roots, { graceMs: CHILD_TERMINATION_GRACE_MS, settled, report: this.#reportTreeKill }));
 		}
 		if (groups.length) closing.push(terminateProcessGroups(groups, { graceMs: CHILD_TERMINATION_GRACE_MS }));
 		return Promise.all(closing);
@@ -287,6 +288,8 @@ export class JsWorkerRuntime {
 			restoreShellCapture();
 		};
 	}
+
+	#reportTreeKill = (message) => this.#emitText("stderr", `[senpi:windows-tree-kill] ${message}\n`);
 
 	#emitText(stream, data) {
 		this.#hooks?.emit({ type: "text", stream, data });

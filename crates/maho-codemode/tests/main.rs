@@ -188,5 +188,7 @@ mod terminal_snapshot_store;
 mod timeouts;
 #[path = "tool_result_marshal.rs"]
 mod tool_result_marshal;
+#[path = "windows_tree_kill.rs"]
+mod windows_tree_kill;
 #[path = "worker_host.rs"]
 mod worker_host;

@@ -112,6 +112,19 @@ pub struct KeptWorktreeSwapArtifact {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StrandedWorktreeSwapError {
     pub kept: Vec<KeptWorktreeSwapArtifact>,
+    /// Every kept file waits for a process that may still own it: the same attempt can succeed once
+    /// that process exits.
+    pub waiting: bool,
+}
+
+impl StrandedWorktreeSwapError {
+    pub fn from_kept(kept: Vec<KeptWorktreeSwapArtifact>) -> Self {
+        let waiting = !kept.is_empty()
+            && kept
+                .iter()
+                .all(|artifact| artifact.reason.waits_for_a_process());
+        Self { kept, waiting }
+    }
 }
 
 impl fmt::Display for StrandedWorktreeSwapError {

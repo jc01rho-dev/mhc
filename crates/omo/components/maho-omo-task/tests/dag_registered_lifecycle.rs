@@ -881,6 +881,11 @@ async fn registered_attach_republishes_live_dag_runs_to_the_wake_source() {
     drop(subscription);
     component.dispose();
     drop(api);
+    // The attach started the run's scheduler and its node's child never settles; cancel the run so the
+    // scheduler thread ends, then drain it before the fixture directory is removed (its writes turn
+    // `root.close()` into DirectoryNotEmpty).
+    let _ = dag.cancel(&run, Some("fixture cleanup"));
+    dag.dispose();
     drop(dag);
     drop(component);
     root.close().expect("cleanup");

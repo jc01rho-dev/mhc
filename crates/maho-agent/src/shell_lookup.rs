@@ -6,6 +6,7 @@
 //! `PATH` itself, never takes a program from the current directory and never picks WSL on its own.
 
 use maho_support::program::{ProgramSearch, find_program, windows_path_entries};
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -15,6 +16,81 @@ pub const GIT_BASH_PATH_ENV: &str = "SENPI_GIT_BASH_PATH";
 /// The `shellPath` value that asks for the shell of this machine instead of the one the agent
 /// brings (senpi#10005). This port bundles no shell, so it means the same as no `shellPath`.
 pub const SYSTEM_SHELL: &str = "system";
+
+/// Environment variable that carries the command for a shell whose runtime parses its command line
+/// again (Git Bash, MSYS2; senpi#9822).
+pub const SHELL_COMMAND_ENV: &str = "SENPI_SHELL_COMMAND";
+
+/// The `bash -c` argument that runs the command from [`SHELL_COMMAND_ENV`]. The variable is unset
+/// before the command runs, so no program sees it; the `unset` shares the first line so line numbers
+/// stay as they are under `bash -c`. A caller that forgets the variable gets an error.
+pub const RUN_COMMAND_FROM_ENV: &str = r#"eval "unset SENPI_SHELL_COMMAND; ${SENPI_SHELL_COMMAND?senpi: the command was not passed in SENPI_SHELL_COMMAND}""#;
+
+/// What to start a shell with so that it runs `command`: the arguments, and what else carries the
+/// command (stdin for the WSL launcher, the named environment variable for Cygwin shells).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShellInvocation {
+    pub args: Vec<String>,
+    pub env: Option<(&'static str, String)>,
+    pub stdin: Option<String>,
+}
+
+/// `shellInvocation` of `windows-bash.ts`: `command_transport` is `Some("stdin")` for the WSL
+/// launcher, `Some("env")` for a Cygwin shell, and `None` (argv) for every other shell.
+pub fn shell_invocation(
+    args: &[String],
+    command_transport: Option<&str>,
+    command: &str,
+) -> ShellInvocation {
+    match command_transport {
+        Some("stdin") => ShellInvocation {
+            args: args.to_vec(),
+            env: None,
+            stdin: Some(command.to_owned()),
+        },
+        Some("env") => ShellInvocation {
+            args: args.to_vec(),
+            env: Some((SHELL_COMMAND_ENV, command.to_owned())),
+            stdin: None,
+        },
+        _ => {
+            let mut args = args.to_vec();
+            args.push(command.to_owned());
+            ShellInvocation {
+                args,
+                env: None,
+                stdin: None,
+            }
+        }
+    }
+}
+
+/// Puts the shell's command variable in a child environment map (senpi#9822). Windows names are
+/// case-insensitive, so a map that already holds another spelling of the name loses it first: a
+/// later entry that differs only in case would otherwise reach the child too and decide what runs.
+pub fn put_shell_command_env(env: &mut BTreeMap<String, String>, name: &str, value: &str) {
+    env.retain(|key, _| !key.eq_ignore_ascii_case(name));
+    env.insert(name.to_owned(), value.to_owned());
+}
+
+/// Whether `shell` is a bash or sh built on Cygwin (Git Bash, MSYS2) on a Windows host: its runtime
+/// parses the command line again, cutting a quoted argument near 8 KB without an error and turning
+/// `\\` into `\` (senpi#9822). A bash below `WindowsApps` may start WSL, which does not get the
+/// Windows environment.
+pub fn is_cygwin_shell(shell: &str) -> bool {
+    is_cygwin_shell_on(shell, cfg!(windows))
+}
+
+/// [`is_cygwin_shell`] for a caller that says whether the host is Windows, so tests run everywhere.
+pub fn is_cygwin_shell_on(shell: &str, windows: bool) -> bool {
+    if !windows || is_wsl_launcher(shell) {
+        return false;
+    }
+    let path = shell.replace('/', "\\").to_lowercase();
+    let file = path.rsplit('\\').next().unwrap_or_default();
+    let is_bash = file == "bash" || file == "bash.exe" || file == "sh" || file == "sh.exe";
+    is_bash && !path.contains("\\windowsapps\\")
+}
 
 /// What the Windows lookup reads from the machine. Paths are text, so tests run on every host.
 pub struct WindowsSearch<'a> {
@@ -253,12 +329,38 @@ fn git_root(dir: &str) -> Option<&str> {
     (name.eq_ignore_ascii_case("cmd") || name.eq_ignore_ascii_case("bin")).then_some(root)
 }
 
-/// The `bash.exe` files Windows ships to start WSL.
+/// The `bash` files Windows ships to start WSL: its own launcher (`System32`, `Sysnative`)
+/// or the Store WSL app execution alias (`Microsoft\WindowsApps`), which runs the same legacy
+/// entry point (senpi f25589123a, senpi#9822). The extension is optional, like
+/// [`is_cygwin_shell_on`], so an extensionless `bash` in those directories is not taken for a
+/// Cygwin shell.
 pub fn is_wsl_launcher(path: &str) -> bool {
     let normalized = path.replace('/', "\\").to_ascii_lowercase();
-    normalized.contains(r"\windows\system32\")
-        || normalized.contains(r"\windows\sysnative\")
-        || normalized.contains(r"\microsoft\windowsapps\")
+    let normalized = normalized
+        .strip_prefix(r"\\?\")
+        .unwrap_or(normalized.as_str());
+    let segments: Vec<&str> = normalized
+        .split('\\')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    let Some((file, dir)) = segments.split_last() else {
+        return false;
+    };
+    if *file != "bash" && *file != "bash.exe" {
+        return false;
+    }
+    if dir.ends_with(&["microsoft", "windowsapps"]) {
+        return true;
+    }
+    matches!(
+        dir,
+        [drive, windows, sub]
+            if drive.len() == 2
+                && drive.as_bytes()[0].is_ascii_alphabetic()
+                && drive.as_bytes()[1] == b':'
+                && *windows == "windows"
+                && (*sub == "system32" || *sub == "sysnative")
+    )
 }
 
 #[cfg(test)]
@@ -503,5 +605,106 @@ mod tests {
         );
         let msys = r"D:\msys64\usr\bin\bash.exe";
         assert_eq!(shell_behind_git_launcher(msys, &|path| path == msys), msys);
+    }
+
+    #[test]
+    fn cygwin_shells_take_their_command_from_the_environment_on_windows() {
+        // senpi#9822: Git Bash and MSYS2 parse the command line again; a bash below
+        // WindowsApps may start WSL, which does not receive the Windows environment.
+        for shell in [
+            r"C:\Program Files\Git\bin\bash.exe",
+            r"C:\Program Files\Git\bin\sh.exe",
+            r"D:/msys64/usr/bin/bash",
+            r"C:\tools\sh",
+        ] {
+            assert!(is_cygwin_shell_on(shell, true), "{shell}");
+            assert!(!is_cygwin_shell_on(shell, false), "{shell}");
+        }
+        for shell in [
+            r"C:\Program Files\WindowsApps\Ubuntu\bash.exe",
+            r"C:\Users\u\AppData\Local\Microsoft\WindowsApps\bash.exe",
+            r"C:\Users\u\AppData\Local\Microsoft\WindowsApps\bash",
+            r"C:\tools\zsh.exe",
+            r"C:\Windows\System32\bash.exe",
+            r"C:\Windows\System32\bash",
+            r"C:\Windows\Sysnative\bash",
+        ] {
+            assert!(!is_cygwin_shell_on(shell, true), "{shell}");
+        }
+    }
+
+    /// senpi f25589123a, senpi#9822: the Store WSL alias is a WSL launcher like the ones Windows
+    /// ships, also behind an extended-length prefix; a real bash that only looks similar is not.
+    #[test]
+    fn the_store_wsl_alias_is_a_wsl_launcher() {
+        for launcher in [
+            r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\bash.exe",
+            r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\bash",
+            r"C:/Users/me/AppData/Local/Microsoft/WindowsApps/bash.exe",
+            r"\\?\C:\Users\me\AppData\Local\Microsoft\WindowsApps\bash.exe",
+            SYSTEM32_BASH,
+            r"C:\Windows\System32\bash",
+            r"\\?\C:\Windows\System32\bash.exe",
+            r"C:\Windows\\System32\bash.exe",
+            r"C:/windows/sysnative/bash.exe",
+            r"C:\Windows\Sysnative\bash",
+            r"C:\Users\me\AppData\Local\Microsoft\\WindowsApps\\bash.exe",
+        ] {
+            assert!(is_wsl_launcher(launcher), "{launcher}");
+        }
+        for real in [
+            r"C:\Program Files\Git\bin\bash.exe",
+            r"/bin/bash",
+            r"C:\Users\me\AppData\Local\Programs\Git\bin\bash.exe",
+            r"C:\Windows\System32\bash.exe.bak",
+            r"C:\fake\windows\system32\bash.exe\wrapper",
+            r"C:\fake\windows\system32\bash.exe",
+        ] {
+            assert!(!is_wsl_launcher(real), "{real}");
+        }
+    }
+
+    /// A Store WSL alias on `PATH` before a real bash is skipped, and the real bash is chosen.
+    #[test]
+    fn a_store_alias_on_path_is_skipped_for_a_real_bash() {
+        let real = r"D:\msys64\usr\bin\bash.exe";
+        assert_eq!(
+            found(
+                &[(
+                    "PATH",
+                    r"C:\Users\me\AppData\Local\Microsoft\WindowsApps;D:\msys64\usr\bin"
+                )],
+                &[
+                    r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\bash.exe",
+                    real
+                ],
+            ),
+            Some((real.to_owned(), BashSource::Path))
+        );
+    }
+
+    #[test]
+    fn a_shell_invocation_carries_the_command_by_transport() {
+        let args = vec!["-c".to_owned()];
+        assert_eq!(
+            shell_invocation(&args, None, "echo hi"),
+            ShellInvocation {
+                args: vec!["-c".to_owned(), "echo hi".to_owned()],
+                env: None,
+                stdin: None,
+            }
+        );
+        let stdin = shell_invocation(&["-s".to_owned()], Some("stdin"), "echo hi");
+        assert_eq!(stdin.args, ["-s"]);
+        assert_eq!(stdin.stdin.as_deref(), Some("echo hi"));
+        assert!(stdin.env.is_none());
+        let env = shell_invocation(
+            &["-c".to_owned(), RUN_COMMAND_FROM_ENV.to_owned()],
+            Some("env"),
+            "echo hi",
+        );
+        assert_eq!(env.args, ["-c", RUN_COMMAND_FROM_ENV]);
+        assert_eq!(env.env, Some((SHELL_COMMAND_ENV, "echo hi".to_owned())));
+        assert!(env.stdin.is_none());
     }
 }

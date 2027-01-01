@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 pub const RESUME_SLICE_SCHEMA: &str = "senpi.compaction.resume-slice.v1";
 pub const RESUME_SLICE_ORIGIN: &str = "resume-admission";
 const PREVIEW_ENTRY_ID: &str = "__senpi_resume_slice_preview__";
-const CHECKPOINT_MARKER: &str = "[Resume recovery checkpoint]\nThe restored conversation was larger than this model's context window, so older context was reduced without any provider request.\nThe complete transcript is still recorded in the session file. Continue from the retained messages and treat omitted details as unknown.";
+const CHECKPOINT_MARKER: &str = "[Resume recovery checkpoint]\nThe conversation was larger than this model's context window has room for, so older context was reduced without any provider request.\nThe complete transcript is still recorded in the session file. Continue from the retained messages and treat omitted details as unknown.";
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResumeSlicePlan {
     pub first_kept_entry_id: String,
@@ -16,11 +16,40 @@ pub struct ResumeSlicePlan {
     pub tokens_after: f64,
     pub dropped_entries: usize,
 }
-pub fn resume_slice_notice(plan: &ResumeSlicePlan) -> String {
-    format!(
-        "Restored context of {} tokens exceeded this model's window, so older context was reduced to {} tokens before the first prompt. The full transcript is preserved in the session file.",
-        plan.tokens_before, plan.tokens_after
-    )
+/// `switched_to`: the model a switch or a fallback fitted the context to (its id and context
+/// window); without it a session was restored.
+pub fn resume_slice_notice(plan: &ResumeSlicePlan, switched_to: Option<(&str, u64)>) -> String {
+    let cause = match switched_to {
+        None => format!(
+            "Restored context of {} tokens exceeded this model's window, so older context was reduced to {} tokens before the first prompt.",
+            plan.tokens_before, plan.tokens_after
+        ),
+        Some((id, context_window)) => format!(
+            "Switching to {id}: the conversation's {} tokens do not fit its {context_window}-token window together with the room reserved for the answer and the next compaction, so older context was reduced to {} tokens without a summary.",
+            plan.tokens_before, plan.tokens_after
+        ),
+    };
+    format!("{cause} The full transcript is preserved in the session file.")
+}
+
+/// senpi `chargeContextTokens`: live context tokens at `token_scale` reported tokens per estimated
+/// token (senpi#3447). A compaction or branch summary is written fresh and its estimate is about
+/// right, so only the other messages take the reported ratio.
+fn charge_context_tokens(messages: &[Value], token_scale: f64) -> u64 {
+    let mut summary_tokens = 0u64;
+    let mut other_tokens = 0u64;
+    for message in messages {
+        let tokens = estimate_tokens(message);
+        if matches!(
+            message.get("role").and_then(Value::as_str),
+            Some("compactionSummary" | "branchSummary")
+        ) {
+            summary_tokens += tokens;
+        } else {
+            other_tokens += tokens;
+        }
+    }
+    (summary_tokens as f64 + other_tokens as f64 * token_scale).ceil() as u64
 }
 fn latest_compaction(entries: &[Value]) -> Option<(usize, &Value)> {
     entries
@@ -58,7 +87,11 @@ fn build_slice_summary(entries: &[Value]) -> String {
 pub fn plan_resume_slice(
     entries: &[Value],
     projection: &ModelUsabilityBudgetProjection,
+    reported_scale: Option<f64>,
 ) -> Option<ResumeSlicePlan> {
+    // Only a positive finite ratio is a reported scale; anything else is no report at all.
+    let reported_scale = reported_scale.filter(|scale| scale.is_finite() && *scale > 0.0);
+    let token_scale = reported_scale.unwrap_or(1.0);
     let overhead = projection.system_prompt_tokens
         + projection.active_tool_schema_tokens
         + projection.output_reserve_tokens
@@ -90,11 +123,10 @@ pub fn plan_resume_slice(
         }
         // PERF-DIVERGENCE(senpi resume-slice.ts): upstream copies the entry list into a new array for each cut; the port pushes the preview onto the one list and pops it after. The estimate is identical.
         branch.push(entry);
-        let after = build_session_context(branch.as_slice(), Some(PREVIEW_ENTRY_ID))
-            .messages
-            .iter()
-            .map(estimate_tokens)
-            .sum::<u64>() as f64;
+        let after = charge_context_tokens(
+            &build_session_context(branch.as_slice(), Some(PREVIEW_ENTRY_ID)).messages,
+            token_scale,
+        ) as f64;
         branch.pop();
         (after + overhead <= projection.context_window).then(|| ResumeSlicePlan {
             first_kept_entry_id: id,
@@ -104,7 +136,13 @@ pub fn plan_resume_slice(
             dropped_entries: first_kept_index.saturating_sub(boundary),
         })
     };
-    plan_resume_slice_with(&mut entries.to_vec(), boundary, keep_budget, 1.0, plan_at)
+    plan_resume_slice_with(
+        &mut entries.to_vec(),
+        boundary,
+        keep_budget,
+        reported_scale,
+        plan_at,
+    )
 }
 
 #[cfg(test)]
@@ -225,7 +263,7 @@ mod tests {
             kept_first_message_tokens: 0.0,
             kept_first_message_outgrows_window: false,
         };
-        let plan = plan_resume_slice(&entries, &projection).expect("a slice fits");
+        let plan = plan_resume_slice(&entries, &projection, None).expect("a slice fits");
         assert_ne!(plan.first_kept_entry_id, first["id"].as_str().expect("id"));
         // The appended slice pins the first user message; the plan's estimate is that context's.
         let entry = manager.append_compaction(
@@ -292,7 +330,7 @@ mod tests {
             json!({"type":"message","id":"u2","parentId":"a1","timestamp":"2026-01-01T00:00:03.000Z","message":{"role":"user","content":"later turn","timestamp":3}}),
             json!({"type":"message","id":"a2","parentId":"u2","timestamp":"2026-01-01T00:00:04.000Z","message":{"role":"assistant","content":[{"type":"text","text":"done"}],"api":"faux","provider":"faux","model":"small","stopReason":"stop","timestamp":4}}),
         ];
-        let plan = plan_resume_slice(&entries, &projection)
+        let plan = plan_resume_slice(&entries, &projection, None)
             .expect("fallback must cut at earliest fitting user turn");
         assert_eq!(plan.first_kept_entry_id, "u2");
         assert!(plan.tokens_after + 3_000.0 <= 10_000.0);
@@ -304,7 +342,7 @@ mod tests {
             json!({"type":"message","id":"u2","parentId":"a1","timestamp":"2026-01-01T00:00:03.000Z","message":{"role":"user","content":"failed turn","timestamp":3}}),
             json!({"type":"message","id":"a2","parentId":"u2","timestamp":"2026-01-01T00:00:04.000Z","message":{"role":"assistant","content":[],"api":"faux","provider":"faux","model":"small","stopReason":"error","errorMessage":"boom","timestamp":4}}),
         ];
-        assert_eq!(plan_resume_slice(&failed_only, &projection), None);
+        assert_eq!(plan_resume_slice(&failed_only, &projection, None), None);
     }
 
     #[test]
@@ -321,7 +359,7 @@ mod tests {
             user(&tokens(50)),
             reply("done", "stop"),
         ]);
-        let plan = plan_resume_slice(&entries, &projection_for(3_000.0, 3_503.0))
+        let plan = plan_resume_slice(&entries, &projection_for(3_000.0, 3_503.0), None)
             .expect("a later user turn fits beside the brief");
         // The earliest fitting turn, not the last: the second small turn fits as well.
         assert_eq!(
@@ -347,9 +385,69 @@ mod tests {
             reply("done", "stop"),
         ]);
         assert_eq!(
-            plan_resume_slice(&entries, &projection_for(3_000.0, 5_802.0)),
+            plan_resume_slice(&entries, &projection_for(3_000.0, 5_802.0), None),
             None
         );
+    }
+
+    #[test]
+    fn a_reported_scale_fills_the_budget_of_a_korean_transcript() {
+        // senpi#9737: the cut weighs Korean text higher than the charge does, so only a reported
+        // scale makes the slice fill the budget; without one the cut's own higher count stands.
+        let model: maho_ai::types::Model = serde_json::from_value(json!({
+            "id": "small", "name": "small", "api": "faux-completion", "provider": "faux",
+            "baseUrl": "", "reasoning": false, "input": ["text"],
+            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+            "contextWindow": 72_000, "maxTokens": 4_000
+        }))
+        .expect("model");
+        let settings = maho_core::compaction::settings::default_compaction_settings();
+        let mut manager = SessionManager::in_memory("/tmp", None, None);
+        for turn in 0..60 {
+            manager.append_message(json!({
+                "role": "user",
+                "content": format!("{turn} {}", "작업 기록 ".repeat(1_000)),
+                "timestamp": turn * 2
+            }));
+            manager.append_message(json!({
+                "role": "assistant",
+                "content": [{"type": "text", "text": format!("answer {turn}")}],
+                "provider": "faux",
+                "model": "small",
+                "stopReason": "stop",
+                "timestamp": turn * 2 + 1
+            }));
+        }
+        let entries = manager.entries();
+        let projection = crate::model_usability_budget::project_model_usability_budget(
+            crate::model_usability_budget::ModelUsabilityBudgetInput {
+                model: &model,
+                system_prompt: "",
+                tools: &[],
+                live_context_tokens: Some(90_000.0),
+                compaction: &settings,
+                include_speculation_lead: None,
+                admission: None,
+                kept_first_message_tokens: None,
+            },
+        );
+        let budget = projection.context_window
+            - (projection.required_tokens - projection.live_context_tokens);
+        for scale in [1.0, 1.5] {
+            let plan = plan_resume_slice(&entries, &projection, Some(scale)).expect("a slice");
+            let filled = plan.tokens_after / budget;
+            assert!(filled > 0.9, "scale {scale}: filled {filled}");
+            assert!(filled <= 1.0, "scale {scale}: filled {filled}");
+            assert!(plan.dropped_entries > 0, "scale {scale}: drops something");
+        }
+        let plan = plan_resume_slice(&entries, &projection, None).expect("a slice");
+        let filled = plan.tokens_after / budget;
+        assert!(filled < 0.6, "no scale: filled {filled}");
+        assert!(
+            resume_slice_notice(&plan, Some(("small", 72_000))).contains("Switching to small:"),
+            "a switch names the model it fits"
+        );
+        assert!(resume_slice_notice(&plan, None).starts_with("Restored context of"));
     }
 
     #[test]
@@ -365,7 +463,7 @@ mod tests {
                 reply("", failed),
             ]);
             assert_eq!(
-                plan_resume_slice(&entries, &projection_for(3_000.0, 3_451.0)),
+                plan_resume_slice(&entries, &projection_for(3_000.0, 3_451.0), None),
                 None,
                 "a {failed} reply is no completed reply"
             );
