@@ -14,6 +14,7 @@ pub const STREAMED_DELTA_TYPES: [&str; 3] = ["text_delta", "thinking_delta", "to
 /// The slice of a message that decides where the generation window starts.
 pub struct GenerationWindowMessage<'a> {
     pub reasoning: Option<u64>,
+    pub reasoning_summarized: Option<bool>,
     pub content: &'a [ContentBlock],
 }
 
@@ -21,6 +22,7 @@ impl<'a> From<&'a AssistantMessage> for GenerationWindowMessage<'a> {
     fn from(message: &'a AssistantMessage) -> Self {
         Self {
             reasoning: message.usage.reasoning,
+            reasoning_summarized: message.usage.reasoning_summarized,
             content: &message.content,
         }
     }
@@ -34,6 +36,12 @@ pub fn reasoned_before_first_delta(
     thinking_streamed: bool,
 ) -> bool {
     if message.reasoning.unwrap_or(0) > 0 {
+        return true;
+    }
+    // Summarized thinking (senpi#3399): the summary streams after the reasoning it condenses, so
+    // the window must start at the response start. The adapter stamped this from the request's
+    // reasoning-display mode; never guess summary semantics from stream content.
+    if message.reasoning_summarized == Some(true) {
         return true;
     }
     if thinking_streamed {
@@ -134,9 +142,22 @@ mod tests {
     fn reasoning_usage_starts_window_at_response_start() {
         let window = GenerationWindowMessage {
             reasoning: Some(4),
+            reasoning_summarized: None,
             content: &[],
         };
         assert!(reasoned_before_first_delta(&window, true));
+    }
+
+    #[test]
+    fn summarized_thinking_usage_starts_window_at_response_start() {
+        let content = [ContentBlock::text("x")];
+        let window = GenerationWindowMessage {
+            reasoning: None,
+            reasoning_summarized: Some(true),
+            content: &content,
+        };
+        assert!(reasoned_before_first_delta(&window, true));
+        assert!(reasoned_before_first_delta(&window, false));
     }
 
     #[test]
@@ -144,6 +165,7 @@ mod tests {
         let content = [ContentBlock::text("x")];
         let window = GenerationWindowMessage {
             reasoning: None,
+            reasoning_summarized: None,
             content: &content,
         };
         assert!(!reasoned_before_first_delta(&window, true));

@@ -34,6 +34,7 @@ fn clone_legacy_message(source: &AssistantMessage, content: Vec<ContentBlock>) -
             cache_write: source.usage.cache_write,
             cache_write_1h: None,
             reasoning: None,
+            reasoning_summarized: source.usage.reasoning_summarized,
             total_tokens: source.usage.total_tokens,
             cost: source.usage.cost,
         },
@@ -139,6 +140,7 @@ mod tests {
             cache_write: 4,
             cache_write_1h: Some(5),
             reasoning,
+            reasoning_summarized: None,
             total_tokens: 6,
             cost: UsageCost {
                 input: 0.1,

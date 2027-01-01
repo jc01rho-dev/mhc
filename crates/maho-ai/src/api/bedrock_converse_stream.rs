@@ -796,6 +796,15 @@ fn is_gov_cloud_bedrock_target(model: &Model, options: &StreamOptions) -> bool {
     model_id.starts_with("us-gov.") || model_id.starts_with("arn:aws-us-gov:")
 }
 
+/// The thinking display mode the request carries for Claude models. GovCloud Bedrock currently rejects the Claude
+/// thinking.display field, so it stays unset there until the GovCloud Converse schema catches up.
+fn bedrock_thinking_display(model: &Model, options: &StreamOptions) -> Option<String> {
+    if is_gov_cloud_bedrock_target(model, options) {
+        return None;
+    }
+    Some(option_str(options, "thinkingDisplay").unwrap_or_else(|| "summarized".to_owned()))
+}
+
 #[cfg(test)]
 fn build_additional_model_request_fields(model: &Model, options: &StreamOptions) -> Option<Value> {
     build_additional_model_request_fields_with(model, options, false, false)
@@ -832,11 +841,7 @@ fn build_additional_model_request_fields_with(
         return None;
     }
 
-    let display = if is_gov_cloud_bedrock_target(model, options) {
-        None
-    } else {
-        Some(option_str(options, "thinkingDisplay").unwrap_or_else(|| "summarized".to_owned()))
-    };
+    let display = bedrock_thinking_display(model, options);
 
     let reasoning = reasoning.expect("reasoning present");
     let mut result = if supports_adaptive_thinking(model) {
@@ -1238,6 +1243,18 @@ async fn run_stream(
             error: output,
         });
     } else {
+        // senpi#3399: Claude on Bedrock never reports a reasoning token count, and with display
+        // "summarized" (the adapter default) a streamed thinking block is the summary, not the
+        // billed reasoning itself. Mark usage so the timing window starts at the response start.
+        // Non-Anthropic models stream raw reasoning (not a summary) and GovCloud sends no display field.
+        if bedrock_thinking_display(&model, &options).as_deref() == Some("summarized")
+            && is_anthropic_claude_model(&model)
+            && output.content.iter().any(|block| {
+                matches!(block, ContentBlock::Thinking(thinking) if thinking.redacted != Some(true))
+            })
+        {
+            output.usage.reasoning_summarized = Some(true);
+        }
         sink.push(AssistantMessageEvent::Done {
             reason: match output.stop_reason {
                 StopReason::Length => DoneReason::Length,
@@ -2765,6 +2782,66 @@ mod tests {
             thinking.thinking_signature.as_deref(),
             Some(encoded.as_str())
         );
+    }
+
+    #[tokio::test]
+    async fn summarized_reasoning_stamps_the_marker_only_for_claude() {
+        use crate::utils::capture_test_server::{FixtureServer, aws_event_frame, fixture_context};
+
+        let mut body = aws_event_frame("messageStart", &json!({"role":"assistant"}));
+        body.extend(aws_event_frame(
+            "contentBlockDelta",
+            &json!({"contentBlockIndex":0,"delta":{"reasoningContent":{"text":"condensed plan"}}}),
+        ));
+        body.extend(aws_event_frame(
+            "contentBlockDelta",
+            &json!({"contentBlockIndex":0,"delta":{"reasoningContent":{"signature":"sig"}}}),
+        ));
+        body.extend(aws_event_frame(
+            "contentBlockStop",
+            &json!({"contentBlockIndex":0}),
+        ));
+        body.extend(aws_event_frame(
+            "contentBlockDelta",
+            &json!({"contentBlockIndex":1,"delta":{"text":"done"}}),
+        ));
+        body.extend(aws_event_frame(
+            "contentBlockStop",
+            &json!({"contentBlockIndex":1}),
+        ));
+        body.extend(aws_event_frame(
+            "messageStop",
+            &json!({"stopReason":"end_turn"}),
+        ));
+        body.extend(aws_event_frame(
+            "metadata",
+            &json!({"usage":{"inputTokens":1,"outputTokens":3400,"totalTokens":3401},"metrics":{"latencyMs":1}}),
+        ));
+        for (id, name, marked) in [
+            ("anthropic.claude-opus-4-8-v1", "Claude Opus", true),
+            ("global.openai.gpt-5.6-terra", "GPT-5.6 Terra", false),
+        ] {
+            let server =
+                FixtureServer::start("application/vnd.amazon.eventstream", body.clone()).await;
+            let mut model = bedrock_model(id);
+            model.name = name.to_owned();
+            model.reasoning = true;
+            model.base_url = server.origin.clone();
+            let mut options = StreamOptions::default();
+            options.request.api_key = Some("fixture".into());
+            let events = stream(&model, &fixture_context(), Some(options));
+            let output = tokio::time::timeout(std::time::Duration::from_secs(5), events.result())
+                .await
+                .expect("terminal event")
+                .expect("assistant message");
+            assert_ne!(output.stop_reason, StopReason::Error, "{id}");
+            assert_eq!(output.usage.reasoning, None, "{id}");
+            assert_eq!(
+                output.usage.reasoning_summarized,
+                marked.then_some(true),
+                "{id}"
+            );
+        }
     }
 
     #[tokio::test]
