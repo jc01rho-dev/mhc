@@ -234,26 +234,6 @@ mod tests {
         assert_eq!(spawned.lines().count(), 1);
     }
 
-    #[tokio::test]
-    async fn an_unanswered_probe_is_asked_again() {
-        let directory = tempfile::tempdir().expect("directory");
-        let spawns = directory.path().join("spawns");
-        let silent = executable(&directory, None, &spawns);
-        let environment = home("unanswered");
-        for _ in 0..2 {
-            assert_eq!(
-                ambient_cache_ttl(&silent, &environment, directory.path(), None).await,
-                PromptCacheTtl::FiveMinutes
-            );
-        }
-        let spawned = std::fs::read_to_string(&spawns).expect("spawns");
-        assert_eq!(
-            spawned.lines().count(),
-            2,
-            "a login that did not answer is not remembered"
-        );
-    }
-
     /// A fake Claude Code that reports a subscription unless `ANTHROPIC_API_KEY` is set in its own environment.
     fn login_environment_executable(directory: &tempfile::TempDir, spawns: &Path) -> PathBuf {
         let path = directory.path().join("claude");
@@ -300,6 +280,103 @@ mod tests {
             spawned.lines().count(),
             4,
             "each distinct login environment is asked once"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_silent_login_is_asked_again_but_an_api_key_is_remembered() {
+        let silent = tempfile::tempdir().expect("directory");
+        let silent_spawns = silent.path().join("spawns");
+        let executable = executable(&silent, None, &silent_spawns);
+        for _ in 0..2 {
+            assert_eq!(
+                ambient_cache_ttl(&executable, &home("silent"), silent.path(), None).await,
+                PromptCacheTtl::FiveMinutes
+            );
+        }
+        let spawned = std::fs::read_to_string(&silent_spawns).expect("spawns");
+        assert_eq!(spawned.lines().count(), 2, "no answer is not remembered");
+        let api_key = tempfile::tempdir().expect("directory");
+        let api_spawns = api_key.path().join("spawns");
+        let api = executable(
+            &api_key,
+            Some(r#"{"tokenSource":"none","apiProvider":"firstParty"}"#),
+            &api_spawns,
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                ambient_cache_ttl(&api, &home("api-key-remembered"), api_key.path(), None).await,
+                PromptCacheTtl::FiveMinutes
+            );
+        }
+        let spawned = std::fs::read_to_string(&api_spawns).expect("spawns");
+        assert_eq!(
+            spawned.lines().count(),
+            1,
+            "an API key answer is remembered"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_aborted_probe_answers_five_minutes_without_spawning() {
+        let directory = tempfile::tempdir().expect("directory");
+        let spawns = directory.path().join("spawns");
+        let executable = executable(
+            &directory,
+            Some(r#"{"subscriptionType":"Claude Max","apiProvider":"firstParty"}"#),
+            &spawns,
+        );
+        let controller = maho_ai::utils::abort::AbortController::new();
+        controller.abort(Some(maho_ai::utils::abort::AbortReason::new(
+            "Error", "stop",
+        )));
+        let signal = controller.signal();
+        assert_eq!(
+            ambient_cache_ttl(
+                &executable,
+                &home("aborted"),
+                directory.path(),
+                Some(&signal),
+            )
+            .await,
+            PromptCacheTtl::FiveMinutes
+        );
+        assert!(
+            !spawns.exists(),
+            "an aborted probe never starts Claude Code"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_provider_switch_in_the_environment_asks_again() {
+        let directory = tempfile::tempdir().expect("directory");
+        let spawns = directory.path().join("spawns");
+        let executable = executable(
+            &directory,
+            Some(r#"{"subscriptionType":"Claude Max","apiProvider":"firstParty"}"#),
+            &spawns,
+        );
+        let login_home = |bedrock: &str| {
+            [
+                ("HOME".to_owned(), "/home/provider-switch".to_owned()),
+                ("CLAUDE_CODE_USE_BEDROCK".to_owned(), bedrock.to_owned()),
+            ]
+            .into_iter()
+            .collect::<BTreeMap<_, _>>()
+        };
+        assert_eq!(
+            ambient_cache_ttl(&executable, &login_home("1"), directory.path(), None).await,
+            PromptCacheTtl::OneHour
+        );
+        assert_eq!(
+            ambient_cache_ttl(&executable, &login_home("0"), directory.path(), None).await,
+            PromptCacheTtl::OneHour
+        );
+        let spawned = std::fs::read_to_string(&spawns).expect("spawns");
+        assert_eq!(
+            spawned.lines().count(),
+            2,
+            "a provider switch is not the cached login"
         );
     }
 }

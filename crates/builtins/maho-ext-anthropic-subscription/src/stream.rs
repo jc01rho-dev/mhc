@@ -563,11 +563,11 @@ pub fn stream_anthropic_subscription(
             if let Some(request) = request { host.extend(request.iter().map(|(key, value)| (key.clone(), value.clone()))); }
             // Only the settings files this attempt loads can set its lifetime: managed lanes load none (senpi#2988).
             let loads_settings = configuration["settingSources"].as_array().is_some_and(|sources| !sources.is_empty());
-            let settings_env = settings_env.as_ref().filter(|_| loads_settings);
+            let loaded_settings_env = settings_env.as_ref().filter(|_| loads_settings);
             // Claude Code's own login is a subscription or an API key, and its account says which: ask it, unless a
             // lifetime is set by hand or a first message has no history to mark (senpi#2988). A lifetime set by hand
             // pins on this first call without touching options; only the ambient lane without one returns none.
-            let mut one_shot_cache_ttl = crate::prompt_cache_ttl::pin_one_shot_prompt_cache_ttl(configuration.as_object_mut().expect("query options"), lane, &host, settings_env, None);
+            let mut one_shot_cache_ttl = crate::prompt_cache_ttl::pin_one_shot_prompt_cache_ttl(configuration.as_object_mut().expect("query options"), lane, &host, loaded_settings_env, None);
             if one_shot_cache_ttl.is_none()
                 && lane == crate::auth_lane::TokenInjection::Ambient
                 && crate::new_turn::history_length(
@@ -578,10 +578,24 @@ pub fn stream_anthropic_subscription(
                         .map(|message| message["role"].as_str().unwrap_or_default()),
                 ) > 0
             {
-                let ambient_ttl = crate::ambient_login::ambient_cache_ttl(&deps.executable, &environment, &deps.cwd, signal.as_ref()).await;
+                // The login probe sees the environment the request runs with: the query's own variables win over
+                // the lane environment, and a loaded settings file's env wins over both (prompt-cache-ttl.ts).
+                // The probe keeps `settingSources: []` so no hook or MCP server runs; only its env is applied here.
+                let mut probe_environment = environment.clone();
+                if let Some(overrides) = configuration["env"].as_object() {
+                    for (name, value) in overrides {
+                        if let Some(value) = value.as_str() {
+                            probe_environment.insert(name.clone(), value.to_owned());
+                        }
+                    }
+                }
+                if let Some(loaded_settings_env) = loaded_settings_env {
+                    probe_environment.extend(loaded_settings_env.iter().map(|(name, value)| (name.clone(), value.clone())));
+                }
+                let ambient_ttl = crate::ambient_login::ambient_cache_ttl(&deps.executable, &probe_environment, &deps.cwd, signal.as_ref()).await;
                 // An aborted probe answers five minutes like a failed one; stop here instead of pinning and spawning.
                 if let Some(signal) = &signal { signal.throw_if_aborted()?; }
-                one_shot_cache_ttl = crate::prompt_cache_ttl::pin_one_shot_prompt_cache_ttl(configuration.as_object_mut().expect("query options"), lane, &host, settings_env, Some(ambient_ttl));
+                one_shot_cache_ttl = crate::prompt_cache_ttl::pin_one_shot_prompt_cache_ttl(configuration.as_object_mut().expect("query options"), lane, &host, loaded_settings_env, Some(ambient_ttl));
             }
             let spawn = crate::sdk_boundary::SdkQueryHandle::spawn(&deps.executable, &configuration, &environment);
             let handle = match &signal {
