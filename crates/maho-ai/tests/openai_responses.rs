@@ -210,6 +210,7 @@ fn tool_call(id: &str, name: &str, arguments: Value) -> ContentBlock {
         error_message: None,
         thought_signature: None,
         namespace: None,
+        open_ai_completions_google_thought_signature: None,
     })
 }
 
@@ -837,6 +838,7 @@ fn namespaces_round_trip_only_when_the_target_can_replay_them() {
             error_message: None,
             thought_signature: None,
             namespace: Some("dynamic_tools".into()),
+            open_ai_completions_google_thought_signature: None,
         }),
         ContentBlock::ToolCall(ToolCall {
             id: "call_custom|ctc_test".into(),
@@ -849,6 +851,7 @@ fn namespaces_round_trip_only_when_the_target_can_replay_them() {
             error_message: None,
             thought_signature: None,
             namespace: Some("dynamic_tools".into()),
+            open_ai_completions_google_thought_signature: None,
         }),
     ];
     let options = ConvertResponsesMessagesOptions {
@@ -2788,7 +2791,8 @@ fn persistent_configuration_update_uses_wire_mapping_and_omits_unsupported_value
     let astra = builtin("openai", "gpt-6.3-astra");
     let ordinary = builtin("openai", "gpt-6-astra");
     let input = convert_plain(&astra, vec![configuration_update("persistent", 1)]);
-    assert_eq!(input[0]["reasoning"]["effort"], json!("disabled"));
+    // senpi#9837: persistent runs as max until the real mode is built.
+    assert_eq!(input[0]["reasoning"]["effort"], json!("max"));
     assert!(convert_plain(&ordinary, vec![configuration_update("persistent", 1)]).is_empty());
 }
 
@@ -2862,6 +2866,7 @@ fn configuration_updates_follow_new_catalog_opt_in_flags() {
                 "gpt-6.1-sol-fast",
                 "gpt-6.1-sol-ultrafast",
                 "gpt-6.2-astra",
+                "gpt-6.2-astra-ultrafast",
                 "gpt-6.2-sol-ultrafast",
             ][..],
         ),
@@ -2895,6 +2900,7 @@ fn configuration_updates_follow_new_catalog_opt_in_flags() {
             "gpt-6.1-sol-ultrafast",
             "gpt-6.2-astra",
             "gpt-6.2-astra-fast",
+            "gpt-6.2-astra-ultrafast",
             "gpt-6.2-sol",
             "gpt-6.2-sol-fast",
             "gpt-6.2-sol-ultrafast",
@@ -3520,9 +3526,10 @@ fn thinking_context() -> Context {
     }
 }
 
-// senpi#8834: the local level must not leak into the Responses request.
+// senpi#8834: the local level must not leak into the Responses request. #9837: it runs as max
+// until the real mode is built.
 #[tokio::test]
-async fn thinking_matrix_sends_persistent_as_disabled_for_gpt_6_3_astra() {
+async fn thinking_matrix_sends_persistent_as_max_for_gpt_6_3_astra() {
     for id in ["gpt-6.3-astra", "gpt-6.3-astra-fast"] {
         let model = builtin("openai", id);
         let simple = SimpleStreamOptions {
@@ -3533,7 +3540,7 @@ async fn thinking_matrix_sends_persistent_as_disabled_for_gpt_6_3_astra() {
         let payload = capture_simple_payload(&model, &thinking_context(), simple).await;
         assert_eq!(
             payload["reasoning"]["effort"],
-            json!("disabled"),
+            json!("max"),
             "{id}: {payload}"
         );
     }
@@ -4055,6 +4062,7 @@ fn patch_history(source_api: &str) -> Vec<Message> {
         error_message: None,
         thought_signature: None,
         namespace: None,
+        open_ai_completions_google_thought_signature: None,
     })];
     previous.stop_reason = StopReason::ToolUse;
     previous.timestamp = 1;
@@ -4172,6 +4180,7 @@ fn model_switch_s5b_stringifies_recorded_arguments_that_lack_an_input_string() {
         error_message: None,
         thought_signature: None,
         namespace: None,
+        open_ai_completions_google_thought_signature: None,
     })];
     let messages = vec![Message::Assistant(assistant), history[1].clone()];
 
@@ -4207,6 +4216,7 @@ fn model_switch_s5c_replays_mixed_edit_and_apply_patch_history_in_both_truth_tab
             error_message: None,
             thought_signature: None,
             namespace: None,
+            open_ai_completions_google_thought_signature: None,
         }),
         ContentBlock::ToolCall(ToolCall {
             id: "call_patch".into(),
@@ -4219,6 +4229,7 @@ fn model_switch_s5c_replays_mixed_edit_and_apply_patch_history_in_both_truth_tab
             error_message: None,
             thought_signature: None,
             namespace: None,
+            open_ai_completions_google_thought_signature: None,
         }),
     ];
     let mixed = vec![

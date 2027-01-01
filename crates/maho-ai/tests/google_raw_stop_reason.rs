@@ -11,6 +11,7 @@ use maho_ai::types::{
     StreamOptions,
 };
 use maho_ai::utils::pi_user_agent::get_pi_user_agent;
+use maho_ai::utils::retry::is_retryable_assistant_error;
 use serde_json::{Value, json};
 
 fn stop_reason_chunk(finish_reason: &str, include_function_call: bool) -> Value {
@@ -115,6 +116,40 @@ async fn preserves_raw_gemini_finish_reasons_for_google_generative_ai_errors() {
         message.error_message.as_deref(),
         Some("Provider stopped with: MALFORMED_FUNCTION_CALL")
     );
+}
+
+/// senpi#7436: the Gemini API returns MALFORMED_RESPONSE for a generation that produced
+/// nothing usable; it is intermittent server-side, so the turn retry may take it.
+#[tokio::test]
+async fn keeps_malformed_response_as_a_retryable_provider_error() {
+    let server = RecordingServer::start(
+        sse_body(&[stop_reason_chunk("MALFORMED_RESPONSE", false)]),
+        "text/event-stream",
+    )
+    .await;
+    let message = result(stream_google_generative_ai(
+        &google_model(&server.base_url()),
+        &context(vec![user_text("hello")]),
+        Some(options(Some("test-api-key"), None)),
+    ))
+    .await;
+
+    assert_eq!(message.stop_reason, StopReason::Error);
+    assert_eq!(
+        message.raw_stop_reason.as_deref(),
+        Some("MALFORMED_RESPONSE")
+    );
+    assert_eq!(
+        message.error_message.as_deref(),
+        Some("Provider stopped with: MALFORMED_RESPONSE")
+    );
+    assert!(is_retryable_assistant_error(&message));
+    assert!(!is_retryable_assistant_error(
+        &maho_ai::types::AssistantMessage {
+            error_message: Some("Provider stopped with: MALFORMED_FUNCTION_CALL".into()),
+            ..message
+        }
+    ));
 }
 
 /// senpi#9570: only the reasons a policy caused are a refusal.

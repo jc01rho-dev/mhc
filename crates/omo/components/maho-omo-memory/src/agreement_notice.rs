@@ -28,17 +28,25 @@ pub fn agreement_flagged_spec(record: &AgreementFlaggedRecord) -> NoticeSpec {
     };
     NoticeSpec {
         glyph: "!".into(),
-        title: join_fields(&[Some("Agreement"), Some("keeps being broken")]),
+        title: "Agreement needs review".into(),
         tone: "warning".into(),
         why: format!(
-            "\"{}\" was broken {} times.",
+            "\"{}\" (recorded x{})",
             normalize_renderer_text(&record.text),
             record.n
         ),
-        extra: vec![NoticeExtraLine {
-            text: format!("/agreements ack {id} resets it; /agreements drop {id} removes it."),
-            tone: Some("dim".into()),
-        }],
+        extra: vec![
+            NoticeExtraLine {
+                text: format!("/agreements explain {id} shows what the count means."),
+                tone: Some("dim".into()),
+            },
+            NoticeExtraLine {
+                text: format!(
+                    "/agreements ack {id} resets the count; /agreements drop {id} removes the item."
+                ),
+                tone: Some("dim".into()),
+            },
+        ],
         detail: Some(join_fields(&[Some(&id), Some(author)])),
     }
 }
@@ -90,17 +98,21 @@ mod tests {
     }
 
     #[test]
-    fn spec_names_the_break_count_and_the_resolving_commands() {
+    fn spec_names_the_recorded_count_and_the_resolving_commands() {
         let spec = agreement_flagged_spec(&record("human"));
         assert_eq!(spec.glyph, "!");
         assert_eq!(spec.tone, "warning");
-        assert_eq!(spec.title, "Agreement · keeps being broken");
-        assert_eq!(spec.why, "\"no force pushes\" was broken 3 times.");
+        assert_eq!(spec.title, "Agreement needs review");
+        assert_eq!(spec.why, "\"no force pushes\" (recorded x3)");
         assert_eq!(
             spec.extra[0].text,
-            "/agreements ack 0123456789 resets it; /agreements drop 0123456789 removes it."
+            "/agreements explain 0123456789 shows what the count means."
         );
         assert_eq!(spec.extra[0].tone.as_deref(), Some("dim"));
+        assert_eq!(
+            spec.extra[1].text,
+            "/agreements ack 0123456789 resets the count; /agreements drop 0123456789 removes the item."
+        );
         assert_eq!(spec.detail.as_deref(), Some("0123456789 · written by you"));
     }
 

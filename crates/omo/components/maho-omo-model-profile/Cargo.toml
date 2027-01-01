@@ -12,6 +12,7 @@ maho-ai = { path = "../../../maho-ai" }
 maho-model-core = { path = "../../model-core" }
 maho-omo-config-core = { path = "../../omo-config-core" }
 maho-omo-config-resolution = { path = "../maho-omo-config-resolution" }
+maho-senpi-task = { path = "../../senpi-task" }
 maho-utils = { path = "../../utils" }
 indexmap.workspace = true
 fancy-regex.workspace = true

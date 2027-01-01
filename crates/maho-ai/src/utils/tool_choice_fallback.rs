@@ -20,7 +20,7 @@ static PATTERNS: LazyLock<[Regex; 6]> = LazyLock::new(|| {
         compile(
             r"(?is)forces?\s+tool\s+use.*?(not\s+(?:currently\s+)?compatible|incompatible|not\s+(?:currently\s+)?supported|unsupported)",
         ),
-        compile(r"(?is)does\s+not\s+support\s+(?:forced|this|the)\s+tool[_\s-]?choices?"),
+        compile(r"(?is)does\s+not\s+support\s+(?:(?:a\s+)?forced|this|the)\s+tool[_\s-]?choices?"),
         compile(r#"(?is)\bonly\s+[`"]*auto(?:matic)?[`"]*\s.{0,40}?tool[_\s-]?choice"#),
         compile(
             r"(?is)thinking\s+may\s+not\s+be\s+enabled\s+when\s+tool[_\s-]?choice\s+forces\s+tool\s+use",
@@ -633,6 +633,28 @@ mod tests {
         ));
         assert!(is_forced_tool_choice_unsupported_error(
             &err(Some(400), "model does not support forced tool choice"),
+            true
+        ));
+        // senpi#9834: an article in the sentence.
+        assert!(is_forced_tool_choice_unsupported_error(
+            &err(
+                Some(400),
+                "claude-sonnet-5-6 does not support a forced tool_choice. Send tool_choice \"auto\" and ask for the tool in the prompt."
+            ),
+            true
+        ));
+        assert!(is_forced_tool_choice_unsupported_error(
+            &err(
+                Some(400),
+                "claude-sonnet-5-6 does not support forced tool_choice."
+            ),
+            true
+        ));
+        assert!(!is_forced_tool_choice_unsupported_error(
+            &err(
+                Some(400),
+                "claude-sonnet-5-6 does not support a temperature next to tool_choice."
+            ),
             true
         ));
         assert!(!is_forced_tool_choice_unsupported_error(

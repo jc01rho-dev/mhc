@@ -18,10 +18,10 @@ fn renders_sorted_lines_with_flag() {
         lines[1],
         "<projection>$MEMORY_DIR/system/agreements.md</projection>"
     );
-    assert_eq!(lines[3], "- [global] [human] [broken x0] A human");
+    assert_eq!(lines[3], "- [global] [human] [recorded x0] A human");
     assert_eq!(
         lines[4],
-        "- [project] [agent] [broken x3] NEEDS-HUMAN: B agent"
+        "- [project] [agent] [recorded x3] NEEDS-HUMAN: B agent"
     );
     assert_eq!(lines[5], "</agreements>");
 }
