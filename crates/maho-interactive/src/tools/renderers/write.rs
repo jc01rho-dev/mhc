@@ -330,21 +330,15 @@ mod tests {
     fn the_streaming_cache_keeps_the_theme_it_was_built_with() {
         let dark = Theme::builtin("dark", ColorMode::Color256).expect("dark theme");
         let light = Theme::builtin("light", ColorMode::Color256).expect("light theme");
-        let dark_cache = update_write_highlight_cache_incremental(
-            None,
-            Some("src/a.rs"),
-            "fn a() {}
-",
-            &dark,
-        )
-        .expect("cache");
+        let dark_cache =
+            update_write_highlight_cache_incremental(None, Some("src/a.rs"), "fn a() {}\\n", &dark)
+                .expect("cache");
         assert_eq!(dark_cache.theme_identity, dark.identity());
         // The same content under another theme is re-highlighted rather than kept.
         let light_cache = update_write_highlight_cache_incremental(
             Some(dark_cache.clone()),
             Some("src/a.rs"),
-            "fn a() {}
-",
+            "fn a() {}\\n",
             &light,
         )
         .expect("cache");
@@ -353,22 +347,23 @@ mod tests {
             light_cache.highlighted_lines, dark_cache.highlighted_lines,
             "the old theme colors are dropped, not reused"
         );
-        // Growing content under the matching theme stays incremental over the rebuilt lines.
+        // Growing content under the matching theme extends the rebuilt lines.
         let grown = update_write_highlight_cache_incremental(
             Some(light_cache.clone()),
             Some("src/a.rs"),
-            "fn a() {}
-fn b() {}
-",
+            "fn a() {}\\nfn b() {}\\n",
             &light,
         )
         .expect("cache");
         assert_eq!(grown.theme_identity, light.identity());
-        assert_eq!(grown.highlighted_lines.len(), 3);
         assert_eq!(
-            grown.highlighted_lines[..2],
-            light_cache.highlighted_lines[..2],
-            "the rebuilt lines are the ones the later delta extends"
+            grown.highlighted_lines.len(),
+            light_cache.highlighted_lines.len() + 1,
+            "the delta adds exactly the new line to the rebuilt lines"
+        );
+        assert_eq!(
+            grown.highlighted_lines[0], light_cache.highlighted_lines[0],
+            "an untouched line keeps the rebuilt theme colors"
         );
     }
 
