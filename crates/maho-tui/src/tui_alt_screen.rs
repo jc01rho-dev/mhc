@@ -3404,14 +3404,20 @@ mod fitted_rows_tests {
     fn started_screen(columns: u16, rows: u16, lines: &[&str]) -> (TuiAltScreen, StubTerminal) {
         let mut terminal = StubTerminal { columns, rows };
         let mut tui = TuiAltScreen::new();
-        let root: Rc<RefCell<dyn Component>> = Rc::new(RefCell::new(Lines(
+        tui.base.add_child(Rc::new(RefCell::new(Lines(
             lines.iter().map(|line| (*line).to_owned()).collect(),
-        )));
-        tui.set_layout_root(Some(root));
+        ))));
         tui.base.prepare_start();
         tui.before_terminal_start(&mut terminal, true, false);
         tui.do_render(&mut terminal);
         (tui, terminal)
+    }
+
+    fn fitted<'a>(tui: &'a TuiAltScreen, raw: &str) -> Option<&'a FittedRow> {
+        tui.fitted_rows
+            .iter()
+            .find(|(line, _)| line.starts_with(raw))
+            .map(|(_, row)| row)
     }
 
     #[test]
@@ -3422,24 +3428,18 @@ mod fitted_rows_tests {
             &["abcdefghijklmnopqrst", "short", "abcdefghijklmnopqrst"],
         );
         assert_eq!(tui.fitted_rows.len(), 2);
+        assert!(matches!(fitted(&tui, "short"), Some(FittedRow::Fits)));
         assert!(matches!(
-            tui.fitted_rows.get("short"),
-            Some(FittedRow::Fits)
-        ));
-        assert!(matches!(
-            tui.fitted_rows.get("abcdefghijklmnopqrst"),
-            Some(FittedRow::Sliced(row)) if row.as_str() == "abcdefghij"
+            fitted(&tui, "abcdefghijklmnopqrst"),
+            Some(FittedRow::Sliced(row)) if strip_terminal_sequences(row) == "abcdefghij"
         ));
 
         tui.do_render(&mut terminal);
         assert_eq!(tui.fitted_rows.len(), 2);
+        assert!(matches!(fitted(&tui, "short"), Some(FittedRow::Fits)));
         assert!(matches!(
-            tui.fitted_rows.get("short"),
-            Some(FittedRow::Fits)
-        ));
-        assert!(matches!(
-            tui.fitted_rows.get("abcdefghijklmnopqrst"),
-            Some(FittedRow::Sliced(row)) if row.as_str() == "abcdefghij"
+            fitted(&tui, "abcdefghijklmnopqrst"),
+            Some(FittedRow::Sliced(row)) if strip_terminal_sequences(row) == "abcdefghij"
         ));
     }
 
@@ -3451,19 +3451,16 @@ mod fitted_rows_tests {
             &["abcdefghijklmnopqrst", "short", "abcdefghijklmnopqrst"],
         );
         assert!(matches!(
-            tui.fitted_rows.get("abcdefghijklmnopqrst"),
+            fitted(&tui, "abcdefghijklmnopqrst"),
             Some(FittedRow::Fits)
         ));
 
         terminal.columns = 10;
         tui.do_render(&mut terminal);
+        assert!(matches!(fitted(&tui, "short"), Some(FittedRow::Fits)));
         assert!(matches!(
-            tui.fitted_rows.get("short"),
-            Some(FittedRow::Fits)
-        ));
-        assert!(matches!(
-            tui.fitted_rows.get("abcdefghijklmnopqrst"),
-            Some(FittedRow::Sliced(row)) if row.as_str() == "abcdefghij"
+            fitted(&tui, "abcdefghijklmnopqrst"),
+            Some(FittedRow::Sliced(row)) if strip_terminal_sequences(row) == "abcdefghij"
         ));
     }
 }
