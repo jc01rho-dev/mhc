@@ -1,5 +1,6 @@
 //! Edge-driven wakes for a session's inbox drain (senpi `modes/interactive/session-control-wake.ts`, `WakeScheduler`).
-//! Nothing here runs on a timer: every pass is caused by an edge.
+//! Nothing here runs on a timer while the inbox watch works: every pass is caused by an edge. An inbox whose watch
+//! never confirmed is polled instead (`poll_inbox`).
 //!
 //! One pass runs at a time. Edges that arrive while a pass runs are merged into exactly ONE more pass after it
 //! returns, never dropped and never multiplied. Every requester is answered with the result of the pass that covered
@@ -178,6 +179,8 @@ impl WakeScheduler {
 pub const INBOX_ENGINE_ENTRY_PREFIX: &str = ".senpi-";
 const INBOX_ARM_ATTEMPTS: u32 = 25;
 const INBOX_ARM_ATTEMPT_MS: u64 = 200;
+/// How often an inbox whose watch never confirmed is checked for entries created or removed.
+const INBOX_POLL_MS: u64 = 500;
 
 /// A live inbox watch. `armed` settles once arming did: the watch confirmed, the bounded retry ran
 /// out, or it was stopped.
@@ -219,10 +222,10 @@ fn inbox_entry_changed(kind: &notify::EventKind) -> bool {
 ///
 /// The watcher arms asynchronously, and an entry written before it is armed produces no event.
 /// Arming is confirmed by a sentinel entry's own event coming back - the sentinel is re-touched until
-/// then, bounded, which is the only timer here and runs only while arming (an unconfirmed arm is
-/// reported through `on_error`). Nothing waits on that confirmation: the watch is returned at once and
-/// `armed` settles when arming did, so the caller can request the pass that picks up anything created
-/// before the watch could see it.
+/// then, bounded, which runs only while arming. An arm that never confirms (a sandbox that refuses
+/// FSEvents, a file system with no change events) falls back to `poll_inbox`. Nothing waits on that
+/// confirmation: the watch is returned at once and `armed` settles when arming did, so the caller can
+/// request the pass that picks up anything created before the watch (or the poll) could see it.
 pub async fn watch_inbox(
     inbox_dir: &Path,
     on_change: Arc<dyn Fn() + Send + Sync>,
@@ -235,6 +238,7 @@ pub async fn watch_inbox(
     let sentinel_name = sentinel.clone();
     let confirm = confirm_tx.clone();
     let watch_error = on_error.clone();
+    let poll_change = on_change.clone();
     let watcher =
         notify::recommended_watcher(move |event: notify::Result<notify::Event>| match event {
             // An open, read or close changes no entry (senpi's `fs.watch` never surfaces one), and the drain opens
@@ -264,20 +268,41 @@ pub async fn watch_inbox(
     let sentinel_path = inbox_dir.join(&sentinel);
     let arm_stopped = stopped.clone();
     let arm_error = on_error.clone();
-    let directory = inbox_dir.display().to_string();
+    let poll_directory = inbox_dir.to_path_buf();
+    let poll_error = on_error.clone();
+    let poll_stopped = stopped.clone();
+    let poll_task: Arc<Mutex<Option<tokio::task::AbortHandle>>> = Arc::new(Mutex::new(None));
+    let arm_poll_task = poll_task.clone();
     let mut confirmed = confirm_rx.clone();
     let (arming_done_tx, arming_done) = tokio::sync::watch::channel(false);
     let arming = tokio::spawn(async move {
         let seen = confirm_arm(&sentinel_path, &mut confirmed, &arm_stopped).await;
         arming_done_tx.send_replace(true);
+        if arm_stopped.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         match seen {
-            Ok(false) if !arm_stopped.load(std::sync::atomic::Ordering::SeqCst) => {
-                arm_error(format!("inbox watch on {directory} was not confirmed"));
+            Ok(false) => {
+                match poll_inbox(
+                    poll_directory,
+                    poll_change,
+                    poll_error.clone(),
+                    poll_stopped.clone(),
+                )
+                .await
+                {
+                    Ok(handle) => {
+                        if poll_stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                            handle.abort();
+                        } else {
+                            *lock(&arm_poll_task) = Some(handle);
+                        }
+                    }
+                    Err(error) => poll_error(error),
+                }
             }
-            Err(error) if !arm_stopped.load(std::sync::atomic::Ordering::SeqCst) => {
-                arm_error(error);
-            }
-            _ => {}
+            Err(error) => arm_error(error),
+            Ok(true) => {}
         }
     });
     let mut armed_rx = confirm_rx;
@@ -290,16 +315,61 @@ pub async fn watch_inbox(
         }
     });
     let stop_watcher = watcher.clone();
+    let stop_poll = poll_task.clone();
     let stop: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
         stopped.store(true, std::sync::atomic::Ordering::SeqCst);
         confirm_tx.send_replace(Some(false));
         drop(lock(&stop_watcher).take());
+        if let Some(handle) = lock(&stop_poll).take() {
+            handle.abort();
+        }
     });
     Ok(InboxWatch {
         armed,
         stop,
         arming_done,
     })
+}
+
+/// The fallback for a watch that never confirmed. A directory's mtime changes whenever an entry is
+/// created, renamed into it or removed, so each changed mtime is reported as one `on_change`. The baseline
+/// is read after the arming sentinel is gone and before `armed` settles; the pass the caller requests
+/// then covers anything older. A failed check is reported once and ends the poll.
+async fn poll_inbox(
+    directory: std::path::PathBuf,
+    on_change: Arc<dyn Fn() + Send + Sync>,
+    on_error: Arc<dyn Fn(String) + Send + Sync>,
+    stopped: Arc<std::sync::atomic::AtomicBool>,
+) -> Result<tokio::task::AbortHandle, String> {
+    let last = directory_modified(&directory).await?;
+    let task = tokio::spawn(async move {
+        let mut last = last;
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(INBOX_POLL_MS)).await;
+            if stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            match directory_modified(&directory).await {
+                Ok(now) if now == last => {}
+                Ok(now) => {
+                    last = now;
+                    on_change();
+                }
+                Err(error) => {
+                    on_error(error);
+                    break;
+                }
+            }
+        }
+    });
+    Ok(task.abort_handle())
+}
+
+async fn directory_modified(directory: &Path) -> Result<std::time::SystemTime, String> {
+    tokio::fs::metadata(directory)
+        .await
+        .and_then(|metadata| metadata.modified())
+        .map_err(|error| error.to_string())
 }
 
 async fn confirm_arm(
@@ -563,6 +633,34 @@ mod tests {
             .expect("arming settles after stop");
         assert!(errors.lock().unwrap().is_empty());
         assert_eq!(std::fs::read_dir(inbox.path()).unwrap().count(), 0);
+    }
+
+    /// senpi test/suite/tui-endpoint-inbox-arm.test.ts "polls the inbox quietly when the watch never confirms":
+    /// an arm that never confirmed falls back to polling the inbox directory's mtime.
+    #[tokio::test]
+    async fn an_unconfirmed_watch_polls_the_inbox_directory() {
+        let inbox = tempfile::tempdir().unwrap();
+        let (changed_tx, mut changed_rx) = tokio::sync::mpsc::unbounded_channel();
+        let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = errors.clone();
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let handle = poll_inbox(
+            inbox.path().to_path_buf(),
+            Arc::new(move || {
+                let _ = changed_tx.send(());
+            }),
+            Arc::new(move |error| sink.lock().unwrap().push(error)),
+            stopped.clone(),
+        )
+        .await
+        .unwrap();
+        std::fs::write(inbox.path().join("d-late"), "message").unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), changed_rx.recv())
+            .await
+            .expect("the poll reports the entry")
+            .expect("the change sink is alive");
+        handle.abort();
+        assert!(errors.lock().unwrap().is_empty());
     }
 
     #[test]
