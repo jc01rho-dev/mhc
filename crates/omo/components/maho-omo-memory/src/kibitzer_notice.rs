@@ -67,7 +67,10 @@ pub struct KibitzerGateRecord {
 pub struct KibitzerUnavailableRecord {
     pub version: u32,
     pub category: String,
+    /// `session_model`: the session's own `model` answers instead, because the default category has none.
     pub cause: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub missing_providers: Option<Vec<String>>,
 }
@@ -271,9 +274,7 @@ fn unavailable_providers(value: Option<&Vec<String>>) -> Option<Vec<String>> {
 
 /// `renderKibitzerUnavailableEntry`: the once-per-session category-unavailable notice.
 pub fn kibitzer_unavailable_spec(record: &KibitzerUnavailableRecord) -> Option<NoticeSpec> {
-    if record.version != 1
-        || record.cause != "category_unavailable" && record.cause != "beyond_category"
-    {
+    if record.version != 1 {
         return None;
     }
     let category: String = normalize(&record.category)
@@ -284,6 +285,34 @@ pub fn kibitzer_unavailable_spec(record: &KibitzerUnavailableRecord) -> Option<N
         return None;
     }
     let providers = unavailable_providers(record.missing_providers.as_ref())?;
+    if record.cause == "session_model" {
+        let model = record
+            .model
+            .as_deref()
+            .and_then(|model| valid_gate_field(model, GATE_MODEL_MAX_CHARS))?;
+        return Some(NoticeSpec {
+            glyph: "\u{2726}".into(),
+            title: join_fields(&[Some("Kibitzer"), Some(&model)]),
+            tone: "accent".into(),
+            why: format!(
+                "No connected provider serves the \"{category}\" category chain, so this session's model also judges recalled memory. That adds requests to it."
+            ),
+            extra: vec![
+                NoticeExtraLine {
+                    text: format!("for a cheaper one, set categories.{category}.model in omo.json"),
+                    tone: Some("dim".into()),
+                },
+                NoticeExtraLine {
+                    text: "to turn recall off, set memory.recall.enabled to false".into(),
+                    tone: Some("dim".into()),
+                },
+            ],
+            detail: None,
+        });
+    }
+    if record.cause != "category_unavailable" && record.cause != "beyond_category" {
+        return None;
+    }
     let why = if record.cause == "category_unavailable" {
         format!(
             "No connected provider serves the \"{category}\" category chain, so recalled-memory judging is off; it resumes by itself once one is connected."
