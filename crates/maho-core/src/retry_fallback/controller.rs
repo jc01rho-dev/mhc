@@ -1084,10 +1084,10 @@ impl<D: RetryFallbackDeps> RetryFallbackController<D> {
                 self.skip(raw, "execution-gate");
                 continue;
             }
-            // The account or the gateway upstream serving the entry is held (senpi#4577).
+            // The gateway upstream serving the entry is held (senpi#4577).
             if self
                 .unusable()
-                .is_spent_selector(&selector.provider, &selector.id)
+                .is_upstream_held(&selector.provider, &selector.id)
             {
                 self.skip(raw, "account-limit");
                 continue;
