@@ -1777,7 +1777,7 @@ fn pending_exploration_group_holds_the_frame_cadence_until_it_settles() {
     });
     let first = exploring_glyph(&mut mode);
     assert!(
-        (0..10).any(|frame| tool_spinner_glyph(frame) == first),
+        (0..10).any(|frame| tool_spinner_glyph(frame) == first.as_str()),
         "the pending group draws a spinner frame: {first:?}"
     );
     assert!(
@@ -1799,7 +1799,7 @@ fn pending_exploration_group_holds_the_frame_cadence_until_it_settles() {
         std::thread::yield_now();
     };
     assert!(
-        (0..10).any(|frame| tool_spinner_glyph(frame) == moved),
+        (0..10).any(|frame| tool_spinner_glyph(frame) == moved.as_str()),
         "the advanced frame is a spinner frame: {moved:?}"
     );
     assert!(
