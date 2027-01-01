@@ -25,7 +25,8 @@ const MIN_KEEP_TOKENS: f64 = 1_024.0;
 /// that fits larger on the guess when nothing was reported. A plan that drops nothing is no
 /// reduction. `find_cut_point` keeps the entry that crosses its budget, so a single oldest turn
 /// larger than the whole budget is never dropped by the search; the earliest user turn whose slice
-/// fits is the fallback.
+/// fits is the fallback. The search below the budget starts at `MIN_KEEP_TOKENS` converted to the
+/// cut's estimate, clamped to `1` so a scale below one never pushes it above the budget.
 pub fn plan_resume_slice_with<T: Clone>(
     entries: &mut Vec<Value>,
     boundary: usize,
@@ -39,8 +40,6 @@ pub fn plan_resume_slice_with<T: Clone>(
     // Only a positive finite ratio is a reported scale; anything else is no report at all.
     let reported_scale = reported_scale.filter(|scale| scale.is_finite() && *scale > 0.0);
     let token_scale = reported_scale.unwrap_or(1.0);
-    // The cut weighs messages in its own estimate, the budget is charged in reported tokens.
-    let budget = keep_budget / token_scale;
     // `find_cut_point` compares an integer sum against the target, where JS compares it against a
     // number, so a fractional target rounds up (a sum of 100 is not >= 100.5, 101 is).
     let cut_target = |target: f64| -> i64 {
@@ -69,9 +68,9 @@ pub fn plan_resume_slice_with<T: Clone>(
             .clone()
             .map(|plan| (cut, plan))
     };
-    let mut fitting = budget;
-    let mut too_large = budget;
-    let mut best = plan_for(&mut *entries, budget);
+    let mut fitting = keep_budget;
+    let mut too_large = keep_budget;
+    let mut best = plan_for(&mut *entries, keep_budget);
     // Without a reported scale the measure is a guess that puts Korean text at about a quarter of
     // its real tokens, so a plan that fits by it is not made larger.
     if best.is_some() && reported_scale.is_none() {
@@ -85,30 +84,29 @@ pub fn plan_resume_slice_with<T: Clone>(
         }
         let mut plan = best.clone();
         while let Some(current) = plan.take() {
-            if current.0 <= boundary {
-                break;
-            }
             best = Some(current);
             fitting = too_large;
             too_large *= 2.0;
             plan = plan_for(&mut *entries, too_large);
         }
     } else {
-        fitting = (MIN_KEEP_TOKENS / token_scale).floor().max(1.0);
+        // A scale below one would divide MIN_KEEP_TOKENS upward, past the budget the search
+        // already failed at; clamping it to one keeps the lower bound inside the budget.
+        fitting = (MIN_KEEP_TOKENS / token_scale.max(1.0)).floor().max(1.0);
         best = plan_for(&mut *entries, fitting);
     }
     // To within 1/64 of the budget, which is less than one message usually weighs.
     while best.is_some() {
-        if too_large - fitting <= (budget / 64.0).max(1.0) {
+        if too_large - fitting <= (keep_budget / 64.0).max(1.0) {
             break;
         }
         let target = ((fitting + too_large) / 2.0).floor();
         match plan_for(&mut *entries, target) {
-            Some((cut, plan)) if cut > boundary => {
+            Some((cut, plan)) => {
                 best = Some((cut, plan));
                 fitting = target;
             }
-            _ => too_large = target,
+            None => too_large = target,
         }
     }
     if let Some((_, plan)) = best {
@@ -245,6 +243,93 @@ mod tests {
             plan,
             Some(18),
             "only the two newest turns fit, and the search stops there"
+        );
+    }
+
+    #[test]
+    fn a_plan_that_drops_nothing_at_the_budget_is_no_reduction() {
+        // The budget covers the whole transcript, so the cut at it keeps every entry; the search
+        // must still find a smaller target that drops something.
+        let mut entries = turns();
+        let mut cuts = Vec::new();
+        let plan = plan_resume_slice_with(
+            &mut entries,
+            0,
+            200_000.0,
+            None,
+            |_, cut| -> Option<usize> {
+                cuts.push(cut);
+                Some(cut)
+            },
+        );
+        assert_eq!(
+            plan,
+            Some(1),
+            "the largest fitting target still drops the oldest turn"
+        );
+        assert!(
+            cuts.iter().all(|&cut| cut > 0),
+            "a zero-drop plan is never planned: {cuts:?}"
+        );
+    }
+
+    #[test]
+    fn a_non_positive_reported_scale_is_no_scale() {
+        let mut entries = turns();
+        let mut cuts = Vec::new();
+        let plan = plan_resume_slice_with(
+            &mut entries,
+            0,
+            20_000.0,
+            Some(0.0),
+            |_, cut| -> Option<usize> {
+                cuts.push(cut);
+                Some(cut)
+            },
+        );
+        assert_eq!(plan, Some(16));
+        assert_eq!(
+            cuts,
+            vec![16],
+            "a zero scale is no reported scale, so the budget plan stands"
+        );
+    }
+
+    #[test]
+    fn a_reported_scale_below_one_searches_within_the_budget() {
+        // Twenty 100-token turns; a 1500-token budget with a 0.5 scale must not push the lower
+        // bound (MIN_KEEP / scale) above the budget it already failed at.
+        let mut entries: Vec<Value> = (0..20)
+            .map(|index| user(&format!("e{index}"), 400))
+            .collect();
+        let plan = plan_resume_slice_with(
+            &mut entries,
+            0,
+            1_500.0,
+            Some(0.5),
+            |_, cut| -> Option<usize> { (cut >= 6).then_some(cut) },
+        );
+        assert_eq!(
+            plan,
+            Some(6),
+            "the search stays within the budget and finds the fitting cut"
+        );
+    }
+
+    #[test]
+    fn a_reported_scale_binary_searches_upward_to_the_largest_fitting_cut() {
+        let mut entries = turns();
+        let plan = plan_resume_slice_with(
+            &mut entries,
+            0,
+            20_000.0,
+            Some(2.0),
+            |_, cut| -> Option<usize> { (cut >= 14).then_some(cut) },
+        );
+        assert_eq!(
+            plan,
+            Some(14),
+            "the search climbs above the budget to the last cut that still fits"
         );
     }
 

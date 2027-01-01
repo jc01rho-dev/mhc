@@ -38,12 +38,9 @@ pub fn pending_switch_keep_recent_tokens(
 ) -> f64 {
     let overhead = projection.required_tokens - projection.live_context_tokens;
     let keep_tokens = projection.post_compaction_required_tokens - overhead;
-    let estimated_per_charged = if charged_tokens > 0.0 {
-        keep_budget_tokens / charged_tokens
-    } else {
-        1.0
-    };
-    (keep_tokens * estimated_per_charged.min(1.0))
-        .floor()
-        .max(1.0)
+    maho_core::compaction::keep_recent_tokens_in_cut_units(
+        keep_tokens,
+        charged_tokens,
+        keep_budget_tokens,
+    ) as f64
 }

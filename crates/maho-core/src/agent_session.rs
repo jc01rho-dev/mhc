@@ -14112,9 +14112,8 @@ impl AgentSession {
     ) -> Result<crate::compaction::compaction::CompactionResult, String> {
         use crate::compaction::compaction::{CompactionResult, prepare_compaction};
         let mut resolved = self.get_compaction_settings(Some(budget_model))?;
-        if self
-            .pending_model_switch()
-            .is_some_and(|pending| models_are_equal(Some(&pending.model), Some(budget_model)))
+        if let Some(pending) = self.pending_model_switch()
+            && models_are_equal(Some(&pending.model), Some(budget_model))
         {
             let window = budget_model.context_window;
             let ratio = match window {
@@ -14132,9 +14131,23 @@ impl AgentSession {
             } else {
                 resolved.keep_recent_tokens
             };
-            resolved.keep_recent_tokens = keep
+            let keep = keep
                 .min(((window as f64 * (1.0 - ratio - 0.05)).floor() as i64).max(1_024))
                 .max(1);
+            // The keep budget is in the reported tokens the switch is charged in, while the cut
+            // weighs messages by its own estimate (senpi#9737): convert it by the transcript's
+            // ratio of estimated to charged tokens so a dense transcript is not left too small
+            // to compact.
+            let context = self.context_message_values()?;
+            let charged_tokens = charge_context_tokens(&context, pending.switch_token_scale) as f64;
+            let keep_budget_tokens =
+                crate::compaction::compaction::context_keep_budget_tokens(context.as_slice())
+                    as f64;
+            resolved.keep_recent_tokens = crate::compaction::keep_recent_tokens_in_cut_units(
+                keep as f64,
+                charged_tokens,
+                keep_budget_tokens,
+            );
         }
         if let Some(keep_recent_tokens) = keep_recent_tokens_override {
             resolved.keep_recent_tokens = keep_recent_tokens;
@@ -15499,14 +15512,11 @@ impl AgentSession {
         failed: &maho_ai::types::AssistantMessage,
     ) -> Result<(), String> {
         let messages = self.messages();
-        let Some(message_index) = messages
-            .iter()
-            .rposition(|message| message.as_assistant() == Some(failed))
-        else {
+        if messages.last().and_then(AgentMessage::as_assistant) != Some(failed) {
             return Ok(());
-        };
-        let failed_value =
-            serde_json::to_value(&messages[message_index]).map_err(|error| error.to_string())?;
+        }
+        let failed_value = serde_json::to_value(messages.last().expect("assistant tail"))
+            .map_err(|error| error.to_string())?;
         // Extensions write their state when a turn ends, and a usage row of a summary call may have
         // answered meanwhile (senpi#7686). Neither is conversation, so neither keeps the failed
         // answer in the context (senpi#9994). `None` means the branch keeps the failed answer (a
@@ -15566,11 +15576,8 @@ impl AgentSession {
             return Ok(());
         };
         let mut messages = self.messages();
-        if let Some(index) = messages
-            .iter()
-            .rposition(|message| message.as_assistant() == Some(failed))
-        {
-            messages.remove(index);
+        if messages.last().and_then(AgentMessage::as_assistant) == Some(failed) {
+            messages.pop();
             self.agent.set_messages(messages);
         }
         {
@@ -18167,13 +18174,18 @@ impl AgentSession {
         };
         let keep_budget = model.context_window.saturating_sub(overhead);
         // The cut weighs messages by its own estimate, not in reported tokens, so the target that
-        // fits is searched for on either side of the budget only when a switch was charged at a
-        // reported scale (senpi#9737).
+        // fits is searched for on either side of the budget only when a switch carried a scale the
+        // provider reported (senpi#9737); a guessed scale would let a dense transcript overshoot.
+        let reported_scale = if switched && charge.downswitch {
+            charge.token_scale
+        } else {
+            None
+        };
         let Some((cut, id, after)) = crate::compaction::resume_slice::plan_resume_slice_with(
             &mut entries,
             start,
             keep_budget as f64,
-            (charge.downswitch && switched).then_some(token_scale),
+            reported_scale,
             fit,
         ) else {
             return Ok(charged(measured));

@@ -41,9 +41,10 @@ pub use compaction::{
     estimate_tokens, estimate_unmeasured_context_tokens, find_cut_point, find_turn_start_index,
     find_valid_cut_points, generate_summary, generate_summary_with_usage, get_assistant_usage,
     get_last_assistant_usage, get_message_from_entry_for_compaction, get_summarization_failure,
-    is_cjk_codepoint, is_cut_point_message, is_turn_start_message, prepare_compaction,
-    resolve_effective_reserve_tokens, resolve_reserve_tokens, resolve_threshold_context_tokens,
-    should_compact, should_compact_with_media, update_summarization_prompt, weighted_chars,
+    is_cjk_codepoint, is_cut_point_message, is_turn_start_message, keep_recent_tokens_in_cut_units,
+    prepare_compaction, resolve_effective_reserve_tokens, resolve_reserve_tokens,
+    resolve_threshold_context_tokens, should_compact, should_compact_with_media,
+    update_summarization_prompt, weighted_chars,
 };
 pub use ideal_settings::{IdealCompactionSettings, default_ideal_compaction_settings};
 pub use lifecycle::{

@@ -22155,6 +22155,71 @@ async fn a_failed_answer_followed_by_a_later_message_is_retired_nowhere() {
     );
 }
 
+// senpi#9994: a summary call's usage row is no conversation, so the failed answer in front of it
+// is still retired while the usage row stays in the transcript.
+#[tokio::test]
+async fn a_failed_answer_is_retired_behind_a_summary_usage_row() {
+    let failed = maho_ai::providers::faux::faux_assistant_message(
+        "",
+        maho_ai::providers::faux::FauxAssistantMessageOptions {
+            stop_reason: Some(StopReason::Error),
+            error_message: Some("overloaded_error".to_owned()),
+            ..Default::default()
+        },
+    );
+    let session = retry_session(vec![], 0);
+    let failed_json = serde_json::to_value(&failed).expect("failed JSON");
+    let input_id = session.with_session_manager_mut(|manager| {
+        let input =
+            manager.append_message(json!({"role": "user", "content": "input", "timestamp": 0}));
+        manager.append_message(failed_json.clone());
+        let leaf = manager.leaf_id().expect("leaf").to_owned();
+        manager.append_entry_raw(json!({
+            "type": "usage",
+            "id": "summary-usage",
+            "parentId": leaf,
+            "timestamp": "2026-01-01T00:00:00.000Z",
+            "usage": {"input": 10, "output": 5, "cacheRead": 0, "cacheWrite": 0,
+                "totalTokens": 15,
+                "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0}}
+        }));
+        input["id"].as_str().expect("input id").to_owned()
+    });
+    session.agent.set_messages(vec![
+        make_user_message("input", None, None, None),
+        AgentMessage::from(maho_ai::types::Message::Assistant(std::sync::Arc::new(
+            failed.clone(),
+        ))),
+    ]);
+    session
+        .retire_failed_retry_assistant(&failed)
+        .expect("a trailing usage row does not refuse the retirement");
+    assert!(
+        !session
+            .messages()
+            .iter()
+            .any(|message| message.as_assistant() == Some(&failed)),
+        "the runtime transcript drops the failed answer"
+    );
+    let branch = session.with_session_manager(|manager| manager.current_branch());
+    assert_eq!(
+        branch.len(),
+        1,
+        "the branch ends on the user input: {branch:?}"
+    );
+    assert_eq!(
+        session.with_session_manager(|manager| manager.leaf_id().map(str::to_owned)),
+        Some(input_id)
+    );
+    assert!(
+        session
+            .with_session_manager(|manager| manager.entries())
+            .iter()
+            .any(|entry| entry["type"] == "usage" && entry["id"] == "summary-usage"),
+        "the usage row stays in the recorded transcript"
+    );
+}
+
 #[tokio::test]
 async fn rate_limit_body_hint_drives_tier_delay_without_marker() {
     let session = retry_session(
@@ -26848,6 +26913,281 @@ async fn fallback_reduction_refuses_a_slice_that_keeps_only_the_failed_request()
             .with_session_manager(|manager| manager.entries())
             .iter()
             .any(|entry| entry["type"] == "compaction")
+    );
+}
+
+#[tokio::test]
+async fn switch_reduction_names_the_target_and_a_restore_names_the_restore() {
+    let turns = || {
+        vec![
+            reply_message("stop", 2),
+            json!({"role":"user","content":estimated_tokens_text(40),"timestamp":3}),
+            reply_message("stop", 4),
+        ]
+    };
+    let (session, rung, _) = oversized_oldest_turn_session(turns());
+    let switched = Arc::new(Mutex::new(Vec::<String>::new()));
+    let observed = switched.clone();
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if let AgentSessionEvent::ResumeContextReduced { notice, .. } = event {
+            lock(&observed).push(notice.clone());
+        }
+    }));
+    let measured = session_context_tokens(&session);
+    session
+        .reduce_for_switch_target(
+            &rung,
+            crate::agent_session::SwitchFitCharge {
+                downswitch: true,
+                live_context_tokens: measured,
+                token_scale: None,
+            },
+            true,
+        )
+        .expect("switch reduction");
+    let notices = lock(&switched).clone();
+    assert_eq!(
+        notices.len(),
+        1,
+        "the switch reduction was announced: {notices:?}"
+    );
+    assert!(
+        notices[0].starts_with(&format!("Switching to {}:", rung.id)),
+        "{notices:?}"
+    );
+    assert!(!notices[0].contains("Restored context"), "{notices:?}");
+
+    let (restored_session, restored_rung, _) = oversized_oldest_turn_session(turns());
+    let restored = Arc::new(Mutex::new(Vec::<String>::new()));
+    let observed = restored.clone();
+    let _subscription = restored_session.subscribe(Arc::new(move |event| {
+        if let AgentSessionEvent::ResumeContextReduced { notice, .. } = event {
+            lock(&observed).push(notice.clone());
+        }
+    }));
+    let restored_measured = session_context_tokens(&restored_session);
+    restored_session
+        .reduce_for_switch_target(
+            &restored_rung,
+            crate::agent_session::SwitchFitCharge {
+                downswitch: true,
+                live_context_tokens: restored_measured,
+                token_scale: None,
+            },
+            false,
+        )
+        .expect("restore reduction");
+    let notices = lock(&restored).clone();
+    assert_eq!(
+        notices.len(),
+        1,
+        "the restore reduction was announced: {notices:?}"
+    );
+    assert!(notices[0].starts_with("Restored context of"), "{notices:?}");
+}
+
+/// Twenty Korean turns: the estimate counts each at about 1500 tokens while the cut counts it at
+/// 4000, and a provider that charges five times the estimate reports 7500 tokens for it.
+fn korean_transcript_session(turns: usize) -> (AgentSession, Model) {
+    let session = test_session_with_stream_function(false);
+    let mut primary = test_model();
+    primary.context_window = 1_000_000;
+    session.agent.set_model(primary);
+    let mut rung = test_model();
+    rung.id = "fallback-small".to_owned();
+    rung.context_window = 70_000;
+    session.with_session_manager_mut(|manager| {
+        for turn in 0..turns {
+            manager.append_message(json!({
+                "role": "user",
+                "content": format!("{turn} {}", "작업 기록 ".repeat(1_000)),
+                "timestamp": (turn * 2) as i64
+            }));
+            manager.append_message(reply_message("stop", (turn * 2 + 1) as i64));
+        }
+    });
+    session.rebuild_session_context().expect("context");
+    (session, rung)
+}
+
+#[tokio::test]
+async fn a_reported_scale_slices_a_korean_transcript_to_its_charged_budget() {
+    let (reported, rung) = korean_transcript_session(20);
+    let measured = session_context_tokens(&reported);
+    let reduced = reported
+        .reduce_for_switch_target(
+            &rung,
+            crate::agent_session::SwitchFitCharge {
+                downswitch: true,
+                live_context_tokens: measured,
+                token_scale: Some(5.0),
+            },
+            true,
+        )
+        .expect("reported-scale reduction");
+    assert!(
+        reduced.live_context_tokens < measured,
+        "the slice reduced the context"
+    );
+    let kept_reported = reported
+        .messages()
+        .iter()
+        .filter(|message| message.role() == "user")
+        .count();
+    assert_eq!(
+        kept_reported, 3,
+        "the charged budget keeps the pinned brief and two Korean turns"
+    );
+
+    let (unreported, rung) = korean_transcript_session(20);
+    let measured = session_context_tokens(&unreported);
+    let reduced = unreported
+        .reduce_for_switch_target(
+            &rung,
+            crate::agent_session::SwitchFitCharge {
+                downswitch: true,
+                live_context_tokens: measured,
+                token_scale: None,
+            },
+            true,
+        )
+        .expect("unreported-scale reduction");
+    assert!(
+        reduced.live_context_tokens < measured,
+        "the slice reduced the context"
+    );
+    let kept_unreported = unreported
+        .messages()
+        .iter()
+        .filter(|message| message.role() == "user")
+        .count();
+    assert_eq!(
+        kept_unreported, 8,
+        "without a reported scale the budget plan stands (the pinned brief plus seven turns)"
+    );
+    assert!(
+        kept_reported < kept_unreported,
+        "a reported scale fits the charged budget, not the guess"
+    );
+}
+
+// senpi#9737: a dense transcript on a roomy model held on a switch to a smaller one must be
+// summarized against the target's keep budget in the cut's own unit; in the reported unit the
+// whole transcript looks too small to compact and the switch strands.
+#[tokio::test]
+async fn a_dense_transcript_held_switch_summarizes_in_the_cuts_unit() {
+    use maho_ai::providers::faux::{
+        FauxModelDefinition, RegisterFauxProviderOptions, faux_assistant_message, faux_provider,
+    };
+    let provider = faux_provider(RegisterFauxProviderOptions {
+        tokens_per_second: Some(0.0),
+        models: Some(vec![
+            FauxModelDefinition {
+                id: "roomy".to_owned(),
+                context_window: Some(1_000_000),
+                max_tokens: Some(32_000),
+                ..Default::default()
+            },
+            FauxModelDefinition {
+                id: "small".to_owned(),
+                context_window: Some(155_000),
+                max_tokens: Some(65_536),
+                ..Default::default()
+            },
+        ]),
+        ..Default::default()
+    })
+    .expect("valid faux provider");
+    provider.set_responses(vec![
+        faux_assistant_message("summary of the earlier work", Default::default()).into(),
+        faux_assistant_message("answered", Default::default()).into(),
+    ]);
+    let session = test_session_with_stream_function(false);
+    route_agent_stream_to_model_runtime(&session);
+    let mut runtime = session.model_runtime().clone();
+    runtime.register_native_provider(provider.provider.clone());
+    runtime
+        .register_provider(
+            "faux",
+            crate::provider_composer::ProviderConfigInput {
+                config: crate::model_config_schema::ModelsJsonProvider {
+                    api_key: Some("faux-test".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .expect("faux auth");
+    let roomy = provider.get_model(Some("roomy")).expect("roomy model");
+    session.agent.set_model(roomy.clone());
+    const TURNS: usize = 12;
+    const REPORTED_TOKENS: u64 = 78_771;
+    let dense = "{\"a\":1},".repeat(750);
+    for turn in 0..TURNS {
+        let input = (REPORTED_TOKENS * (turn as u64 + 1)) / TURNS as u64 - 100;
+        let mut answer = faux_assistant_message(format!("answer {turn}"), Default::default());
+        answer.api = roomy.api.clone();
+        answer.provider = roomy.provider.clone();
+        answer.model = roomy.id.clone();
+        answer.usage.input = input;
+        answer.usage.output = 100;
+        answer.usage.total_tokens = input + 100;
+        session.with_session_manager_mut(|manager| {
+            manager.append_message(json!({
+                "role": "user",
+                "content": [{"type": "text", "text": format!("question {turn} {dense}")}],
+                "timestamp": (turn * 2) as i64
+            }));
+            manager.append_message(serde_json::to_value(&answer).expect("assistant answer"));
+        });
+    }
+    session.rebuild_session_context().expect("context");
+    let small = provider.get_model(Some("small")).expect("small model");
+    session.set_model(small).await.expect("held switch");
+    assert_eq!(
+        session.pending_model_switch().expect("pending").model.id,
+        "small"
+    );
+    let reduced = Arc::new(AtomicUsize::new(0));
+    let observed = reduced.clone();
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if matches!(event, AgentSessionEvent::ResumeContextReduced { .. }) {
+            observed.fetch_add(1, Ordering::SeqCst);
+        }
+    }));
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        session.prompt("continue", Default::default()),
+    )
+    .await
+    .expect("bounded held-switch turn")
+    .expect("held-switch turn");
+    assert_eq!(session.model().id, "small", "the held switch landed");
+    assert!(session.pending_model_switch().is_none());
+    assert_eq!(
+        reduced.load(Ordering::SeqCst),
+        0,
+        "the transcript was summarized, not cut"
+    );
+    let compactions: Vec<_> = session
+        .with_session_manager(|manager| manager.entries())
+        .into_iter()
+        .filter(|entry| entry["type"] == "compaction")
+        .collect();
+    assert_eq!(
+        compactions.len(),
+        1,
+        "one summary compaction: {compactions:?}"
+    );
+    assert!(
+        compactions[0]["summary"]
+            .as_str()
+            .is_some_and(|summary| summary.contains("summary of the earlier work")),
+        "the summary came from the held target's compaction"
+    );
+    assert_eq!(
+        session.get_last_assistant_text().as_deref(),
+        Some("answered")
     );
 }
 
