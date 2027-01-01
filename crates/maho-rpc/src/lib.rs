@@ -109,6 +109,7 @@ pub mod host_handoff_announcement;
 pub mod host_handoff_unregistered;
 pub mod host_handover_parked;
 pub mod host_handover_parked_open;
+pub mod host_handover_parked_work;
 pub mod host_handover_reopen;
 pub mod host_handover_request;
 pub mod host_handover_resume_fact;

@@ -1889,16 +1889,76 @@ pub(crate) mod tests {
         Ok(())
     }
     #[cfg(target_os = "linux")]
+    fn setsid_holder_options() -> PtySessionOptions {
+        PtySessionOptions::new("/bin/sh")
+            .arg("-c")
+            .arg("stty -echo; setsid sh -c \"printf 'ready\\\\n'; exec sleep 20\" & wait")
+    }
+    /// registry.test.ts "keeps a stopped-but-live session in stopping state until exit is observed".
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stopped_but_live_session_stays_stopping_until_exit_is_observed()
+    -> Result<(), ManagerError> {
+        let mut manager = TerminalManager::new(1).with_stop_graces(StopGraces {
+            stop_exit_ms: Some(500.0),
+            forced_exit_ms: Some(500.0),
+            ..StopGraces::default()
+        });
+        let id = manager.create(
+            "live",
+            PtySessionOptions::new("/bin/sh")
+                .arg("-c")
+                .arg("trap '' TERM; stty -echo; read value"),
+        )?;
+        // The OS refuses the signals, as it can for a process it may not move: the shell keeps running.
+        manager.get(&id).expect("session").refuse_signals = true;
+        assert!(manager.stop(&id).is_err());
+        assert!(!manager.get(&id).expect("session").exited()?);
+        assert_eq!(
+            manager.session_state(&id)?,
+            Some((TerminalSessionState::Stopping, None))
+        );
+        manager.get(&id).expect("session").refuse_signals = false;
+        assert!(manager.stop(&id)?);
+        assert!(manager.get(&id).expect("session").exited()?);
+        assert!(matches!(
+            manager.session_state(&id)?,
+            Some((TerminalSessionState::Exited, Some(_)))
+        ));
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_stopped_session_reports_exit_beside_a_program_that_holds_the_terminal()
+    -> Result<(), ManagerError> {
+        let mut manager = TerminalManager::new(1);
+        let stuck = manager.create("stuck", setsid_holder_options())?;
+        let (history, mut output) = manager.get(&stuck).expect("session").subscribe_output()?;
+        let mut observed = history;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !observed.contains("ready") {
+                observed.push_str(&output.recv().await.expect("output"));
+            }
+        })
+        .await
+        .expect("ready line");
+        assert!(manager.stop(&stuck)?);
+        // senpi#10005: the shell has ended, so the session reports its exit although the program it
+        // started in its own session still holds the terminal. That program keeps running.
+        assert!(manager.get(&stuck).expect("session").exited()?);
+        assert!(matches!(
+            manager.session_state(&stuck)?,
+            Some((TerminalSessionState::Exited, Some(_)))
+        ));
+        manager.teardown()?;
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn teardown_continues_past_a_session_whose_pty_outlives_sigkill()
     -> Result<(), ManagerError> {
         let mut manager = TerminalManager::new(2);
-        let stuck = manager.create(
-            "stuck",
-            PtySessionOptions::new("/bin/sh")
-                .arg("-c")
-                .arg("stty -echo; setsid sh -c \"printf 'ready\\\\n'; exec sleep 20\" & wait"),
-        )?;
+        let stuck = manager.create("stuck", setsid_holder_options())?;
         let other = manager.create(
             "other",
             PtySessionOptions::new("/bin/sh")
@@ -1916,17 +1976,6 @@ pub(crate) mod tests {
         .expect("ready line");
         let mut other_exit = manager.get(&other).expect("session").subscribe_exit();
         assert!(manager.stop(&stuck)?);
-        assert!(
-            !manager
-                .get(&stuck)
-                .expect("stopping entry stays registered")
-                .exited()?
-        );
-        // registry.test.ts "keeps a stopped-but-live session in stopping state until exit is observed".
-        assert_eq!(
-            manager.session_state(&stuck)?,
-            Some((TerminalSessionState::Stopping, None))
-        );
         manager.teardown()?;
         assert_eq!(manager.size(), 0);
         tokio::time::timeout(Duration::from_secs(5), async {

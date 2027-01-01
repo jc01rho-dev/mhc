@@ -681,6 +681,81 @@ fn a_mostly_dead_segment_hands_its_live_notes_on_and_goes_after_the_grace_period
 }
 
 #[test]
+fn a_covered_segment_past_its_grace_goes_on_a_load_with_nothing_to_write() {
+    let (dir, repo) = large_memory();
+    let mut reader = cache();
+    reader.load(&repo).expect("load");
+    let first = segments(dir.path())[0].clone();
+    let large: Vec<String> = (0..7).map(note_path).collect();
+    let rewrite = |round: usize| {
+        let body = FILLER.repeat(80);
+        commit(
+            dir.path(),
+            &repo,
+            &large,
+            &format!("---\ndescription: round {round}\n---\n{body}"),
+        );
+    };
+    rewrite(1);
+    reader.load(&repo).expect("second revision");
+    cache().load(&repo).expect("another session");
+    let within_grace = segments(dir.path());
+    assert_eq!(within_grace.len(), 2);
+    for path in &within_grace {
+        let extra = if *path == first { 120 } else { 60 };
+        set_age(path, SEGMENT_GRACE + Duration::from_secs(extra));
+    }
+
+    let corpus = cache().load(&repo).expect("load removes the covered file");
+
+    let expected = rank_all(&load_recall_corpus(&repo).expect("heap corpus").documents);
+    let remaining: Vec<PathBuf> = within_grace
+        .iter()
+        .filter(|path| **path != first)
+        .cloned()
+        .collect();
+    assert_eq!(segments(dir.path()), remaining);
+    assert_eq!(rank_all(&corpus.documents), expected);
+    assert_eq!(
+        rank_all(&reader.load(&repo).expect("reader").documents),
+        expected
+    );
+}
+
+#[test]
+fn a_load_with_nothing_to_write_removes_nothing_while_another_session_holds_the_lock() {
+    let (dir, repo) = large_memory();
+    let mut reader = cache();
+    reader.load(&repo).expect("load");
+    let first = segments(dir.path())[0].clone();
+    let large: Vec<String> = (0..7).map(note_path).collect();
+    let body = FILLER.repeat(80);
+    commit(
+        dir.path(),
+        &repo,
+        &large,
+        &format!("---\ndescription: round 1\n---\n{body}"),
+    );
+    reader.load(&repo).expect("second revision");
+    for path in &segments(dir.path()) {
+        let extra = if *path == first { 120 } else { 60 };
+        set_age(path, SEGMENT_GRACE + Duration::from_secs(extra));
+    }
+    let kept = segments(dir.path());
+    let lock = texts_dir(dir.path()).join("write.lock");
+    let holder =
+        create_lock_record("test-holder", CreateLockRecordOptions::default()).expect("record");
+    acquire_lock(&lock, &holder, &AcquireLockOptions::new()).expect("hold");
+
+    let corpus = cache().load(&repo).expect("load");
+    let held = segments(dir.path());
+    release_lock(&lock, &holder).expect("release");
+
+    assert_eq!(held, kept);
+    assert!(all_on_disk(&corpus.documents));
+}
+
+#[test]
 fn a_repository_a_restore_is_replacing_gets_no_text_file() {
     let (dir, repo) = large_memory();
 
