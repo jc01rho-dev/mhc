@@ -176,11 +176,11 @@ fn user_rung(
 /// one, so the rung keeps the base and the thinking level (omo 921e8122e0).
 fn split_decorators(name: &str) -> (String, Option<String>) {
     let decorators = senpi_task::senpi::split_model_decorators(name, false);
-    if decorators.service_tier.is_some() {
-        return (decorators.base, decorators.thinking_level);
+    if let Some(level) = decorators.thinking_level {
+        return (decorators.base, Some(level));
     }
     let split = split_reasoning_suffix(
-        name,
+        &decorators.base,
         SplitReasoningSuffixOptions {
             allow_max_suffix: Some(true),
         },

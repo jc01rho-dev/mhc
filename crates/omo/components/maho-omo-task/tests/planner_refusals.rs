@@ -142,6 +142,26 @@ fn a_dead_retired_alias_chain_is_reported_under_the_canonical_category() {
     assert!(!error.message.contains("ultrabrain"), "{}", error.message);
 }
 
+/// The canonical category's pin is the settings key a retired-alias request must be told to fix.
+#[test]
+fn a_retired_alias_pinned_to_an_unserved_model_names_the_canonical_settings_key() {
+    let config = json!({"categories":{"deep":{"model":"openai/gpt-5.5"}}});
+    let error = refuse(config, vec![], category("ultrabrain"));
+    assert_eq!(error.code, PlanResolutionCode::ModelUnavailable);
+    assert_eq!(error.category.as_deref(), Some("deep"));
+    assert!(
+        error.message.contains("openai/gpt-5.5"),
+        "{}",
+        error.message
+    );
+    assert!(
+        error.message.contains("categories.deep.model"),
+        "{}",
+        error.message
+    );
+    assert!(!error.message.contains("ultrabrain"), "{}", error.message);
+}
+
 /// A registry that lists a gate model but does not serve it keeps the resolver's own refusal text
 /// (no chain, no pin), which is the message that must name the canonical category.
 struct ListedButUnserved;

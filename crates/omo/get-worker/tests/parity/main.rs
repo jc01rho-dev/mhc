@@ -3,6 +3,7 @@
 mod downloads;
 mod fakes;
 mod http_driver;
+mod install_ps1_channel;
 mod install_ps1_downloader_pwsh;
 mod install_ps1_fixture;
 mod install_ps1_version_check;

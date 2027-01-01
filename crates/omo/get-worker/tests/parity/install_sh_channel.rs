@@ -20,12 +20,9 @@ struct Resolved {
 fn resolve(want: &str, answer: Option<&str>) -> Resolved {
     let root = tempfile::tempdir().expect("temp dir");
     let log = root.path().join("asked");
-    let script = format!(
-        "source '{}'\n{}",
-        installer_path().display(),
-        r#"fetch() { printf "%s\n" "$1" >> "$ASKED"; [ -n "$ANSWER" ] && printf "%s\n" "$ANSWER"; }
-resolve_version "$1" https://mirror.test"#
-    );
+    let script = r#"source "$INSTALLER"
+fetch() { printf "%s\n" "$1" >> "$ASKED"; [ -n "$ANSWER" ] && printf "%s\n" "$ANSWER"; }
+resolve_version "$1" https://mirror.test"#;
     let result = Command::new("/bin/bash")
         .arg("-c")
         .arg(script)
@@ -33,6 +30,7 @@ resolve_version "$1" https://mirror.test"#
         .arg(want)
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", root.path())
+        .env("INSTALLER", installer_path())
         .env("ASKED", &log)
         .env("ANSWER", answer.unwrap_or(""))
         .output()
@@ -46,6 +44,7 @@ resolve_version "$1" https://mirror.test"#
 #[test]
 fn the_mirrors_answer_is_the_version() {
     let resolved = resolve("latest", Some("5.1.201"));
+    assert!(resolved.result.status.success());
     assert_eq!(
         String::from_utf8_lossy(&resolved.result.stdout).trim(),
         "5.1.201"
@@ -71,6 +70,7 @@ fn without_a_usable_answer_it_stops_and_asks_no_other_source_which_could_name_an
 #[test]
 fn an_exact_version_needs_no_lookup() {
     let resolved = resolve("5.1.200", None);
+    assert!(resolved.result.status.success());
     assert_eq!(
         String::from_utf8_lossy(&resolved.result.stdout).trim(),
         "5.1.200"

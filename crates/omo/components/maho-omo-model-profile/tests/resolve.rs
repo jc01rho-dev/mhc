@@ -841,7 +841,9 @@ fn runs_the_listed_model_for_a_service_tier_or_level_decorator_in_a_pin_and_in_a
     for (name, reasoning) in [
         ("ollama/deepseek-v4.1-flash:priority", None),
         ("ollama/deepseek-v4.1-flash:high:priority", Some("high")),
+        ("ollama/deepseek-v4.1-flash:max:priority", Some("max")),
         ("ollama/deepseek-v4.1-flash:High", Some("high")),
+        ("ollama/deepseek-v4.1-flash:High:priority", Some("high")),
     ] {
         let profiles = Some(json!({"mine": {"models": [name]}}));
         for result in [
@@ -853,4 +855,12 @@ fn runs_the_listed_model_for_a_service_tier_or_level_decorator_in_a_pin_and_in_a
             assert_eq!(resolved.reasoning, reasoning, "{name}");
         }
     }
+    let listed = resolve(
+        "ollama/model:priority",
+        &["ollama/model", "ollama/model:priority"],
+        None,
+    );
+    let listed = resolved(&listed);
+    assert_eq!(listed.model_id, "model:priority");
+    assert_eq!(listed.reasoning, None);
 }
