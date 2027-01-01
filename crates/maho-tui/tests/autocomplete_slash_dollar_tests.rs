@@ -1314,7 +1314,7 @@ fn recursive_at_walk_offers_what_a_long_walk_found_then_every_match() {
         let call_log = root.path().join("calls");
         std::fs::write(&call_log, "").expect("log");
         let fd = stepped_fd(
-            &root,
+            root.path(),
             &call_log,
             &["deep/alpha.ts"],
             shallow_script,
@@ -1383,7 +1383,7 @@ fn recursive_at_walk_offers_the_first_match_of_a_long_walk() {
         let call_log = root.path().join("calls");
         std::fs::write(&call_log, "").expect("log");
         let fd = stepped_fd(
-            &root,
+            root.path(),
             &call_log,
             &["deep/a.ts", "deep/data.ts"],
             shallow_script,
