@@ -45,7 +45,7 @@ fn blocked(path: &std::path::Path, target: impl std::fmt::Display) -> String {
         display(path)
     )
 }
-pub fn authorize_skill_path(
+pub async fn authorize_skill_path(
     path: &std::path::Path,
     provenance: Option<&SkillProvenance>,
     allowed: Option<&SkillAllowedSet>,
@@ -53,14 +53,14 @@ pub fn authorize_skill_path(
     let Some(provenance) = provenance.filter(|p| p.kind != "user") else {
         return Ok(path.into());
     };
-    let resolve = || -> std::io::Result<PathBuf> {
-        let canonical = std::fs::canonicalize(path)?;
+    let resolve: std::io::Result<PathBuf> = async {
+        let canonical = tokio::fs::canonicalize(path).await?;
         let mut roots = Vec::new();
         if let Some(project) = &provenance.project_root {
-            roots.push(std::fs::canonicalize(project)?);
+            roots.push(tokio::fs::canonicalize(project).await?);
         }
         if provenance.kind == "project-selected" {
-            roots.push(std::fs::canonicalize(&provenance.selected_root)?);
+            roots.push(tokio::fs::canonicalize(&provenance.selected_root).await?);
         }
         if let Some(allowed) = allowed {
             roots.extend(allowed.roots.iter().cloned());
@@ -74,8 +74,9 @@ pub fn authorize_skill_path(
             std::io::ErrorKind::PermissionDenied,
             blocked(path, canonical.display()),
         ))
-    };
-    resolve().map_err(|error| {
+    }
+    .await;
+    resolve.map_err(|error| {
         if error.kind() == std::io::ErrorKind::PermissionDenied {
             error.to_string()
         } else {
@@ -83,22 +84,35 @@ pub fn authorize_skill_path(
         }
     })
 }
-fn read_skill_file_checked(path: &std::path::Path, skill: &SkillLike) -> Result<String, String> {
-    use std::io::Read;
+async fn read_skill_file_checked(
+    path: &std::path::Path,
+    skill: &SkillLike,
+) -> Result<String, String> {
     let canonical =
-        authorize_skill_path(path, skill.provenance.as_ref(), skill.allowed_set.as_ref())?;
+        authorize_skill_path(path, skill.provenance.as_ref(), skill.allowed_set.as_ref()).await?;
     if skill.provenance.as_ref().is_none_or(|p| p.kind == "user") {
-        return std::fs::read_to_string(canonical).map_err(|e| e.to_string());
+        return tokio::fs::read_to_string(canonical)
+            .await
+            .map_err(|e| e.to_string());
     }
     let fail = || blocked(path, canonical.display());
-    let expected = std::fs::symlink_metadata(&canonical).map_err(|_| fail())?;
+    let expected = tokio::fs::symlink_metadata(&canonical)
+        .await
+        .map_err(|_| fail())?;
     if !expected.is_file() {
         return Err(fail());
     }
-    let mut file = std::fs::File::open(&canonical).map_err(|_| fail())?;
-    let opened = file.metadata().map_err(|_| fail())?;
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    }
+    let mut file = options.open(&canonical).await.map_err(|_| fail())?;
+    let opened = file.metadata().await.map_err(|_| fail())?;
     if !opened.is_file()
-        || std::fs::symlink_metadata(&canonical)
+        || tokio::fs::symlink_metadata(&canonical)
+            .await
             .map_err(|_| fail())?
             .file_type()
             .is_symlink()
@@ -112,12 +126,15 @@ fn read_skill_file_checked(path: &std::path::Path, skill: &SkillLike) -> Result<
             return Err(fail());
         }
     }
+    use tokio::io::AsyncReadExt;
     let mut text = String::new();
-    file.read_to_string(&mut text).map_err(|e| e.to_string())?;
+    file.read_to_string(&mut text)
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(text)
 }
-fn file_stamp(path: &std::path::Path) -> String {
-    match std::fs::metadata(path) {
+async fn file_stamp(path: &std::path::Path) -> String {
+    match tokio::fs::metadata(path).await {
         Ok(stat) => {
             #[cfg(unix)]
             {
@@ -140,14 +157,17 @@ fn file_stamp(path: &std::path::Path) -> String {
         Err(_) => "missing".into(),
     }
 }
-fn read_skill_servers(skill: &SkillLike) -> SkillServers {
+async fn read_skill_servers(skill: &SkillLike) -> SkillServers {
     type Cache = BTreeMap<PathBuf, (String, SkillServers)>;
     static CACHE: std::sync::LazyLock<std::sync::Mutex<Cache>> =
         std::sync::LazyLock::new(Default::default);
+    let sidecar = skill.base_dir.join("mcp.json");
+    let (sidecar_stamp, skill_stamp) =
+        tokio::join!(file_stamp(&sidecar), file_stamp(&skill.file_path));
     let key = format!(
         "{}|{}|{}|{}",
-        file_stamp(&skill.base_dir.join("mcp.json")),
-        file_stamp(&skill.file_path),
+        sidecar_stamp,
+        skill_stamp,
         serde_json::to_string(&skill.provenance).unwrap_or_default(),
         skill
             .allowed_set
@@ -166,19 +186,19 @@ fn read_skill_servers(skill: &SkillLike) -> SkillServers {
             skill.provenance.as_ref(),
             skill.allowed_set.as_ref(),
         )
+        .await
         .is_ok()
     {
         return servers;
     }
-    let sidecar = skill.base_dir.join("mcp.json");
-    let sidecar_exists = sidecar.exists();
+    let sidecar_exists = sidecar_stamp != "missing";
     let source = if sidecar_exists {
         sidecar
     } else {
         skill.file_path.clone()
     };
-    let read = (|| -> Result<Value, String> {
-        let text = read_skill_file_checked(&source, skill)?;
+    let read: Result<Value, String> = async {
+        let text = read_skill_file_checked(&source, skill).await?;
         if sidecar_exists {
             serde_json::from_str(&text).map_err(|e| e.to_string())
         } else {
@@ -189,7 +209,8 @@ fn read_skill_servers(skill: &SkillLike) -> SkillServers {
                 .cloned()
                 .unwrap_or(Value::Null))
         }
-    })();
+    }
+    .await;
     let project = skill
         .provenance
         .as_ref()
@@ -250,10 +271,10 @@ pub struct SkillMcpDeclarations {
     pub servers: BTreeMap<String, SkillServerDecl>,
     pub warnings: Vec<String>,
 }
-pub fn parse_skill_mcp_declarations(skills: &[SkillLike]) -> SkillMcpDeclarations {
+pub async fn parse_skill_mcp_declarations(skills: &[SkillLike]) -> SkillMcpDeclarations {
     let mut declarations = SkillMcpDeclarations::default();
     for skill in skills {
-        let servers = read_skill_servers(skill);
+        let servers = read_skill_servers(skill).await;
         let source = servers.source;
         if let Some(warning) = servers.warning {
             declarations.warnings.push(warning);

@@ -158,7 +158,8 @@ async fn identity_keys_a_project_skill_servers_authority_digests() {
             base_dir: root.path().into(),
             scope: Some("project".into()),
             ..Default::default()
-        }]);
+        }])
+        .await;
     let server = maho_ext_mcp::project_skill_policy::prepare_project_skill_server(
         "probe",
         &declarations.servers["probe"],

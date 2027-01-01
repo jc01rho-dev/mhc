@@ -140,7 +140,7 @@ fn identity_for_roots(
         &serde_json::json!({"sourcePath":canonical(source)?,"sourceKind":if source.file_name().is_some_and(|name|name=="mcp.json"){"sidecar"}else{"frontmatter"},"projectRoot":canonical(project_root)?,"serverName":name,"raw":raw,"cwdBase":canonical(cwd)?}),
     ))
 }
-fn current_registration(
+async fn current_registration(
     name: &str,
     original: &crate::skills::SkillServerDecl,
 ) -> Result<crate::skills::SkillServerDecl, McpError> {
@@ -156,6 +156,7 @@ fn current_registration(
         provenance: original.provenance.clone(),
         allowed_set: original.allowed_set.clone(),
     }])
+    .await
     .servers
     .remove(name)
     .ok_or_else(|| {
@@ -196,7 +197,8 @@ impl ProjectMcpAuthority {
                 source_path: self.source_path.clone(),
                 include_tools_by_skill: BTreeMap::new(),
             },
-        )?;
+        )
+        .await?;
         let latest = registration.raw;
         if registration.source_path != self.source_path
             || identity_for_roots(
@@ -359,7 +361,7 @@ impl ProjectMcpAuthority {
         })
     }
 }
-pub fn reuse_project_skill_server(
+pub async fn reuse_project_skill_server(
     name: &str,
     original: &crate::skills::SkillServerDecl,
     cwd: &Path,
@@ -369,7 +371,7 @@ pub fn reuse_project_skill_server(
     let Some(authority) = existing.config.as_ref().and_then(get_project_mcp_authority) else {
         return Ok(false);
     };
-    let current = current_registration(name, original)?;
+    let current = current_registration(name, original).await?;
     let root = current
         .provenance
         .as_ref()
@@ -436,7 +438,7 @@ pub async fn prepare_project_skill_server_with_notices(
         error.phase = Some("create".into());
         return Err(error);
     }
-    let original = &current_registration(name, original)?;
+    let original = &current_registration(name, original).await?;
     // plainMcpDeclaration: a project skill server refuses references before any grant I/O.
     if let Some(refusal) = crate::config_references::reference_refusal(
         name,
@@ -520,7 +522,7 @@ pub async fn prepare_project_skill_server_with_notices(
             }
         }
     }
-    let latest = current_registration(name, original)?;
+    let latest = current_registration(name, original).await?;
     if identity_for_roots(name, &latest.source_path, &latest.raw, &project_root, cwd)? != identity {
         drop(_decision);
         return Box::pin(prepare_project_skill_server_with_notices(
@@ -660,7 +662,8 @@ mod tests {
                 base_dir: root.path().into(),
                 scope: Some("project".into()),
                 ..Default::default()
-            }]);
+            }])
+            .await;
         let server = prepare_project_skill_server(
             "probe",
             &declarations.servers["probe"],
@@ -705,7 +708,8 @@ mod tests {
                 base_dir: root.path().into(),
                 scope: Some("project".into()),
                 ..Default::default()
-            }]);
+            }])
+            .await;
         let error = prepare_project_skill_server(
             "probe",
             &declarations.servers["probe"],
@@ -751,7 +755,8 @@ mod tests {
                 base_dir: root.path().into(),
                 scope: Some("project".into()),
                 ..Default::default()
-            }]);
+            }])
+            .await;
         let events = Arc::new(Mutex::new(Vec::new()));
         for name in ["probe", "empty"] {
             let sink = events.clone();

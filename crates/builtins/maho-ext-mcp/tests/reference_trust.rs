@@ -52,7 +52,8 @@ async fn refused_skill_warning(remote: bool) {
         // A remote server refuses even from a trusted user skill; a project skill is untrusted.
         scope: (!remote).then(|| "project".to_owned()),
         ..Default::default()
-    }]);
+    }])
+    .await;
     assert!(declarations.servers.contains_key("fixture"));
     let registry = Arc::new(HostMcpRegistry::default());
     let mut service = McpService::new(registry.clone(), 3858);

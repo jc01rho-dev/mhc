@@ -78,13 +78,14 @@ impl McpSkillReveal {
 
     /// Upstream `startTurn`: the scope's turn lists `skills`, whose declarations the caller attaches their
     /// servers from.
-    pub fn start_turn(&self, scope: &str, skills: &[SkillLike]) -> SkillMcpDeclarations {
+    pub async fn start_turn(&self, scope: &str, skills: &[SkillLike]) -> SkillMcpDeclarations {
+        let declarations = parse_skill_mcp_declarations(skills).await;
         self.with_state(scope, |state| {
             state.skills = skills
                 .iter()
                 .map(|skill| (skill.name.clone(), skill.clone()))
                 .collect();
-            state.declarations = parse_skill_mcp_declarations(skills);
+            state.declarations = declarations;
             state.declarations.clone()
         })
     }
@@ -212,12 +213,12 @@ mod tests {
         ]
     }
 
-    #[test]
-    fn reveals_a_listed_skills_matching_tools_once() {
+    #[tokio::test]
+    async fn reveals_a_listed_skills_matching_tools_once() {
         let root = tempfile::tempdir().expect("temp dir");
         let reveal = McpSkillReveal::new();
         let skills = [skill(root.path(), "one", "alpha")];
-        reveal.start_turn("scope", &skills);
+        reveal.start_turn("scope", &skills).await;
 
         assert_eq!(
             reveal.reveal("scope", "one", &registered()),
@@ -229,22 +230,24 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_skill_the_turn_never_listed_reveals_nothing() {
+    #[tokio::test]
+    async fn a_skill_the_turn_never_listed_reveals_nothing() {
         let root = tempfile::tempdir().expect("temp dir");
         let reveal = McpSkillReveal::new();
-        reveal.start_turn("scope", &[skill(root.path(), "one", "alpha")]);
+        reveal
+            .start_turn("scope", &[skill(root.path(), "one", "alpha")])
+            .await;
 
         assert!(reveal.reveal("scope", "other", &registered()).is_empty());
     }
 
-    #[test]
-    fn one_scopes_reveal_does_not_use_up_anothers() {
+    #[tokio::test]
+    async fn one_scopes_reveal_does_not_use_up_anothers() {
         let root = tempfile::tempdir().expect("temp dir");
         let reveal = McpSkillReveal::new();
         let skills = [skill(root.path(), "one", "alpha")];
-        reveal.start_turn("brain", &skills);
-        reveal.start_turn("hand", &skills);
+        reveal.start_turn("brain", &skills).await;
+        reveal.start_turn("hand", &skills).await;
 
         assert_eq!(
             reveal.reveal("brain", "one", &registered()),
@@ -257,12 +260,16 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_later_turn_replaces_only_its_own_scopes_skills() {
+    #[tokio::test]
+    async fn a_later_turn_replaces_only_its_own_scopes_skills() {
         let root = tempfile::tempdir().expect("temp dir");
         let reveal = McpSkillReveal::new();
-        reveal.start_turn("brain", &[skill(root.path(), "one", "alpha")]);
-        reveal.start_turn("hand", &[skill(root.path(), "two", "beta")]);
+        reveal
+            .start_turn("brain", &[skill(root.path(), "one", "alpha")])
+            .await;
+        reveal
+            .start_turn("hand", &[skill(root.path(), "two", "beta")])
+            .await;
 
         assert_eq!(
             reveal
@@ -282,11 +289,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn start_turn_returns_the_declarations_it_stored() {
+    #[tokio::test]
+    async fn start_turn_returns_the_declarations_it_stored() {
         let root = tempfile::tempdir().expect("temp dir");
         let reveal = McpSkillReveal::new();
-        let declarations = reveal.start_turn("scope", &[skill(root.path(), "one", "alpha")]);
+        let declarations = reveal
+            .start_turn("scope", &[skill(root.path(), "one", "alpha")])
+            .await;
         assert_eq!(declarations.servers.keys().collect::<Vec<_>>(), vec!["fx"]);
         assert_eq!(
             declarations.servers["fx"].raw["command"],
@@ -325,12 +334,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn forgetting_a_scope_drops_its_skills_and_loaded_marks() {
+    #[tokio::test]
+    async fn forgetting_a_scope_drops_its_skills_and_loaded_marks() {
         let root = tempfile::tempdir().expect("temp dir");
         let reveal = McpSkillReveal::new();
         let skills = [skill(root.path(), "one", "alpha")];
-        reveal.start_turn("scope", &skills);
+        reveal.start_turn("scope", &skills).await;
         assert_eq!(
             reveal.reveal("scope", "one", &registered()),
             vec!["mcp_fx_alpha"]
@@ -347,6 +356,7 @@ mod tests {
 
         let servers = reveal
             .start_turn("scope", &skills)
+            .await
             .servers
             .keys()
             .cloned()

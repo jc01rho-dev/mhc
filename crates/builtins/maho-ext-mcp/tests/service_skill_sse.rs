@@ -102,7 +102,8 @@ async fn skill_service_uses_sse_without_discovery_and_times_out_real_catalog_req
             file_path: skill,
             base_dir: cwd.path().into(),
             ..Default::default()
-        }]);
+        }])
+        .await;
         let registry = Arc::new(HostMcpRegistry::default());
         let mut service = McpService::new(registry.clone(), 1);
         service
