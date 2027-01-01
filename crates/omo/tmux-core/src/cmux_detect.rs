@@ -9,7 +9,7 @@ use crate::env_source::{EnvSource, ProcessEnv, is_set};
 pub fn is_cmux_compat_environment(environment: &dyn EnvSource) -> bool {
     let tmux = environment.var("TMUX");
     let tmux = tmux.as_deref();
-    tmux.is_some_and(|value| value.contains("cmuxterm"))
+    tmux.is_some_and(|value| value.contains("cmuxterm") || value.contains("cmux-omo"))
         || (is_set(environment.var("CMUX_SOCKET_PATH").as_deref()) && !is_set(tmux))
 }
 

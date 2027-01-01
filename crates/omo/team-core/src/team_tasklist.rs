@@ -238,16 +238,20 @@ pub fn can_claim(task: &Task, all_tasks: &[Task]) -> bool {
 }
 
 fn get_blocking_task_ids(task: &Task, all_tasks: &[Task]) -> Vec<String> {
-    task.blocked_by
-        .iter()
-        .filter(|blocker_id| {
-            all_tasks
-                .iter()
-                .find(|candidate| &candidate.id == *blocker_id)
-                .is_some_and(|blocker| blocker.status != TaskStatus::Completed)
-        })
-        .cloned()
-        .collect()
+    let mut blocking: Vec<String> = Vec::new();
+    for blocker_id in &task.blocked_by {
+        if blocking.contains(blocker_id) {
+            continue;
+        }
+        if all_tasks
+            .iter()
+            .find(|candidate| &candidate.id == blocker_id)
+            .is_some_and(|blocker| blocker.status != TaskStatus::Completed)
+        {
+            blocking.push(blocker_id.clone());
+        }
+    }
+    blocking
 }
 
 /// `claimTask`: claim a pending, unblocked task under its claim lock.

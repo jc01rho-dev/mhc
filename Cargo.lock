@@ -5129,6 +5129,7 @@ dependencies = [
  "maho-ext-api",
  "maho-ext-host",
  "maho-ext-openai-web-search",
+ "maho-ext-webfetch",
  "maho-interactive",
  "maho-test-support",
  "maho-tools",
@@ -6155,6 +6156,7 @@ dependencies = [
  "maho-model-core",
  "maho-omo-config-core",
  "maho-omo-config-resolution",
+ "maho-senpi-task",
  "maho-utils",
  "serde_json",
  "tempfile",
@@ -6435,6 +6437,7 @@ version = "0.0.0"
 dependencies = [
  "libc",
  "portable-pty",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

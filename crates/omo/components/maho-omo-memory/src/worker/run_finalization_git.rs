@@ -673,11 +673,13 @@ fn finalize(
         }
         // A run that only overran the description cap is repaired here, before the pure gate runs.
         preflight_descriptions(&worktree, base_sha, warn);
-        match memory_core::reflection::validate_completion_with_kind(
+        match memory_core::reflection::validate_completion_with_options(
             &worktree,
             base_sha,
             worktree.exec.as_ref(),
-            kind == "dream",
+            &memory_core::reflection::CompletionValidationOptions {
+                may_condense: kind == "dream",
+            },
         ) {
             CompletionValidation::Valid {
                 tip_sha,

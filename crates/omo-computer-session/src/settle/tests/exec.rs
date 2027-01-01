@@ -131,3 +131,17 @@ fn a_stop_pressed_during_the_busy_wait_refuses_and_sends_nothing() {
         control.sink.lines()
     );
 }
+
+/// The input itself may start the loading: a quiet tree under its spinner is not a settled one.
+#[test]
+fn an_indicator_the_input_started_is_reported_instead_of_settled() {
+    let mut rig = Rig::new(json!({"busy_timeline": [
+        {"t_ms": 100, "window": "101", "busy": true, "indicator": "spinner"}
+    ]}));
+    let reply = rig.click().expect("the click is sent");
+    let settle = report_settle(&reply);
+    assert_eq!(
+        (settle.outcome, settle.indicator, settle.waited_ms),
+        (SettleOutcome::Timeout, Some(BusyIndicator::Spinner), 1_000)
+    );
+}

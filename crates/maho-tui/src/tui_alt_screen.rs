@@ -423,7 +423,31 @@ struct ActiveSearch {
 
 const MAX_CACHED_OFFSCREEN_KITTY_IMAGES: usize = 16;
 const MAX_CACHED_OFFSCREEN_KITTY_TRANSMISSION_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_CACHED_OFFSCREEN_KITTY_DECODED_BYTES: u64 = 64 * 1024 * 1024;
+// A terminal on the WebAssembly Ghostty engine (Doriterm) stores 32 MiB of decoded images and drops what does not fit.
+// Half of that for the images off screen leaves the other half to the ones on it.
+const MAX_CACHED_OFFSCREEN_KITTY_DECODED_BYTES: u64 = 16 * 1024 * 1024;
+/// Times one transmission is sent again for a terminal that keeps answering that the image is gone.
+const MAX_KITTY_IMAGE_RECOVERIES: u32 = 3;
+
+/// Rows `1..=height` cleared one by one. ED 2 makes a Ghostty engine free every image left without a placement, and a
+/// full redraw of a screen with uploaded images places them by id.
+fn erase_rows(height: usize) -> String {
+    (1..=height)
+        .map(|row| format!("\x1b[{row};1H\x1b[2K"))
+        .collect()
+}
+
+/// A terminal's answer about an image it placed: `\x1b_Gi=<id>[,<controls>];<status>\x1b\\` (senpi `KITTY_IMAGE_REPLY`).
+fn parse_kitty_image_reply(data: &str) -> Option<(u32, &str)> {
+    let rest = data.strip_prefix("\x1b_Gi=")?;
+    let end = rest.find('\x1b')?;
+    if &rest[end..] != "\x1b\\" {
+        return None;
+    }
+    let (id, status) = rest[..end].split_once(';')?;
+    let id = id.split(',').next()?.parse::<u32>().ok()?;
+    Some((id, status))
+}
 
 const ENTER_ALT_SCREEN: &str = "\x1b[?1049h";
 const EXIT_ALT_SCREEN: &str = "\x1b[?1049l";
@@ -493,6 +517,13 @@ pub struct TuiAltScreen {
     /// senpi's `uploadedKittyImages` `Map`: insertion order is the eviction order, and a
     /// re-rendered image moves to the end.
     uploaded_kitty_images: Vec<(u32, CachedKittyImage)>,
+    /// Images the frames placed by id alone, with the transmission each placement relied on. Such a placement asks the
+    /// terminal to answer when it no longer holds the image (a storage limit, a full erase, a viewer attached later):
+    /// the answer sends the image again, so no terminal's retention policy can leave its rows blank.
+    placed_kitty_images: std::collections::HashMap<u32, u64>,
+    kitty_image_recoveries: std::collections::HashMap<u32, (u64, u32)>,
+    /// The next frame places every image again, so the terminal is asked about each.
+    recheck_kitty_images: bool,
     saved_capabilities: Option<crate::terminal_image::TerminalCapabilities>,
     alt_screen_active: bool,
     previous_screen: Vec<String>,
@@ -591,6 +622,9 @@ impl TuiAltScreen {
             mouse_press_moved: false,
             last_component_click: None,
             uploaded_kitty_images: Vec::new(),
+            placed_kitty_images: std::collections::HashMap::new(),
+            kitty_image_recoveries: std::collections::HashMap::new(),
+            recheck_kitty_images: false,
             saved_capabilities: None,
             alt_screen_active: false,
             previous_screen: Vec::new(),
@@ -684,7 +718,7 @@ impl TuiAltScreen {
         if let Some(screen) = self.base.exit_screen.as_mut() {
             screen.mouse.clear();
         }
-        self.uploaded_kitty_images.clear();
+        self.forget_kitty_images();
     }
 
     pub fn acquire_mouse_capture(
@@ -874,6 +908,10 @@ impl TuiAltScreen {
             });
         }
 
+        if self.recheck_kitty_images {
+            self.recheck_kitty_images = false;
+            images_need_redraw = true;
+        }
         let redraw_images = full_redraw || images_need_redraw;
         let had_uploaded_kitty_images = !self.uploaded_kitty_images.is_empty();
         let (prepared_lines, evicted_image_deletion) =
@@ -886,14 +924,14 @@ impl TuiAltScreen {
         let mut buffer = String::new();
         if full_redraw {
             self.full_redraw_count += 1;
-            let clear_images =
-                if self.image_protocol == ImageProtocol::Kitty && had_uploaded_kitty_images {
-                    DELETE_ALL_KITTY_PLACEMENTS.to_string()
-                } else {
-                    self.delete_alt_screen_kitty_images()
-                };
-            buffer.push_str(&clear_images);
-            buffer.push_str("\x1b[2J");
+            // ED 2 makes a Ghostty engine free every image left without a placement, and the rows below place them by id.
+            if self.image_protocol == ImageProtocol::Kitty && had_uploaded_kitty_images {
+                buffer.push_str(DELETE_ALL_KITTY_PLACEMENTS);
+                buffer.push_str(&erase_rows(height));
+            } else {
+                buffer.push_str(&self.delete_alt_screen_kitty_images());
+                buffer.push_str("\x1b[2J");
+            }
         } else if images_need_redraw {
             if self.image_protocol == ImageProtocol::Iterm2 {
                 buffer.push_str("\x1b[2J");
@@ -1052,7 +1090,7 @@ impl TuiAltScreen {
         self.alt_screen_active = true;
         let capabilities = crate::terminal_image::get_capabilities();
         self.image_protocol = image_stub::get_capabilities().images;
-        self.uploaded_kitty_images.clear();
+        self.forget_kitty_images();
         // iTerm2 inline images are placed relative to the scrolling main buffer; in the alternate
         // screen they break the viewport, so senpi disables them until the alt screen is left.
         if capabilities.images == Some(crate::terminal_capabilities::ImageProtocol::Iterm2) {
@@ -1925,7 +1963,21 @@ impl TuiAltScreen {
             self.last_click = None;
             return true;
         }
-        data == FOCUS_IN
+        if data == FOCUS_IN {
+            // A viewer attached again starts without the terminal's images. Placing them by id once more is a few
+            // bytes, and a terminal that lost one answers.
+            if self.image_protocol == ImageProtocol::Kitty
+                && self
+                    .previous_screen
+                    .iter()
+                    .any(|line| image_stub::is_image_line(line))
+            {
+                self.recheck_kitty_images = true;
+                self.base.request_render(false, 0);
+            }
+            return true;
+        }
+        false
     }
 
     /// Registered via `TuiBase::add_input_listener` (senpi's `handleViewportInput` mouse half,
@@ -3009,8 +3061,14 @@ impl TuiAltScreen {
                 if cached_image.is_some_and(|cached| {
                     cached.transmission_generation == placement.transmission_generation
                 }) {
-                    placement.replacement_line
+                    self.placed_kitty_images
+                        .insert(placement.image_id, placement.transmission_generation);
+                    // A fullscreen placement by id asks the terminal to answer when the image is gone (q=1).
+                    placement
+                        .replacement_line
+                        .replace("\x1b_Ga=p,q=2,", "\x1b_Ga=p,q=1,")
                 } else {
+                    self.placed_kitty_images.remove(&placement.image_id);
                     line.clone()
                 }
             })
@@ -3043,12 +3101,56 @@ impl TuiAltScreen {
                 continue;
             }
             evicted_image_deletion.push_str(&image_stub::delete_kitty_image(image_id));
-            self.uploaded_kitty_images.remove(index);
+            self.forget_kitty_image(image_id);
             offscreen_count -= 1;
             offscreen_transmission_bytes -= cached.transmission_bytes;
             offscreen_decoded_bytes -= cached.estimated_decoded_bytes;
         }
         (lines, evicted_image_deletion)
+    }
+
+    fn forget_kitty_image(&mut self, image_id: u32) {
+        self.uploaded_kitty_images.retain(|(id, _)| *id != image_id);
+        self.placed_kitty_images.remove(&image_id);
+        self.kitty_image_recoveries.remove(&image_id);
+    }
+
+    fn forget_kitty_images(&mut self) {
+        self.uploaded_kitty_images.clear();
+        self.placed_kitty_images.clear();
+        self.kitty_image_recoveries.clear();
+        self.recheck_kitty_images = false;
+    }
+
+    /// A terminal's reply about an image this screen placed; true when it is not input.
+    fn consume_image_reply(&mut self, data: &str) -> bool {
+        let Some((image_id, status)) = parse_kitty_image_reply(data) else {
+            return false;
+        };
+        let Some(generation) = self.placed_kitty_images.get(&image_id).copied() else {
+            // An answer about an image is never input, also a late one for an image already sent again or forgotten.
+            return true;
+        };
+        if status == "OK" {
+            return true;
+        }
+        self.placed_kitty_images.remove(&image_id);
+        let count = match self.kitty_image_recoveries.get(&image_id) {
+            Some((earlier_generation, earlier_count)) if *earlier_generation == generation => {
+                *earlier_count + 1
+            }
+            _ => 1,
+        };
+        self.kitty_image_recoveries
+            .insert(image_id, (generation, count));
+        // A terminal that never keeps this image is not sent it on every frame.
+        if count > MAX_KITTY_IMAGE_RECOVERIES {
+            return true;
+        }
+        self.uploaded_kitty_images.retain(|(id, _)| *id != image_id);
+        self.recheck_kitty_images = true;
+        self.base.request_render(false, 0);
+        true
     }
 
     /// senpi's `shouldDeferViewportInputToOverlay`: a focused overlay other than the find bar
@@ -3088,6 +3190,9 @@ impl TuiAltScreen {
         is_key_release: bool,
         focus_captures: bool,
     ) -> bool {
+        if self.consume_image_reply(data) {
+            return true;
+        }
         if self.handle_focus_input(data) {
             return true;
         }

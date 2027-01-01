@@ -9,7 +9,10 @@ use maho_ext_api::{
 };
 use maho_ext_permission_system::{PermissionSystem, cli::parse_permission_flag_entries};
 use serde_json::json;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
 
 #[test]
 fn registers_policy_flags_and_lifecycle() {
@@ -87,12 +90,19 @@ impl ModelRegistry for TestModels {
 struct TestUi {
     /// Every notification, in order.
     notices: Mutex<Vec<(String, NotificationType)>>,
-    /// Runs while a permission prompt is open, which is then answered "Allow once"; unset dismisses the prompt.
+    /// Runs while a permission prompt is open, which is then answered "Allow once"; unset answers `answer`.
     on_select: Mutex<Option<Box<dyn Fn() + Send>>>,
+    /// The choice a prompt gets when `on_select` is unset.
+    answer: Mutex<Option<String>>,
+    /// How many prompts reached `select`.
+    prompts: AtomicUsize,
 }
 impl TestUi {
     fn notices(&self) -> Vec<(String, NotificationType)> {
         self.notices.lock().expect("notices").clone()
+    }
+    fn prompts(&self) -> usize {
+        self.prompts.load(Ordering::SeqCst)
     }
 }
 impl ExtensionUi for TestUi {
@@ -102,15 +112,14 @@ impl ExtensionUi for TestUi {
         _: &'a [String],
         _: ExtensionUiDialogOptions,
     ) -> UiFuture<'a, Option<String>> {
-        let answer = self
-            .on_select
-            .lock()
-            .expect("on select")
-            .as_ref()
-            .map(|run| {
+        self.prompts.fetch_add(1, Ordering::SeqCst);
+        let answer = match self.on_select.lock().expect("on select").as_ref() {
+            Some(run) => {
                 run();
-                "Allow once".to_owned()
-            });
+                Some("Allow once".to_owned())
+            }
+            None => self.answer.lock().expect("answer").clone(),
+        };
         Box::pin(async move { answer })
     }
     fn confirm<'a>(
@@ -985,6 +994,49 @@ async fn a_warning_only_file_does_not_block_tool_calls() {
     session.start().await.expect("warnings are not failures");
     assert!(session.preset().is_some());
     assert_eq!(session.call_write().await, None);
+}
+
+/// senpi#8870: an "Always" answer the store does not hold carries over a reload of the same
+/// session, and another session starting on the same extension does not inherit it.
+#[tokio::test]
+async fn a_session_answer_carries_over_a_reload_of_the_same_session_only() {
+    let project = tempfile::tempdir().expect("project");
+    let ui = Arc::new(TestUi::default());
+    *ui.answer.lock().expect("answer") = Some("Allow always".into());
+    let session = Arc::new(TestSession("reload-session".into()));
+    let ctx = context_with_ui(ui.clone(), session, project.path());
+    let (api, ui, ctx) = start_in(ctx, ui, &[("permission-preset", "ask")]).await;
+    let allowed = tool_call(&api, &ctx, "bash", json!({"command": "git commit"})).await;
+    assert_eq!(block_reason(allowed), None);
+    assert_eq!(ui.prompts(), 1);
+    let start = api.registered.handlers[&EventKind::SessionStart][0].clone();
+    let reload = || {
+        ExtensionEvent::SessionStart(maho_ext_api::SessionStartEvent {
+            sizes_only: false,
+            reason: maho_ext_api::SessionReason::Reload,
+            initial_model_provenance: None,
+            previous_session_file: None,
+            attended: None,
+        })
+    };
+    let mut event = reload();
+    start(&mut event, &ctx).await.expect("reload");
+    let kept = tool_call(&api, &ctx, "bash", json!({"command": "git commit --amend"})).await;
+    assert_eq!(block_reason(kept), None);
+    assert_eq!(ui.prompts(), 1, "the same session keeps its answer");
+    let other_session = Arc::new(TestSession("other-session".into()));
+    let other_ctx = context_with_ui(ui.clone(), other_session, project.path());
+    let mut other = reload();
+    start(&mut other, &other_ctx).await.expect("other session");
+    let asked = tool_call(
+        &api,
+        &other_ctx,
+        "bash",
+        json!({"command": "git commit --amend"}),
+    )
+    .await;
+    assert_eq!(block_reason(asked), None);
+    assert_eq!(ui.prompts(), 2, "another session asks for its own answer");
 }
 
 /// Registers the permission extension with `flags` and runs its `session_start` in a TUI

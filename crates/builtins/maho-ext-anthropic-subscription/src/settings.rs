@@ -28,8 +28,12 @@ fn parse(value: &Value) -> Map<String, Value> {
     };
     for (key, value) in object {
         let valid = match key.as_str() {
-            "enabled" | "appendSystemPrompt" | "strictMcpConfig" | "accountFallback"
-            | "claudeAiConnectors" => value.is_boolean(),
+            "enabled"
+            | "appendSystemPrompt"
+            | "strictMcpConfig"
+            | "accountFallback"
+            | "claudeAiConnectors"
+            | "weeklyResetTieBreak" => value.is_boolean(),
             "systemPromptFile" | "pinnedAccount" => value.as_str().is_some_and(|s| !s.is_empty()),
             // senpi row 161: `contextFiles.agentDirOnly` gates the user setting source and the home
             // AGENTS.md in this extension's turns, so the parsed provider settings must carry it.
@@ -236,6 +240,15 @@ pub fn account_fallback(settings: &ProviderSettings) -> bool {
         .get("accountFallback")
         .and_then(Value::as_bool)
         .unwrap_or(true)
+}
+/// `weeklyResetTieBreak` (senpi#6824): break new-session weekly-usage ties toward capacity that resets within
+/// 24 hours. Defaults to false.
+pub fn weekly_reset_tie_break(settings: &ProviderSettings) -> bool {
+    settings
+        .values
+        .get("weeklyResetTieBreak")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 const ACCOUNT_STRATEGY_FIELD: &str = "anthropicSubscriptionProvider.accountStrategy";
 /// `accountStrategy` (omo#10146): how a new session picks its account; absent means cache-affine. A value other than
@@ -500,6 +513,25 @@ mod tests {
         assert_eq!(trusted.values["tokenInjection"], "ambient");
         assert_eq!(trusted.values["enabled"], false);
     }
+    #[test]
+    fn weekly_reset_tie_break_is_opt_in_and_obeys_project_precedence() {
+        assert!(!weekly_reset_tie_break(&load(
+            &json!({}),
+            &json!({}),
+            &BTreeMap::new()
+        )));
+        assert!(weekly_reset_tie_break(&load(
+            &json!({"anthropicSubscriptionProvider":{"weeklyResetTieBreak":true}}),
+            &json!({}),
+            &BTreeMap::new()
+        )));
+        assert!(!weekly_reset_tie_break(&load(
+            &json!({"anthropicSubscriptionProvider":{"weeklyResetTieBreak":true}}),
+            &json!({"anthropicSubscriptionProvider":{"weeklyResetTieBreak":false}}),
+            &BTreeMap::new()
+        )));
+    }
+
     #[test]
     fn account_fallback_and_resume_mode_source_follow_layer_precedence() {
         assert!(account_fallback(&load(

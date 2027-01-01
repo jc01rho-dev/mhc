@@ -65,7 +65,7 @@ fn transform_results(
         })
         .collect()
 }
-pub fn prune_tool_results(messages: &[Value], window: u64, budget_ratio: f64) -> Vec<Value> {
+fn prune_tool_results(messages: &[Value], window: u64, budget_ratio: f64) -> Vec<Value> {
     transform_results(messages, |results| {
         pre_prune_tool_outputs_to_budget(results, (window as f64 * budget_ratio).floor() as usize)
     })

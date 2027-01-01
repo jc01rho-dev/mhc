@@ -237,3 +237,25 @@ fn a_value_resolved_through_the_resolver_is_redacted() {
     assert!(!text.contains(&value), "{text}");
     assert!(text.contains("provider rejected key [redacted]"), "{text}");
 }
+
+#[test]
+fn watch_limit_reached_logs_the_warning_event() {
+    let root = tempfile::tempdir().unwrap();
+    let mut logger = ConfigReloadLogger::new(root.path(), None).unwrap();
+    logger.log(
+        LogLevel::Warn,
+        LogEvent::WatchLimitReached {
+            path: "/workspace/settings.json",
+            message: "ENOSPC: OS file watch limit reached.",
+        },
+    );
+    let entry: serde_json::Value = serde_json::from_str(
+        fs::read_to_string(root.path().join("logs/config-reload.log"))
+            .unwrap()
+            .trim(),
+    )
+    .unwrap();
+    assert_eq!(entry["level"], "warn");
+    assert_eq!(entry["event"], "watch_limit_reached");
+    assert_eq!(entry["path"], "/workspace/settings.json");
+}
