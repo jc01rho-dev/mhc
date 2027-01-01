@@ -263,6 +263,7 @@ pub fn tool_call(id: &str, name: &str, arguments: Value) -> ContentBlock {
         error_message: None,
         thought_signature: None,
         namespace: None,
+        open_ai_completions_google_thought_signature: None,
     })
 }
 
