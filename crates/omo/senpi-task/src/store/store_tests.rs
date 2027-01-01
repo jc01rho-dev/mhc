@@ -64,6 +64,65 @@ fn a_task_commit_wakes_only_its_own_waiter() {
     assert_eq!(store.task_change_seq("st_00000001"), first_seq);
 }
 
+/// A store-wide wake that happened before a waiter captured its baseline must not wake it at once.
+#[test]
+fn a_past_wake_all_does_not_wake_a_new_waiter() {
+    let root = project();
+    let store = store_for(root.path());
+    let record = base_record("st_00000001");
+    store.save(&record).expect("save");
+    let earlier = store.task_change_seq(&record.task_id);
+    store.wake_all_task_changes();
+    let since = store.task_change_seq(&record.task_id);
+    assert!(since > earlier);
+    assert!(!store.wait_task_change(&record.task_id, since, std::time::Duration::from_millis(50)));
+    let fresh = base_record("st_00000002");
+    store.save(&fresh).expect("fresh save");
+    let fresh_since = store.task_change_seq(&fresh.task_id);
+    assert!(!store.wait_task_change(
+        &fresh.task_id,
+        fresh_since,
+        std::time::Duration::from_millis(50)
+    ));
+    store
+        .mutate(&record.task_id, |record| TaskRecord {
+            name: Some("renamed".into()),
+            ..record.clone()
+        })
+        .expect("commit");
+    assert!(store.wait_task_change(&record.task_id, since, std::time::Duration::from_millis(50)));
+    let before_wake = store.task_change_seq(&record.task_id);
+    store.wake_all_task_changes();
+    assert!(store.wait_task_change(
+        &record.task_id,
+        before_wake,
+        std::time::Duration::from_millis(50)
+    ));
+}
+
+/// Forgetting another task is not a change to this task's waiter, even when a raw 0 is passed.
+#[test]
+fn an_unrelated_forget_does_not_wake_another_task_waiter() {
+    let root = project();
+    let store = store_for(root.path());
+    let target = base_record("st_00000001");
+    let other = base_record("st_00000002");
+    store.save(&target).expect("target");
+    store.save(&other).expect("other");
+    let _ = store.task_change_seq(&other.task_id);
+    store.remove(&other.task_id).expect("remove");
+    let since = store.task_change_seq(&target.task_id);
+    assert!(!store.wait_task_change(&target.task_id, since, std::time::Duration::from_millis(50)));
+    assert!(!store.wait_task_change("st_00000003", 0, std::time::Duration::from_millis(50)));
+    store
+        .mutate(&target.task_id, |record| TaskRecord {
+            name: Some("renamed".into()),
+            ..record.clone()
+        })
+        .expect("commit");
+    assert!(store.wait_task_change(&target.task_id, since, std::time::Duration::from_millis(50)));
+}
+
 /// The exit confirmation parks on the task's own commit instead of sleeping out its window, so a
 /// committed record ends the wait at once. The deadline here is far longer than the test may take.
 #[test]
@@ -133,7 +192,7 @@ fn removing_a_task_drops_its_commit_signal() {
     let store = store_for(root.path());
     let record = base_record("st_00000001");
     store.save(&record).expect("save");
-    assert_eq!(store.task_change_seq(&record.task_id), 0);
+    assert_eq!(store.task_change_seq(&record.task_id), 1);
     assert!(store.waits_on(&record.task_id));
     store.remove(&record.task_id).expect("remove");
     assert!(!store.waits_on(&record.task_id));

@@ -1155,3 +1155,61 @@ fn given_a_completed_isolated_task_without_a_merge_result_when_its_child_starts_
     assert_eq!(after.status, before.status);
     assert_eq!(after.notification.run_epoch, before.notification.run_epoch);
 }
+
+#[test]
+fn given_a_running_settling_isolated_task_when_its_child_starts_a_run_by_itself_then_the_run_is_refused()
+ {
+    let harness = default_manager();
+    let task = started(harness.manager.start(&base_spec()));
+    let handle = harness.in_process.wait_handle(&task.task_id);
+    wait_until("subscribed", || handle.subscribe_count() > 0);
+    mark_pending_isolation(&harness, &task.task_id);
+    harness
+        .manager
+        .set_isolation_settling_for_test(&task.task_id, true);
+    let before = harness
+        .store
+        .load(&task.task_id)
+        .expect("load")
+        .expect("record");
+    assert_eq!(before.status, TaskStatus::Running);
+
+    handle.publish_self_resumed();
+
+    let after = wait_self_resume_refusal(&harness, &task.task_id);
+    assert_eq!(after.status, TaskStatus::Running);
+    assert_eq!(after.notification.run_epoch, before.notification.run_epoch);
+    harness
+        .manager
+        .set_isolation_settling_for_test(&task.task_id, false);
+}
+
+#[test]
+fn given_a_running_isolated_task_with_a_merge_result_when_its_child_starts_a_run_by_itself_then_the_run_is_refused()
+ {
+    let harness = default_manager();
+    let task = started(harness.manager.start(&base_spec()));
+    let handle = harness.in_process.wait_handle(&task.task_id);
+    wait_until("subscribed", || handle.subscribe_count() > 0);
+    harness
+        .store
+        .mutate(&task.task_id, |fresh: &crate::state::TaskRecord| {
+            crate::state::TaskRecord {
+                isolation: Some(applied_isolation_record()),
+                ..fresh.clone()
+            }
+        })
+        .expect("isolation");
+    let before = harness
+        .store
+        .load(&task.task_id)
+        .expect("load")
+        .expect("record");
+    assert_eq!(before.status, TaskStatus::Running);
+
+    handle.publish_self_resumed();
+
+    let after = wait_self_resume_refusal(&harness, &task.task_id);
+    assert_eq!(after.status, TaskStatus::Running);
+    assert_eq!(after.notification.run_epoch, before.notification.run_epoch);
+}

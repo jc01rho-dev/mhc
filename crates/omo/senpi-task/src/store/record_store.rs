@@ -151,12 +151,24 @@ pub struct TaskRecordStore {
 
 /// The commit versions of tasks with waiters plus store-wide wake/forget versions; one condvar
 /// wakes every parked waiter and each predicate rechecks its own task or the store versions.
-#[derive(Default)]
 struct TaskChangeState {
     sequences: std::collections::HashMap<String, u64>,
     version: u64,
     wake_all_version: u64,
     last_forget_version: u64,
+}
+
+impl Default for TaskChangeState {
+    fn default() -> Self {
+        Self {
+            sequences: std::collections::HashMap::new(),
+            // A captured baseline is always >= 1, so a raw 0 passed to wait_task_change is
+            // distinguishable from a token returned by task_change_seq.
+            version: 1,
+            wake_all_version: 0,
+            last_forget_version: 0,
+        }
+    }
 }
 
 type TaskChangeSignal = std::sync::Arc<(std::sync::Mutex<TaskChangeState>, std::sync::Condvar)>;
@@ -317,7 +329,16 @@ impl TaskRecordStore {
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *state.sequences.entry(task_id.to_string()).or_default()
+        let current = state.version;
+        let baseline = state.wake_all_version.max(state.last_forget_version);
+        let version = state
+            .sequences
+            .entry(task_id.to_string())
+            .or_insert(current);
+        if *version < baseline {
+            *version = baseline;
+        }
+        *version
     }
 
     /// Parks until `task_id` commits past `since`, every waiter is woken, the task is forgotten,
@@ -333,12 +354,15 @@ impl TaskRecordStore {
         let mut state = lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A raw 0 has no captured baseline: start waiting from the store's current version so a
+        // wake/forget that already happened does not wake a waiter that has not parked yet.
+        let since = if since == 0 { state.version } else { since };
         if state.wake_all_version > since
             || (!state.sequences.contains_key(task_id) && state.last_forget_version > since)
         {
             return true;
         }
-        state.sequences.entry(task_id.to_string()).or_default();
+        state.sequences.entry(task_id.to_string()).or_insert(since);
         let changed = |state: &TaskChangeState| {
             state.wake_all_version > since
                 || match state.sequences.get(task_id) {
@@ -363,24 +387,20 @@ impl TaskRecordStore {
         condvar.notify_all();
     }
 
-    #[cfg(test)]
-    pub(crate) fn has_task_change_waiter(&self, task_id: &str) -> bool {
-        self.task_changes
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .sequences
-            .contains_key(task_id)
-    }
-
-    fn notify_task_change(&self, task_id: &str) {
-        // Only tasks with a parked waiter own a sequence; an ordinary write must not grow the map.
+    fn notify_task_change(&self, task_id: &str, advance_version: bool) {
+        // Only tasks with a parked waiter own a sequence; an ordinary write must not grow the map,
+        // but a committed write advances the store version so a baseline captured afterwards is
+        // never older than an event that already happened.
         let (lock, condvar) = &*self.task_changes;
         let mut state = lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.sequences.contains_key(task_id) {
-            state.version = state.version.saturating_add(1);
+        let waiting = state.sequences.contains_key(task_id);
+        if !waiting && !advance_version {
+            return;
+        }
+        state.version = state.version.saturating_add(1);
+        if waiting {
             let version = state.version;
             state.sequences.insert(task_id.to_string(), version);
             condvar.notify_all();
@@ -388,7 +408,7 @@ impl TaskRecordStore {
     }
 
     fn notify_write(&self, record: &TaskRecord, previous_status: Option<TaskStatus>) {
-        self.notify_task_change(&record.task_id);
+        self.notify_task_change(&record.task_id, previous_status.is_some());
         let listener = self
             .write_listener
             .lock()

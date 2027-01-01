@@ -351,9 +351,7 @@ fn given_a_same_rung_retry_pause_when_the_task_is_cancelled_then_the_wait_wakes_
         RunnerFailureKind::ChildTurnFailed,
         "unknown provider for model vendor-a/primary-model",
     );
-    wait_until("same-rung retry wait", || {
-        harness.store.has_task_change_waiter(&task_id)
-    });
+    wait_until("same-rung retry wait", || harness.store.waits_on(&task_id));
     harness
         .manager
         .cancel_task(
@@ -390,9 +388,7 @@ fn given_a_same_rung_retry_pause_when_the_manager_shuts_down_then_the_wait_wakes
         RunnerFailureKind::ChildTurnFailed,
         "unknown provider for model vendor-a/primary-model",
     );
-    wait_until("same-rung retry wait", || {
-        harness.store.has_task_change_waiter(&task_id)
-    });
+    wait_until("same-rung retry wait", || harness.store.waits_on(&task_id));
     harness.manager.begin_shutdown(false);
     wait_until("outcome watcher finished", || {
         harness.manager.processed_outcomes() > before

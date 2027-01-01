@@ -2161,6 +2161,13 @@ impl TaskManager {
         self.inner.announce_self_resumed(task_id);
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_isolation_settling_for_test(&self, task_id: &str, settling: bool) {
+        self.inner
+            .isolation
+            .set_settling_for_test(task_id, settling);
+    }
+
     /// `listener` runs after the settled task `task_id` reopened itself with a turn it started on its
     /// own, so an owner that folded the earlier outcome can watch the task for this run's end.
     pub fn subscribe_self_resumed(
@@ -5467,7 +5474,29 @@ impl Inner {
             let Some(record) = inner.try_load(&resumed_id) else {
                 return;
             };
+            // Its checkout can be closed while the record still says Running: an isolated merge keeps
+            // the task settling until `merge_result` is stored (#17825). Check before the terminal-only
+            // reopen path so a self-started run cannot write into a checkout that is being closed.
+            let settling = inner.isolation.settling(&resumed_id);
+            let mut record = if !settling
+                && record
+                    .isolation
+                    .as_ref()
+                    .is_some_and(|isolation| isolation.merge_result.is_none())
+            {
+                inner.try_load(&resumed_id).unwrap_or(record)
+            } else {
+                record
+            };
             if !record.status.is_terminal() {
+                if closed_isolation_denial(&record, settling).is_some() {
+                    refuse_self_resumed_turn(
+                        &inner,
+                        &resumed_id,
+                        "isolated_not_revivable",
+                        "retire",
+                    );
+                }
                 return;
             }
             // The owner decides before the record reopens whether this turn may run at all (#11381).
@@ -5518,17 +5547,6 @@ impl Inner {
                 }
             }
             // Its checkout is closed: what this run writes would be lost under a record that says it was applied (#17825).
-            let settling = inner.isolation.settling(&resumed_id);
-            let mut record = if !settling
-                && record
-                    .isolation
-                    .as_ref()
-                    .is_some_and(|isolation| isolation.merge_result.is_none())
-            {
-                inner.try_load(&resumed_id).unwrap_or(record)
-            } else {
-                record
-            };
             if !retire && closed_isolation_denial(&record, settling).is_some() {
                 refuse_self_resumed_turn(&inner, &resumed_id, "isolated_not_revivable", "retire");
                 return;
