@@ -2407,12 +2407,32 @@ async fn a_deadline_stop_replaces_the_working_status_until_the_next_run() {
 }
 
 /// senpi#10036: a working tip yields its rows when it would take the last two reply rows above the
-/// default dock in a regular pane, and returns when the pane is tall enough again.
+/// default dock in a regular pane, and returns when the pane is tall enough again. A fullscreen
+/// renderer keeps the tip even in a short pane.
 #[tokio::test]
 async fn a_working_tip_yields_the_last_reply_rows_in_a_short_pane() {
+    use maho_interactive::tui_renderer::{InteractiveTuiOptions, TuiMode, create_interactive_tui};
     use maho_tui::{tui::Component, utils::strip_terminal_sequences};
     let (mut mode, _directory) = native_mode();
+    let theme = maho_interactive::theme::Theme::builtin(
+        "dark",
+        maho_interactive::theme::ColorMode::Truecolor,
+    )
+    .expect("theme");
+    let mount = |mode: &mut maho_interactive::interactive_mode::InteractiveMode,
+                 tui_mode: TuiMode| {
+        let renderer = std::rc::Rc::new(std::cell::RefCell::new(create_interactive_tui(
+            InteractiveTuiOptions {
+                tui_mode,
+                show_hardware_cursor: false,
+                bottom_shortcut: String::new(),
+            },
+            theme.clone(),
+        )));
+        mode.set_mounted_renderer(renderer);
+    };
     mode.handle_event(&maho_agent::types::AgentEvent::AgentStart);
+    mount(&mut mode, TuiMode::Regular);
     mode.set_terminal_dimensions(120, 40);
     let tall = strip_terminal_sequences(&mode.render(120).join("\n"));
     assert!(
@@ -2436,6 +2456,14 @@ async fn a_working_tip_yields_the_last_reply_rows_in_a_short_pane() {
     assert!(
         tall_again.contains("Tip: "),
         "the tip returns when the pane grows: {tall_again}"
+    );
+
+    mount(&mut mode, TuiMode::Fullscreen);
+    mode.set_terminal_dimensions(120, 8);
+    let fullscreen_short = strip_terminal_sequences(&mode.render(120).join("\n"));
+    assert!(
+        fullscreen_short.contains("Tip: "),
+        "a fullscreen renderer keeps the working tip in a short pane: {fullscreen_short}"
     );
 }
 

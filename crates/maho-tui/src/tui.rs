@@ -4531,13 +4531,14 @@ impl TuiBase {
                 let viewport_top = new_lines.len().saturating_sub(height);
                 // A smaller terminal cuts the rows under the cursor first and scrolls only as far as
                 // the cursor needs, so the repaint starts at the row the terminal's own top is now:
-                // the rows above it are written on their way up (senpi#9898).
+                // the rows above it are written on their way up (senpi#9898). A taller window is
+                // painted as before.
                 let first_row = if (height as i64) < previous_height {
-                    viewport_top.min(
+                    Some(viewport_top.min(
                         previous_viewport_top.max((hardware_cursor_row + 1).saturating_sub(height)),
-                    )
+                    ))
                 } else {
-                    viewport_top
+                    None
                 };
                 if let Err((new_lines, raw_lines)) = self.render_mux_viewport_repaint(
                     terminal,
@@ -4548,7 +4549,7 @@ impl TuiBase {
                     height,
                     Some(viewport_top),
                     RepaintHome::Relative,
-                    Some(first_row),
+                    first_row,
                 ) {
                     self.full_render(
                         terminal, new_lines, raw_lines, cursor_pos, width, height, true, false,
@@ -5425,7 +5426,12 @@ impl TuiBase {
             }
         }
         let live_from = start.unwrap_or(self.mux_live_start);
-        let first = first_row.unwrap_or_else(|| start.unwrap_or(viewport_top).min(viewport_top));
+        // A first row ahead of `viewport_top` only adds rows; the tmux reflow start still decides
+        // the earliest row written.
+        let first = start
+            .unwrap_or(viewport_top)
+            .min(first_row.unwrap_or(viewport_top))
+            .min(viewport_top);
         for index in first..(viewport_top + height) {
             if index > first {
                 buffer += "\r\n";

@@ -1836,7 +1836,11 @@ impl InteractiveMode {
             .as_ref()
             .and_then(std::rc::Weak::upgrade)
             .is_none_or(|renderer| match renderer.try_borrow() {
-                Ok(renderer) => renderer.is_regular(),
+                Ok(renderer) => {
+                    let regular = renderer.is_regular();
+                    self.mounted_regular.set(regular);
+                    regular
+                }
                 Err(_) => self.mounted_regular.get(),
             })
     }

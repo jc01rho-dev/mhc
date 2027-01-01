@@ -150,9 +150,10 @@ mod tests {
 
     #[test]
     fn refuses_a_frame_whose_viewport_advances_less_than_the_inserted_rows() {
-        // A frame shorter than the screen grows by two rows: the viewport top can only advance one, so
-        // scrolling by two would push the old live area into the scrollback below its own footer (#9985).
-        let previous = lines(&["a", "b", "c"]);
+        // A frame shorter than the screen (with its footer) grows by two rows: the viewport top can
+        // only advance one, so scrolling by two would push the old live area into the scrollback
+        // below its own footer (#9985).
+        let previous = lines(&["a", "b", "footer"]);
         let next = lines(&["a", "b", "c", "d", "footer"]);
         assert_eq!(
             plan_viewport_insert_scroll(&previous, &next, 0, 4, 2, 3),
