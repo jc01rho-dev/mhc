@@ -766,6 +766,8 @@ pub struct ModelRuntime {
     extensions: Arc<RwLock<IndexMap<String, ProviderConfigInput>>>,
     errors: Arc<RwLock<IndexMap<String, String>>>,
     models_path: Option<PathBuf>,
+    /// What routes stated they take when they refused a request (senpi#10143).
+    route_input_limits: Arc<crate::route_input_limits::RouteInputLimits>,
     pub credentials: Arc<crate::auth_storage::AuthStorage>,
     availability: Arc<RwLock<AvailabilityState>>,
     /// senpi `credentialOperations`: login/logout/runtime-key changes run one at a time per provider.
@@ -900,6 +902,13 @@ impl ModelRuntime {
         let model_network_enabled =
             model_network_allowed(options.allow_model_network, &crate::config::current_env());
         let model_refresh_timeout_ms = options.model_refresh_timeout_ms.unwrap_or(15_000);
+        let route_input_limits = Arc::new(crate::route_input_limits::RouteInputLimits::new(
+            options
+                .models_path
+                .as_deref()
+                .and_then(std::path::Path::parent)
+                .map(|dir| dir.join("route-input-limits.json")),
+        ));
         let runtime = Self {
             models: create_models(Some(CreateModelsOptions {
                 auth: Some(Arc::new(auth)),
@@ -911,6 +920,7 @@ impl ModelRuntime {
             extensions,
             errors: Arc::new(RwLock::new(IndexMap::new())),
             models_path: options.models_path,
+            route_input_limits,
             credentials,
             credential_operations: Arc::new(
                 std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -1109,8 +1119,16 @@ impl ModelRuntime {
     fn availability_state(&self) -> std::sync::RwLockWriteGuard<'_, AvailabilityState> {
         self.availability.write().unwrap_or_else(|p| p.into_inner())
     }
+    /// Every composed model, each with the window its route takes.
+    fn current_models(&self) -> Vec<Model> {
+        let mut models = self.models.get_models(None);
+        for model in &mut models {
+            self.route_input_limits.apply(model);
+        }
+        models
+    }
     fn update_model_snapshot(&self) {
-        let all = self.models.get_models(None);
+        let all = self.current_models();
         let mut guard = self.availability_state();
         let snapshot = &mut guard.snapshot;
         snapshot.available = all
@@ -1236,10 +1254,13 @@ impl ModelRuntime {
             (provider_seq, guard.error_seq)
         };
         let result = async {
-            let available = self
+            let mut available = self
                 .models
                 .get_available(Some(provider_id), Some(signal.clone()))
                 .await?;
+            for model in &mut available {
+                self.route_input_limits.apply(model);
+            }
             let auth = self
                 .check_auth(
                     provider_id,
@@ -1252,7 +1273,7 @@ impl ModelRuntime {
                 .throw_if_aborted()
                 .map_err(|reason| ModelsError::new(ModelsErrorCode::Auth, reason.message))?;
             let credential = self.credentials.get(provider_id);
-            let all = self.models.get_models(None);
+            let all = self.current_models();
             let mut guard = self.availability_state();
             if guard.provider_seq.get(provider_id) != Some(&provider_seq) {
                 return Ok(());
@@ -1344,10 +1365,22 @@ impl ModelRuntime {
         warnings
     }
     pub fn get_models(&self, provider: Option<&str>) -> Vec<Model> {
-        self.models.get_models(provider)
+        let mut models = self.models.get_models(provider);
+        for model in &mut models {
+            self.route_input_limits.apply(model);
+        }
+        models
     }
     pub fn get_model(&self, provider: &str, id: &str) -> Option<Model> {
-        self.models.get_model(&normalize_provider_id(provider), id)
+        let mut model = self
+            .models
+            .get_model(&normalize_provider_id(provider), id)?;
+        self.route_input_limits.apply(&mut model);
+        Some(model)
+    }
+    /// senpi `ModelRuntime.routeInputLimits`: input limits that routes stated when they refused a request.
+    pub fn route_input_limits(&self) -> &Arc<crate::route_input_limits::RouteInputLimits> {
+        &self.route_input_limits
     }
     pub fn get_provider(&self, id: &str) -> Option<Arc<dyn Provider>> {
         self.models.get_provider(&normalize_provider_id(id))
@@ -4576,12 +4609,16 @@ mod tests {
                 )
                 .expect("set");
         }
-        // The clock is paused, so it jumps to the deadline.
-        let (models, _) = runtime
-            .models
-            .get_available_with_auth(None, None)
-            .await
-            .expect("the list does not fail");
+        // The paused clock does not jump by itself on Windows: tokio reads the output of a child on
+        // a blocking thread there, and waits for it. So the test moves the clock to the deadline.
+        let mut list = std::pin::pin!(runtime.models.get_available_with_auth(None, None));
+        let (models, _) = loop {
+            tokio::select! {
+                biased;
+                list = &mut list => break list.expect("the list does not fail"),
+                () = tokio::time::advance(std::time::Duration::from_secs(1)) => {}
+            }
+        };
         let models: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
         assert_eq!(models, ["two"]);
         assert!(runtime.get_auth("works").await.expect("resolve").is_some());

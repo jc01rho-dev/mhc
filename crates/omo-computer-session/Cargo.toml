@@ -11,6 +11,7 @@ crate-type = ["rlib"]
 [dependencies]
 omo-computer-core = { package = "maho-omo-computer-core", path = "../omo-computer-core" }
 omo-computer-safety = { package = "maho-omo-computer-safety", path = "../omo-computer-safety" }
+schemars = "=1.2.2"
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["preserve_order"] }
 sha2.workspace = true

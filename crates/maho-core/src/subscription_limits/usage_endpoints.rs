@@ -50,12 +50,14 @@ pub struct UsageReading {
     pub plan: Option<String>,
 }
 
-/// A refused usage request: the status and how long the endpoint asked to be left alone.
+/// A refused usage request: the status, how long the endpoint asked to be left alone, and the
+/// reason it names (`error.code` of its body).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("HTTP {status}")]
 pub struct UsageHttpError {
     pub status: u16,
     pub retry_after_ms: Option<i64>,
+    pub code: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -102,10 +104,14 @@ pub fn fetch_usage_json() -> UsageFetch {
                 let header = response
                     .headers()
                     .get("retry-after")
-                    .and_then(|value| value.to_str().ok());
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned);
+                let wait = retry_after_ms(header.as_deref(), now_ms());
+                let code = refusal_code(response).await;
                 return Err(UsageHttpError {
                     status: status.as_u16(),
-                    retry_after_ms: retry_after_ms(header, now_ms()),
+                    retry_after_ms: wait,
+                    code,
                 }
                 .into());
             }
@@ -115,6 +121,12 @@ pub fn fetch_usage_json() -> UsageFetch {
                 .map_err(|error| UsageError::Other(error.to_string()))
         })
     })
+}
+
+/// `error.code` of a refusal's body; a body that is no JSON, or doesn't arrive, names none.
+async fn refusal_code(response: reqwest::Response) -> Option<String> {
+    let body = response.json::<Value>().await.ok()?;
+    body.get("error")?.get("code")?.as_str().map(str::to_owned)
 }
 
 fn now_ms() -> i64 {

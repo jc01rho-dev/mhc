@@ -91,6 +91,12 @@ impl ExtensionUi for LifecycleUi {
         }
         self.inner.supports_secret_input()
     }
+    fn single_dialog(&self) -> bool {
+        if self.runtime.assert_active().is_err() {
+            return false;
+        }
+        self.inner.single_dialog()
+    }
     fn input_secret<'a>(
         &'a self,
         title: &'a str,
@@ -319,6 +325,10 @@ impl ExtensionUi for LifecycleUi {
     fn request_render(&self) -> Result<(), ExtensionFailure> {
         self.runtime.assert_active()?;
         self.inner.request_render()
+    }
+    fn set_side_column(&self, column: Option<ExtensionSideColumn>) -> Result<(), ExtensionFailure> {
+        self.runtime.assert_active()?;
+        self.inner.set_side_column(column)
     }
 }
 

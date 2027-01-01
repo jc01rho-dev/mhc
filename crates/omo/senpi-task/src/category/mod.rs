@@ -29,6 +29,11 @@ pub use resolver::{
 };
 pub(crate) use user_candidates::category_model_candidates;
 
+/// The canonical name of a category, resolving retired aliases (`ultrabrain` -> `deep`).
+pub fn canonical_category_name(name: &str) -> String {
+    omo_config_core::canonical_category_name(name)
+}
+
 #[cfg(test)]
 #[path = "category_tests.rs"]
 mod tests;

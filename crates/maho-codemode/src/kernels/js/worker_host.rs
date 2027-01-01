@@ -155,9 +155,13 @@ impl WorkerHost {
         scrub_host_env(&mut env, env_passthrough);
         // senpi#7901: an eval kernel and its children never inherit a name the launch declared engine-only.
         withhold_engine_only_env(&mut env, &maho_process_env::env_scrub::engine_only_names());
-        let process = SubprocessProcess::spawn("bun", &args, cwd, &env).map_err(|error| {
-            crate::interpreters::resolve_command::bun_start_error(error, &env, cwd)
-        })?;
+        let process = SubprocessProcess::spawn(
+            crate::interpreters::resolve_command::runtime_program("bun", &env, cwd, cfg!(windows)),
+            &args,
+            cwd,
+            &env,
+        )
+        .map_err(|error| crate::interpreters::resolve_command::bun_start_error(error, &env, cwd))?;
         Ok(Self {
             mode,
             process,

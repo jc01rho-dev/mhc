@@ -3,11 +3,14 @@
 use hmac::{Hmac, Mac};
 use maho_ext_mcp::{
     auth::catalog_identity::{legacy_mcp_credential_identity, mcp_credential_identity},
-    catalog_cache::{McpCachedServerCatalog, McpCatalogCacheFile, read_mcp_catalog_cache},
+    catalog_cache::{
+        McpCachedServerCatalog, McpCatalogCacheFile, cached_catalog_needs_refresh,
+        read_mcp_catalog_cache,
+    },
     catalog_cache_adoption::{
         McpCacheAdoption, McpCacheIdentity, adopt_mcp_cached_server, legacy_mcp_cache_identity,
     },
-    config::{hash_config, legacy_hash_config},
+    config::{folder_free_hash, hash_config, legacy_hash_config},
     config_identity_key::is_ephemeral_identity,
     config_schema::{ServerConfigWire, Transport},
 };
@@ -152,6 +155,7 @@ fn legacy_cache(config_hash: &str, credential_identity: &str) -> McpCatalogCache
         servers: BTreeMap::from([(
             "fx".to_owned(),
             McpCachedServerCatalog {
+                folder_free_hash: None,
                 modern: false,
                 config_hash: config_hash.into(),
                 credential_identity: Some(credential_identity.into()),
@@ -190,6 +194,7 @@ fn adopt(
     let env = token(account);
     let current = McpCacheIdentity {
         config_hash: hash_config(&config, Some(root.path())).unwrap(),
+        folder_free_hash: None,
         credential_identity: mcp_credential_identity(&config, "fx", Some(root.path()), Some(&env))
             .unwrap(),
     };
@@ -227,4 +232,106 @@ fn does_not_adopt_legacy_cache_for_changed_credentials() {
     let (root, adopted, _, _) = adopt("new-account");
     assert!(adopted.is_none());
     assert!(read_mcp_catalog_cache(root.path()).servers.is_empty());
+}
+
+// senpi#9601: a local server's identity apart from its folder.
+#[test]
+fn folder_free_hash_ignores_cwd_for_local_servers_and_rejects_remote_or_referenced() {
+    let root = tempfile::tempdir().unwrap();
+    let mut first = command("fixture", &["tool"]);
+    first.cwd = Some("/one".into());
+    let mut second = first.clone();
+    second.cwd = Some("/two".into());
+    let identity = "declared-identity";
+    let free = folder_free_hash(&first, identity, Some(root.path())).expect("local server");
+    assert_eq!(
+        Some(free),
+        folder_free_hash(&second, identity, Some(root.path()))
+    );
+    let mut other = second.clone();
+    other.args = Some(vec!["other".into()]);
+    assert_ne!(
+        folder_free_hash(&first, identity, Some(root.path())),
+        folder_free_hash(&other, identity, Some(root.path()))
+    );
+    assert_eq!(
+        folder_free_hash(
+            &bearer("http://127.0.0.1:9/mcp"),
+            identity,
+            Some(root.path())
+        ),
+        None
+    );
+    assert_eq!(
+        folder_free_hash(&first, "declared\0resolved", Some(root.path())),
+        None
+    );
+}
+
+// senpi#9601: the catalog saved in another folder serves the first request, then refreshes in the background.
+#[test]
+fn adopts_the_same_local_servers_catalog_from_another_folder_to_refresh_in_background() {
+    let root = tempfile::tempdir().unwrap();
+    let mut one = command("fixture", &["tool"]);
+    one.cwd = Some("/one".into());
+    let mut two = one.clone();
+    two.cwd = Some("/two".into());
+    let one_hash = hash_config(&one, Some(root.path())).unwrap();
+    let two_hash = hash_config(&two, Some(root.path())).unwrap();
+    assert_ne!(one_hash, two_hash);
+    let free = folder_free_hash(&one, "identity", Some(root.path())).unwrap();
+    let cache = McpCatalogCacheFile {
+        version: 1,
+        servers: BTreeMap::from([(
+            "fx".to_owned(),
+            McpCachedServerCatalog {
+                folder_free_hash: Some(free.clone()),
+                modern: false,
+                config_hash: one_hash,
+                credential_identity: Some("none".into()),
+                fetched_at: chrono::Utc::now().timestamp_millis() as f64,
+                tools: vec![json!({"name":"saved","inputSchema":{"type":"object"}})],
+                resources: vec![],
+                resource_templates: Vec::new(),
+                prompts: vec![],
+                instructions: None,
+                list_cache_hints: None,
+            },
+        )]),
+    };
+    let now = chrono::Utc::now().timestamp_millis() as f64;
+    let adopted = adopt_mcp_cached_server(
+        McpCacheAdoption {
+            cache: &cache,
+            agent_dir: Some(root.path()),
+            server_name: "fx",
+            current: McpCacheIdentity {
+                config_hash: two_hash.clone(),
+                folder_free_hash: Some(free.clone()),
+                credential_identity: "none".into(),
+            },
+            legacy: Box::new(|| Option::<McpCacheIdentity>::None),
+        },
+        now,
+    )
+    .expect("another folder's catalog serves the first request");
+    assert_eq!(adopted.config_hash, two_hash);
+    assert_eq!(adopted.fetched_at, 0.0);
+    assert_eq!(adopted.tools[0]["name"], "saved");
+    assert!(cached_catalog_needs_refresh(&adopted, now));
+    let other = adopt_mcp_cached_server(
+        McpCacheAdoption {
+            cache: &cache,
+            agent_dir: Some(root.path()),
+            server_name: "fx",
+            current: McpCacheIdentity {
+                config_hash: two_hash,
+                folder_free_hash: Some("another-server".into()),
+                credential_identity: "none".into(),
+            },
+            legacy: Box::new(|| Option::<McpCacheIdentity>::None),
+        },
+        now,
+    );
+    assert!(other.is_none());
 }

@@ -243,6 +243,85 @@ fn advance_session_fence(session_file: &str) -> std::io::Result<()> {
     }
     result
 }
+/// senpi `daemonHolderPids`: the live processes of this endpoint's own generations - the reservation owners
+/// and host children, by start time - for callers outside a reservations handle (the successor's parked reopen).
+/// This process is never one; with `observed_starts`, only a pid the caller already probed is classified,
+/// against the start it observed.
+pub fn daemon_holder_pids(
+    paths: &crate::host_daemon_paths::HostDaemonPaths,
+    observed_starts: Option<&std::collections::HashMap<u32, Option<f64>>>,
+) -> Vec<u32> {
+    let mut candidates: Vec<(u32, Option<String>)> =
+        read_session_path_claims(&paths.reservations_dir)
+            .into_iter()
+            .map(|claim| (claim.owner.pid, claim.owner.process_start_time))
+            .collect();
+    for entry in fs::read_dir(&paths.generations_dir)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+    {
+        let record = crate::host_daemon_state::parse_json(
+            crate::host_daemon_state::read_file_or_undefined(&entry.path().join("host-child.pid"))
+                .ok()
+                .flatten()
+                .as_deref(),
+        );
+        let Some(record) = record else { continue };
+        let Some(pid) = record
+            .get("pid")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|pid| u32::try_from(pid).ok())
+        else {
+            continue;
+        };
+        candidates.push((
+            pid,
+            record
+                .get("processStartTime")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned),
+        ));
+    }
+    let mut by_pid: std::collections::BTreeMap<u32, Vec<Option<String>>> = Default::default();
+    for (pid, start) in candidates {
+        if pid != std::process::id() {
+            by_pid.entry(pid).or_default().push(start);
+        }
+    }
+    by_pid
+        .into_iter()
+        .filter(|(pid, starts)| {
+            if !process_is_live(*pid) {
+                return false;
+            }
+            let observed = match observed_starts {
+                // Only foreign-looking holders need family classification; their probes were already done.
+                Some(observed) => match observed.get(pid) {
+                    None => return false,
+                    Some(start) => *start,
+                },
+                None => read_process_start_time(*pid)
+                    .as_deref()
+                    .and_then(start_time_ms),
+            };
+            observed.is_some()
+                && starts.iter().any(|start| {
+                    start
+                        .as_deref()
+                        .and_then(start_time_ms)
+                        .is_some_and(|recorded| {
+                            maho_tool_child::group_ownership::same_process_start_ms(
+                                Some(recorded),
+                                observed,
+                            )
+                        })
+                })
+        })
+        .map(|(pid, _)| pid)
+        .collect()
+}
 pub struct SessionPathReservations {
     paths: crate::host_daemon_paths::HostDaemonPaths,
     instance_id: String,
@@ -274,78 +353,7 @@ impl SessionPathReservations {
         &self,
         observed_starts: Option<&std::collections::HashMap<u32, Option<f64>>>,
     ) -> Vec<u32> {
-        let mut candidates: Vec<(u32, Option<String>)> =
-            read_session_path_claims(&self.paths.reservations_dir)
-                .into_iter()
-                .map(|claim| (claim.owner.pid, claim.owner.process_start_time))
-                .collect();
-        for entry in fs::read_dir(&self.paths.generations_dir)
-            .into_iter()
-            .flatten()
-            .filter_map(Result::ok)
-            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        {
-            let record = crate::host_daemon_state::parse_json(
-                crate::host_daemon_state::read_file_or_undefined(
-                    &entry.path().join("host-child.pid"),
-                )
-                .ok()
-                .flatten()
-                .as_deref(),
-            );
-            let Some(record) = record else { continue };
-            let Some(pid) = record
-                .get("pid")
-                .and_then(serde_json::Value::as_u64)
-                .and_then(|pid| u32::try_from(pid).ok())
-            else {
-                continue;
-            };
-            candidates.push((
-                pid,
-                record
-                    .get("processStartTime")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned),
-            ));
-        }
-        let mut by_pid: std::collections::BTreeMap<u32, Vec<Option<String>>> = Default::default();
-        for (pid, start) in candidates {
-            if pid != std::process::id() {
-                by_pid.entry(pid).or_default().push(start);
-            }
-        }
-        by_pid
-            .into_iter()
-            .filter(|(pid, starts)| {
-                if !process_is_live(*pid) {
-                    return false;
-                }
-                let observed = match observed_starts {
-                    // Only foreign-looking holders need family classification; their probes were already done.
-                    Some(observed) => match observed.get(pid) {
-                        None => return false,
-                        Some(start) => *start,
-                    },
-                    None => read_process_start_time(*pid)
-                        .as_deref()
-                        .and_then(start_time_ms),
-                };
-                observed.is_some()
-                    && starts.iter().any(|start| {
-                        start
-                            .as_deref()
-                            .and_then(start_time_ms)
-                            .is_some_and(|recorded| {
-                                maho_tool_child::group_ownership::same_process_start_ms(
-                                    Some(recorded),
-                                    observed,
-                                )
-                            })
-                    })
-            })
-            .map(|(pid, _)| pid)
-            .collect()
+        daemon_holder_pids(&self.paths, observed_starts)
     }
     fn publish(&self, session_path: &str, attached: bool) -> std::io::Result<()> {
         #[cfg(unix)]
@@ -781,6 +789,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(reservations.holder_pids(None), vec![pid]);
+        // The successor's parked reopen shares this endpoint family source (senpi#9943).
+        let paths = crate::host_daemon_paths::host_daemon_directory_paths(temp.path());
+        assert_eq!(daemon_holder_pids(&paths, None), vec![pid]);
         let observed =
             std::collections::HashMap::from([(pid, start.as_deref().and_then(start_time_ms))]);
         assert_eq!(reservations.holder_pids(Some(&observed)), vec![pid]);

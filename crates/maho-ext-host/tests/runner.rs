@@ -514,6 +514,10 @@ impl ExtensionUi for RenderCountingUi {
         self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
+    fn set_side_column(&self, _: Option<ExtensionSideColumn>) -> Result<(), ExtensionFailure> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
 }
 // A repaint requested through the lifecycle wrapper reaches the bound UI; a stale runtime rejects it.
 #[test]
@@ -525,6 +529,18 @@ fn lifecycle_ui_forwards_request_render_while_active() {
     assert_eq!(inner.0.load(std::sync::atomic::Ordering::SeqCst), 1);
     runtime.invalidate("replaced");
     assert_eq!(ui.request_render().unwrap_err().message, "replaced");
+    assert_eq!(inner.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+// Without the forward the side panel mounts nowhere, and only a debug line says so.
+#[test]
+fn lifecycle_ui_forwards_the_side_column_while_active() {
+    let inner = Arc::new(RenderCountingUi(Default::default()));
+    let runtime = ExtensionRuntime::default();
+    let ui = maho_ext_host::ui::LifecycleUi::new(inner.clone(), runtime.clone(), Arc::new(|_| {}));
+    ui.set_side_column(None).unwrap();
+    assert_eq!(inner.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    runtime.invalidate("replaced");
+    assert_eq!(ui.set_side_column(None).unwrap_err().message, "replaced");
     assert_eq!(inner.0.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 fn extension(path: &str, kind: EventKind, handler: ExtensionHandler) -> LoadedExtension {
@@ -8822,5 +8838,75 @@ async fn cached_empty_input_handlers_detect_a_new_extension() {
             text: "XA".into(),
             images: None,
         }
+    );
+}
+
+/// A UI that reports the terminal's one-dialog capability (senpi#9963).
+struct SingleDialogUi;
+impl ExtensionUi for SingleDialogUi {
+    fn single_dialog(&self) -> bool {
+        true
+    }
+    fn select<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a [String],
+        _: ExtensionUiDialogOptions,
+    ) -> UiFuture<'a, Option<String>> {
+        Box::pin(async { None })
+    }
+    fn confirm<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: ExtensionUiDialogOptions,
+    ) -> UiFuture<'a, bool> {
+        Box::pin(async { false })
+    }
+    fn input<'a>(
+        &'a self,
+        _: &'a str,
+        _: Option<&'a str>,
+        _: ExtensionUiDialogOptions,
+    ) -> UiFuture<'a, Option<String>> {
+        Box::pin(async { None })
+    }
+    fn notify(&self, _: &str, _: NotificationType) {}
+    fn set_status(&self, _: &str, _: Option<&str>) {}
+    fn set_widget(&self, _: &str, _: Option<WidgetContent>, _: ExtensionWidgetOptions) {}
+    fn set_header(&self, _: Option<ComponentFactory>) {}
+    fn set_footer(&self, _: Option<ComponentFactory>) {}
+    fn set_title(&self, _: &str) {}
+    fn paste_to_editor(&self, _: &str) {}
+    fn set_editor_text(&self, _: &str) {}
+    fn get_editor_text(&self) -> String {
+        String::new()
+    }
+    fn custom(&self, _: ComponentFactory, _: CustomUiOptions) -> ExtensionFuture<'_, JsonValue> {
+        Box::pin(async { Err("UI not available".into()) })
+    }
+    fn theme(&self) -> Theme {
+        Theme::default()
+    }
+}
+
+// senpi#9963: the host's UI wrapper carries the terminal's one-dialog capability to the extension,
+// and stops reporting it once the runtime retires.
+#[test]
+fn lifecycle_ui_forwards_the_single_dialog_capability() {
+    let runtime = ExtensionRuntime::default();
+    let ui = maho_ext_host::ui::LifecycleUi::new(
+        Arc::new(SingleDialogUi),
+        runtime.clone(),
+        Arc::new(|_| {}),
+    );
+    assert!(
+        ui.single_dialog(),
+        "the active wrapper forwards the inner capability"
+    );
+    runtime.invalidate("replaced");
+    assert!(
+        !ui.single_dialog(),
+        "a retired wrapper reports no capability"
     );
 }

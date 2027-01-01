@@ -48,7 +48,7 @@ pub fn render_memory_notice(inputs: &MemoryNoticeInputs<'_>) -> String {
         lines.push(render_expired_line(inputs.expired));
     }
     for item in inputs.flagged_agreements {
-        lines.push(format!("- {MEMORY_AGREEMENT_METADATA_TOKEN} (broken x{}): \"{}\" Do not break it again this session; if the task needs it, stop and ask your person.",item.n,item.text));
+        lines.push(format!("- {MEMORY_AGREEMENT_METADATA_TOKEN} (recorded x{}): \"{}\" If the task conflicts with this entry, stop and ask your person.",item.n,item.text));
     }
     lines.push("</memory_notice>".to_owned());
     lines.join("\n")

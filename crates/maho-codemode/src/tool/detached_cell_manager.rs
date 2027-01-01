@@ -21,6 +21,7 @@ use crate::{
     config::settings::{
         DEFAULT_HARD_LIMIT_SECONDS, DEFAULT_MAX_DETACHED_CELLS, DEFAULT_RUN_BUDGET_SECONDS,
     },
+    extension::detached_cell_ledger::{DetachedCellLedger, OwedCell},
     extension::wake_source_state::WakeSourceState,
     timeouts::idle_timeout::TimeoutPauseHandle,
 };
@@ -49,6 +50,8 @@ pub struct DetachedCellManagerOptions {
     pub retained_results_bytes: u64,
     /// Disk budget for settled-cell images spilled under `artifacts_dir/settled-images`.
     pub retained_images_bytes: u64,
+    /// Remembers across a crash which detached cells still owe the session their end (senpi#10052).
+    pub ledger: Option<Arc<Mutex<DetachedCellLedger>>>,
 }
 
 impl Default for DetachedCellManagerOptions {
@@ -74,6 +77,7 @@ impl Default for DetachedCellManagerOptions {
             retained_images_bytes: crate::config::memory_settings::DEFAULT_RETAINED_IMAGES_MB
                 * 1024
                 * 1024,
+            ledger: None,
         }
     }
 }
@@ -203,7 +207,16 @@ impl EvalDetachedCellManager {
         managed.was_detached = true;
         self.detached
             .push((managed.source.cell_id.clone(), cell.clone()));
+        let owed = OwedCell {
+            cell_id: managed.source.cell_id.clone(),
+            language: managed.source.input.language,
+            summary: Some(managed.source.input.summary.clone())
+                .filter(|summary| !summary.is_empty()),
+        };
         drop(managed);
+        if let Some(ledger) = &self.options.ledger {
+            ledger.lock().expect("detached cell ledger").add(owed);
+        }
         self.emit_status();
         true
     }
@@ -278,13 +291,21 @@ impl EvalDetachedCellManager {
         if detached {
             self.detached
                 .retain(|(id, _)| id != &managed.source.cell_id);
-            if !managed.notification_queued {
+            if managed.notification_queued {
+                if let Some(ledger) = &self.options.ledger {
+                    ledger
+                        .lock()
+                        .expect("detached cell ledger")
+                        .settle(&managed.source.cell_id);
+                }
+            } else {
                 managed.notification_queued = true;
                 let cell = cell.clone();
                 let now = self.options.now.clone();
                 let ended_at_ms = now();
                 let unannounced = Arc::clone(&self.unannounced);
                 let delivered_id = managed.source.cell_id.clone();
+                let ledger = self.options.ledger.clone();
                 self.unannounced
                     .lock()
                     .expect("unannounced cells poisoned")
@@ -302,6 +323,12 @@ impl EvalDetachedCellManager {
                                 .lock()
                                 .expect("unannounced cells poisoned")
                                 .retain(|(cell_id, _, _, _)| cell_id != &delivered_id);
+                            if let Some(ledger) = &ledger {
+                                ledger
+                                    .lock()
+                                    .expect("detached cell ledger")
+                                    .settle(&delivered_id);
+                            }
                         })),
                         snapshot: Box::new(move || {
                             Box::pin(async move {

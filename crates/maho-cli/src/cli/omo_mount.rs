@@ -427,6 +427,10 @@ fn memory_for_parent(
                 let this = runtime.clone();
                 Arc::new(move |session_id: &str| this.session_project_trusted_for(session_id))
             },
+            session_model_for: {
+                let this = runtime.clone();
+                Arc::new(move |session_id: &str| this.session_model_for(session_id))
+            },
             resources,
             session_resources_for,
             actions: Arc::clone(&recall_actions),

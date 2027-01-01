@@ -896,6 +896,11 @@ impl McpService {
                             server_name: name,
                             current: crate::catalog_cache_adoption::McpCacheIdentity {
                                 config_hash: hash.clone(),
+                                folder_free_hash: crate::config::folder_free_hash(
+                                    server_config,
+                                    hash,
+                                    Some(agent_dir),
+                                ),
                                 credential_identity: credential_identity.clone(),
                             },
                             legacy: Box::new(|| {
@@ -931,10 +936,11 @@ impl McpService {
                     .lifecycle
                     .unwrap_or(crate::config_schema::Lifecycle::Lazy),
             ) || cached_catalog.as_ref().is_none_or(|cached| {
-                cached.tools.is_empty()
-                    && cached.resources.is_empty()
-                    && cached.resource_templates.is_empty()
-                    && cached.prompts.is_empty()
+                crate::catalog_cache::cached_catalog_needs_refresh(cached, now)
+                    || (cached.tools.is_empty()
+                        && cached.resources.is_empty()
+                        && cached.resource_templates.is_empty()
+                        && cached.prompts.is_empty())
             }) {
                 let entry = entry_handle;
                 let server_config = server_config.clone();

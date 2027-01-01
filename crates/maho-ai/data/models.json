@@ -13172,6 +13172,54 @@
 			"upstreamModelId": "gpt-6.2-astra",
 			"serviceTier": "priority"
 		},
+		"gpt-6.2-astra-ultrafast": {
+			"id": "gpt-6.2-astra-ultrafast",
+			"name": "GPT-6.2 Astra Ultrafast",
+			"api": "openai-codex-responses",
+			"provider": "chatgpt-subscription",
+			"baseUrl": "https://chatgpt.com/backend-api",
+			"reasoning": true,
+			"input": [
+				"text",
+				"image"
+			],
+			"cost": {
+				"input": 8,
+				"output": 40,
+				"cacheRead": 0.4,
+				"cacheWrite": 10,
+				"tiers": [
+					{
+						"inputTokensAbove": 272000,
+						"input": 16,
+						"output": 60,
+						"cacheRead": 0.8,
+						"cacheWrite": 20
+					}
+				]
+			},
+			"contextWindow": 600000,
+			"maxTokens": 128000,
+			"thinkingLevelMap": {
+				"off": null,
+				"minimal": null,
+				"low": "low",
+				"medium": "medium",
+				"high": "high",
+				"xhigh": "xhigh",
+				"max": "max"
+			},
+			"compat": {
+				"supportsOpenAIGrammarTools": true,
+				"supportsAdditionalTools": true,
+				"supportsToolSearch": true,
+				"supportsMidConvoSystemMessages": true,
+				"supportsConfigurationUpdate": true
+			},
+			"upstreamModelId": "gpt-6.2-astra",
+			"serviceTier": "ultrafast",
+			"defaultThinkingLevel": "xhigh"
+		},
 		"gpt-6.2-sol": {
 			"id": "gpt-6.2-sol",
 			"name": "GPT-6.2 Sol",

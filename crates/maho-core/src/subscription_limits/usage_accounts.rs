@@ -11,7 +11,7 @@ use unicode_normalization::UnicodeNormalization;
 
 use super::usage_endpoints::UsageProvider;
 pub use super::usage_poller::{
-    AccessFuture, AccessOutcome, AccessResult, PollAccount, SIGN_IN_NEEDED,
+    AccessFuture, AccessOutcome, AccessResult, PollAccount, SIGN_IN_NEEDED, SIGN_IN_WITHOUT_LIMITS,
 };
 
 /// How long a rejected credential sits out before one request probes it again (senpi#3264).
@@ -705,6 +705,7 @@ mod tests {
                         Err(UsageError::Http(UsageHttpError {
                             status,
                             retry_after_ms: None,
+                            code: None,
                         }))
                     })
                 }),

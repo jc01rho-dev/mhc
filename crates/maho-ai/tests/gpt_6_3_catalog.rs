@@ -60,6 +60,12 @@ fn custom_gpt_6_3_astra_without_a_catalog_map_still_infers_the_full_ladder() {
             Some(&Some("max".to_string())),
             "{id}"
         );
+        // senpi#9837: persistent runs as max until the real mode is built.
+        assert_eq!(
+            inferred.get(&L::Persistent),
+            Some(&Some("max".to_string())),
+            "{id}"
+        );
         assert!(supports_xhigh(&model), "{id}");
         assert!(supports_max(&model), "{id}");
         assert_eq!(

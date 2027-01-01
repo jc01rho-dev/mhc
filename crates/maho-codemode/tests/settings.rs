@@ -14,7 +14,7 @@ async fn write_config(root: &Path, value: &str) {
 async fn loaded(value: serde_json::Value) -> LoadedCodemodeSettings {
     let root = tempfile::tempdir().expect("create temporary config root");
     write_config(root.path(), &value.to_string()).await;
-    load_codemode_settings_for_project(root.path(), root.path(), true)
+    load_codemode_settings_for_project(root.path(), root.path(), None, true)
         .await
         .expect("read test config")
 }
@@ -22,7 +22,7 @@ async fn loaded(value: serde_json::Value) -> LoadedCodemodeSettings {
 #[tokio::test]
 async fn defaults_without_file() {
     let root = tempfile::tempdir().unwrap();
-    let settings = load_codemode_settings_for_project(root.path(), root.path(), true)
+    let settings = load_codemode_settings_for_project(root.path(), root.path(), None, true)
         .await
         .unwrap();
     assert_eq!(settings.settings, CodemodeSettings::default());
@@ -49,7 +49,7 @@ async fn project_precedes_global() {
     )
     .await
     .unwrap();
-    let result = load_codemode_settings_for_project(&project, &home, true)
+    let result = load_codemode_settings_for_project(&project, &home, None, true)
         .await
         .unwrap();
     assert_eq!(result.source, Some(project.join(".omo/codemode.json")));
@@ -71,7 +71,7 @@ async fn global_fallback() {
     .await
     .unwrap();
     let result =
-        load_codemode_settings_for_project(&root.path().join("missing"), root.path(), true)
+        load_codemode_settings_for_project(&root.path().join("missing"), root.path(), None, true)
             .await
             .unwrap();
     assert_eq!(result.source, Some(file));
@@ -192,7 +192,7 @@ async fn an_untrusted_project_codemode_file_is_ignored() {
     .await
     .unwrap();
     // senpi codemode `projectTrusted`: an untrusted project's codemode.json is not read at all.
-    let untrusted = load_codemode_settings_for_project(&project, &home, false)
+    let untrusted = load_codemode_settings_for_project(&project, &home, None, false)
         .await
         .unwrap();
     assert_eq!(
@@ -200,7 +200,7 @@ async fn an_untrusted_project_codemode_file_is_ignored() {
         Some(home.join(".omo/agent/codemode.json"))
     );
     assert!((untrusted.settings.parallel_pool_width - 2.0).abs() < f64::EPSILON);
-    let trusted = load_codemode_settings_for_project(&project, &home, true)
+    let trusted = load_codemode_settings_for_project(&project, &home, None, true)
         .await
         .unwrap();
     assert_eq!(trusted.source, Some(project.join(".omo/codemode.json")));
@@ -218,7 +218,7 @@ async fn malformed_values_rejected() {
 async fn malformed_json_defaults() {
     let root = tempfile::tempdir().unwrap();
     write_config(root.path(), "{not-json").await;
-    let result = load_codemode_settings_for_project(root.path(), root.path(), true)
+    let result = load_codemode_settings_for_project(root.path(), root.path(), None, true)
         .await
         .unwrap();
     assert_eq!(result.settings, CodemodeSettings::default());
@@ -642,9 +642,10 @@ async fn a_project_file_cannot_set_what_only_the_user_may_set() {
         }"#,
     )
     .await;
-    let result = load_codemode_settings_for_project(&project, &root.path().join("home"), true)
-        .await
-        .unwrap();
+    let result =
+        load_codemode_settings_for_project(&project, &root.path().join("home"), None, true)
+            .await
+            .unwrap();
     // What only the user may set stays at its defaults while the rest of the file applies.
     let defaults = CodemodeSettings::default();
     assert_eq!(result.settings.environments, defaults.environments);
@@ -694,7 +695,7 @@ async fn the_users_file_supplies_the_user_only_settings_under_a_project_file() {
         ),
     ] {
         write_config(&project, file).await;
-        let result = load_codemode_settings_for_project(&project, &home, true)
+        let result = load_codemode_settings_for_project(&project, &home, None, true)
             .await
             .unwrap();
         assert_eq!(result.source, Some(project.join(".omo/codemode.json")));
@@ -730,11 +731,12 @@ async fn every_user_only_section_comes_from_the_users_file() {
         let mut file = serde_json::Map::new();
         file.insert((*section).to_owned(), sample);
         write_user_config(&home, &serde_json::Value::Object(file).to_string()).await;
-        let alone = load_codemode_settings_for_project(&root.path().join("missing"), &home, true)
-            .await
-            .unwrap();
+        let alone =
+            load_codemode_settings_for_project(&root.path().join("missing"), &home, None, true)
+                .await
+                .unwrap();
         write_config(&project, r#"{"statusEvents": false}"#).await;
-        let under_project = load_codemode_settings_for_project(&project, &home, true)
+        let under_project = load_codemode_settings_for_project(&project, &home, None, true)
             .await
             .unwrap();
         let default = serde_json::to_value(CodemodeSettings::default()).unwrap()[section].clone();
@@ -754,7 +756,7 @@ async fn an_invalid_users_file_leaves_the_project_file_in_force_and_warns() {
     let home = root.path().join("home");
     write_config(&project, r#"{"maxDetachedCells": 2}"#).await;
     write_user_config(&home, "{not-json").await;
-    let result = load_codemode_settings_for_project(&project, &home, true)
+    let result = load_codemode_settings_for_project(&project, &home, None, true)
         .await
         .unwrap();
     assert_eq!(result.source, Some(project.join(".omo/codemode.json")));
@@ -776,10 +778,63 @@ async fn the_users_own_file_keeps_the_user_only_settings() {
         r#"{"isolation": {"js": "process"}, "environments": {"autoProvision": false}}"#,
     )
     .await;
-    let result = load_codemode_settings_for_project(&root.path().join("project"), &home, true)
-        .await
-        .unwrap();
+    let result =
+        load_codemode_settings_for_project(&root.path().join("project"), &home, None, true)
+            .await
+            .unwrap();
     assert_eq!(result.settings.isolation.js, JsIsolation::Process);
     assert_eq!(result.settings.environments.auto_provision, Some(false));
     assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+}
+
+#[tokio::test]
+async fn reads_codemode_json_from_the_active_agent_directory_before_the_default_one() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let active = root.path().join("profile/agent");
+    tokio::fs::create_dir_all(&active).await.unwrap();
+    tokio::fs::write(active.join("codemode.json"), r#"{"parallelPoolWidth":2}"#)
+        .await
+        .unwrap();
+    write_user_config(&home, r#"{"parallelPoolWidth":7}"#).await;
+    let result = load_codemode_settings_for_project(
+        &root.path().join("project"),
+        &home,
+        Some(&active),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.source, Some(active.join("codemode.json")));
+    assert!((result.settings.parallel_pool_width - 2.0).abs() < f64::EPSILON);
+}
+
+#[tokio::test]
+async fn a_blank_or_missing_agent_directory_falls_back_to_the_default_one() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    write_user_config(&home, r#"{"parallelPoolWidth":7}"#).await;
+    let default_file = home.join(".omo/agent/codemode.json");
+    let missing = root.path().join("missing");
+    for agent_dir in [None, Some(Path::new("")), Some(missing.as_path())] {
+        let result = load_codemode_settings_for_project(
+            &root.path().join("project"),
+            &home,
+            agent_dir,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.source, Some(default_file.clone()), "{agent_dir:?}");
+        assert!((result.settings.parallel_pool_width - 7.0).abs() < f64::EPSILON);
+    }
+}
+
+#[test]
+fn the_project_settings_file_is_absolute_however_the_working_directory_is_spelled() {
+    let here = std::env::current_dir().unwrap();
+    let spelled = project_codemode_file(&here.join("project/../project/."));
+    assert_eq!(spelled, project_codemode_file(&here.join("project")));
+    assert!(spelled.is_absolute());
+    assert!(spelled.ends_with(".omo/codemode.json"));
 }
