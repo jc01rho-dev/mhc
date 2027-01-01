@@ -2076,7 +2076,8 @@ mod tests {
             ToolEffectRecord {
                 progress: false,
                 new_effect: true,
-                new_call: false
+                // The turn carries only a tool result: no call, so no new call.
+                new_call: false,
             }
         );
         assert!(monitor.record_tool_effect(&turn("b")).progress);
