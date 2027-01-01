@@ -1,7 +1,7 @@
 // Ports senpi test/js-kernel-webview.test.ts, js-kernel-webview-lifecycle.test.ts and
 // js-kernel-webview-resilience.test.ts onto the relay process that hosts an mhc kernel worker.
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
-import { connectWebViewService, KernelWebViewClients, mainThreadWebViewService } from "../../assets/kernels/js/webview-host.js";
+import { connectWebViewService, KernelWebViewClients, mainThreadWebViewService, WebViewService } from "../../assets/kernels/js/webview-host.js";
 import { alive, bunChromeChildren, bunWebViewAvailable, RelayKernel, serveFixturePage } from "./fixtures.js";
 
 const BUDGET = 60_000;
@@ -87,6 +87,82 @@ describe("KernelWebViewClients grant/release loop", () => {
 		quiet.consume({ type: "webview-connect", requestId: "r2" });
 		await quiet.release();
 		expect(retired).toEqual([]);
+	});
+});
+
+describe("a stopped owner's views and Bun's Chrome", () => {
+	class FakeView extends EventTarget {
+		url = "about:blank";
+		title = "";
+		loading = false;
+		onNavigated = null;
+		onNavigationFailed = null;
+		async navigate() {}
+		close() {}
+	}
+	const FakeViewClass = Object.assign(
+		class extends FakeView {
+			constructor() {
+				super();
+			}
+		},
+		{ closeAll: () => {} },
+	);
+
+	function serviceCountingRetirements() {
+		let retirements = 0;
+		const service = new WebViewService(FakeViewClass, {
+			attachDeadline: () => ({ reached: new Promise(() => {}), cancel: () => {} }),
+			retireChrome: async () => {
+				retirements += 1;
+			},
+		});
+		return { service, retirements: () => retirements };
+	}
+
+	function createView(port, viewId) {
+		return request(port, { kind: "create", id: 1, viewId, options: { backend: "chrome" }, captureConsole: false });
+	}
+
+	/** Posts the close, then answers once the service handled it: the port delivers in order. */
+	async function close(port, viewId, ownerStopped) {
+		port.postMessage(ownerStopped ? { kind: "close", viewId, ownerStopped: true } : { kind: "close", viewId });
+		const after = await request(port, { kind: "call", id: 2, viewId, method: "navigate", args: ["about:blank"] });
+		expect(after.ok).toBe(false);
+	}
+
+	it("keeps Chrome warm after an explicit close, and ends it once a stopped owner's close leaves it idle", async () => {
+		const { service, retirements } = serviceCountingRetirements();
+		const { port } = service.connect({});
+		expect(await createView(port, "explicit")).toMatchObject({ ok: true });
+		await close(port, "explicit", false);
+		expect(retirements()).toBe(0);
+
+		expect(await createView(port, "stopped")).toMatchObject({ ok: true });
+		await close(port, "stopped", true);
+
+		expect(service.viewCount).toBe(0);
+		expect(retirements()).toBe(1);
+		port.close();
+	});
+
+	it("leaves Chrome up while another kernel's view is open, and ends it after that one's owner stops too", async () => {
+		const { service, retirements } = serviceCountingRetirements();
+		const stopped = service.connect({});
+		const other = service.connect({});
+		expect(await createView(stopped.port, "a")).toMatchObject({ ok: true });
+		expect(await createView(other.port, "b")).toMatchObject({ ok: true });
+
+		await close(stopped.port, "a", true);
+
+		expect(retirements()).toBe(0);
+		expect(
+			await request(other.port, { kind: "call", id: 3, viewId: "b", method: "navigate", args: ["about:blank"] }),
+		).toMatchObject({ ok: true });
+		await close(other.port, "b", true);
+		expect(retirements()).toBe(1);
+		stopped.port.close();
+		other.port.close();
 	});
 });
 
