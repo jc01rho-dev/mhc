@@ -17,6 +17,7 @@
 //! - Style: 26.0% of the replies to a person named internal handles (call, monitor and task ids) against 2.7%
 //!   and 0.5% on Opus 5.5 and 5.6, and some answers to "fix this" stopped at the cause and offered a choice.
 //! - Search grounding and the `gemini` workstation wording are Argon's.
+//!
 //! Thinking depth is a setting (the guide's default is high), so the prompt never asks for it.
 //! The wording has not been A/B tested on the live model.
 
