@@ -21,6 +21,14 @@ fn category_record(provider: &str, model_id: &str) -> ResolvedModelRecord {
 }
 
 fn designated_harness(fallbacks: Vec<ResolvedModelRecord>, runner: &Arc<FakeRunner>) -> Harness {
+    designated_harness_with_delay(fallbacks, runner, Some(0))
+}
+
+fn designated_harness_with_delay(
+    fallbacks: Vec<ResolvedModelRecord>,
+    runner: &Arc<FakeRunner>,
+    same_rung_retry_delay_ms: Option<u64>,
+) -> Harness {
     let plan = ResolvedChildPlan {
         model: "vendor-a/primary-model".to_string(),
         requested_model: Some(category_record("vendor-a", "primary-model")),
@@ -33,7 +41,10 @@ fn designated_harness(fallbacks: Vec<ResolvedModelRecord>, runner: &Arc<FakeRunn
     make_manager(HarnessOptions {
         planner: Some(planner),
         in_process: Some(Arc::clone(runner)),
-        customize: Some(Box::new(|options| options.parent_model_fallback = false)),
+        customize: Some(Box::new(move |options| {
+            options.parent_model_fallback = false;
+            options.same_rung_retry_delay_ms = same_rung_retry_delay_ms;
+        })),
         ..HarnessOptions::default()
     })
 }
@@ -224,7 +235,7 @@ fn given_a_designated_model_is_missing_when_it_fails_then_the_same_provider_sibl
     let first = launched(&runner, &task_id, 1);
     first.fail(
         RunnerFailureKind::ChildTurnFailed,
-        "unknown provider for model vendor-a/primary-model",
+        "The model `vendor-a/primary-model` does not exist",
     );
     let second = launched(&runner, &task_id, 2);
 
@@ -236,6 +247,156 @@ fn given_a_designated_model_is_missing_when_it_fails_then_the_same_provider_sibl
     assert_eq!(
         models_run(&runner),
         vec!["vendor-a/primary-model", "vendor-a/secondary-model"]
+    );
+}
+
+#[test]
+fn given_a_proxy_empty_pool_when_the_first_rung_answers_unknown_provider_then_the_same_rung_is_retried_once_and_completes_there()
+ {
+    let runner = FakeRunner::new();
+    let harness = designated_harness(
+        vec![category_record("vendor-b", "secondary-model")],
+        &runner,
+    );
+    let task_id = start_with_parent(&harness);
+    let first = launched(&runner, &task_id, 1);
+    first.fail(
+        RunnerFailureKind::ChildTurnFailed,
+        r#"400 {"error":{"message":"unknown provider for model vendor-a/primary-model","type":"invalid_request_error"}}"#,
+    );
+    let retry = launched(&runner, &task_id, 2);
+    retry.complete("done on the retry");
+
+    let terminal = wait_terminal(&harness.manager, &task_id);
+    assert_eq!(terminal.status, TaskStatus::Completed);
+    assert_eq!(
+        models_run(&runner),
+        vec!["vendor-a/primary-model", "vendor-a/primary-model"]
+    );
+}
+
+#[test]
+fn given_a_proxy_pool_that_stays_empty_when_the_first_rung_answers_unknown_provider_twice_then_it_is_retried_once_and_the_chain_moves_on()
+ {
+    let runner = FakeRunner::new();
+    let harness = designated_harness(
+        vec![category_record("vendor-b", "secondary-model")],
+        &runner,
+    );
+    let task_id = start_with_parent(&harness);
+    let first = launched(&runner, &task_id, 1);
+    first.fail(
+        RunnerFailureKind::ChildTurnFailed,
+        "unknown provider for model vendor-a/primary-model",
+    );
+    let retry = launched(&runner, &task_id, 2);
+    retry.fail(
+        RunnerFailureKind::ChildTurnFailed,
+        "unknown provider for model vendor-a/primary-model",
+    );
+    let second = launched(&runner, &task_id, 3);
+    second.complete("done on the second model");
+
+    let terminal = wait_terminal(&harness.manager, &task_id);
+    assert_eq!(terminal.status, TaskStatus::Completed);
+    assert_eq!(
+        models_run(&runner),
+        vec![
+            "vendor-a/primary-model",
+            "vendor-a/primary-model",
+            "vendor-b/secondary-model"
+        ]
+    );
+}
+
+#[test]
+fn given_a_proxy_empty_pool_with_a_retry_delay_when_the_same_rung_recovers_then_it_retries_after_the_pause()
+ {
+    let runner = FakeRunner::new();
+    let harness = designated_harness_with_delay(
+        vec![category_record("vendor-b", "secondary-model")],
+        &runner,
+        Some(20),
+    );
+    let task_id = start_with_parent(&harness);
+    let first = launched(&runner, &task_id, 1);
+    first.fail(
+        RunnerFailureKind::ChildTurnFailed,
+        "unknown provider for model vendor-a/primary-model",
+    );
+    let retry = launched(&runner, &task_id, 2);
+    retry.complete("done on the retry");
+
+    let terminal = wait_terminal(&harness.manager, &task_id);
+    assert_eq!(terminal.status, TaskStatus::Completed);
+    assert_eq!(
+        models_run(&runner),
+        vec!["vendor-a/primary-model", "vendor-a/primary-model"]
+    );
+}
+
+#[test]
+fn given_a_same_rung_retry_pause_when_the_task_is_cancelled_then_the_wait_wakes_and_no_retry_starts()
+ {
+    let runner = FakeRunner::new();
+    let harness = designated_harness_with_delay(
+        vec![category_record("vendor-b", "secondary-model")],
+        &runner,
+        Some(60_000),
+    );
+    let task_id = start_with_parent(&harness);
+    let first = launched(&runner, &task_id, 1);
+    let before = harness.manager.processed_outcomes();
+    first.fail(
+        RunnerFailureKind::ChildTurnFailed,
+        "unknown provider for model vendor-a/primary-model",
+    );
+    wait_until("same-rung retry wait", || harness.store.waits_on(&task_id));
+    harness
+        .manager
+        .cancel_task(
+            &task_id,
+            Some("stop"),
+            crate::steering::CancelOptions::default(),
+        )
+        .expect("cancel");
+    let terminal = wait_terminal(&harness.manager, &task_id);
+    assert_eq!(terminal.status, TaskStatus::Cancelled);
+    wait_until("outcome watcher finished", || {
+        harness.manager.processed_outcomes() > before
+    });
+    assert_eq!(
+        runner.started_count(),
+        1,
+        "the cancelled retry must not launch"
+    );
+}
+
+#[test]
+fn given_a_same_rung_retry_pause_when_the_manager_shuts_down_then_the_wait_wakes_and_no_retry_starts()
+ {
+    let runner = FakeRunner::new();
+    let harness = designated_harness_with_delay(
+        vec![category_record("vendor-b", "secondary-model")],
+        &runner,
+        Some(60_000),
+    );
+    let task_id = start_with_parent(&harness);
+    let first = launched(&runner, &task_id, 1);
+    let before = harness.manager.processed_outcomes();
+    first.fail(
+        RunnerFailureKind::ChildTurnFailed,
+        "unknown provider for model vendor-a/primary-model",
+    );
+    wait_until("same-rung retry wait", || harness.store.waits_on(&task_id));
+    harness.manager.begin_shutdown(false);
+    wait_until("outcome watcher finished", || {
+        harness.manager.processed_outcomes() > before
+    });
+    assert_eq!(
+        runner.started_count(),
+        1,
+        "shutdown must not launch the retry"
     );
 }
 

@@ -313,7 +313,6 @@ fn native_mode_with_session_provider_responses_and_host(
 
 #[tokio::test]
 async fn native_prompt_renders_one_user_card_and_one_completed_assistant() {
-    use maho_tui::tui::Component;
     let (mut mode, _directory) = native_mode();
     assert_eq!(
         tokio::time::timeout(
@@ -327,7 +326,10 @@ async fn native_prompt_renders_one_user_card_and_one_completed_assistant() {
     );
     assert!(mode.agent_idle);
     for width in [40, 80, 120] {
-        let text = mode.render(width).join("\n");
+        // The transcript, not the dock: the footer prints the temp-directory cwd, whose random
+        // suffix could contain the echoed prompt.
+        let (document, _dock) = mode.render_split(width);
+        let text = document.join("\n");
         assert_eq!(text.matches("hi").count(), 1, "user echo at {width}");
         assert_eq!(text.matches("hello").count(), 1, "assistant at {width}");
     }

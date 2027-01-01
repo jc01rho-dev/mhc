@@ -141,16 +141,37 @@ pub struct TaskRecordStore {
     record_listener: RecordListenerCallback,
     mutation_listener: std::sync::Arc<std::sync::Mutex<Option<MutationListener>>>,
     write_listener: std::sync::Arc<std::sync::Mutex<Option<WriteListener>>>,
-    /// Per-task commit counters, so a caller can park until ONE task changes instead of sleeping
-    /// out a fixed window. Entries are created by waiters, never by ordinary writes.
-    task_changes:
-        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, TaskChangeSignal>>>,
+    /// Per-task commit counters plus a store-wide wake generation, so a caller can park until ONE
+    /// task changes or every waiter is woken at once. Entries are created by waiters, never by
+    /// ordinary writes.
+    task_changes: TaskChangeSignal,
     list_cache: ListCache,
     config_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
-/// A task's commit sequence plus the condvar that wakes its waiters.
-type TaskChangeSignal = std::sync::Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>;
+/// The commit versions of tasks with waiters plus store-wide wake/forget versions; one condvar
+/// wakes every parked waiter and each predicate rechecks its own task or the store versions.
+struct TaskChangeState {
+    sequences: std::collections::HashMap<String, u64>,
+    version: u64,
+    wake_all_version: u64,
+    last_forget_version: u64,
+}
+
+impl Default for TaskChangeState {
+    fn default() -> Self {
+        Self {
+            sequences: std::collections::HashMap::new(),
+            // A captured baseline is always >= 1, so a raw 0 passed to wait_task_change is
+            // distinguishable from a token returned by task_change_seq.
+            version: 1,
+            wake_all_version: 0,
+            last_forget_version: 0,
+        }
+    }
+}
+
+type TaskChangeSignal = std::sync::Arc<(std::sync::Mutex<TaskChangeState>, std::sync::Condvar)>;
 
 impl std::fmt::Debug for TaskRecordStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -174,7 +195,10 @@ impl TaskRecordStore {
             record_listener: Default::default(),
             mutation_listener: Default::default(),
             write_listener: Default::default(),
-            task_changes: Default::default(),
+            task_changes: std::sync::Arc::new((
+                std::sync::Mutex::new(TaskChangeState::default()),
+                std::sync::Condvar::new(),
+            )),
             config_generation: Default::default(),
         };
         let mut options = omo_config_core::default_load_options();
@@ -300,64 +324,91 @@ impl TaskRecordStore {
     /// The task's current commit sequence. Capture this BEFORE reading the record: a commit that
     /// lands in between then makes [`Self::wait_task_change`] return at once instead of parking.
     pub fn task_change_seq(&self, task_id: &str) -> u64 {
-        let signal = self
+        let mut state = self
             .task_changes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(task_id.to_string())
-            .or_default()
-            .clone();
-        *signal
             .0
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current = state.version;
+        let baseline = state.wake_all_version;
+        let version = state
+            .sequences
+            .entry(task_id.to_string())
+            .or_insert(current);
+        if *version < baseline {
+            *version = baseline;
+        }
+        *version
     }
 
-    /// Parks until `task_id` commits past `since` or `timeout` elapses. Returns whether a commit was
-    /// observed. A task other than `task_id` never wakes this waiter.
+    /// Parks until `task_id` commits past `since`, every waiter is woken, the task is forgotten,
+    /// or `timeout` elapses. Returns whether a change was observed. A task other than `task_id`
+    /// commits without waking this waiter's predicate.
     pub fn wait_task_change(
         &self,
         task_id: &str,
         since: u64,
         timeout: std::time::Duration,
     ) -> bool {
-        let signal = self
-            .task_changes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(task_id.to_string())
-            .or_default()
-            .clone();
-        let (lock, condvar) = &*signal;
-        let guard = lock
+        let (lock, condvar) = &*self.task_changes;
+        let mut state = lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (guard, _) = condvar
-            .wait_timeout_while(guard, timeout, |seq| *seq <= since)
+        // A raw 0 has no captured baseline: start waiting from the store's current version so a
+        // wake/forget that already happened does not wake a waiter that has not parked yet.
+        let since = if since == 0 { state.version } else { since };
+        if state.wake_all_version > since
+            || (!state.sequences.contains_key(task_id) && state.last_forget_version > since)
+        {
+            return true;
+        }
+        state.sequences.entry(task_id.to_string()).or_insert(since);
+        let changed = |state: &TaskChangeState| {
+            state.wake_all_version > since
+                || match state.sequences.get(task_id) {
+                    Some(&version) => version > since,
+                    None => true,
+                }
+        };
+        let (state, _) = condvar
+            .wait_timeout_while(state, timeout, |state| !changed(state))
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard > since
+        changed(&state)
     }
 
-    fn notify_task_change(&self, task_id: &str) {
-        // Only tasks with a parked waiter own a signal; an ordinary write must not grow the map.
-        let signal = self
-            .task_changes
+    /// Wakes every parked `wait_task_change` waiter, e.g. a retry pause a manager shutdown ends.
+    pub(crate) fn wake_all_task_changes(&self) {
+        let (lock, condvar) = &*self.task_changes;
+        let mut state = lock
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(task_id)
-            .cloned();
-        let Some(signal) = signal else {
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.version = state.version.saturating_add(1);
+        state.wake_all_version = state.version;
+        condvar.notify_all();
+    }
+
+    fn notify_task_change(&self, task_id: &str, advance_version: bool) {
+        // Only tasks with a parked waiter own a sequence; an ordinary write must not grow the map,
+        // but a committed write advances the store version so a baseline captured afterwards is
+        // never older than an event that already happened.
+        let (lock, condvar) = &*self.task_changes;
+        let mut state = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let waiting = state.sequences.contains_key(task_id);
+        if !waiting && !advance_version {
             return;
-        };
-        *signal
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
-        signal.1.notify_all();
+        }
+        state.version = state.version.saturating_add(1);
+        if waiting {
+            let version = state.version;
+            state.sequences.insert(task_id.to_string(), version);
+            condvar.notify_all();
+        }
     }
 
     fn notify_write(&self, record: &TaskRecord, previous_status: Option<TaskStatus>) {
-        self.notify_task_change(&record.task_id);
+        self.notify_task_change(&record.task_id, previous_status.is_some());
         let listener = self
             .write_listener
             .lock()
@@ -875,18 +926,25 @@ impl TaskRecordStore {
     /// A removed task can never commit again, and its id is never reused, so a parked waiter would
     /// only time out. Drop the signal instead of keeping one entry per task for the daemon's lifetime.
     fn forget_task_change(&self, task_id: &str) {
-        self.task_changes
+        let (lock, condvar) = &*self.task_changes;
+        let mut state = lock
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(task_id);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.sequences.remove(task_id).is_some() {
+            state.version = state.version.saturating_add(1);
+            state.last_forget_version = state.version;
+            condvar.notify_all();
+        }
     }
 
-    /// Whether a signal entry exists for `task_id`. Test-only: the map is an implementation detail.
+    /// Whether a sequence entry exists for `task_id`. Test-only: the map is an implementation detail.
     #[cfg(test)]
     pub(crate) fn waits_on(&self, task_id: &str) -> bool {
         self.task_changes
+            .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sequences
             .contains_key(task_id)
     }
 

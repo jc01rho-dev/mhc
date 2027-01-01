@@ -1087,6 +1087,17 @@ fn reasoning_fields_invent_nothing() {
     assert_eq!(resolved_reasoning_fields(&base_model()), (None, None));
 }
 
+#[test]
+fn inherited_reasoning_fills_both_fields() {
+    let current = ResolvedModelRecord {
+        reasoning: Some("high".into()),
+        ..base_model()
+    };
+    let inherited = inherit_reasoning(base_model(), Some(&current));
+    assert_eq!(inherited.reasoning.as_deref(), Some("high"));
+    assert_eq!(inherited.reasoning_effort.as_deref(), Some("high"));
+}
+
 // ---- state/spawn-spec.test.ts ----
 
 fn parse_spec(value: serde_json::Value) -> TaskSpawnSpec {
