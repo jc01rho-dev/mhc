@@ -606,6 +606,10 @@ impl Markdown {
         if self.streaming != streaming {
             let finished_rows = self.finished_rows.take();
             self.streaming = streaming;
+            if !streaming {
+                // The finished text is rendered whole, so the last stream state is not kept.
+                self.last_lexed = None;
+            }
             self.invalidate();
             // A finished row depends on its own text, never on the rest of the message.
             self.finished_rows = finished_rows;
@@ -2010,8 +2014,49 @@ static FENCE_MARKER: LazyLock<crate::components::markdown_helpers::Rule> =
 
 #[cfg(test)]
 mod cache_tests {
-    use super::{lex_markdown, settled_blocks, token_tree_bytes};
+    use super::{
+        Markdown, MarkdownOptions, MarkdownTheme, ThemeFn, lex_markdown, settled_blocks,
+        token_tree_bytes,
+    };
     use crate::components::markdown_token::{Align, Inline, TableCell, Token};
+    use std::sync::Arc;
+
+    fn plain_theme() -> MarkdownTheme {
+        let style: ThemeFn = Arc::new(|text: &str| text.to_string());
+        MarkdownTheme {
+            id: 9_202,
+            heading: Arc::clone(&style),
+            link: Arc::clone(&style),
+            link_url: Arc::clone(&style),
+            code: Arc::clone(&style),
+            code_block: Arc::clone(&style),
+            code_block_border: Arc::clone(&style),
+            quote: Arc::clone(&style),
+            quote_border: Arc::clone(&style),
+            hr: Arc::clone(&style),
+            list_bullet: Arc::clone(&style),
+            bold: Arc::clone(&style),
+            italic: Arc::clone(&style),
+            strikethrough: Arc::clone(&style),
+            underline: Arc::clone(&style),
+            strong: None,
+            emphasis: None,
+            deleted: None,
+            highlight_code: None,
+            code_block_indent: None,
+        }
+    }
+
+    #[test]
+    fn drops_the_last_lexed_state_when_streaming_ends() {
+        let mut markdown = Markdown::new("", 0, 0, plain_theme(), None, MarkdownOptions::default());
+        markdown.set_streaming(true);
+        markdown.set_text("# Title\n\nbody");
+        let _ = markdown.render(40);
+        assert!(markdown.last_lexed.is_some());
+        markdown.set_streaming(false);
+        assert!(markdown.last_lexed.is_none());
+    }
 
     #[test]
     fn settled_blocks_reports_the_leading_blocks_and_refuses_definitions() {

@@ -448,6 +448,14 @@ struct CachedKittyImage {
     estimated_decoded_bytes: u64,
 }
 
+/// How the frame width fitted one row of the last frame (senpi `#fittedRows`).
+enum FittedRow {
+    /// The row already fit the width and is written as it came.
+    Fits,
+    /// The row was cut to the frame width.
+    Sliced(String),
+}
+
 /// TUI implementation that switches the terminal to the alternate screen buffer and owns the
 /// whole viewport: renders one Component tree as `layout_root`, scrolls it, and layers text
 /// selection, a scrollbar, and a find-in-transcript search overlay on top.
@@ -500,8 +508,9 @@ pub struct TuiAltScreen {
     previous_screen: Vec<String>,
     previous_screen_width: usize,
     previous_screen_height: usize,
-    /// Rows of the last frame cut to its width; a scroll shows most of them again (senpi `#fittedRows`).
-    fitted_rows: HashMap<String, String>,
+    /// Rows of the last frame as the width fitted them; a scroll shows most of them again
+    /// (senpi `#fittedRows`).
+    fitted_rows: HashMap<String, FittedRow>,
     /// Scroll position of the primary scroll view in the frame the terminal shows (senpi `#paintedScroll`).
     painted_scroll: Option<(Rc<RefCell<ScrollView>>, usize)>,
     /// Cursor position sequence and visibility the last written frame left the terminal in.
@@ -851,25 +860,37 @@ impl TuiAltScreen {
         } else {
             HashMap::new()
         };
-        let mut fitted = HashMap::new();
+        let mut fitted = HashMap::with_capacity(screen.len());
         screen = screen
             .into_iter()
             .map(|line| {
                 if image_stub::is_image_line(&line) {
                     return line;
                 }
-                if let Some(row) = last_fitted
-                    .remove(&line)
-                    .or_else(|| fitted.get(&line).cloned())
-                {
-                    fitted.insert(line, row.clone());
-                    return row;
+                if let Some(row) = last_fitted.remove(&line) {
+                    return match row {
+                        FittedRow::Fits => {
+                            fitted.insert(line.clone(), FittedRow::Fits);
+                            line
+                        }
+                        FittedRow::Sliced(row) => {
+                            fitted.insert(line, FittedRow::Sliced(row.clone()));
+                            row
+                        }
+                    };
+                }
+                if let Some(row) = fitted.get(&line) {
+                    return match row {
+                        FittedRow::Fits => line,
+                        FittedRow::Sliced(row) => row.clone(),
+                    };
                 }
                 if visible_width(&line) <= width {
+                    fitted.insert(line.clone(), FittedRow::Fits);
                     return line;
                 }
                 let row = slice_by_column(&line, 0, width, true);
-                fitted.insert(line, row.clone());
+                fitted.insert(line, FittedRow::Sliced(row.clone()));
                 row
             })
             .collect();
@@ -959,7 +980,7 @@ impl TuiAltScreen {
                 }
             }
         }
-        let scroll = if redraw_images || had_uploaded_kitty_images {
+        let scroll = if full_redraw || images_need_redraw || had_uploaded_kitty_images {
             None
         } else {
             self.scroll_painted(&next_layout, &screen)
@@ -3333,4 +3354,116 @@ fn get_selection_columns(
         };
     }
     (start_col.max(min_column), end_col.min(max_column))
+}
+
+#[cfg(test)]
+mod fitted_rows_tests {
+    use super::*;
+    use crate::terminal::{InputHandler, ResizeHandler, TerminalError};
+
+    struct StubTerminal {
+        columns: u16,
+        rows: u16,
+    }
+
+    impl Terminal for StubTerminal {
+        fn start(&mut self, _on_input: InputHandler, _on_resize: ResizeHandler) {}
+        fn stop(&mut self) -> Result<(), TerminalError> {
+            Ok(())
+        }
+        fn drain_input(&mut self, _max_ms: u64, _idle_ms: u64) {}
+        fn write(&mut self, _data: &str) {}
+        fn columns(&self) -> u16 {
+            self.columns
+        }
+        fn rows(&self) -> u16 {
+            self.rows
+        }
+        fn kitty_protocol_active(&self) -> bool {
+            false
+        }
+        fn move_by(&mut self, _lines: i64) {}
+        fn hide_cursor(&mut self) {}
+        fn show_cursor(&mut self) {}
+        fn clear_line(&mut self) {}
+        fn clear_from_cursor(&mut self) {}
+        fn clear_screen(&mut self) {}
+        fn set_title(&mut self, _title: &str) {}
+        fn set_progress(&mut self, _active: bool) {}
+    }
+
+    struct Lines(Vec<String>);
+
+    impl Component for Lines {
+        fn render(&mut self, _width: usize) -> Vec<String> {
+            self.0.clone()
+        }
+        fn invalidate(&mut self) {}
+    }
+
+    fn started_screen(columns: u16, rows: u16, lines: &[&str]) -> (TuiAltScreen, StubTerminal) {
+        let mut terminal = StubTerminal { columns, rows };
+        let mut tui = TuiAltScreen::new();
+        let root: Rc<RefCell<dyn Component>> = Rc::new(RefCell::new(Lines(
+            lines.iter().map(|line| (*line).to_owned()).collect(),
+        )));
+        tui.set_layout_root(Some(root));
+        tui.base.prepare_start();
+        tui.before_terminal_start(&mut terminal, true, false);
+        tui.do_render(&mut terminal);
+        (tui, terminal)
+    }
+
+    #[test]
+    fn caches_fitting_rows_and_reuses_them_at_the_same_width() {
+        let (mut tui, mut terminal) = started_screen(
+            10,
+            3,
+            &["abcdefghijklmnopqrst", "short", "abcdefghijklmnopqrst"],
+        );
+        assert_eq!(tui.fitted_rows.len(), 2);
+        assert!(matches!(
+            tui.fitted_rows.get("short"),
+            Some(FittedRow::Fits)
+        ));
+        assert!(matches!(
+            tui.fitted_rows.get("abcdefghijklmnopqrst"),
+            Some(FittedRow::Sliced(row)) if row.as_str() == "abcdefghij"
+        ));
+
+        tui.do_render(&mut terminal);
+        assert_eq!(tui.fitted_rows.len(), 2);
+        assert!(matches!(
+            tui.fitted_rows.get("short"),
+            Some(FittedRow::Fits)
+        ));
+        assert!(matches!(
+            tui.fitted_rows.get("abcdefghijklmnopqrst"),
+            Some(FittedRow::Sliced(row)) if row.as_str() == "abcdefghij"
+        ));
+    }
+
+    #[test]
+    fn slices_a_fitting_row_again_when_the_width_shrinks() {
+        let (mut tui, mut terminal) = started_screen(
+            20,
+            3,
+            &["abcdefghijklmnopqrst", "short", "abcdefghijklmnopqrst"],
+        );
+        assert!(matches!(
+            tui.fitted_rows.get("abcdefghijklmnopqrst"),
+            Some(FittedRow::Fits)
+        ));
+
+        terminal.columns = 10;
+        tui.do_render(&mut terminal);
+        assert!(matches!(
+            tui.fitted_rows.get("short"),
+            Some(FittedRow::Fits)
+        ));
+        assert!(matches!(
+            tui.fitted_rows.get("abcdefghijklmnopqrst"),
+            Some(FittedRow::Sliced(row)) if row.as_str() == "abcdefghij"
+        ));
+    }
 }

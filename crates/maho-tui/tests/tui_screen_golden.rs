@@ -4141,6 +4141,32 @@ mod alt_screen_viewport {
     }
 
     #[test]
+    fn slices_a_row_that_fit_again_when_the_width_shrinks() {
+        struct WideLines(Vec<String>);
+        impl Component for WideLines {
+            fn render(&mut self, _width: usize) -> Vec<String> {
+                self.0.clone()
+            }
+            fn invalidate(&mut self) {}
+        }
+
+        let mut alt = Alt::new(20, 3);
+        alt.tui.base.add_child(Rc::new(RefCell::new(WideLines(vec![
+            "abcdefghijklmnopqrst".to_owned(),
+            "short".to_owned(),
+            "abcdefghijklmnopqrst".to_owned(),
+        ]))));
+        alt.start();
+        assert_eq!(
+            alt.viewport(),
+            ["abcdefghijklmnopqrst", "short", "abcdefghijklmnopqrst"]
+        );
+        alt.terminal.vt.resize(10, 3);
+        alt.render();
+        assert_eq!(alt.viewport(), ["abcdefghij", "short", "abcdefghij"]);
+    }
+
+    #[test]
     fn does_not_move_rows_with_the_terminal_while_an_image_is_redrawn() {
         use maho_tui::image_stub::ImageProtocol;
         use maho_tui::terminal_image::{
@@ -4203,6 +4229,21 @@ mod alt_screen_viewport {
         let written = &alt.terminal.writes[before..];
         assert!(written.contains("\x1b[1;4r\x1b[1T\x1b[r"), "{written:?}");
         assert_eq!(alt.viewport(), ["line 8", "line 9", "line 10", "line 11"]);
+    }
+
+    #[test]
+    fn does_not_scroll_the_terminal_during_a_full_redraw() {
+        let mut alt = Alt::new(20, 4);
+        alt.tui.base.add_child(text(&numbered(12)));
+        alt.start();
+        assert_eq!(alt.tui.viewport_top(), 8);
+        alt.tui.scroll_by(-1);
+        alt.terminal.vt.resize(20, 5);
+        let before = alt.terminal.writes.len();
+        alt.render();
+        let written = &alt.terminal.writes[before..];
+        assert!(written.contains("\x1b[2J"), "{written:?}");
+        assert!(!written.contains("r\x1b["), "{written:?}");
     }
 
     #[test]
