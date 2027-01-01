@@ -1965,10 +1965,10 @@ mod tests {
             ui.notices.lock().unwrap()
         );
     }
-    /// senpi#10098: only a stale session error ends quietly; any other continuation error still fails
-    /// the command.
+    /// senpi#10098: only a stale session error ends quietly; any other continuation error is still
+    /// reported to the user as an error notice.
     #[tokio::test]
-    async fn a_continuation_error_that_is_not_stale_propagates() {
+    async fn a_continuation_error_that_is_not_stale_is_reported() {
         use maho_ext_api::*;
         let dir = tempfile::tempdir().unwrap();
         let reference = GoalStoreRef {
@@ -1991,10 +1991,21 @@ mod tests {
                 Box::pin(async { Err::<(), _>(ExtensionFailure::new("queue failed")) })
             }),
         );
-        let context = crate::test_context::context();
-        let error = api.registered.commands[0].handler.as_ref()("work", &context)
+        let ui = Arc::new(crate::test_context::Ui::default());
+        let mut context = crate::test_context::context();
+        context.ui = ui.clone();
+        api.registered.commands[0].handler.as_ref()("work", &context)
             .await
-            .unwrap_err();
-        assert_eq!(error.message, "queue failed");
+            .unwrap();
+        let notices = ui.notices.lock().unwrap();
+        let kinds = ui.notice_types.lock().unwrap();
+        let errors: Vec<&String> = notices
+            .iter()
+            .zip(kinds.iter())
+            .filter(|(_, kind)| **kind == NotificationType::Error)
+            .map(|(message, _)| message)
+            .collect();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].as_str(), "queue failed");
     }
 }
