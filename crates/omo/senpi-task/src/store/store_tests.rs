@@ -184,6 +184,19 @@ fn forgetting_a_task_wakes_its_waiter_without_waiting_out_the_timeout() {
     );
 }
 
+/// A task forgotten between capturing the baseline and parking must end the wait at once rather
+/// than parking for the whole timeout on an id that can never commit again.
+#[test]
+fn a_task_forgotten_before_the_wait_ends_it_at_once() {
+    let root = project();
+    let store = store_for(root.path());
+    let record = base_record("st_00000001");
+    store.save(&record).expect("save");
+    let since = store.task_change_seq(&record.task_id);
+    store.remove(&record.task_id).expect("remove");
+    assert!(store.wait_task_change(&record.task_id, since, std::time::Duration::from_secs(30)));
+}
+
 /// The per-task signal exists only for parked waiters. A removed task can never commit again, so its
 /// entry must be dropped instead of living as long as the daemon.
 #[test]
