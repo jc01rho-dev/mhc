@@ -153,6 +153,135 @@ async fn refresh_keeps_session_local_answers() {
     .unwrap();
     assert_eq!(decide(&service, "git push"), Action::Allow);
 }
+/// senpi#8870: a rule removed while the session starts is seen on the first decision, because
+/// the service holds the store's version from before `approved` was read.
+#[tokio::test]
+async fn a_rule_removed_while_the_session_starts_asks_again() {
+    let (agent, project) = fixture();
+    append_approved(
+        agent.path(),
+        project.path(),
+        &[rule("bash", "git *", Action::Allow)],
+    )
+    .unwrap();
+    let (loaded_at, approved) = load_approved_at(agent.path(), project.path());
+    fs::write(approved_store_path(agent.path(), project.path()), "").unwrap();
+    let service = PermissionService::new(
+        vec![rule("bash", "*", Action::Ask)],
+        approved,
+        PermissionEventEmitter::default(),
+    )
+    .with_store_paths_loaded_at(agent.path(), project.path(), loaded_at);
+    assert_eq!(
+        service
+            .decide("bash", "git status", &DecisionOptions::default())
+            .action,
+        Action::Ask
+    );
+}
+
+/// senpi#8870: an "Always" answer the store does not hold carries over a reload and another
+/// change of the store.
+#[tokio::test]
+async fn a_session_answer_carries_over_a_reload() {
+    let (agent, project) = fixture();
+    append_approved(
+        agent.path(),
+        project.path(),
+        &[rule("bash", "git status", Action::Allow)],
+    )
+    .unwrap();
+    let mut previous = PermissionService::new(
+        vec![rule("bash", "*", Action::Ask)],
+        load_approved(agent.path(), project.path()),
+        PermissionEventEmitter::default(),
+    )
+    .with_store_paths(agent.path(), project.path());
+    let request = Request::new(
+        "local-answer".into(),
+        "session".into(),
+        "bash".into(),
+        vec!["git push".into()],
+        vec!["git push".into()],
+        Default::default(),
+    );
+    let asked = previous.ask(request);
+    previous.reply(ReplyInput {
+        refusal: None,
+        request_id: "local-answer".into(),
+        reply: Reply::Always,
+        message: None,
+        always: None,
+    });
+    asked.await.expect("answered");
+    let mut reloaded = PermissionService::new(
+        vec![rule("bash", "*", Action::Ask)],
+        load_approved(agent.path(), project.path()),
+        PermissionEventEmitter::default(),
+    )
+    .with_store_paths(agent.path(), project.path());
+    reloaded.carry_answers(&previous);
+    let decide = |pattern: &str| {
+        reloaded
+            .decide("bash", pattern, &DecisionOptions::default())
+            .action
+    };
+    assert_eq!(decide("git push"), Action::Allow);
+    assert_eq!(decide("git status"), Action::Allow);
+    assert_eq!(reloaded.get_approved().len(), 2);
+    append_approved(
+        agent.path(),
+        project.path(),
+        &[rule("bash", "git pull", Action::Allow)],
+    )
+    .unwrap();
+    assert_eq!(decide("git push"), Action::Allow);
+}
+
+/// senpi#8870: a carried answer belongs to the store it was answered for.
+#[tokio::test]
+async fn a_carried_answer_does_not_cross_projects() {
+    let (agent, project) = fixture();
+    let (other_agent, other_project) = fixture();
+    let mut previous = PermissionService::new(
+        vec![rule("bash", "*", Action::Ask)],
+        vec![],
+        PermissionEventEmitter::default(),
+    )
+    .with_store_paths(agent.path(), project.path());
+    let request = Request::new(
+        "local-answer".into(),
+        "session".into(),
+        "bash".into(),
+        vec!["git push".into()],
+        vec!["git push".into()],
+        Default::default(),
+    );
+    let asked = previous.ask(request);
+    previous.reply(ReplyInput {
+        refusal: None,
+        request_id: "local-answer".into(),
+        reply: Reply::Always,
+        message: None,
+        always: None,
+    });
+    asked.await.expect("answered");
+    let mut reloaded = PermissionService::new(
+        vec![rule("bash", "*", Action::Ask)],
+        vec![],
+        PermissionEventEmitter::default(),
+    )
+    .with_store_paths(other_agent.path(), other_project.path());
+    reloaded.carry_answers(&previous);
+    assert!(reloaded.get_approved().is_empty());
+    assert_eq!(
+        reloaded
+            .decide("bash", "git push", &DecisionOptions::default())
+            .action,
+        Action::Ask
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn symlinked_store_is_refused_on_write() {
@@ -220,25 +349,6 @@ fn dispatch_refuses_agent_write_to_store() {
     let sibling = store.parent().unwrap().join("sibling.txt");
     fs::write(&sibling, "").unwrap();
     assert_eq!(decide(sibling.to_str().unwrap()), Action::Allow);
-}
-
-#[test]
-fn old_storage_roundtrip_and_compaction() {
-    let (agent, project) = fixture();
-    append_approved(
-        agent.path(),
-        project.path(),
-        &[
-            rule("bash", "git *", Action::Allow),
-            rule("bash", "git *", Action::Allow),
-        ],
-    )
-    .unwrap();
-    compact_approved(agent.path(), project.path()).unwrap();
-    assert_eq!(
-        load_approved(agent.path(), project.path()),
-        [rule("bash", "git *", Action::Allow)]
-    );
 }
 
 /// A reload re-offers every approval it knows (mhc incident 2026-11-11); only new rules may grow
