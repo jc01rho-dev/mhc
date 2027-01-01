@@ -34,8 +34,10 @@ const SENPI_STRUCTURED_RETRYABLE_STATUS_CODES: &[u16] =
     &[408, 409, 429, 500, 502, 503, 504, 522, 524, 529];
 
 fn is_senpi_terminal_provider_code(code: &str) -> bool {
-    matches!(code, "insufficient_quota" | "credits_required")
-        || USAGE_LIMIT_EXHAUSTION.codes.contains(&code)
+    matches!(
+        code,
+        "insufficient_quota" | "credits_required" | "enforced_spend_limit_reached"
+    ) || USAGE_LIMIT_EXHAUSTION.codes.contains(&code)
 }
 
 /// Structured status overrides quoted 408 text, but never a terminal failure or provider veto.
@@ -524,6 +526,19 @@ mod tests {
     fn treats_a_429_with_credits_required_provider_code_as_terminal() {
         let failure = RetryFailure {
             provider_codes: Some(vec!["credits_required".into()]),
+            ..opaque_failure(Some(429))
+        };
+        assert_eq!(
+            classify_senpi_assistant_failure(&failure),
+            RetryClassification::Terminal
+        );
+    }
+
+    /// senpi#3637: Anthropic's tier spend cap names enforced_spend_limit_reached.
+    #[test]
+    fn treats_a_429_with_enforced_spend_limit_reached_provider_code_as_terminal() {
+        let failure = RetryFailure {
+            provider_codes: Some(vec!["enforced_spend_limit_reached".into()]),
             ..opaque_failure(Some(429))
         };
         assert_eq!(

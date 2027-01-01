@@ -180,6 +180,41 @@ pub fn is_recoverable_length(message: &AssistantMessage, desired_max_output: u64
         && output < desired_max_output
 }
 
+/// The refusals of `OVERFLOW_PATTERNS` that name the largest input the route takes (senpi#10143).
+static STATED_INPUT_LIMIT_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    [
+        r"\bmax(?:imum)? input(?: tokens)?(?: is| of|:)? ([\d,]+)",
+        r"maximum allowed input length of ([\d,]+) tokens?",
+        r"maximum context length (?:is|of) ([\d,]+) tokens",
+        r"maximum prompt length is ([\d,]+)",
+        r"prompt is too long: [\d,]+ tokens > ([\d,]+) maximum",
+    ]
+    .into_iter()
+    .map(|pattern| build(pattern, true))
+    .collect()
+});
+
+/// The input limit an overflow error states, or `None` when it names none.
+pub fn stated_input_limit(error_message: &str) -> Option<u64> {
+    for pattern in STATED_INPUT_LIMIT_PATTERNS.iter() {
+        let Some(captures) = pattern.captures(error_message) else {
+            continue;
+        };
+        let Some(digits) = captures
+            .get(1)
+            .map(|capture| capture.as_str().replace(',', ""))
+        else {
+            continue;
+        };
+        if let Ok(limit) = digits.parse::<u64>()
+            && limit > 0
+        {
+            return Some(limit);
+        }
+    }
+    None
+}
+
 pub fn get_overflow_patterns() -> Vec<Regex> {
     OVERFLOW_PATTERNS.clone()
 }
@@ -947,6 +982,46 @@ mod tests {
                 keep_recent_tokens: Some(0),
                 restoration_enabled: Some(false),
             }
+        }
+    }
+
+    /// senpi#10143: the refusals that name the largest input the route takes.
+    #[test]
+    fn stated_input_limit_reads_the_number_a_refusal_names() {
+        for (error_message, limit) in [
+            (
+                "Input exceeds maximum input tokens for codex/gpt-6.3-astra: estimated 272167 input tokens, max input 272000.",
+                272_000,
+            ),
+            (
+                "prompt is too long: 213462 tokens > 200000 maximum",
+                200_000,
+            ),
+            (
+                "This model's maximum context length is 128,000 tokens. However, your messages resulted in 130,512 tokens.",
+                128_000,
+            ),
+            (
+                "Input length 131393 exceeds the maximum allowed input length of 131040 tokens.",
+                131_040,
+            ),
+            (
+                "This model's maximum prompt length is 131072 but the request contains 537812 tokens.",
+                131_072,
+            ),
+        ] {
+            assert_eq!(
+                stated_input_limit(error_message),
+                Some(limit),
+                "{error_message}"
+            );
+        }
+        for error_message in [
+            "Your input exceeds the context window of this model",
+            "max_tokens: 200000 > 128000, which is the maximum allowed number of output tokens",
+            "messages.3.content.0.image: image exceeds 5 MB maximum: 6291456 bytes > 5242880 bytes",
+        ] {
+            assert_eq!(stated_input_limit(error_message), None, "{error_message}");
         }
     }
 

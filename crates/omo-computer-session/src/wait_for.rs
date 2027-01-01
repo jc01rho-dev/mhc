@@ -139,11 +139,14 @@ impl Session {
                 outcome
             }
             WaitSpec::Text(text) => self.wait_observed(&target, timeout_ms, |_, o| {
-                o.tree.as_deref().is_some_and(|tree| tree.contains(&text))
+                Ok(o.tree.as_deref().is_some_and(|tree| tree.contains(&text)))
             })?,
-            WaitSpec::Element { reference, state } => {
-                self.wait_observed(&target, timeout_ms, |s, _| s.element_in(&reference, state))?
-            }
+            WaitSpec::Element {
+                mut reference,
+                state,
+            } => self.wait_observed(&target, timeout_ms, |s, o| {
+                s.element_in(&mut reference, state, o.complete)
+            })?,
             // The session-state sampler that would feed it is row 22's.
             WaitSpec::Session(_) => WaitOutcome::Unsupported,
         };
@@ -307,7 +310,7 @@ impl Session {
         &mut self,
         target: &str,
         timeout_ms: u64,
-        done: impl Fn(&mut Self, &Observation) -> bool,
+        mut done: impl FnMut(&mut Self, &Observation) -> Result<bool, Unresolved>,
     ) -> Result<WaitOutcome, Unresolved> {
         let start = feed(self.backend.as_mut()).map(|feed| feed.now_ms());
         let Some(start) = start else {
@@ -316,7 +319,7 @@ impl Session {
         let deadline = start.saturating_add(timeout_ms);
         loop {
             let observation = self.observe_now(target)?;
-            if done(self, &observation) {
+            if done(self, &observation)? {
                 return Ok(WaitOutcome::Matched);
             }
             let Some(mut feed) = feed(self.backend.as_mut()) else {
@@ -333,16 +336,42 @@ impl Session {
         }
     }
 
-    /// Whether the element `reference` names is in `state` now.
-    fn element_in(&mut self, reference: &str, state: ElementState) -> bool {
+    /// Whether the element `reference` names is in `state` now. `complete` is whether the
+    /// observation read the whole window: an element missing from a partial one is not gone.
+    fn element_in(
+        &mut self,
+        reference: &mut String,
+        state: ElementState,
+        complete: bool,
+    ) -> Result<bool, Unresolved> {
         let Some(reader) = self.backend.ax_reader() else {
-            return false;
+            return Ok(false);
         };
-        match (self.refs.resolve(reference, true, reader), state) {
-            (Err(_), ElementState::Gone) => true,
-            (Err(_), _) | (Ok(_), ElementState::Gone) => false,
-            (Ok(found), ElementState::Enabled) => found.live.enabled.unwrap_or(true),
-            (Ok(found), ElementState::Visible) => found.live.bounds.is_some(),
+        let unresolved = match self.refs.resolve(reference, true, reader) {
+            Ok(found) => {
+                return Ok(match state {
+                    ElementState::Gone => false,
+                    ElementState::Enabled => found.live.enabled.unwrap_or(true),
+                    ElementState::Visible => found.live.bounds.is_some(),
+                });
+            }
+            Err(unresolved) => unresolved,
+        };
+        match (unresolved.refusal.code, unresolved.refusal.reason) {
+            // Absent as it was read. The newest observation may still hold it under a new label.
+            (EngineCode::StaleRef, Some(Reason::SavedRefAbsent)) => {
+                match self.refs.newest_by_number(reference) {
+                    None => Ok(state == ElementState::Gone && complete),
+                    Some(newest) if newest != *reference => {
+                        *reference = newest;
+                        self.element_in(reference, state, complete)
+                    }
+                    Some(_) => Ok(false),
+                }
+            }
+            // The element could not be told apart this time; the next read may tell.
+            (EngineCode::Timeout | EngineCode::AmbiguousTarget, _) => Ok(false),
+            _ => Err(unresolved),
         }
     }
 }
