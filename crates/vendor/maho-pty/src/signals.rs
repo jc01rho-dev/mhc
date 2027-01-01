@@ -5,18 +5,24 @@ use std::sync::{Mutex, PoisonError};
 /// Why a stop could not account for every program the command started (senpi#9454). The first doubt stays: a
 /// later signal is no proof that what an earlier one missed has ended.
 #[derive(Default)]
-pub(crate) struct StopDoubt(Mutex<Option<String>>);
+pub(crate) struct StopDoubt {
+    reason: Mutex<Option<String>>,
+    /// What refused a tree walk so far, for the next one: its parents may have ended since, so a
+    /// later walk retries it by pid and creation time (mhc 184efaadc).
+    #[cfg(windows)]
+    refused: Mutex<Vec<(u32, u64)>>,
+}
 
 impl StopDoubt {
     pub(crate) fn record(&self, reason: String) {
-        self.0
+        self.reason
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get_or_insert(reason);
     }
 
     pub(crate) fn reason(&self) -> Option<String> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        self.reason.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 }
 
@@ -62,12 +68,10 @@ pub(crate) fn send_signal(
     fallback: &mut dyn ChildKiller,
     stop_doubt: &StopDoubt,
 ) -> PtyResult<()> {
-    send_signal_with(
-        process_group,
-        fallback,
-        stop_doubt,
-        crate::process_tree_windows::terminate_process_tree,
-    )
+    send_signal_with(process_group, fallback, stop_doubt, |pid| {
+        let mut refused = stop_doubt.refused.lock().unwrap_or_else(PoisonError::into_inner);
+        crate::process_tree_windows::terminate_process_tree(pid, &mut refused)
+    })
 }
 
 /// [`send_signal`] with the tree walk passed in, so a test can observe the order of the two steps.
