@@ -391,7 +391,7 @@ impl RpcMonitorSource {
                     source.line(&start_id, line);
                 }
             }
-            rows
+            Ok(rows)
         };
         Ok((id, monitor_id, start))
     }
