@@ -264,10 +264,20 @@ mod tests {
         let grown = resident_kb();
         assert!(grown >= before + 48 * 1024, "{before} -> {grown}");
         drop(transient);
-        reclaim_unused_heap();
-        let after = resident_kb();
+        // `arena.<i>.purge` returns without purging while jemalloc's background decay thread is
+        // already purging the arena, so one call can come back with the freed slabs still resident;
+        // the background thread returns them on a later decay pass (100 ms on Linux). Retry until
+        // the OS resident count falls, with a deadline, instead of reading it once.
+        let target = before + 16 * 1024;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut after = resident_kb();
+        while after >= target && std::time::Instant::now() < deadline {
+            reclaim_unused_heap();
+            std::thread::yield_now();
+            after = resident_kb();
+        }
         assert!(
-            after < before + 16 * 1024,
+            after < target,
             "RssAnon stayed at {after} kB with {} small survivors (was {before}, peak {grown})",
             survivors.len()
         );
