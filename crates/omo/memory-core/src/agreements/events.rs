@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use super::types::{AgreementExtractionRecord, AgreementItem};
+use super::types::{AgreementExtractionRecord, AgreementItem, AgreementSourceEvent};
 use crate::support::sha256::sha256_hex;
 
 pub fn parse_agreement_event_line(line: &str) -> Option<String> {
@@ -31,8 +31,12 @@ pub fn agreement_event_key(id: &str, record: &AgreementExtractionRecord) -> Stri
     };
     match source {
         None => legacy_agreement_event_key(id, date),
-        Some(source) => digest(&["source-v1", id, &source.session_id, &source.message_id]),
+        Some(source) => source_event_key(id, source),
     }
+}
+
+pub fn source_event_key(id: &str, source: &AgreementSourceEvent) -> String {
+    digest(&["source-v1", id, &source.session_id, &source.message_id])
 }
 
 pub fn legacy_agreement_event_key(id: &str, date: &str) -> String {

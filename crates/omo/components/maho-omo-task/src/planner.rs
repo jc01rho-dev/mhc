@@ -436,27 +436,30 @@ pub fn create_task_child_planner_live(
                     Err(Box::new(error))
                 }
                 CategoryResolutionResult::NotFound {
+                    category: canonical_category,
                     available_categories,
-                    ..
                 } => {
+                    // A retired alias resolves to its replacement, and the message names that
+                    // replacement: the alias is not a settings key (omo 73cf6dd7b7).
                     let mut error = PlanResolutionError::new(
                         PlanResolutionCode::UnknownTarget,
-                        format!("Category \"{category}\" not found."),
+                        format!("Category \"{canonical_category}\" not found."),
                     );
                     error.available_agents = Some(available_agents.clone());
                     error.available_categories = Some(available_categories);
                     Err(Box::new(error))
                 }
                 CategoryResolutionResult::ModelUnavailable(unavailable) => {
+                    let canonical_category = unavailable.category.clone();
                     let mut error = PlanResolutionError::new(
                         PlanResolutionCode::ModelUnavailable,
                         format!(
-                            "No available model for category \"{category}\" (attempted {}).",
+                            "No available model for category \"{canonical_category}\" (attempted {}).",
                             unavailable.attempted_model.as_deref().unwrap_or("none")
                         ),
                     );
                     error.available_categories = Some(unavailable.available_categories);
-                    error.category = Some(category.into());
+                    error.category = Some(canonical_category);
                     error.attempted_chain = unavailable.attempted_chain;
                     error.missing_providers = unavailable.missing_providers;
                     // A chain ends in a typed failure that names each model, so the parent reads the
