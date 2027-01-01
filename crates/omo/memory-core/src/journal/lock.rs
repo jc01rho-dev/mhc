@@ -172,7 +172,9 @@ impl Drop for AcquiredOwner<'_> {
 
 enum DirectoryGuard {
     /// Held for the whole acquisition and task; dropping it releases the guard.
-    Held(File),
+    Held {
+        _file: File,
+    },
     Busy,
     Unavailable,
 }
@@ -193,7 +195,7 @@ fn try_lock_directory(lock_path: &Path) -> DirectoryGuard {
         return DirectoryGuard::Unavailable;
     };
     match try_lock_exclusive(file.as_raw_fd()) {
-        OsLockAttempt::Acquired => DirectoryGuard::Held(file),
+        OsLockAttempt::Acquired => DirectoryGuard::Held { _file: file },
         OsLockAttempt::Busy => DirectoryGuard::Busy,
         OsLockAttempt::Unavailable { .. } | OsLockAttempt::Failed { .. } => {
             DirectoryGuard::Unavailable
@@ -217,7 +219,7 @@ fn try_lock_directory(lock_path: &Path) -> DirectoryGuard {
         .share_mode(0)
         .open(&guard_path)
     {
-        Ok(file) => DirectoryGuard::Held(file),
+        Ok(file) => DirectoryGuard::Held { _file: file },
         Err(error) if matches!(error.raw_os_error(), Some(5 | 32 | 33)) => DirectoryGuard::Busy,
         Err(_) => DirectoryGuard::Unavailable,
     }
