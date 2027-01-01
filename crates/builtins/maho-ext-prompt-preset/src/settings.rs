@@ -22,6 +22,7 @@ pub enum PromptPresetName {
     Glm52,
     Glm53,
     Gemini4Argon,
+    Gemini4Neon,
     Grok45,
     Grok46,
     Grok47,
@@ -64,6 +65,7 @@ impl PromptPresetName {
             Self::Glm52 => "glm-5.2",
             Self::Glm53 => "glm-5.3",
             Self::Gemini4Argon => "gemini-4-argon",
+            Self::Gemini4Neon => "gemini-4-neon",
             Self::Grok45 => "grok-4.5",
             Self::Grok46 => "grok-4.6",
             Self::Grok47 => "grok-4.7",
@@ -107,6 +109,7 @@ pub fn parse_prompt_preset(value: Option<&str>) -> Option<PromptPresetName> {
         "glm-5.2" => Some(PromptPresetName::Glm52),
         "glm-5.3" => Some(PromptPresetName::Glm53),
         "gemini-4-argon" => Some(PromptPresetName::Gemini4Argon),
+        "gemini-4-neon" => Some(PromptPresetName::Gemini4Neon),
         "grok-4.5" => Some(PromptPresetName::Grok45),
         "grok-4.6" => Some(PromptPresetName::Grok46),
         "grok-4.7" => Some(PromptPresetName::Grok47),
@@ -158,6 +161,7 @@ pub const VALID_PRESETS: &[&str] = &[
     "glm-5.2",
     "glm-5.3",
     "gemini-4-argon",
+    "gemini-4-neon",
     "grok-4.5",
     "grok-4.6",
     "grok-4.7",
@@ -206,5 +210,10 @@ mod tests {
             Some(PromptPresetName::ClaudeOpus56)
         );
         assert_eq!(PromptPresetName::Gemini4Argon.as_str(), "gemini-4-argon");
+        assert_eq!(PromptPresetName::Gemini4Neon.as_str(), "gemini-4-neon");
+        assert_eq!(
+            parse_prompt_preset(Some("gemini-4-neon")),
+            Some(PromptPresetName::Gemini4Neon)
+        );
     }
 }

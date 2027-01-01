@@ -189,6 +189,13 @@ pub fn load_approved(agent_dir: &Path, project_dir: &Path) -> Ruleset {
     read_stored(&store, true)
 }
 
+/// Reads the project's store with the version it had before the read, so a rule removed while a
+/// session starts is seen on the first decision (senpi#8870).
+pub fn load_approved_at(agent_dir: &Path, project_dir: &Path) -> (Option<String>, Ruleset) {
+    let version = approved_file_version(agent_dir, project_dir);
+    (version, load_approved(agent_dir, project_dir))
+}
+
 /// An exclusive advisory lock over one store, so concurrent mhc processes append whole records
 /// instead of interleaving partial lines. The lock lives beside the store (`<store>.lock`) because
 /// the store itself is replaced atomically on compaction.
@@ -287,29 +294,6 @@ pub fn append_approved(agent_dir: &Path, project_dir: &Path, rules: &[Rule]) -> 
         rewrite_unique(agent_dir, project_dir, &path)?;
     }
     Ok(())
-}
-
-pub fn clear_approved(agent_dir: &Path, project_dir: &Path) -> io::Result<()> {
-    let path = approved_store_path(agent_dir, project_dir);
-    if is_symlink(&path) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "refusing symlinked approval store",
-        ));
-    }
-    match fs::remove_file(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        result => result,
-    }
-}
-
-pub fn compact_approved(agent_dir: &Path, project_dir: &Path) -> io::Result<()> {
-    let path = approved_store_path(agent_dir, project_dir);
-    if !path.exists() || is_symlink(&path) {
-        return Ok(());
-    }
-    let _lock = StoreLock::acquire(&path)?;
-    rewrite_unique(agent_dir, project_dir, &path)
 }
 
 /// A project's remembered "Always allow" rule (senpi `RememberedPermission`, senpi#8870).

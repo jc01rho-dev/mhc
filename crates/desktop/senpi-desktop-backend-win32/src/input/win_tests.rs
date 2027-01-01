@@ -12,8 +12,13 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse as kbm;
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
 use super::held::{HeldKey, Route};
+use super::holds::hold_codes;
+use super::native::Window;
+use super::typing::desktop_unit;
+use super::typing_progress::run_text_steps;
 use super::{keys, messages, Win32Input};
-use crate::integrity;
+use crate::delivery::TextUnit;
+use crate::integrity::{self, IntegrityRid};
 use crate::stop_path::chord;
 
 mod probe;
@@ -22,13 +27,15 @@ use probe::ProbeWindow;
 
 #[test]
 fn virtual_keys_and_messages_match_windows_sys() {
-    let pairs: [(u32, u32); 16] = [
+    let pairs: [(u32, u32); 18] = [
         (keys::VK_CONTROL.into(), kbm::VK_CONTROL.into()),
         (keys::VK_MENU.into(), kbm::VK_MENU.into()),
         (keys::VK_SHIFT.into(), kbm::VK_SHIFT.into()),
         (keys::VK_LWIN.into(), kbm::VK_LWIN.into()),
         (keys::VK_ESCAPE.into(), kbm::VK_ESCAPE.into()),
         (keys::VK_DELETE.into(), kbm::VK_DELETE.into()),
+        (keys::VK_RETURN.into(), kbm::VK_RETURN.into()),
+        (keys::VK_TAB.into(), kbm::VK_TAB.into()),
         (keys::VK_F1.into(), kbm::VK_F1.into()),
         (keys::VK_NUMLOCK.into(), kbm::VK_NUMLOCK.into()),
         (keys::WM_KEYDOWN, wm::WM_KEYDOWN),
@@ -47,6 +54,54 @@ fn virtual_keys_and_messages_match_windows_sys() {
 
 fn input() -> Win32Input {
     Win32Input::new(integrity::current_process().unwrap()).unwrap()
+}
+
+#[test]
+fn a_window_above_the_engines_integrity_level_is_refused() {
+    // Given: a window of this process, seen from its own level and from below
+    let probe = ProbeWindow::new("SenpiElevationProbe");
+    let window = Window::from_hwnd(probe.hwnd).unwrap();
+    // When
+    let own = window.refuse_elevated(integrity::current_process().unwrap());
+    let below = window.refuse_elevated(IntegrityRid(0));
+    // Then
+    assert_eq!(own, Ok(()));
+    let error = below.unwrap_err();
+    assert_eq!(error.code, ErrorCode::PermissionDenied);
+    assert!(error.message.contains(&probe.id()), "{}", error.message);
+}
+
+#[test]
+fn an_elevated_window_that_comes_to_the_front_ends_desktop_typing_with_an_error() {
+    // Given: a window above the engine's level takes the front after one unit
+    let probe = ProbeWindow::new("SenpiDesktopTypingProbe");
+    let elevated = Window::from_hwnd(probe.hwnd);
+    let mut sent = Vec::new();
+    // When
+    let error = run_text_steps(
+        "abc",
+        &|| Ok(()),
+        |unit| {
+            let front = if sent.is_empty() { None } else { elevated };
+            desktop_unit(front, IntegrityRid(0), unit, |unit| {
+                sent.push(unit);
+                Ok(())
+            })
+        },
+        &mut || {},
+    )
+    .unwrap_err();
+    // Then
+    assert_eq!(error.code, ErrorCode::PermissionDenied);
+    assert_eq!(sent, [TextUnit::Char('a')]);
+}
+
+#[test]
+fn background_text_keeps_a_tab_as_a_character() {
+    let window = ProbeWindow::new("SenpiTabProbe");
+    let typed = input().type_text(&Target::Window(window.id()), "\t", DeliveryMode::Background);
+    assert_eq!(typed, Ok(()));
+    assert_eq!(window.drain(), [(wm::WM_CHAR, usize::from(b'\t'))]);
 }
 
 #[test]
@@ -236,6 +291,17 @@ fn release_all_posts_the_release_of_a_key_left_held() {
         [(wm::WM_KEYUP, usize::from(keys::VK_SHIFT))]
     );
     assert!(input.held.is_empty());
+}
+
+#[test]
+fn hold_codes_look_up_a_character_through_the_receivers_thread() {
+    let probe = ProbeWindow::new("SenpiHoldCodesProbe");
+    let window = Window::from_hwnd(probe.hwnd).unwrap();
+    assert_eq!(
+        hold_codes(&[KeyName::Char('a')], Some(window)),
+        hold_codes(&[KeyName::Char('a')], None)
+    );
+    assert!(hold_codes(&[KeyName::Ctrl, KeyName::Char('a')], Some(window)).is_ok());
 }
 
 #[test]

@@ -21,6 +21,8 @@ static BINDING_CONTROL_NAMED: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap_or_else(|e| panic!("valid regex: {e}"))
 });
 
+/// The beta that `thinking.block_binding` needs.
+pub const THINKING_BINDING_CONTROLS_BETA: &str = "thinking-binding-controls-2026-08-01";
 pub const THINKING_BINDING_RECOVERY_DIAGNOSTIC: &str = "anthropic_thinking_binding_recovery";
 
 pub fn is_thinking_binding_mismatch_text(text: &str) -> bool {
@@ -31,10 +33,13 @@ pub fn is_thinking_binding_mismatch_error(status: Option<u16>, message: &str) ->
     status == Some(400) && is_thinking_binding_mismatch_text(message)
 }
 
+/// The text of a refusal of the binding control itself, for transports whose errors carry no `status` (Bedrock).
+pub fn is_thinking_binding_control_refused_text(text: &str) -> bool {
+    BINDING_CONTROL_NAMED.is_match(text) && !is_thinking_binding_mismatch_text(text)
+}
+
 pub fn is_thinking_binding_control_refused_error(status: Option<u16>, message: &str) -> bool {
-    status == Some(400)
-        && BINDING_CONTROL_NAMED.is_match(message)
-        && !is_thinking_binding_mismatch_text(message)
+    status == Some(400) && is_thinking_binding_control_refused_text(message)
 }
 
 pub fn accepts_thinking_binding(model: &Model) -> bool {
