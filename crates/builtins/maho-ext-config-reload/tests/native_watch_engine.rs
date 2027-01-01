@@ -565,7 +565,7 @@ async fn wait_for(engine: &mut NativeWatchEngine, path: &std::path::Path) -> Rea
         let change = tokio::time::timeout(remaining, engine.next_change_async())
             .await
             .expect("a change was reported before the deadline")
-            .unwrap();
+            .expect("the engine reports the next change");
         if change.changed_paths.iter().any(|changed| changed == path) {
             return change;
         }
