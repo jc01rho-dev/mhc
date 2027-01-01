@@ -703,7 +703,7 @@ pub async fn run(mut parsed: Args, resume_token: Option<String>) -> Result<(), S
         &session_cwd,
         &agent_dir,
         &trust_config.resolved_extension_paths(),
-        parsed.no_extensions,
+        parsed.extension_switches(),
     )
     .await?;
     maho_core::timings::time(
@@ -1034,7 +1034,7 @@ pub async fn run(mut parsed: Args, resume_token: Option<String>) -> Result<(), S
             task_parent.clone(),
             mcp_registry,
             trust_config.resolved_extension_paths(),
-            parsed.no_extensions,
+            parsed.extension_switches(),
             reload_session_profile,
         ))
         .await;
