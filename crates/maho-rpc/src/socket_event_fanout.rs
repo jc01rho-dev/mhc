@@ -125,12 +125,15 @@ impl SocketEventSinkActor {
                     // the last one. Nothing behind it can replace it as the whole message, so only then it waits.
                     let wait_for_newer = if finishing_task.load(std::sync::atomic::Ordering::SeqCst)
                         || queue.has_raw()
+                        || queue.closed
                     {
                         None
                     } else {
                         queue
                             .sole_entry()
-                            .filter(|entry| entry.demoted_line.is_some())
+                            .filter(|entry| {
+                                entry.demoted_line.is_some() && entry.line.len() >= PACED_FROM_BYTES
+                            })
                             .and(next_whole_at)
                             .map(|at| at.saturating_duration_since(tokio::time::Instant::now()))
                             .filter(|wait| !wait.is_zero())
@@ -900,9 +903,15 @@ mod tests {
         #[tokio::test(start_paused = true)]
         async fn sends_a_small_message_at_once() {
             let (actor, seen, _) = paced_actor();
-            paced_update(&actor, 0, 1_000);
+            paced_update(&actor, 0, LARGE);
             settled(&seen, 1).await;
-            assert_eq!(seen.lock().unwrap().as_slice(), ["whole 0"]);
+            paced_update(&actor, 1, 1_000);
+            paced_update(&actor, 2, 1_000);
+            settled(&seen, 3).await;
+            assert_eq!(
+                seen.lock().unwrap().as_slice(),
+                ["whole 0", "whole 1", "whole 2"]
+            );
         }
         #[tokio::test(start_paused = true)]
         async fn does_not_hold_an_update_back_once_another_record_follows_or_the_connection_ends() {
@@ -923,10 +932,34 @@ mod tests {
             tokio::time::advance(std::time::Duration::ZERO).await;
             assert_eq!(seen.lock().unwrap().len(), 3);
             actor.finish().await.unwrap();
+            settled(&seen, 4).await;
             assert_eq!(
                 seen.lock().unwrap().last().map(String::as_str),
                 Some("whole 2")
             );
+        }
+        #[tokio::test(start_paused = true)]
+        async fn a_flush_keeps_the_wait_between_whole_messages() {
+            let (mut actor, seen, _) = paced_actor();
+            paced_update(&actor, 0, LARGE);
+            tokio::time::advance(std::time::Duration::ZERO).await;
+            settled(&seen, 1).await;
+            paced_update(&actor, 1, LARGE);
+            tokio::time::advance(std::time::Duration::ZERO).await;
+            assert!(
+                tokio::time::timeout(std::time::Duration::ZERO, actor.flush())
+                    .await
+                    .is_err(),
+                "flush holds the wait between whole messages"
+            );
+            assert_eq!(seen.lock().unwrap().as_slice(), ["whole 0"]);
+            tokio::time::advance(std::time::Duration::from_millis(99)).await;
+            settled(&seen, 1).await;
+            assert_eq!(seen.lock().unwrap().as_slice(), ["whole 0"]);
+            tokio::time::advance(std::time::Duration::from_millis(2)).await;
+            settled(&seen, 2).await;
+            assert_eq!(seen.lock().unwrap().as_slice(), ["whole 0", "whole 1"]);
+            actor.flush().await.unwrap();
         }
         #[tokio::test(start_paused = true)]
         async fn a_raw_line_goes_out_while_a_whole_message_waits() {
@@ -950,6 +983,13 @@ mod tests {
             paced_update(&actor, 1, LARGE);
             tokio::time::advance(std::time::Duration::ZERO).await;
             actor.close();
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(1), actor.failed())
+                    .await
+                    .is_ok(),
+                "closing ends the wait at once"
+            );
+            assert_eq!(seen.lock().unwrap().as_slice(), ["whole 0"]);
             tokio::time::advance(std::time::Duration::from_millis(2_000)).await;
             assert_eq!(seen.lock().unwrap().as_slice(), ["whole 0"]);
         }

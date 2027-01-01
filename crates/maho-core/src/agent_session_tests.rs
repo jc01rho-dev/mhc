@@ -3072,14 +3072,23 @@ async fn extension_switch_session_refuses_a_session_another_process_holds() {
         ),
     )
     .expect("target header");
-    let mut holder = std::process::Command::new("sleep")
-        .arg("300")
-        .spawn()
-        .expect("holder process");
+    struct HolderProcess(std::process::Child);
+    impl Drop for HolderProcess {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let holder = HolderProcess(
+        std::process::Command::new("sleep")
+            .arg("300")
+            .spawn()
+            .expect("holder process"),
+    );
     let probes = crate::schedule::native_probes::NativeProbes::new(std::sync::Arc::new(|| 0))
         .expect("probes");
     let started = probes
-        .process_start_ms(holder.id())
+        .process_start_ms(holder.0.id())
         .await
         .expect("start time")
         .expect("a live process has a start time");
@@ -3090,9 +3099,9 @@ async fn extension_switch_session_refuses_a_session_another_process_holds() {
         .join(crate::schedule::runner_lease::encode_session_id("held"));
     std::fs::create_dir_all(&holders_dir).expect("holders dir");
     std::fs::write(
-        holders_dir.join(format!("{}.json", holder.id())),
+        holders_dir.join(format!("{}.json", holder.0.id())),
         json!({
-            "pid": holder.id(),
+            "pid": holder.0.id(),
             "bootAtMs": probes.boot_at_ms(),
             "processStartedAtMs": started,
             "cwd": "/work",
@@ -3112,7 +3121,7 @@ async fn extension_switch_session_refuses_a_session_another_process_holds() {
     assert_eq!(error.class.as_deref(), Some("SessionHeldError"));
     assert_eq!(error.code.as_deref(), Some("ESESSIONHELD"));
     assert!(
-        error.message.contains(&format!("pid {}", holder.id())),
+        error.message.contains(&format!("pid {}", holder.0.id())),
         "{}",
         error.message
     );
@@ -3120,8 +3129,7 @@ async fn extension_switch_session_refuses_a_session_another_process_holds() {
         session.session_file(),
         Some(target.to_string_lossy().into_owned())
     );
-    let _ = holder.kill();
-    let _ = holder.wait();
+    drop(holder);
     session.dispose().await;
 }
 

@@ -5161,10 +5161,11 @@ impl maho_ext_api::ExtensionSessionActions for SessionExtensionActions {
 /// session another live process holds is refused with `SessionHeldError`, as every other start of it is
 /// (senpi#10053 `switchToUnheldSession`). A failed holder lookup stays advisory, as it does there.
 async fn refuse_held_switch_target(path: &str) -> Result<(), maho_ext_api::ExtensionFailure> {
-    let probes = crate::schedule::native_probes::NativeProbes::new(std::sync::Arc::new(|| {
+    let Ok(probes) = crate::schedule::native_probes::NativeProbes::new(std::sync::Arc::new(|| {
         chrono::Utc::now().timestamp_millis().max(0) as u64
-    }))
-    .map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))?;
+    })) else {
+        return Ok(());
+    };
     let holders =
         match crate::foreign_session_holders::foreign_session_holders(Some(path), None, &probes)
             .await

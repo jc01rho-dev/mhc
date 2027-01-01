@@ -29,16 +29,8 @@ pub fn queued_input_json(
 /// is the whole message so far, and `assistantMessageEvent.partial` repeats it. For text and thinking no client
 /// reads the copy, so it goes out null; a tool call keeps it, because the desktop app shows the growing call from
 /// there.
-fn without_repeated_message(record: &mut serde_json::Value) {
-    if record.get("type").and_then(serde_json::Value::as_str) != Some("message_update")
-        || record.get("message").is_none_or(serde_json::Value::is_null)
-    {
-        return;
-    }
-    let Some(event) = record
-        .get_mut("assistantMessageEvent")
-        .and_then(serde_json::Value::as_object_mut)
-    else {
+fn without_repeated_partial(event: &mut serde_json::Value) {
+    let Some(event) = event.as_object_mut() else {
         return;
     };
     let Some(kind) = event.get("type").and_then(serde_json::Value::as_str) else {
@@ -57,6 +49,17 @@ fn without_repeated_message(record: &mut serde_json::Value) {
         return;
     }
     event.insert("partial".into(), serde_json::Value::Null);
+}
+
+fn without_repeated_message(record: &mut serde_json::Value) {
+    if record.get("type").and_then(serde_json::Value::as_str) != Some("message_update")
+        || record.get("message").is_none_or(serde_json::Value::is_null)
+    {
+        return;
+    }
+    if let Some(event) = record.get_mut("assistantMessageEvent") {
+        without_repeated_partial(event);
+    }
 }
 
 pub fn session_event_record(
@@ -109,6 +112,14 @@ pub fn session_event_record(
             disposition,
         } => {
             json!({"type":"session_notice","noticeIds":notice_ids,"noticeCount":notice_count,"disposition":disposition})
+        }
+        E::Agent(maho_ext_api::AgentEvent::MessageUpdate {
+            message,
+            assistant_message_event,
+        }) => {
+            let mut assistant = serde_json::to_value(assistant_message_event)?;
+            without_repeated_partial(&mut assistant);
+            json!({"type":"message_update","message":message,"assistantMessageEvent":assistant})
         }
         E::Agent(event) => {
             let mut record = serde_json::to_value(event)?;
