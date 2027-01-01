@@ -3,6 +3,8 @@ use std::sync::{Arc, Mutex};
 use memory_core::recall::RecallNudge;
 
 use super::*;
+use crate::kibitzer_notice::{KibitzerUnavailableRecord, kibitzer_unavailable_spec};
+use crate::kibitzer_sidecar_model::KibitzerSessionModelNotice;
 use crate::kibitzer_sidecar_outcome::{
     KibitzerCursorSpan, KibitzerWakeCause, KibitzerWakeConfiguration,
     KibitzerWakeConfigurationCause, KibitzerWakeStatus, KibitzerWakeUsage,
@@ -50,6 +52,16 @@ impl Harness {
         self.report_in_category(outcome, None)
     }
 
+    fn append_entry_sink(&self) -> AppendEntry {
+        let entries = Arc::clone(&self.entries);
+        Arc::new(move |kind: &str, data: serde_json::Value| {
+            entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((kind.to_string(), data));
+        })
+    }
+
     fn report_in_category(&self, outcome: &KibitzerWakeOutcome, category: Option<&str>) {
         let lines = Arc::clone(&self.lines);
         let append = move |_: &Path, _: &str, line: &str| {
@@ -60,13 +72,7 @@ impl Harness {
         };
         let warn = |_: &str| {};
         let now = || 1_700_000_000_000i64;
-        let entries = Arc::clone(&self.entries);
-        let append_entry: AppendEntry = Arc::new(move |kind: &str, data: serde_json::Value| {
-            entries
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push((kind.to_string(), data));
-        });
+        let append_entry = self.append_entry_sink();
         self.reporter.report(
             outcome,
             &WakeLogDeps {
@@ -78,6 +84,12 @@ impl Harness {
             &append_entry,
             category,
         );
+    }
+
+    fn on_session_model(&self, session_id: &str, notice: &KibitzerSessionModelNotice) {
+        let append_entry = self.append_entry_sink();
+        self.reporter
+            .on_session_model(session_id, notice, &append_entry);
     }
 
     fn lines(&self) -> Vec<String> {
@@ -346,4 +358,77 @@ fn two_sessions_keep_independent_streaks_and_notice_memory() {
     harness.report(&other);
     let entries = harness.entries();
     assert_eq!(entries.len(), 1, "only s2 crossed the threshold");
+}
+
+fn session_model_notice() -> KibitzerSessionModelNotice {
+    KibitzerSessionModelNotice {
+        category: "quick".into(),
+        missing_providers: Some(vec!["openai".into()]),
+        model: "my-endpoint/house-model".into(),
+    }
+}
+
+#[test]
+fn a_session_model_entry_round_trips_through_the_notice_record_and_spec() {
+    let notice = session_model_notice();
+    let entry = session_model_entry(&notice);
+    assert_eq!(entry["version"], 1);
+    assert_eq!(entry["category"], "quick");
+    assert_eq!(entry["cause"], "session_model");
+    assert_eq!(entry["model"], "my-endpoint/house-model");
+    assert_eq!(entry["missingProviders"], serde_json::json!(["openai"]));
+
+    let record: KibitzerUnavailableRecord =
+        serde_json::from_value(entry).expect("the entry deserializes as the notice record");
+    assert_eq!(record.version, 1);
+    assert_eq!(record.cause, "session_model");
+    assert_eq!(record.model.as_deref(), Some("my-endpoint/house-model"));
+    assert_eq!(record.missing_providers, Some(vec!["openai".into()]));
+    let spec = kibitzer_unavailable_spec(&record).expect("the record renders a notice");
+    assert_eq!(spec.title, "Kibitzer · my-endpoint/house-model");
+    assert!(spec.why.contains("session's model"), "{}", spec.why);
+}
+
+#[test]
+fn a_session_model_notice_and_an_unavailable_notice_share_one_session_slot() {
+    let harness = Harness::new();
+    let notice = session_model_notice();
+    harness.on_session_model("s1", &notice);
+    harness.on_session_model("s1", &notice);
+    assert_eq!(harness.entries().len(), 1, "said once per session");
+    assert_eq!(harness.entries()[0].1["cause"], "session_model");
+
+    let mut unavailable = outcome("s1");
+    unavailable.status = KibitzerWakeStatus::Failed;
+    unavailable.cause = Some(KibitzerWakeCause::StartFailed);
+    unavailable.configuration = Some(KibitzerWakeConfiguration {
+        category: "quick".into(),
+        cause: KibitzerWakeConfigurationCause::CategoryUnavailable,
+        missing_providers: Some(vec!["openai".into()]),
+    });
+    harness.report(&unavailable);
+    assert_eq!(
+        harness.entries().len(),
+        1,
+        "the unavailable notice shares the slot the session-model notice took"
+    );
+
+    let mut other_unavailable = unavailable.clone();
+    other_unavailable.session_id = "s2".into();
+    harness.report(&other_unavailable);
+    assert_eq!(harness.entries().len(), 2, "s2 has its own slot");
+    harness.on_session_model("s2", &notice);
+    assert_eq!(
+        harness.entries().len(),
+        2,
+        "the session-model notice yields to s2's unavailable notice"
+    );
+
+    harness.reporter.forget("s1");
+    harness.on_session_model("s1", &notice);
+    assert_eq!(
+        harness.entries().len(),
+        3,
+        "forget clears the slot for a later session-model notice"
+    );
 }

@@ -556,6 +556,30 @@ impl MemoryRuntime {
             .map(|context| context.model_registry.clone())
     }
 
+    /// The bound session's own model, from the SAME retained `ExtensionContext` the member tools
+    /// read (the model the user is working with). `None` until a hook context was captured for
+    /// this session.
+    pub fn session_model_for(
+        &self,
+        session_id: &str,
+    ) -> Option<maho_omo_memory::worker::resolve_model::ReflectionSessionModel> {
+        let model = self
+            .contexts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(session_id)
+            .and_then(
+                maho_omo_memory::session_model_resolver::resolve_native_memory_session_model,
+            )?;
+        Some(
+            maho_omo_memory::worker::resolve_model::ReflectionSessionModel {
+                provider: model.provider,
+                id: model.id,
+                thinking: None,
+            },
+        )
+    }
+
     /// The parent session's project-trust decision, read from the SAME retained
     /// `ExtensionContext` the member tools read. `None` means no hook context has been captured
     /// for this session yet.

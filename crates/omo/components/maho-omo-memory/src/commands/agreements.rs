@@ -6,10 +6,10 @@ use std::sync::Arc;
 
 use maho_ext_api::ExtensionApi;
 use memory_core::agreements::{
-    AGREEMENTS_PATH, AgreementItem, AgreementScope, AgreementStatus, AgreementsEdit,
-    ack_agreements, add_human_agreement, agreement_items_of, agreement_text_problem,
-    clean_agreement_text, drop_agreements, read_agreements_worktree, render_agreements_file,
-    sort_agreements,
+    AGREEMENTS_PATH, AgreementItem, AgreementScope, AgreementSourceEvent, AgreementStatus,
+    AgreementsEdit, ack_agreements, add_human_agreement, agreement_items_of,
+    agreement_text_problem, clean_agreement_text, drop_agreements, explain_agreement,
+    read_agreements_at, read_agreements_worktree, render_agreements_file, sort_agreements,
 };
 use memory_core::git::{GitCommitAuthor, GitMemoryRepo};
 use memory_core::locks::{
@@ -23,8 +23,8 @@ use super::types::{
     command_context_from, finish, require_identity, respond,
 };
 
-pub const AGREEMENTS_USAGE: &str =
-    "usage: /agreements [list] | add [--project] <agreement> | ack <id>... | drop <id>...";
+pub const AGREEMENTS_USAGE: &str = "usage: /agreements [list] | explain <id> [<session-id> <message-id>] | add [--project] <agreement> | ack <id>... | drop <id>...";
+const EXPLAIN_USAGE: &str = "usage: /agreements explain <id> [<session-id> <message-id>]";
 const NOT_INITIALIZED: &str = "memory repository is not initialized yet; run /memfs init first";
 
 pub async fn handle_agreements(
@@ -51,6 +51,7 @@ pub async fn handle_agreements(
             Ok(items) => respond(ctx, render_list(&items), NotifyLevel::Info),
             Err(error) => respond(ctx, error, NotifyLevel::Error),
         },
+        "explain" => explain(&repo, ctx, &rest),
         "add" => add(deps, ctx, &identity, &repo, &rest),
         "ack" | "drop" if !rest.is_empty() => {
             let ids: Vec<String> = rest.iter().map(|id| (*id).to_owned()).collect();
@@ -76,6 +77,104 @@ pub async fn handle_agreements(
 fn read_items(repo: &GitMemoryRepo) -> Result<Vec<AgreementItem>, String> {
     let existing = read_agreements_worktree(&repo.dir).map_err(|error| error.to_string())?;
     Ok(agreement_items_of(existing.as_deref()))
+}
+
+fn explain(repo: &GitMemoryRepo, ctx: &CommandContext, args: &[&str]) -> CommandResponse {
+    let (id, source) = match args {
+        [id] if is_agreement_id(id) => (*id, None),
+        [id, session, message] if is_agreement_id(id) => (
+            *id,
+            Some(AgreementSourceEvent {
+                session_id: (*session).to_owned(),
+                message_id: (*message).to_owned(),
+            }),
+        ),
+        _ => return respond(ctx, EXPLAIN_USAGE, NotifyLevel::Error),
+    };
+    let unreadable = "Cannot read the committed agreements ledger. Try /doctor.";
+    let head = match repo.head() {
+        Ok(Some(head)) => head,
+        Ok(None) => {
+            return respond(
+                ctx,
+                "No readable HEAD for the local memory repository.",
+                NotifyLevel::Error,
+            );
+        }
+        Err(_) => return respond(ctx, unreadable, NotifyLevel::Error),
+    };
+    let content = match read_agreements_at(repo, &head) {
+        Ok(content) => content,
+        Err(_) => return respond(ctx, unreadable, NotifyLevel::Error),
+    };
+    let explanation = explain_agreement(content.as_deref(), id, source.as_ref());
+    let evidence = source_evidence(explanation.source_match);
+    let Some(item) = explanation.item else {
+        return respond(
+            ctx,
+            format!(
+                "No current agreement with that id at HEAD. Check /agreements list.\n{evidence}"
+            ),
+            NotifyLevel::Error,
+        );
+    };
+    let expiry = explanation
+        .file_expires_at_ms
+        .map_or_else(|| "none".to_owned(), format_iso_millis);
+    let lines = [
+        format!(
+            "Local HEAD | scope: {} | status: {}",
+            item.scope.as_str(),
+            item.status.as_str()
+        ),
+        format!(
+            "recorded by: {} (ledger label, not a verified speaker)",
+            item.by.as_str()
+        ),
+        "authority: this record grants no permission.".to_owned(),
+        format!(
+            "recorded x{}: extraction counts first observations and repeats, not verified violations.",
+            item.n
+        ),
+        format!(
+            "since: {} | last: {}",
+            item.since.as_deref().unwrap_or("unknown"),
+            item.last.as_deref().unwrap_or("unknown")
+        ),
+        format!("lifetime: no individual expiry. The whole ledger's projection expires: {expiry}."),
+        evidence,
+        "/agreements ack <id> resets the count and flag.".to_owned(),
+        "/agreements drop <id> removes the item. Both commands retain receipts.".to_owned(),
+    ];
+    respond(ctx, lines.join("\n"), NotifyLevel::Info)
+}
+
+fn is_agreement_id(id: &str) -> bool {
+    id.len() == 10
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn source_evidence(matched: Option<bool>) -> String {
+    match matched {
+        None => "source: not checked. Supply both source IDs to check local receipt membership."
+            .to_owned(),
+        Some(matched) => [
+            if matched {
+                "source: matching receipt"
+            } else {
+                "source: no matching receipt"
+            },
+            "Legacy dates alone cannot identify a session/message pair.",
+            "Receipt membership does not prove consent, attribution, wording or a violation.",
+        ]
+        .join("\n"),
+    }
+}
+
+fn format_iso_millis(ms: i64) -> String {
+    memory_core::support::time::format_rfc3339_millis(ms)
 }
 
 fn add(
@@ -219,7 +318,7 @@ pub fn render_list(items: &[AgreementItem]) -> String {
         .chain(ordered.iter().filter(|item| !flagged(item)))
         .map(|item| {
             format!(
-                "{}  [{}] [{}] broken x{}{}\n  {}\n  since {}, last {}",
+                "{}  [{}] [{}] recorded x{}{}\n  {}\n  since {}, last {}",
                 item.id,
                 item.scope.as_str(),
                 item.by.as_str(),
@@ -241,8 +340,11 @@ pub fn render_list(items: &[AgreementItem]) -> String {
 pub fn register_agreements_command(api: &mut ExtensionApi, deps: Arc<MemoryCommandDeps>) {
     api.register_command(
         "agreements",
-        Some("List, add, acknowledge, or drop your standing agreements with the agent.".to_owned()),
-        Some("[list] | add [--project] <text> | ack <id>... | drop <id>...".to_owned()),
+        Some("List, explain, add, acknowledge or drop local working agreements.".to_owned()),
+        Some(
+            "[list] | explain <id> [<session-id> <message-id>] | add [--project] <text> | ack <id>... | drop <id>..."
+                .to_owned(),
+        ),
         Arc::new(move |args, context| {
             let deps = deps.clone();
             let context = command_context_from(context);
@@ -285,10 +387,10 @@ mod tests {
         let lines: Vec<&str> = rendered.lines().collect();
         assert_eq!(
             lines[0],
-            "bbbbbbbbbb  [global] [agent] broken x4  NEEDS-HUMAN"
+            "bbbbbbbbbb  [global] [agent] recorded x4  NEEDS-HUMAN"
         );
         assert_eq!(lines[2], "  since 2026-10-01, last never");
-        assert_eq!(lines[3], "aaaaaaaaaa  [global] [human] broken x0");
+        assert_eq!(lines[3], "aaaaaaaaaa  [global] [human] recorded x0");
     }
 
     #[test]
@@ -444,5 +546,164 @@ mod tests {
         );
         assert!(!partial.text.contains(&ids[0]), "{}", partial.text);
         assert!(partial.text.contains(&ids[1]), "{}", partial.text);
+    }
+
+    #[tokio::test]
+    async fn explain_reports_metadata_without_the_text_or_id() {
+        use memory_core::agreements::agreement_id;
+        let (_root, identity) = temp_identity();
+        seeded_repo(&identity, vec![]);
+        let fake = fake_deps(Some(identity), FakeDepsOverrides::default());
+        let context = fake_command_context(FakeContextOptions::default());
+        let text = "Private fixture wording";
+        let added = handle_agreements(&fake.deps, &context.ctx, &format!("add {text}")).await;
+        assert!(!added.is_error(), "{}", added.text);
+        let id = agreement_id(text);
+        let reply = handle_agreements(&fake.deps, &context.ctx, &format!("explain {id}")).await;
+        assert!(!reply.is_error(), "{}", reply.text);
+        assert!(reply.text.contains("recorded by: human"), "{}", reply.text);
+        assert!(reply.text.contains("status: active"), "{}", reply.text);
+        assert!(reply.text.contains("recorded x0"), "{}", reply.text);
+        assert!(reply.text.contains("source: not checked"), "{}", reply.text);
+        assert!(!reply.text.contains(text), "{}", reply.text);
+        assert!(!reply.text.contains(&id), "{}", reply.text);
+        let listed = handle_agreements(&fake.deps, &context.ctx, "list").await;
+        assert!(
+            listed
+                .text
+                .contains(&format!("{id}  [global] [human] recorded x0")),
+            "{}",
+            listed.text
+        );
+    }
+
+    #[tokio::test]
+    async fn explain_checks_source_receipt_membership_and_rejects_bad_arguments() {
+        use memory_core::agreements::{
+            AgreementExtractionRecord, DEFAULT_AGREEMENTS_POLICY, agreement_id,
+            apply_agreement_records, render_agreements_file_with_receipts,
+        };
+        let (_root, identity) = temp_identity();
+        let text = "Private fixture wording";
+        let id = agreement_id(text);
+        let source = ("private-session", "private-message");
+        let changed = apply_agreement_records(
+            &[],
+            &[
+                AgreementExtractionRecord::New {
+                    applies: AgreementScope::Project,
+                    text: text.into(),
+                    date: "2026-01-02".into(),
+                    source: Some(AgreementSourceEvent {
+                        session_id: source.0.into(),
+                        message_id: source.1.into(),
+                    }),
+                },
+                AgreementExtractionRecord::Reaffirm {
+                    id: id.clone(),
+                    text: Some("Private revision".into()),
+                    date: "2026-01-03".into(),
+                    source: Some(AgreementSourceEvent {
+                        session_id: source.0.into(),
+                        message_id: "later".into(),
+                    }),
+                },
+            ],
+            &memory_core::agreements::AgreementsPolicy {
+                needs_human_threshold: 2,
+                ..DEFAULT_AGREEMENTS_POLICY
+            },
+        );
+        let content = render_agreements_file_with_receipts(
+            Some("---\ndescription: Private header\nexpires: 2026-02-01\n---\n"),
+            &changed.items,
+            Some(&changed.receipts),
+        )
+        .expect("render ledger");
+        seeded_repo(&identity, vec![seed("system/agreements.md", &content)]);
+        let fake = fake_deps(Some(identity), FakeDepsOverrides::default());
+        let context = fake_command_context(FakeContextOptions::default());
+        let hit = handle_agreements(
+            &fake.deps,
+            &context.ctx,
+            &format!("explain {id} {} {}", source.0, source.1),
+        )
+        .await;
+        assert!(!hit.is_error(), "{}", hit.text);
+        assert!(hit.text.contains("scope: project"), "{}", hit.text);
+        assert!(hit.text.contains("recorded by: agent"), "{}", hit.text);
+        assert!(hit.text.contains("status: needs-human"), "{}", hit.text);
+        assert!(hit.text.contains("recorded x2"), "{}", hit.text);
+        assert!(hit.text.contains("since: 2026-01-02"), "{}", hit.text);
+        assert!(hit.text.contains("last: 2026-01-03"), "{}", hit.text);
+        assert!(
+            hit.text.contains("2026-02-01T00:00:00.000Z"),
+            "{}",
+            hit.text
+        );
+        assert!(
+            hit.text.contains("source: matching receipt"),
+            "{}",
+            hit.text
+        );
+        assert!(!hit.text.contains(text), "{}", hit.text);
+        assert!(!hit.text.contains(&id), "{}", hit.text);
+        let wrong = handle_agreements(
+            &fake.deps,
+            &context.ctx,
+            &format!("explain {id} other-session {}", source.1),
+        )
+        .await;
+        assert!(
+            wrong.text.contains("source: no matching receipt"),
+            "{}",
+            wrong.text
+        );
+        for args in [
+            "explain".to_owned(),
+            "explain private-id".to_owned(),
+            format!("explain {id} private-session"),
+            format!("explain {id} {} {} extra", source.0, source.1),
+        ] {
+            let reply = handle_agreements(&fake.deps, &context.ctx, &args).await;
+            assert!(reply.is_error(), "{args}: {}", reply.text);
+            assert!(reply.text.contains("explain <id>"), "{}", reply.text);
+            assert!(!reply.text.contains("private-"), "{}", reply.text);
+        }
+        let missing = handle_agreements(&fake.deps, &context.ctx, "explain 0000000000").await;
+        assert!(missing.is_error(), "{}", missing.text);
+        assert!(
+            missing
+                .text
+                .contains("No current agreement with that id at HEAD"),
+            "{}",
+            missing.text
+        );
+        assert!(
+            missing.text.contains("source: not checked"),
+            "{}",
+            missing.text
+        );
+        let dropped = handle_agreements(&fake.deps, &context.ctx, &format!("drop {id}")).await;
+        assert!(!dropped.is_error(), "{}", dropped.text);
+        let after_drop = handle_agreements(
+            &fake.deps,
+            &context.ctx,
+            &format!("explain {id} {} {}", source.0, source.1),
+        )
+        .await;
+        assert!(after_drop.is_error(), "{}", after_drop.text);
+        assert!(
+            after_drop
+                .text
+                .contains("No current agreement with that id at HEAD"),
+            "{}",
+            after_drop.text
+        );
+        assert!(
+            after_drop.text.contains("source: matching receipt"),
+            "{}",
+            after_drop.text
+        );
     }
 }
