@@ -175,7 +175,7 @@ mod tests {
             },
         ];
         let batch = memory_core::facts::extraction::FactsBatch {
-            batch_id: "batch-wait".into(),
+            batch_id: "c04edbea-90ea-4c67-9c22-1a9beb207535".into(),
             records: records.clone(),
             agreements: None,
         };
@@ -188,7 +188,12 @@ mod tests {
             None,
         )
         .unwrap();
-        let dir = envelope(&identity, "batch-wait", "batch-wait", None);
+        let dir = envelope(
+            &identity,
+            "c04edbea-90ea-4c67-9c22-1a9beb207535",
+            "c04edbea-90ea-4c67-9c22-1a9beb207535",
+            None,
+        );
         let ledger = serde_json::json!({
             "version": 1,
             "runId": "run",
@@ -197,7 +202,7 @@ mod tests {
             "hardDeadlineAt": 1,
             "terminationGraceMs": 0,
             "deadlineAt": 1,
-            "batchId": "batch-wait",
+            "batchId": "c04edbea-90ea-4c67-9c22-1a9beb207535",
             "queued": [],
             "applyRecovery": recovery,
         });
