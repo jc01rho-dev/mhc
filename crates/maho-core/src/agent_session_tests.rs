@@ -24412,6 +24412,7 @@ fn a_typed_assistant_stream_keeps_one_recovery_carrier() {
                 reason: maho_ai::types::DoneReason::Stop,
                 message: partial,
             },
+            response_id: None,
         })
         .expect("update carries the start carrier");
     let end = session
@@ -42125,4 +42126,202 @@ async fn another_sessions_prompt_preparation_does_not_bypass_this_sessions_admis
             .iter()
             .all(|entry| entry["type"] != "compaction")
     );
+}
+
+/// senpi#10148: `ctx.end_response()` ends the streamed reply from its `message_update` handler;
+/// other events, a spawned task and a nested non-`AgentEvent` hook answer `false`.
+#[tokio::test]
+async fn extension_end_response_ends_the_streamed_reply_from_message_update() {
+    use maho_ai::types::{AssistantMessageEvent, ContentBlock, StopReason};
+    use maho_ext_api::{EventKind, EventResult};
+    let session = retry_session(Vec::new(), 0);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let call_count = calls.clone();
+    session.agent.set_stream_function(Arc::new(move |_, _, _| {
+        let stream = maho_ai::utils::event_stream::create_assistant_message_event_stream();
+        if call_count.fetch_add(1, Ordering::SeqCst) > 0 {
+            stream.push(AssistantMessageEvent::Done {
+                reason: maho_ai::types::DoneReason::Stop,
+                message: maho_ai::providers::faux::faux_assistant_message(
+                    "second answer",
+                    Default::default(),
+                ),
+            });
+            return stream;
+        }
+        let mut partial = maho_ai::providers::faux::faux_assistant_message("", Default::default());
+        partial.stop_reason = StopReason::Pending;
+        stream.push(AssistantMessageEvent::Start {
+            partial: partial.clone(),
+        });
+        if let Some(ContentBlock::Text(text)) = partial.content.first_mut() {
+            text.text = "answer".into();
+        }
+        stream.push(AssistantMessageEvent::TextDelta {
+            content_index: 0,
+            delta: "answer".into(),
+            partial: partial.clone(),
+        });
+        if let Some(ContentBlock::Text(text)) = partial.content.first_mut() {
+            text.text = "answer leak".into();
+        }
+        stream.push(AssistantMessageEvent::TextDelta {
+            content_index: 0,
+            delta: " leak".into(),
+            partial: partial.clone(),
+        });
+        stream.push(AssistantMessageEvent::Done {
+            reason: maho_ai::types::DoneReason::Stop,
+            message: maho_ai::providers::faux::faux_assistant_message(
+                "answer leak",
+                Default::default(),
+            ),
+        });
+        stream
+    }));
+    let agent = session.agent.clone();
+    type SeenResponseEnd = (&'static str, bool);
+    let results: Arc<Mutex<Vec<SeenResponseEnd>>> = Arc::new(Mutex::new(Vec::new()));
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:end-response>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    let seen = results.clone();
+    extension.handlers.insert(
+        EventKind::MessageStart,
+        vec![Arc::new(move |_, ctx| {
+            let seen = seen.clone();
+            let ctx = ctx.clone();
+            Box::pin(async move {
+                let ended = ctx.end_response().expect("end_response");
+                seen.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(("message_start", ended));
+                Ok(EventResult::None)
+            })
+        })],
+    );
+    let seen = results.clone();
+    let update_agent = agent.clone();
+    extension.handlers.insert(
+        EventKind::MessageUpdate,
+        vec![Arc::new(move |_, ctx| {
+            let seen = seen.clone();
+            let ctx = ctx.clone();
+            let update_agent = update_agent.clone();
+            Box::pin(async move {
+                let spawned_ctx = ctx.clone();
+                let spawned = tokio::spawn(async move { spawned_ctx.end_response() })
+                    .await
+                    .expect("spawned end_response")
+                    .expect("end_response");
+                seen.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(("spawned", spawned));
+                ctx.check_reload_veto().await.expect("reload veto");
+                let ended = ctx.end_response().expect("end_response");
+                if ended {
+                    update_agent.follow_up(AgentMessage::Llm(maho_ai::types::Message::User(
+                        maho_ai::types::UserMessage {
+                            client_message_id: None,
+                            client_turn_id: None,
+                            content: maho_ai::types::UserContent::Text("next".into()),
+                            timestamp: 1,
+                            details: None,
+                            prompt_cache_breakpoint: None,
+                        },
+                    )));
+                }
+                seen.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(("message_update", ended));
+                Ok(EventResult::None)
+            })
+        })],
+    );
+    let seen = results.clone();
+    extension.handlers.insert(
+        EventKind::SessionBeforeReload,
+        vec![Arc::new(move |_, ctx| {
+            let seen = seen.clone();
+            let ctx = ctx.clone();
+            Box::pin(async move {
+                let ended = ctx.end_response().expect("end_response");
+                seen.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(("nested_reload_veto", ended));
+                Ok(EventResult::None)
+            })
+        })],
+    );
+    let seen = results.clone();
+    extension.handlers.insert(
+        EventKind::AgentEnd,
+        vec![Arc::new(move |_, ctx| {
+            let seen = seen.clone();
+            let ctx = ctx.clone();
+            Box::pin(async move {
+                let ended = ctx.end_response().expect("end_response");
+                seen.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(("agent_end", ended));
+                Ok(EventResult::None)
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    session
+        .prompt(
+            "hello",
+            PromptOptions {
+                session_title_prompt: Some(SessionTitlePrompt::Disabled),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("prompt");
+    let results = results
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let ended = |label: &str| {
+        results
+            .iter()
+            .find(|(name, _)| *name == label)
+            .map(|(_, ended)| *ended)
+    };
+    assert_eq!(ended("message_start"), Some(false), "{results:?}");
+    assert_eq!(ended("spawned"), Some(false), "{results:?}");
+    assert_eq!(ended("nested_reload_veto"), Some(false), "{results:?}");
+    assert_eq!(ended("message_update"), Some(true), "{results:?}");
+    assert_eq!(ended("agent_end"), Some(false), "{results:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "the follow-up runs");
+    let replies: Vec<(StopReason, String)> = session
+        .messages()
+        .iter()
+        .filter_map(AgentMessage::as_assistant)
+        .map(|message| {
+            (
+                message.stop_reason,
+                maho_ai::utils::text::content_text(&message.content, ""),
+            )
+        })
+        .collect();
+    assert_eq!(
+        replies,
+        vec![
+            (StopReason::Stop, "answer".to_owned()),
+            (StopReason::Stop, "second answer".to_owned()),
+        ],
+        "the buffered leak delta is cut and the run continues with the follow-up"
+    );
+    session.dispose().await;
 }

@@ -393,6 +393,7 @@ mod tests {
                 pid,
                 boot_at_ms: crate::process_identity::process_boot_at_ms(None),
                 process_started_at_ms: crate::process_identity::own_process_started_at_ms(None),
+                boot_id: maho_support::process_probe::boot_id(),
             })
             .unwrap()
         };
@@ -432,6 +433,7 @@ mod tests {
                 pid: f64::from(std::process::id()),
                 boot_at_ms: crate::process_identity::process_boot_at_ms(None),
                 process_started_at_ms: crate::process_identity::own_process_started_at_ms(None),
+                boot_id: maho_support::process_probe::boot_id(),
             })
             .unwrap(),
         )

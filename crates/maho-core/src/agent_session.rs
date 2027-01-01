@@ -28,6 +28,9 @@ thread_local! {
 
 tokio::task_local! {
     static EXTENSION_EVENT_SIGNAL: maho_ext_api::AbortSignal;
+    /// senpi `_extensionEventResponseId` (senpi#10148): the response the `message_update` being dispatched came
+    /// from, bound to that dispatch's task so a nested event or another task never reads it.
+    static EXTENSION_EVENT_RESPONSE_ID: Option<u64>;
     /// The session (`Arc::as_ptr`) whose turn holds `prompt_admission` while its own
     /// before_agent_start handlers run.
     static PROMPT_PREPARATION: usize;
@@ -37,6 +40,15 @@ tokio::task_local! {
     static HELD_COMMAND_SESSION: String;
     static SETTLED_OBSERVER_COMPLETION: tokio::sync::watch::Receiver<bool>;
 }
+
+/// Runs a nested extension dispatch without the response id of the enclosing `message_update`
+/// dispatch: only that update's own handler answers `ctx.end_response` (senpi#10148).
+fn without_extension_event_response_id<T>(
+    future: impl std::future::Future<Output = T>,
+) -> impl std::future::Future<Output = T> {
+    EXTENSION_EVENT_RESPONSE_ID.scope(None, future)
+}
+
 struct PeerReleaseFlightGuard(Option<AgentSession>);
 
 impl PeerReleaseFlightGuard {
@@ -3570,6 +3582,18 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
             });
         }
     }
+    /// senpi `ctx.endResponse` (senpi#10148): ends the response the dispatched `message_update` belongs to as a
+    /// completed reply; the run goes on.
+    fn end_response(&self) -> bool {
+        let Ok(session) = self.session() else {
+            return false;
+        };
+        let response_id = EXTENSION_EVENT_RESPONSE_ID
+            .try_with(|id| *id)
+            .ok()
+            .flatten();
+        response_id.is_some_and(|id| session.agent.end_response(id))
+    }
     fn abort(&self, source: Option<maho_ext_api::AbortSource>) {
         if let Ok(session) = self.session() {
             if source == Some(maho_ext_api::AbortSource::User) {
@@ -3981,7 +4005,10 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
             let session = self.session()?;
             let runner = session.extension_runner.lock().await.clone();
             if let Some(runner) = runner {
-                return runner.prepare_provider_request(messages, None).await;
+                return without_extension_event_response_id(
+                    runner.prepare_provider_request(messages, None),
+                )
+                .await;
             }
             Ok(maho_ext_api::ProviderRequestPreparation {
                 messages,
@@ -7449,7 +7476,12 @@ impl AgentSession {
                     })
                     .cloned();
                 match runner {
-                    Some(mut runner) => runner.emit_message_end(message.clone()).await,
+                    Some(mut runner) => {
+                        without_extension_event_response_id(
+                            runner.emit_message_end(message.clone()),
+                        )
+                        .await
+                    }
                     None => Ok(None),
                 }
             }
@@ -7889,6 +7921,12 @@ impl AgentSession {
     ) {
         use maho_agent::types::AgentEvent;
         use maho_ext_api::{EventKind, ExtensionEvent};
+        // senpi `_updateResponseIds` (senpi#10148): the response this update came from, captured when the
+        // event was emitted so a late subscriber still answers a verdict about that response.
+        let response_id = match event {
+            AgentEvent::MessageUpdate { response_id, .. } => *response_id,
+            _ => None,
+        };
         if matches!(event, AgentEvent::AgentEnd { .. }) {
             // senpi `_pendingAgentEnd`: an agent_end awaits the host's continuation decision (senpi#3900).
             let mut state = self.state();
@@ -7937,6 +7975,7 @@ impl AgentSession {
             AgentEvent::MessageUpdate {
                 message,
                 assistant_message_event,
+                ..
             } => ExtensionEvent::MessageUpdate {
                 message: message.clone(),
                 assistant_message_event: extension_assistant_message_event(assistant_message_event),
@@ -7982,8 +8021,13 @@ impl AgentSession {
                 parent_tool_call_id: parent_tool_call_id.clone(),
             },
         };
+        // senpi `_extensionEventResponseId` (senpi#10148): bound to this dispatch's task only, so a nested event
+        // or another task's extension command never sees the response this update came from.
         // Boxed so the runner's `emit` state machine is not inlined into every caller's future.
-        if let Err(error) = Box::pin(runner.emit(extension_event)).await {
+        let result = EXTENSION_EVENT_RESPONSE_ID
+            .scope(response_id, Box::pin(runner.emit(extension_event)))
+            .await;
+        if let Err(error) = result {
             self.emit(AgentSessionEvent::ContinuationError {
                 error_message: error.to_string(),
             });
@@ -8015,7 +8059,7 @@ impl AgentSession {
         let Some(mut runner) = self.extension_runner_for(kind).await else {
             return Ok(false);
         };
-        let result = Box::pin(runner.emit(build()))
+        let result = without_extension_event_response_id(Box::pin(runner.emit(build())))
             .await
             .map_err(|error| error.to_string())?;
         let maho_ext_api::EventResult::Boundary(result) = result else {
@@ -8094,7 +8138,8 @@ impl AgentSession {
             return;
         };
         // Boxed so the runner's `emit` state machine is not inlined into every caller's future.
-        if let Err(error) = Box::pin(runner.emit(event)).await {
+        if let Err(error) = without_extension_event_response_id(Box::pin(runner.emit(event))).await
+        {
             self.emit(AgentSessionEvent::ContinuationError {
                 error_message: error.to_string(),
             });
@@ -8664,8 +8709,7 @@ impl AgentSession {
                 signal,
             },
         };
-        let failures = runner
-            .emit_session_move(event)
+        let failures = without_extension_event_response_id(runner.emit_session_move(event))
             .await
             .map_err(|e| e.to_string())?;
         if failures.is_empty() {
@@ -10512,8 +10556,7 @@ impl AgentSession {
             .into_iter()
             .map(|(source, count)| (source, u32::try_from(count).unwrap_or(u32::MAX)))
             .collect();
-        runner
-            .emit_held_wakes_released(sources)
+        without_extension_event_response_id(runner.emit_held_wakes_released(sources))
             .await
             .map_err(|failure| failure.message)
     }
@@ -10672,9 +10715,10 @@ impl AgentSession {
                         system_prompt: base.clone(),
                         system_prompt_options: self.extension_system_prompt_options(),
                     };
-                    match runner
-                        .emit_before_agent_start_observed(event, Some(&observe))
-                        .await
+                    match without_extension_event_response_id(
+                        runner.emit_before_agent_start_observed(event, Some(&observe)),
+                    )
+                    .await
                     {
                         Ok(Some(result)) => {
                             if let Some(prompt) = result.system_prompt {
@@ -10795,7 +10839,11 @@ impl AgentSession {
             if let Some(mut runner) = runner
                 && runner.has_handlers(maho_ext_api::EventKind::BeforeProviderHeaders)
             {
-                headers = match runner.emit_before_provider_headers(headers).await {
+                headers = match without_extension_event_response_id(
+                    runner.emit_before_provider_headers(headers),
+                )
+                .await
+                {
                     Ok(headers) => headers,
                     Err(error) => return PromptCachePrefixResult::Skipped(error.message),
                 };
@@ -11938,17 +11986,18 @@ impl AgentSession {
             PROMPT_PREPARATION.scope(Arc::as_ptr(&self.inner) as usize, async {
                 let mut runner = self.extension_runner.lock().await.clone();
                 match runner.as_mut() {
-                    Some(runner) => runner
-                        .emit_before_agent_start(maho_ext_api::BeforeAgentStartEvent {
+                    Some(runner) => without_extension_event_response_id(
+                        runner.emit_before_agent_start(maho_ext_api::BeforeAgentStartEvent {
                             prompt: text.clone(),
                             images: images.clone(),
                             system_prompt: base_system_prompt,
                             trigger: "prompt".into(),
                             preview: false,
                             system_prompt_options: self.extension_system_prompt_options(),
-                        })
-                        .await
-                        .map_err(|error| error.to_string()),
+                        }),
+                    )
+                    .await
+                    .map_err(|error| error.to_string()),
                     None => Ok(None),
                 }
             });
@@ -12517,13 +12566,15 @@ impl AgentSession {
         let Some(runner) = runner.as_mut() else {
             return Ok(Some((text.to_owned(), images, input_id)));
         };
-        let result = Box::pin(runner.emit_input(maho_ext_api::InputEvent {
-            input_id: input_id.clone(),
-            text: text.to_owned(),
-            images: images.clone(),
-            source: source.unwrap_or(InputSource::Interactive),
-            streaming_behavior,
-        }))
+        let result = without_extension_event_response_id(Box::pin(runner.emit_input(
+            maho_ext_api::InputEvent {
+                input_id: input_id.clone(),
+                text: text.to_owned(),
+                images: images.clone(),
+                source: source.unwrap_or(InputSource::Interactive),
+                streaming_behavior,
+            },
+        )))
         .await
         .map_err(|error| error.to_string())?;
         match result {
@@ -12534,10 +12585,12 @@ impl AgentSession {
                 Ok(Some((text, images, input_id)))
             }
             maho_ext_api::InputEventResult::Handled => {
-                Box::pin(runner.emit(maho_ext_api::ExtensionEvent::InputDisposition {
-                    input_id,
-                    disposition: maho_ext_api::InputDisposition::Handled,
-                }))
+                without_extension_event_response_id(Box::pin(runner.emit(
+                    maho_ext_api::ExtensionEvent::InputDisposition {
+                        input_id,
+                        disposition: maho_ext_api::InputDisposition::Handled,
+                    },
+                )))
                 .await
                 .map_err(|error| error.to_string())?;
                 Ok(None)
@@ -13171,13 +13224,14 @@ impl AgentSession {
                 .into_iter()
                 .map(|h| json!({"kind":h.kind.as_str(),"key":h.key,"data":h.data}))
                 .collect();
-            if let Err(error) = runner
-                .emit(maho_ext_api::ExtensionEvent::SessionHoldChanged {
+            if let Err(error) = without_extension_event_response_id(runner.emit(
+                maho_ext_api::ExtensionEvent::SessionHoldChanged {
                     change: change.into(),
                     pause_seq: self.user_abort_generation.load(Ordering::SeqCst),
                     holds,
-                })
-                .await
+                },
+            ))
+            .await
             {
                 self.emit(AgentSessionEvent::ContinuationError {
                     error_message: error.to_string(),
@@ -14580,7 +14634,11 @@ impl AgentSession {
                     EXTENSION_COMPACTION_PREPARATION
                         .scope(
                             details,
-                            runner.emit(maho_ext_api::ExtensionEvent::SessionBeforeCompact(event)),
+                            without_extension_event_response_id(
+                                runner.emit(maho_ext_api::ExtensionEvent::SessionBeforeCompact(
+                                    event,
+                                )),
+                            ),
                         )
                         .await
                         .map_err(|error| error.to_string())?
@@ -18642,16 +18700,17 @@ impl AgentSession {
         let result = {
             let runner = self.extension_runner.lock().await.clone();
             match runner {
-                Some(mut runner) if context_changed => runner
-                    .emit_model_select(maho_ext_api::ModelSelectEvent {
+                Some(mut runner) if context_changed => without_extension_event_response_id(
+                    runner.emit_model_select(maho_ext_api::ModelSelectEvent {
                         model: model.clone(),
                         previous_model: Some(previous.clone()),
                         source,
                         system_prompt: old_prompt.clone(),
                         system_prompt_options: self.extension_system_prompt_options(),
-                    })
-                    .await
-                    .map_err(|error| error.to_string()),
+                    }),
+                )
+                .await
+                .map_err(|error| error.to_string()),
                 _ => Ok(None),
             }
         };
@@ -18995,8 +19054,7 @@ impl AgentSession {
         let Some(runner) = runner.as_mut() else {
             return Ok(None);
         };
-        match runner
-            .emit(event)
+        match without_extension_event_response_id(runner.emit(event))
             .await
             .map_err(|error| error.to_string())?
         {
@@ -19022,8 +19080,7 @@ impl AgentSession {
     ) -> Result<maho_ext_api::SessionBeforeEventResult, String> {
         let mut runner = self.extension_runner.lock().await.clone();
         match runner.as_mut() {
-            Some(runner) => match runner
-                .emit(event)
+            Some(runner) => match without_extension_event_response_id(runner.emit(event))
                 .await
                 .map_err(|error| error.to_string())?
             {
@@ -19091,7 +19148,11 @@ impl AgentSession {
                 target_session_file,
                 signal: Some(maho_ext_api::AbortSignal::default()),
             };
-            if let Err(error) = Box::pin(runner.emit_session_shutdown_event(event, false)).await {
+            if let Err(error) = without_extension_event_response_id(Box::pin(
+                runner.emit_session_shutdown_event(event, false),
+            ))
+            .await
+            {
                 self.emit(AgentSessionEvent::ContinuationError {
                     error_message: error.to_string(),
                 });
@@ -20978,10 +21039,13 @@ impl AgentSession {
         let Some(mut runner) = self.extension_runner.lock().await.clone() else {
             return Ok(maho_ext_api::EventResult::None);
         };
-        runner
-            .emit_user_bash(command.to_owned(), exclude_from_context, self.cwd().into())
-            .await
-            .map_err(|error| error.message)
+        without_extension_event_response_id(runner.emit_user_bash(
+            command.to_owned(),
+            exclude_from_context,
+            self.cwd().into(),
+        ))
+        .await
+        .map_err(|error| error.message)
     }
 
     pub(crate) async fn replacement_extension_runner(
@@ -21021,7 +21085,7 @@ impl AgentSession {
             .map(|extension| extension.identity.clone())
             .collect();
         if !removed.is_empty() {
-            old.emit_removed_extensions(reason, removed).await;
+            without_extension_event_response_id(old.emit_removed_extensions(reason, removed)).await;
         }
     }
 
@@ -22108,7 +22172,9 @@ impl AgentSession {
             .insert(key.clone(), command_signal.clone());
         let _command_signal = ExtensionCommandSignalGuard { session: self, key };
         context.context.signal = Some(command_signal);
-        if let Err(error) = runner.invoke_command(name, args, &context).await {
+        let result =
+            without_extension_event_response_id(runner.invoke_command(name, args, &context)).await;
+        if let Err(error) = result {
             runner.emit_error(ExtensionError::from_failure(
                 format!("command:{name}"),
                 "command",
@@ -25088,7 +25154,7 @@ impl AgentSession {
                     .try_with(|scope| scope.0.clone())
                     .ok();
                 let mut event = ToolCallEvent { tool_call_id: prepared.id.clone(), tool_name: prepared.name.clone(), input, parent_tool_call_id };
-                let hook = runner.emit_tool_call(&mut event);
+                let hook = without_extension_event_response_id(runner.emit_tool_call(&mut event));
                 let result = if let Some(signal) = &options.signal {
                     tokio::select! {
                         biased;
@@ -25160,13 +25226,13 @@ impl AgentSession {
             let hook = async {
                 let content = serde_json::from_value(serde_json::to_value(&result.content)
                     .map_err(|error| error.to_string())?).map_err(|error| error.to_string())?;
-                let rewrite = runner.emit_tool_result(maho_ext_api::ToolResultEvent {
+                let rewrite = without_extension_event_response_id(runner.emit_tool_result(maho_ext_api::ToolResultEvent {
                     tool_call_id: prepared.id, tool_name: prepared.name, input, content,
                     // The same issuing call the `tool_call` hook above names, so a handler reads the nesting on both
                     // sides of the call (senpi#7232: `parentToolCallId`).
                     parent_tool_call_id: NESTED_TOOL_SCOPE.try_with(|scope| scope.0.clone()).ok(),
                     details: Some(result.details.clone()), is_error: result.is_error.unwrap_or(false), usage: result.usage,
-                }).await.map_err(|error| error.to_string())?;
+                })).await.map_err(|error| error.to_string())?;
                 if let Some(rewrite) = rewrite {
                     if let Some(content) = rewrite.content {
                         result.content = serde_json::from_value(serde_json::to_value(content)
@@ -25206,7 +25272,8 @@ impl AgentSession {
             input,
             parent_tool_call_id: NESTED_TOOL_SCOPE.try_with(|scope| scope.0.clone()).ok(),
         };
-        match runner.emit_tool_call(&mut event).await {
+        let result = without_extension_event_response_id(runner.emit_tool_call(&mut event)).await;
+        match result {
             Ok(result) => Some((result.unwrap_or_default(), event.input)),
             Err(error) => Some((
                 maho_ext_api::ToolCallEventResult {
@@ -25345,15 +25412,16 @@ impl AgentSession {
                 let session = AgentSession { inner };
                 let runner = session.extension_runner.lock().await.clone();
                 let payload = match runner {
-                    Some(mut runner) => runner
-                        .emit_before_provider_request_with_metadata(
+                    Some(mut runner) => without_extension_event_response_id(
+                        runner.emit_before_provider_request_with_metadata(
                             payload,
                             Some(event_model),
                             metadata.map(|request| request.headers),
                             None,
-                        )
-                        .await
-                        .map_err(|error| error.message)?,
+                        ),
+                    )
+                    .await
+                    .map_err(|error| error.message)?,
                     None => payload,
                 };
                 Ok(Some(
@@ -25442,9 +25510,11 @@ impl AgentSession {
                                                 maho_ext_api::EventKind::BeforeProviderHeaders,
                                             ) =>
                                         {
-                                            match runner
-                                                .emit_before_provider_headers(headers.clone())
-                                                .await
+                                            match without_extension_event_response_id(
+                                                runner
+                                                    .emit_before_provider_headers(headers.clone()),
+                                            )
+                                            .await
                                             {
                                                 Ok(headers) => headers,
                                                 // senpi gates the hook on `headerRunner.isActive`; a stale runner
@@ -25493,13 +25563,14 @@ impl AgentSession {
                                 let runner =
                                     AgentSession { inner }.extension_runner.lock().await.clone();
                                 if let Some(mut runner) = runner {
-                                    runner
-                                        .emit(maho_ext_api::ExtensionEvent::AfterProviderResponse {
+                                    without_extension_event_response_id(runner.emit(
+                                        maho_ext_api::ExtensionEvent::AfterProviderResponse {
                                             status: response.status,
                                             headers: response.headers,
-                                        })
-                                        .await
-                                        .map_err(|error| error.message)?;
+                                        },
+                                    ))
+                                    .await
+                                    .map_err(|error| error.message)?;
                                 }
                                 Ok(())
                             })
@@ -25742,7 +25813,7 @@ impl AgentSession {
         self.set_active_tools_by_name(active);
         self.set_extension_runner(next).await;
         if !removed.is_empty() {
-            old.emit_removed_extensions(reason, removed).await;
+            without_extension_event_response_id(old.emit_removed_extensions(reason, removed)).await;
         }
         Ok(())
     }
@@ -26531,7 +26602,11 @@ impl AgentSession {
                                     })
                                 },
                             ));
-                            match runner.emit_context_owned(messages, entry_ids, None).await {
+                            match without_extension_event_response_id(
+                                runner.emit_context_owned(messages, entry_ids, None),
+                            )
+                            .await
+                            {
                                 Ok(messages) => messages,
                                 Err(failure) => {
                                     session.emit(AgentSessionEvent::ContinuationError {
@@ -27081,9 +27156,9 @@ impl AgentSession {
         let handler_session = self.clone();
         let mut handlers = Box::pin(SETTLED_OBSERVER_COMPLETION.scope(receiver, async move {
             if let Some(mut runner) = runner
-                && let Err(error) = Box::pin(
+                && let Err(error) = without_extension_event_response_id(Box::pin(
                     runner.emit(maho_ext_api::ExtensionEvent::AgentSettled { fallback_exhausted }),
-                )
+                ))
                 .await
             {
                 handler_session.emit(AgentSessionEvent::ContinuationError {
@@ -27563,8 +27638,8 @@ impl AgentSession {
             let content =
                 serde_json::from_value(serde_json::to_value(original_content.clone()).ok()?)
                     .ok()?;
-            runner
-                .emit_tool_result(maho_ext_api::ToolResultEvent {
+            without_extension_event_response_id(runner.emit_tool_result(
+                maho_ext_api::ToolResultEvent {
                     tool_call_id: tool_call.id,
                     parent_tool_call_id: None,
                     tool_name: tool_call.name,
@@ -27573,10 +27648,11 @@ impl AgentSession {
                     details: Some(result.details),
                     is_error,
                     usage: result.usage,
-                })
-                .await
-                .ok()
-                .flatten()
+                },
+            ))
+            .await
+            .ok()
+            .flatten()
         } else {
             None
         };
@@ -27858,9 +27934,10 @@ impl AgentSession {
             if !runner.has_handlers(maho_ext_api::EventKind::ResourcesDiscover) {
                 return;
             }
-            let resources = runner
-                .emit_resources_discover(self.cwd().into(), reason)
-                .await;
+            let resources = without_extension_event_response_id(
+                runner.emit_resources_discover(self.cwd().into(), reason),
+            )
+            .await;
             resources.map(|mut resources| {
                 for entry in resources
                     .skill_paths
@@ -29376,17 +29453,18 @@ impl AgentSession {
                 async {
                     let mut runner = self.extension_runner.lock().await.clone();
                     match runner.as_mut() {
-                        Some(runner) => runner
-                            .emit_before_agent_start(maho_ext_api::BeforeAgentStartEvent {
+                        Some(runner) => without_extension_event_response_id(
+                            runner.emit_before_agent_start(maho_ext_api::BeforeAgentStartEvent {
                                 prompt,
                                 images: None,
                                 system_prompt: base_system_prompt,
                                 trigger: if delivery { "delivery" } else { "extension" }.into(),
                                 preview: false,
                                 system_prompt_options: self.extension_system_prompt_options(),
-                            })
-                            .await
-                            .map_err(|error| error.to_string()),
+                            }),
+                        )
+                        .await
+                        .map_err(|error| error.to_string()),
                         None => Ok(None),
                     }
                 },
@@ -29626,7 +29704,8 @@ impl AgentSession {
                 };
                 let kind = seen.kind();
                 if let Some(mut runner) = session.extension_runner_for(kind).await
-                    && let Err(error) = Box::pin(runner.emit(seen)).await
+                    && let Err(error) =
+                        without_extension_event_response_id(Box::pin(runner.emit(seen))).await
                 {
                     let mut data = serde_json::Map::new();
                     data.insert("type".to_owned(), serde_json::Value::from(kind.as_str()));
@@ -30198,7 +30277,9 @@ impl AgentSession {
                 let budget = self.session_shutdown_quit_budget();
                 let _ = tokio::time::timeout(
                     std::time::Duration::from_millis(budget),
-                    runner.emit_session_shutdown_event(event, false),
+                    without_extension_event_response_id(
+                        runner.emit_session_shutdown_event(event, false),
+                    ),
                 )
                 .await;
             }
@@ -31969,7 +32050,10 @@ impl AgentSession {
                 target_session_file: None,
                 signal: Some(maho_ext_api::AbortSignal::default()),
             };
-            let _ = runner.emit_session_shutdown_event(event, false).await;
+            let _ = without_extension_event_response_id(
+                runner.emit_session_shutdown_event(event, false),
+            )
+            .await;
         }
     }
 
@@ -31998,10 +32082,13 @@ impl AgentSession {
         let Some(runner) = guard.as_mut() else {
             return Ok(());
         };
-        runner
-            .emit_session_control_wake(reason, reasons, delivery_ids)
-            .await
-            .map_err(|failure| failure.message)
+        without_extension_event_response_id(runner.emit_session_control_wake(
+            reason,
+            reasons,
+            delivery_ids,
+        ))
+        .await
+        .map_err(|failure| failure.message)
     }
 
     /// senpi `emitSessionShutdownEvent(runner, {reason: "quit"}, {processExit})`: with `process_exit` the
@@ -32020,9 +32107,10 @@ impl AgentSession {
             if process_exit {
                 runner.arm_process_exit_budget();
             }
-            let _ = runner
-                .emit(maho_ext_api::ExtensionEvent::SessionShutdown(event))
-                .await;
+            let _ = without_extension_event_response_id(
+                runner.emit(maho_ext_api::ExtensionEvent::SessionShutdown(event)),
+            )
+            .await;
         }
     }
 
