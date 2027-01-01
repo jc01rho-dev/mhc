@@ -2196,7 +2196,6 @@ pub fn html_fragment_to_markdown(root: &dom_query::NodeRef<'_>) -> String {
         wrap: false,
         output: String::new(),
     }];
-    let mut rendered = String::new();
     loop {
         let next_child = frames
             .last()
@@ -2204,8 +2203,11 @@ pub fn html_fragment_to_markdown(root: &dom_query::NodeRef<'_>) -> String {
         let Some(child) = next_child else {
             let frame = frames.pop().expect("frame present");
             if !frame.wrap {
-                rendered = frame.output;
-                break;
+                return frame
+                    .output
+                    .trim_start_matches(['\t', '\r', '\n'])
+                    .trim_end_matches(js_whitespace)
+                    .into();
             }
             let replacement = compose(&frame.node, frame.ol_index, frame.output);
             let parent = frames.last_mut().expect("parent frame present");
@@ -2250,10 +2252,6 @@ pub fn html_fragment_to_markdown(root: &dom_query::NodeRef<'_>) -> String {
             push_markdown(&mut frame.output, "");
         }
     }
-    rendered
-        .trim_start_matches(['\t', '\r', '\n'])
-        .trim_end_matches(js_whitespace)
-        .into()
 }
 pub struct ReadableArticle {
     pub document: dom_query::Document,
