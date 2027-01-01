@@ -4532,8 +4532,12 @@ impl TuiBase {
                 // A smaller terminal cuts the rows under the cursor first and scrolls only as far as
                 // the cursor needs, so the repaint starts at the row the terminal's own top is now:
                 // the rows above it are written on their way up (senpi#9898). A taller window is
-                // painted as before.
-                let first_row = if (height as i64) < previous_height {
+                // painted as before. `previous_viewport_top` and `hardware_cursor_row` index the
+                // previous width's rows, so they map onto `new_lines` only while the width is
+                // unchanged; the width-change path above has already returned (senpi#9898).
+                let first_row = if width as i64 == previous_width
+                    && (height as i64) < previous_height
+                {
                     Some(viewport_top.min(
                         previous_viewport_top.max((hardware_cursor_row + 1).saturating_sub(height)),
                     ))
