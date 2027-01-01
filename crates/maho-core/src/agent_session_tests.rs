@@ -26987,7 +26987,7 @@ async fn switch_reduction_names_the_target_and_a_restore_names_the_restore() {
 }
 
 /// Twenty Korean turns: the estimate counts each at about 1500 tokens while the cut counts it at
-/// 4000, and a provider that charges five times the estimate reports 7500 tokens for it.
+/// about 3500, and a provider that charges five times the estimate reports about 7500 tokens for it.
 fn korean_transcript_session(turns: usize) -> (AgentSession, Model) {
     let session = test_session_with_stream_function(false);
     let mut primary = test_model();
@@ -27062,8 +27062,8 @@ async fn a_reported_scale_slices_a_korean_transcript_to_its_charged_budget() {
         .filter(|message| message.role() == "user")
         .count();
     assert_eq!(
-        kept_unreported, 8,
-        "without a reported scale the budget plan stands (the pinned brief plus seven turns)"
+        kept_unreported, 9,
+        "without a reported scale the budget plan stands (the pinned brief plus eight turns)"
     );
     assert!(
         kept_reported < kept_unreported,
