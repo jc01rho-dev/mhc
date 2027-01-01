@@ -824,11 +824,8 @@ mod tests {
         }
 
         const LARGE: usize = 400 * 1024;
-        fn paced_actor() -> (
-            SocketEventSinkActor,
-            Arc<Mutex<Vec<String>>>,
-            Arc<Mutex<Vec<String>>>,
-        ) {
+        type Seen = Arc<Mutex<Vec<String>>>;
+        fn paced_actor() -> (SocketEventSinkActor, Seen, Seen) {
             let (writer, reader) = tokio::io::duplex(64 * 1024);
             let seen: Arc<Mutex<Vec<String>>> = Arc::default();
             let seen_reader = seen.clone();
@@ -863,7 +860,7 @@ mod tests {
                 .enqueue(keyed(&line, "message", Some(&demoted)))
                 .unwrap();
         }
-        async fn settled(seen: &Arc<Mutex<Vec<String>>>, count: usize) {
+        async fn settled(seen: &Seen, count: usize) {
             for _ in 0..500 {
                 if seen.lock().unwrap().len() >= count {
                     return;
