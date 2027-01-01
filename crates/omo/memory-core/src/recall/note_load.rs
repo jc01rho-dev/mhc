@@ -73,7 +73,7 @@ impl NoteTexts {
         // revisions left behind. Without this those files stayed on the disk and in the index of
         // every session. It never waits for the lock.
         if self.store.has_stale(&live) {
-            let _ = self.write(&live, 0, |_, _| Ok(()));
+            self.write(&live, 0, |_, _| Ok(()));
         }
         // Read until the notes are known to be a small memory, which stays in the heap, or a large
         // one, which never may.

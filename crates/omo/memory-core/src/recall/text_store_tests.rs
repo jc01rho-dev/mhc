@@ -725,8 +725,8 @@ fn a_covered_segment_past_its_grace_goes_on_a_load_with_nothing_to_write() {
 #[test]
 fn a_load_with_nothing_to_write_removes_nothing_while_another_session_holds_the_lock() {
     let (dir, repo) = large_memory();
-    let mut cache = cache();
-    cache.load(&repo).expect("load");
+    let mut reader = cache();
+    reader.load(&repo).expect("load");
     let first = segments(dir.path())[0].clone();
     let large: Vec<String> = (0..7).map(note_path).collect();
     let body = FILLER.repeat(80);
@@ -736,7 +736,7 @@ fn a_load_with_nothing_to_write_removes_nothing_while_another_session_holds_the_
         &large,
         &format!("---\ndescription: round 1\n---\n{body}"),
     );
-    cache.load(&repo).expect("second revision");
+    reader.load(&repo).expect("second revision");
     for path in &segments(dir.path()) {
         let extra = if *path == first { 120 } else { 60 };
         set_age(path, SEGMENT_GRACE + Duration::from_secs(extra));
