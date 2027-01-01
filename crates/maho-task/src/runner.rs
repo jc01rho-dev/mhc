@@ -303,25 +303,69 @@ fn open(path: &std::path::Path) -> std::io::Result<std::fs::File> {
 }
 
 /// Stops a cancelled `child`: it is told to end, and killed when it has not after [`STOP_GRACE`].
-async fn stop(child: &mut tokio::process::Child) -> Option<ExitStatus> {
-    if let Some(pid) = child.id() {
-        // Off the runtime threads: on Windows this waits until the tree is ended.
-        let _ = tokio::task::spawn_blocking(move || terminate(pid)).await;
-    }
-    if let Ok(status) = tokio::time::timeout(STOP_GRACE, child.wait()).await {
-        return status.ok();
+/// The whole grace covers the terminate call too, so a stalled one cannot keep the kill from
+/// running.
+async fn stop(
+    child: &mut tokio::process::Child,
+    terminate: impl FnOnce(u32) -> std::io::Result<()> + Send + 'static,
+) -> Option<ExitStatus> {
+    let ended = async {
+        if let Some(pid) = child.id() {
+            // Off the runtime threads: on Windows this waits until the tree is ended.
+            let _ = tokio::task::spawn_blocking(move || terminate(pid)).await;
+        }
+        child.wait().await.ok()
+    };
+    if let Ok(status) = tokio::time::timeout(STOP_GRACE, ended).await {
+        return status;
     }
     let _ = child.start_kill();
     child.wait().await.ok()
 }
 
-/// Writes `prompt` to `path` and opens it for the child to read.
+/// Writes `prompt` to `path` and opens it for the child to read. Both the file and its directory
+/// are private to their owner.
 fn prompt_input(path: &Path, prompt: &str) -> std::io::Result<std::fs::File> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        private_dir(parent)?;
     }
-    std::fs::write(path, prompt)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::io::Write::write_all(&mut file, prompt.as_bytes())?;
+    drop(file);
     std::fs::File::open(path)
+}
+
+/// Creates `dir` and its missing parents as directories only their owner can enter.
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 
 impl TaskRunner for ProcessRunner {
@@ -378,7 +422,7 @@ impl TaskRunner for ProcessRunner {
                     Err(error) => failed(format!("waiting for the child failed: {error}")),
                 },
                 () = cancel.cancelled() => RunOutcome {
-                    exit_code: stop(&mut child).await.and_then(|status| status.code()),
+                    exit_code: stop(&mut child, terminate).await.and_then(|status| status.code()),
                     cancelled: true,
                     error: None,
                 }
@@ -740,6 +784,66 @@ mod tests {
         .await;
         assert!(outcome.cancelled);
         assert_eq!(outcome.exit_code, None, "ended by a signal");
+    }
+
+    /// A terminate that stalls still leaves the child killed once the grace ends.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stalled_terminate_still_ends_the_child_at_the_grace() {
+        use tokio::io::AsyncBufReadExt;
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "trap '' TERM; echo ready; exec sleep 600"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        let mut stdout = tokio::io::BufReader::new(child.stdout.take().expect("stdout"));
+        let mut line = String::new();
+        stdout.read_line(&mut line).await.expect("ready");
+        assert_eq!(line, "ready\n");
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (finished_tx, mut finished_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let result = tokio::time::timeout(
+            Duration::from_secs(30),
+            stop(&mut child, move |_| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(10));
+                let _ = finished_tx.send(());
+                Ok(())
+            }),
+        )
+        .await;
+        let _ = release_tx.send(());
+        let _ = finished_rx.recv().await;
+        let status = result
+            .expect("stop is bounded by STOP_GRACE even while terminate waits")
+            .expect("the child ended");
+        assert!(entered_rx.try_recv().is_ok(), "terminate was called");
+        assert_eq!(status.code(), None, "killed by a signal");
+    }
+
+    /// The prompt file and the directory holding it are readable only by their owner.
+    #[cfg(unix)]
+    #[test]
+    fn the_prompt_input_is_private_to_its_owner() {
+        use std::io::Read;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tmp");
+        let state = dir.path().join("state");
+        let path = state.join("T.input.md");
+        let mut stdin = prompt_input(&path, "where is it").expect("input");
+        let mut text = String::new();
+        stdin.read_to_string(&mut text).expect("read stdin");
+        assert_eq!(text, "where is it");
+        let mode =
+            |path: &Path| std::fs::metadata(path).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode(&state), 0o700);
+        assert_eq!(mode(&path), 0o600);
+        // A file left wider by an earlier run is narrowed again when the prompt is replaced.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("broaden");
+        prompt_input(&path, "second").expect("rewrite");
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), "second");
     }
 
     #[tokio::test]
