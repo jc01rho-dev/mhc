@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::Path;
 
-/// Measured size of the authored core contract (15,348 bytes after the omo v5.1.84 behavior update) plus the 10% ceiling.
+/// Measured size of the authored core contract (15,757 bytes after the omo v5.1.84 behavior update) plus the 10% ceiling.
 const CORE_CAP_BYTES: usize = 16_883;
 /// Per-reference budget for the on-demand modules.
 const REFERENCE_CAP_BYTES: usize = 6_000;

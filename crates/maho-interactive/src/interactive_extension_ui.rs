@@ -423,6 +423,10 @@ impl ExtensionUi for InteractiveExtensionUi {
     fn supports_secret_input(&self) -> bool {
         true
     }
+    /// The terminal shows one dialog; a second one replaces the first, which settles unanswered (senpi#9963).
+    fn single_dialog(&self) -> bool {
+        true
+    }
     fn input_secret<'a>(
         &'a self,
         title: &'a str,
@@ -933,6 +937,13 @@ mod tests {
         );
         assert_eq!(exported.colors.len(), crate::theme::ThemeColor::ALL.len());
         assert_eq!(exported.backgrounds.len(), crate::theme::ThemeBg::ALL.len());
+    }
+
+    /// senpi#9963: the terminal shows one dialog, so a second prompt would dismiss the first.
+    #[test]
+    fn the_terminal_ui_shows_one_dialog_at_a_time() {
+        let (ui, _requests) = InteractiveExtensionUi::channel(Theme::default());
+        assert!(ui.single_dialog());
     }
 
     #[tokio::test]

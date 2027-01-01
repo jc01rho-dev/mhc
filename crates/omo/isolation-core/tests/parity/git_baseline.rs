@@ -6,7 +6,8 @@ use isolation_core::git::baseline::BaselineRunGit;
 use isolation_core::{
     BaselineCaptureOptions, BaselineReadRetryDetails, GitOptions,
     ISOLATION_BASELINE_MAX_CONTENT_BYTES, IsolationError, RepoBaseline, capture_baseline,
-    capture_delta_patch, capture_repo_baseline, parse_diff_git_line_paths, run_git, str_args,
+    capture_delta_patch, capture_repo_baseline, drop_uncloned_ignored_repos,
+    parse_diff_git_line_paths, run_git, str_args,
 };
 
 fn setup() -> isolation_core::test_support::Fixture {
@@ -163,6 +164,67 @@ fn spaces_quotes_and_unicode_paths_round_trip_through_patches_and_parsing() {
             "new\n"
         );
     }
+}
+
+#[test]
+fn a_repository_recorded_in_the_index_without_a_gitmodules_entry_is_excluded_like_a_submodule() {
+    // omo caf4938d2ae (#17710): a submodule is an index entry with mode 160000.
+    let f = setup();
+    let embedded = repo();
+    let inner = f.repo_root.join("libs").join("내부 repo");
+    copy_dir_all(&embedded.repo_root, &inner).expect("embedded");
+    git(&f.repo_root, &["add", "libs"]).expect("add");
+    git(&f.repo_root, &["commit", "-m", "embedded"]).expect("commit");
+    let baseline =
+        capture_baseline(&f.repo_root, ISOLATION_BASELINE_MAX_CONTENT_BYTES).expect("baseline");
+    assert!(baseline.nested.is_empty());
+}
+
+#[test]
+fn a_gitignored_nested_repository_the_clone_never_received_leaves_the_baseline() {
+    // omo 5c369663474 / f002cf22d99: an ignored repository a fresh clone never received cannot be captured later.
+    let f = setup();
+    std::fs::write(f.repo_root.join(".git/info/exclude"), ".scratch/\n").expect("exclude");
+    let inner = f.repo_root.join(".scratch/inner");
+    copy_dir_all(&repo().repo_root, &inner).expect("inner");
+    let baseline =
+        capture_baseline(&f.repo_root, ISOLATION_BASELINE_MAX_CONTENT_BYTES).expect("baseline");
+    assert_eq!(baseline.nested.len(), 1);
+    let isolation_dir = f.root.join("isolated");
+    std::fs::create_dir_all(&isolation_dir).expect("isolated");
+    let dropped = drop_uncloned_ignored_repos(&isolation_dir, baseline.clone()).expect("drop");
+    assert!(dropped.nested.is_empty());
+
+    // A repository the clone did receive stays.
+    let received = isolation_dir.join(".scratch/inner");
+    std::fs::create_dir_all(&received).expect("received");
+    std::fs::write(received.join(".git"), "gitdir: elsewhere\n").expect(".git");
+    let kept = drop_uncloned_ignored_repos(&isolation_dir, baseline.clone()).expect("keep");
+    assert_eq!(kept.nested.len(), 1);
+
+    // A tracked file inside the ignored directory (no .git in the clone) still counts as ignored.
+    std::fs::remove_dir_all(&received).expect("remove received");
+    std::fs::remove_dir_all(inner.join(".git")).expect("remove inner git");
+    std::fs::create_dir_all(&received).expect("received");
+    std::fs::write(received.join("tracked"), "t\n").expect("tracked");
+    std::fs::write(inner.join("tracked"), "t\n").expect("parent tracked");
+    git(&f.repo_root, &["add", "-f", ".scratch/inner/tracked"]).expect("add tracked");
+    git(&f.repo_root, &["commit", "-m", "tracked"]).expect("commit tracked");
+    let tracked = drop_uncloned_ignored_repos(&isolation_dir, baseline.clone()).expect("drop");
+    assert!(tracked.nested.is_empty());
+
+    // A missing repository Git does not ignore stays, and still fails later.
+    std::fs::remove_dir_all(&isolation_dir).expect("reset isolated");
+    std::fs::create_dir_all(&isolation_dir).expect("isolated");
+    let plain = repo();
+    let libs = f.repo_root.join("libs/inner");
+    std::fs::create_dir_all(&libs).expect("libs");
+    copy_dir_all(&plain.repo_root, &libs).expect("libs inner");
+    let baseline =
+        capture_baseline(&f.repo_root, ISOLATION_BASELINE_MAX_CONTENT_BYTES).expect("baseline");
+    assert_eq!(baseline.nested.len(), 1);
+    let kept = drop_uncloned_ignored_repos(&isolation_dir, baseline).expect("keep plain");
+    assert_eq!(kept.nested.len(), 1);
 }
 
 #[test]

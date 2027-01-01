@@ -37,7 +37,9 @@ fn ci(pattern: &str) -> Regex {
 }
 
 static QUOTA_WORDING_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
-    ci(r"exceeded_current_quota_error|insufficient\s+balance|credits?_required|quota|billing")
+    ci(
+        r"exceeded_current_quota_error|insufficient\s+balance|credits?_required|enforced_spend_limit_reached|reached your (?:specified (?:workspace )?)?API usage limits|quota|billing",
+    )
 });
 static IMAGE_FORMAT_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     ci(
@@ -45,9 +47,10 @@ static IMAGE_FORMAT_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     )
 });
 
+/// Nested `error.type` / `error.code` / `error.details.error_code` strings from a parsed provider body, in order.
 fn nested_provider_codes(body: Option<&Value>) -> Option<Vec<String>> {
     let inner = body?.as_object()?.get("error")?.as_object()?;
-    let codes: Vec<String> = ["type", "code"]
+    let mut codes: Vec<String> = ["type", "code"]
         .iter()
         .filter_map(|key| {
             inner
@@ -57,6 +60,15 @@ fn nested_provider_codes(body: Option<&Value>) -> Option<Vec<String>> {
                 .map(str::to_owned)
         })
         .collect();
+    if let Some(code) = inner
+        .get("details")
+        .and_then(Value::as_object)
+        .and_then(|details| details.get("error_code"))
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+    {
+        codes.push(code.to_owned());
+    }
     (!codes.is_empty()).then_some(codes)
 }
 
@@ -208,6 +220,37 @@ mod tests {
         assert_eq!(
             normalize_anthropic_retry_failure(&shaped, None).kind,
             RetryFailureKind::QuotaExhausted
+        );
+    }
+
+    /// senpi#3637: Anthropic's tier spend cap carries its code in `error.details.error_code`.
+    #[test]
+    fn enforced_spend_limit_reached_details_code_maps_to_quota_exhausted() {
+        let body = json!({
+            "type": "error",
+            "error": {
+                "type": "rate_limit_error",
+                "message": "You have reached your API usage limits: your organization has crossed its monthly API usage threshold.",
+                "details": {"error_code": "enforced_spend_limit_reached"}
+            }
+        });
+        let shaped = RetryErrorShape {
+            status: Some(429),
+            headers: Some(HeaderMap::new()),
+            error: Some(body),
+            ..error(
+                "You have reached your API usage limits: your organization has crossed its monthly API usage threshold.",
+            )
+        };
+        let failure = normalize_anthropic_retry_failure(&shaped, None);
+        assert_eq!(failure.kind, RetryFailureKind::QuotaExhausted);
+        assert_eq!(failure.status_code, Some(429));
+        assert_eq!(
+            failure.provider_codes,
+            Some(vec![
+                "rate_limit_error".to_owned(),
+                "enforced_spend_limit_reached".to_owned()
+            ])
         );
     }
 

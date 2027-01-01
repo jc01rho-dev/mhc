@@ -57,7 +57,7 @@ pub use backends::zfs::ZfsBackend;
 pub use git::baseline::{
     BaselineCaptureOptions, BaselineReadRetryDetails, ISOLATION_BASELINE_MAX_CONTENT_BYTES,
     NestedBaseline, RepoBaseline, WorktreeBaseline, capture_baseline, capture_baseline_default,
-    capture_repo_baseline, discover_nested_repos,
+    capture_repo_baseline, discover_nested_repos, drop_uncloned_ignored_repos,
 };
 pub use git::command::{GitOptions, GitOutput, OutputLimitError, SpawnObserver, run_git, str_args};
 pub use git::delta::{DeltaPatchResult, NestedPatch, capture_delta_patch};
