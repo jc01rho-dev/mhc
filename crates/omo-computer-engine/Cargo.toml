@@ -21,6 +21,10 @@ omo-computer-backend-x11 = { package = "maho-omo-computer-backend-x11", path = "
 omo-computer-backend-wayland = { package = "maho-omo-computer-backend-wayland", path = "../omo-computer-backend-wayland" }
 omo-computer-backend-win32 = { package = "maho-omo-computer-backend-win32", path = "../omo-computer-backend-win32" }
 
+[target.'cfg(unix)'.dependencies]
+# hello.rs: geteuid for the machine id, through nix because this crate forbids unsafe.
+nix = { version = "=0.28.0", features = ["user"] }
+
 [dev-dependencies]
 sha2.workspace = true
 tempfile.workspace = true

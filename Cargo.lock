@@ -5794,6 +5794,7 @@ dependencies = [
  "maho-omo-computer-core",
  "maho-omo-computer-session",
  "maho-support",
+ "nix 0.28.0",
  "serde",
  "serde_json",
  "sha2",
