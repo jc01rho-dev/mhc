@@ -365,7 +365,8 @@ pub async fn terminate_process_trees(roots: &[u32], options: TerminateProcessTre
                 args.extend(["/PID".to_owned(), pid.to_string()]);
             }
             // Start the cleanup tool by its full path below SystemRoot: PATH may lack System32
-            // (senpi#9446).
+            // (senpi#9446). The list holds only paths that exist, then the bare name as the last
+            // resort.
             let taskkill =
                 maho_tools::shell::windows_taskkill_candidates(&maho_support::env_vars().collect())
                     .into_iter()

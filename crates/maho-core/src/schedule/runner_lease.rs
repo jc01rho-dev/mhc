@@ -540,19 +540,25 @@ pub(crate) async fn reclaim_lock_state(
     };
     // The per-boot identifier decides whenever both sides have one, so a real reboot is never read
     // as the same boot even if the boot instants land inside the tolerance; a legacy record
-    // without one keeps the boot-instant rule (senpi#9680).
+    // without one keeps the boot-instant rule (senpi#9680). A record from another boot is stale at
+    // once: no probe below can make it the holder of this boot.
     let current_boot_id = maho_support::process_probe::boot_id();
+    let same_boot_id = matches!(
+        (holder.boot_id.as_deref(), current_boot_id.as_deref()),
+        (Some(recorded), Some(current)) if recorded == current
+    );
     let this_boot = match (holder.boot_id.as_deref(), current_boot_id.as_deref()) {
         (Some(recorded), Some(current)) => recorded == current,
         (Some(_), None) => false,
         (None, _) => same_boot_as_own(holder.boot_at_ms, probes),
     };
+    if !this_boot {
+        return Ok(LockState::Stale(raw));
+    }
     let own = probes.own_identity();
     if holder.pid == own.pid {
         return Ok(
-            if this_boot
-                && same_process_start(holder.process_started_at_ms, own.process_started_at_ms)
-            {
+            if same_process_start(holder.process_started_at_ms, own.process_started_at_ms) {
                 LockState::Held(Some(holder), false)
             } else {
                 LockState::Stale(raw)
@@ -563,26 +569,20 @@ pub(crate) async fn reclaim_lock_state(
         return Ok(LockState::Stale(raw));
     }
     match probes.process_start_ms(holder.pid).await? {
-        None => Ok(if this_boot {
-            LockState::Held(Some(holder), true)
-        } else {
-            LockState::Stale(raw)
-        }),
+        None => Ok(LockState::Held(Some(holder), true)),
         Some(observed) => {
             // Setting the clock on Linux moves the boot instant and an observed start alike: only
             // the start since the boot stays, so a record from before the step is still the holder
-            // (senpi#9680).
-            let same = if this_boot {
-                same_process_start(holder.process_started_at_ms, observed)
-                    || same_start_since_boot(
+            // (senpi#9680). Only a matching per-boot identifier bridges that step; a legacy record
+            // without one keeps the plain start comparison.
+            let same = same_process_start(holder.process_started_at_ms, observed)
+                || (same_boot_id
+                    && same_start_since_boot(
                         holder.process_started_at_ms,
                         holder.boot_at_ms,
                         observed,
                         probes.own_boot_at_ms(true),
-                    )
-            } else {
-                false
-            };
+                    ));
             Ok(if same {
                 LockState::Held(Some(holder), false)
             } else {
@@ -790,9 +790,15 @@ pub async fn acquire_session_delivery_lock(
         .join("sessions")
         .join(format!("{}.lock", encode_session_id(session_id)));
     let owner = probes.own_identity();
-    let identity = serde_json::json!({"pid":owner.pid,"bootAtMs":probes.boot_at_ms(),
-        "processStartedAtMs":owner.process_started_at_ms,"bootId":maho_support::process_probe::boot_id(),
+    let mut identity = serde_json::json!({"pid":owner.pid,"bootAtMs":probes.boot_at_ms(),
+        "processStartedAtMs":owner.process_started_at_ms,
         "gated":gated,"maxDeliveryMs":max_delivery_ms});
+    if let (Some(boot_id), Some(object)) = (
+        maho_support::process_probe::boot_id(),
+        identity.as_object_mut(),
+    ) {
+        object.insert("bootId".to_owned(), serde_json::Value::String(boot_id));
+    }
     let mine = serde_json::to_string(&identity)?;
     for _ in 0..3 {
         match publish_exclusive(&path, &mine) {

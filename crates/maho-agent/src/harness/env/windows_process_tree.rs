@@ -116,7 +116,7 @@ pub fn kill_known_tree(root_pid: u32) -> usize {
     }
     let rendered: Vec<&str> = args.iter().map(String::as_str).collect();
     // Start the cleanup tool by its full path below SystemRoot: PATH may lack System32
-    // (senpi#9446).
+    // (senpi#9446). The list holds only paths that exist, then the bare name as the last resort.
     let candidates =
         super::nodejs::windows_taskkill_candidates(&maho_support::env_vars().collect());
     let taskkill = candidates.first().map_or("taskkill.exe", String::as_str);

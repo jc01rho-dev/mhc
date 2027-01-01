@@ -10,6 +10,9 @@ import { join } from "node:path";
 
 const asset = await import(pathToFileURL(process.env.MHC_WINDOWS_TREE_KILL_ASSET).href);
 const root = process.env.MHC_WINDOWS_TREE_KILL_ROOT;
+// The lookup reads SystemRoot from the worker's copy of the environment: point it at the fixture
+// here, never at the interpreter that runs this driver.
+process.env.SystemRoot = root;
 const powershell = join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
 const taskkill = join(root, "System32", "taskkill.exe");
 const SELF = 99;
@@ -70,7 +73,6 @@ async fn starts_cleanup_tools_by_full_path_and_reports_a_failure() {
             .arg(&driver)
             .env("MHC_WINDOWS_TREE_KILL_ASSET", &asset)
             .env("MHC_WINDOWS_TREE_KILL_ROOT", root.path())
-            .env("SystemRoot", root.path())
             .kill_on_drop(true)
             .output(),
     )

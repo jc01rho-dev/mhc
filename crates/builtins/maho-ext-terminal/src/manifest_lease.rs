@@ -330,22 +330,28 @@ pub fn reclaim_lock_state(lock: &Path, probes: &mut LeaseProbes<'_>) -> std::io:
     };
     // The per-boot identifier decides whenever both sides have one, so a real reboot is never read
     // as the same boot even if the boot instants land inside the tolerance; a legacy record
-    // without one keeps the boot-instant rule (senpi#9680).
+    // without one keeps the boot-instant rule (senpi#9680). A record from another boot is stale at
+    // once: no probe below can make it the holder of this boot.
     let current_boot_id = maho_support::process_probe::boot_id();
+    let same_boot_id = matches!(
+        (holder.boot_id.as_deref(), current_boot_id.as_deref()),
+        (Some(recorded), Some(current)) if recorded == current
+    );
     let this_boot = match (holder.boot_id.as_deref(), current_boot_id.as_deref()) {
         (Some(recorded), Some(current)) => recorded == current,
         (Some(_), None) => false,
         (None, _) => same_boot_as_own(Some(holder.boot_at_ms)),
     };
+    if !this_boot {
+        return Ok(LockState::Stale(raw));
+    }
     if holder.pid == f64::from(std::process::id()) {
         // Our own pid: held only by this very process, never by a crashed earlier one wearing it.
         return Ok(
-            if this_boot
-                && same_process_start(
-                    Some(holder.process_started_at_ms),
-                    Some(own_process_started_at_ms(None)),
-                )
-            {
+            if same_process_start(
+                Some(holder.process_started_at_ms),
+                Some(own_process_started_at_ms(None)),
+            ) {
                 LockState::Held(Some(holder))
             } else {
                 LockState::Stale(raw)
@@ -359,29 +365,23 @@ pub fn reclaim_lock_state(lock: &Path, probes: &mut LeaseProbes<'_>) -> std::io:
         Some(observed) => {
             // Setting the clock on Linux moves the boot instant and an observed start alike: only
             // the start since the boot stays, so a record from before the step is still the holder
-            // (senpi#9680).
-            let same = if this_boot {
-                !started_after_record(observed, holder.process_started_at_ms)
-                    || same_start_since_boot(
+            // (senpi#9680). Only a matching per-boot identifier bridges that step; a legacy record
+            // without one keeps the plain start comparison.
+            let same = !started_after_record(observed, holder.process_started_at_ms)
+                || (same_boot_id
+                    && same_start_since_boot(
                         holder.process_started_at_ms,
                         holder.boot_at_ms,
                         observed,
                         own_boot_at_ms(true),
-                    )
-            } else {
-                false
-            };
+                    ));
             Ok(if same {
                 LockState::Held(Some(holder))
             } else {
                 LockState::Stale(raw)
             })
         }
-        None => Ok(if this_boot {
-            LockState::Held(Some(holder))
-        } else {
-            LockState::Stale(raw)
-        }),
+        None => Ok(LockState::Held(Some(holder))),
     }
 }
 
