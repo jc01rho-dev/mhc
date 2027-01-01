@@ -172,17 +172,18 @@ impl NativeWatchEngine {
             } else {
                 None
             };
+            // Platforms that do not tell two directories apart still track whether the path exists,
+            // so a directory missing at start is subscribed natively once it appears instead of
+            // staying on the stat poller for the life of the engine.
             let identity = if tracks_identity {
                 std::fs::metadata(&path)
                     .ok()
                     .and_then(|metadata| directory_identity(&metadata))
             } else {
-                None
+                std::fs::metadata(&path).ok().map(|_| "present".to_owned())
             };
             let needs_resubscribe = match self.subscriptions.get(&path) {
-                Some(current) => {
-                    current.entries != entries || (tracks_identity && current.identity != identity)
-                }
+                Some(current) => current.entries != entries || current.identity != identity,
                 None => true,
             };
             if !needs_resubscribe {
@@ -476,17 +477,36 @@ impl ConfigReloadWatchEngine {
     /// Directories holding the target of a followed file link (and every link it passes through),
     /// watched so a change behind the link raises an event (senpi 01eec8c064).
     pub fn link_directories(&self) -> BTreeSet<PathBuf> {
+        let watched: BTreeSet<PathBuf> = self
+            .watched_directories()
+            .iter()
+            .map(|directory| normalized_path(directory))
+            .collect();
+        let mut seen = BTreeSet::new();
         let mut directories = BTreeSet::new();
         for state in &self.states {
             for link in state.links.keys() {
                 if let Some((final_path, hops)) = resolve_with_links(link) {
+                    let mut candidates = Vec::new();
                     if let Some(parent) = final_path.parent() {
-                        directories.insert(parent.to_path_buf());
+                        candidates.push(parent.to_path_buf());
                     }
                     for hop in hops {
                         if let Some(parent) = hop.parent() {
-                            directories.insert(parent.to_path_buf());
+                            candidates.push(parent.to_path_buf());
                         }
+                    }
+                    for directory in candidates {
+                        // A top-level system link such as `/tmp -> private/tmp` has the filesystem
+                        // root as its parent; watching that root would watch the whole disk.
+                        if directory.parent().is_none() {
+                            continue;
+                        }
+                        let normalized = normalized_path(&directory);
+                        if watched.contains(&normalized) || !seen.insert(normalized) {
+                            continue;
+                        }
+                        directories.insert(directory);
                     }
                 }
             }
@@ -498,12 +518,18 @@ impl ConfigReloadWatchEngine {
     /// (senpi 01eec8c064).
     pub fn event_paths(&self, path: &Path) -> Vec<PathBuf> {
         let mut paths = vec![path.to_path_buf()];
+        let normalized = normalized_path(path);
         for state in &self.states {
             for (link, real) in &state.links {
                 let resolved = resolve_with_links(link);
-                let matches = real == path
+                let matches = real.as_path() == path
+                    || normalized_path(real) == normalized
                     || resolved.as_ref().is_some_and(|(final_path, hops)| {
-                        final_path == path || hops.iter().any(|hop| hop == path)
+                        final_path.as_path() == path
+                            || normalized_path(final_path) == normalized
+                            || hops.iter().any(|hop| {
+                                hop.as_path() == path || normalized_path(hop) == normalized
+                            })
                     });
                 if matches && !paths.contains(link) {
                     paths.push(link.clone());
@@ -772,7 +798,21 @@ fn scan_entry(
     let entry = if non_root {
         std::fs::symlink_metadata(absolute)
     } else {
-        std::fs::metadata(absolute)
+        match std::fs::metadata(absolute) {
+            Ok(entry) => Ok(entry),
+            // A root file link whose target is gone still keeps its target folder watched, so the
+            // target coming back is reported instead of unsubscribing the folder.
+            Err(error) if is_not_found(absolute, &error) => {
+                if std::fs::symlink_metadata(absolute)
+                    .is_ok_and(|metadata| metadata.file_type().is_symlink())
+                    && let Some((final_path, _)) = resolve_with_links(absolute)
+                {
+                    result.links.insert(absolute.into(), final_path);
+                }
+                return Ok(());
+            }
+            Err(error) => Err(error),
+        }
     };
     let entry = match entry {
         Ok(entry) => entry,
@@ -887,11 +927,19 @@ fn resolve_with_links(link: &Path) -> Option<(PathBuf, Vec<PathBuf>)> {
             _ => break,
         }
     }
-    let mut pending: std::collections::VecDeque<LinkPart> =
-        link_parts(&absolute).into_iter().collect();
+    let parts = link_parts(&absolute);
+    let last = parts.len().saturating_sub(1);
+    // Only the link itself and the chain reached through its target are hops. A symlink above the
+    // link (a symlinked workspace root, macOS `/tmp -> private/tmp`) is resolved for the final path
+    // but not tracked as a hop, so its parent is never watched.
+    let mut pending: std::collections::VecDeque<(LinkPart, bool)> = parts
+        .into_iter()
+        .enumerate()
+        .map(|(index, part)| (part, index == last))
+        .collect();
     let mut resolved: Vec<std::ffi::OsString> = Vec::new();
     let mut hops: Vec<PathBuf> = Vec::new();
-    while let Some(part) = pending.pop_front() {
+    while let Some((part, tracked)) = pending.pop_front() {
         let name = match part {
             LinkPart::Parent => {
                 resolved.pop();
@@ -906,7 +954,9 @@ fn resolve_with_links(link: &Path) -> Option<(PathBuf, Vec<PathBuf>)> {
             && std::fs::symlink_metadata(&candidate)
                 .is_ok_and(|metadata| metadata.file_type().is_symlink())
         {
-            hops.push(candidate.clone());
+            if tracked {
+                hops.push(candidate.clone());
+            }
             let target = std::fs::read_link(&candidate).ok()?;
             let mut parts = link_parts(&target);
             if target.is_absolute() {
@@ -922,7 +972,7 @@ fn resolve_with_links(link: &Path) -> Option<(PathBuf, Vec<PathBuf>)> {
                 }
             }
             for part in parts.drain(..).rev() {
-                pending.push_front(part);
+                pending.push_front((part, tracked));
             }
             continue;
         }
@@ -931,6 +981,29 @@ fn resolve_with_links(link: &Path) -> Option<(PathBuf, Vec<PathBuf>)> {
     let mut final_path = root;
     final_path.extend(&resolved);
     Some((maho_core::paths::strip_verbatim_prefix(final_path), hops))
+}
+
+/// Canonicalizes the longest existing ancestor of `path` and keeps any missing tail, so two
+/// spellings of the same directory (through a symlinked ancestor) compare equal.
+fn normalized_path(path: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
+    let mut missing = Vec::new();
+    let mut current = path;
+    while let Some(parent) = current.parent() {
+        if let Some(name) = current.file_name() {
+            missing.push(name.to_os_string());
+        }
+        if let Ok(mut canonical) = std::fs::canonicalize(parent) {
+            for name in missing.into_iter().rev() {
+                canonical.push(name);
+            }
+            return canonical;
+        }
+        current = parent;
+    }
+    path.to_path_buf()
 }
 
 /// Whether a directory's identity is tracked to notice one replaced at the same path. macOS watches
