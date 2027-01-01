@@ -144,13 +144,27 @@ impl CommandResponse {
     }
 }
 
+/// Keep a stored field on one line without collapsing indentation in formatted rows.
+pub fn display_line(line: &str) -> String {
+    memory_core::display_text::strip_display_controls(
+        &senpi_task::renderer_text::strip_terminal_controls(line),
+    )
+}
+
 /// Notify (when a UI is present) and return the same text for headless consumers.
 pub fn respond(
     ctx: &CommandContext,
     text: impl Into<String>,
     level: NotifyLevel,
 ) -> CommandResponse {
-    let text = memory_core::sync::redact::redact_secret_like_material(&text.into());
+    let text = memory_core::sync::redact::redact_secret_like_material(
+        &text
+            .into()
+            .split('\n')
+            .map(display_line)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
     ctx.ui.notify(&text, level);
     CommandResponse { text, level }
 }

@@ -35,7 +35,7 @@ fn direct_platform_creates_and_disposes_on_calling_thread() {
             Arc::new(move |_, filename| {
                 delivered.send(filename).unwrap();
             }),
-            Arc::new(|error, _| panic!("{error}")),
+            Arc::new(|error| panic!("{error}")),
         )
         .unwrap();
     subscription.ready().unwrap();
@@ -91,7 +91,7 @@ fn worker_dispatch_crash_rebuilds_surviving_watchers() {
                 );
                 delivered.send(()).unwrap();
             }),
-            Arc::new(|_, _| {}),
+            Arc::new(|_| {}),
         )
         .unwrap();
     subscription.ready().unwrap();
@@ -115,7 +115,7 @@ async fn repeated_subscription_close_waits_for_original_join() {
             root.path().into(),
             false,
             Arc::new(|_, _| {}),
-            Arc::new(|error, _| panic!("{error}")),
+            Arc::new(|error| panic!("{error}")),
         )
         .unwrap();
     subscription.ready().unwrap();
@@ -139,7 +139,7 @@ async fn async_close_cancels_synchronously_then_joins_worker() {
             root.path().into(),
             false,
             Arc::new(|_, _| {}),
-            Arc::new(|error, _| panic!("{error}")),
+            Arc::new(|error| panic!("{error}")),
         )
         .unwrap();
     subscription.ready().unwrap();
@@ -161,7 +161,7 @@ fn isolated_sources_keep_other_registry_alive_after_close() {
             first.path().into(),
             false,
             Arc::new(|_, _| {}),
-            Arc::new(|error, _| panic!("{error}")),
+            Arc::new(|error| panic!("{error}")),
         )
         .unwrap();
     let mut two = independent
@@ -173,7 +173,7 @@ fn isolated_sources_keep_other_registry_alive_after_close() {
                     sender.send(()).unwrap();
                 }
             }),
-            Arc::new(|error, _| panic!("{error}")),
+            Arc::new(|error| panic!("{error}")),
         )
         .unwrap();
     one.ready().unwrap();
@@ -196,7 +196,7 @@ fn native_watch_delivers_creation_and_joins_teardown() {
                 sender.send(Ok(())).unwrap();
             }
         }),
-        Arc::new(move |error, _| {
+        Arc::new(move |error| {
             error_sender.send(Err(error)).unwrap();
         }),
     )
@@ -230,7 +230,7 @@ fn native_watch_delivers_creation_through_symlinked_directory() {
                 sender.send(Ok(())).unwrap();
             }
         }),
-        Arc::new(move |error, _| {
+        Arc::new(move |error| {
             error_sender.send(Err(error)).unwrap();
         }),
     )
@@ -264,11 +264,12 @@ fn darwin_named_entries_are_stat_polled_without_a_directory_watch() {
             WatchSubscribeOptions {
                 recursive: false,
                 entries: Some(vec![".omo".into(), "settings.json".into()]),
+                ..Default::default()
             },
             Arc::new(move |_, filename| {
                 events.send(filename).unwrap();
             }),
-            Arc::new(|error, _| panic!("{error}")),
+            Arc::new(|error| panic!("{error}")),
         )
         .unwrap();
     subscription.ready().unwrap();
@@ -287,4 +288,111 @@ fn darwin_named_entries_are_stat_polled_without_a_directory_watch() {
         "named entries must not open a directory watch"
     );
     subscription.close().unwrap();
+}
+
+#[tokio::test]
+async fn direct_subscription_falls_back_to_stat_when_the_watch_limit_is_reached() {
+    use maho_ext_config_reload::watch_event_source::{
+        FsWatchEventSource, NativeEventCallback, WatchSubscribeOptions,
+    };
+    use std::sync::Mutex;
+    struct Handle {
+        dropped: tokio::sync::mpsc::UnboundedSender<()>,
+    }
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            let _ = self.dropped.send(());
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let nested = root.path().join("sub");
+    std::fs::create_dir(&nested).unwrap();
+    let file = nested.join("settings.json");
+    std::fs::write(&file, "one").unwrap();
+    let callbacks: Arc<Mutex<Option<NativeEventCallback>>> = Arc::default();
+    let registered = Arc::clone(&callbacks);
+    let (dropped_tx, mut dropped_rx) = tokio::sync::mpsc::unbounded_channel();
+    let source = FsWatchEventSource::with_platform_factory(
+        "win32",
+        Arc::new(move |_, _, listener| {
+            *registered.lock().unwrap() = Some(listener);
+            Ok(Box::new(Handle {
+                dropped: dropped_tx.clone(),
+            }))
+        }),
+    );
+    let (errors_tx, mut errors_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut subscription = source
+        .subscribe_with_options(
+            root.path().into(),
+            WatchSubscribeOptions {
+                recursive: true,
+                entries: None,
+                catch_up: false,
+                stat_fallback: true,
+            },
+            Arc::new(move |kind, path| {
+                let _ = events_tx.send((kind.to_owned(), path));
+            }),
+            Arc::new(move |error| {
+                let _ = errors_tx.send(error);
+            }),
+        )
+        .unwrap();
+    subscription.ready().unwrap();
+    {
+        let mut callbacks = callbacks.lock().unwrap();
+        let listener = callbacks.as_mut().expect("direct callback registered");
+        listener(Err(notify::Error::new(notify::ErrorKind::MaxFilesWatch)));
+    }
+    let error = errors_rx
+        .try_recv()
+        .expect("the watch limit error is reported");
+    assert_eq!(error.code.as_deref(), Some("ENOSPC"));
+    assert_eq!(
+        events_rx
+            .try_recv()
+            .expect("the fallback starts with a full rescan"),
+        ("change".to_owned(), None)
+    );
+    tokio::time::timeout(Duration::from_secs(5), dropped_rx.recv())
+        .await
+        .expect("the native watch is closed when the poller takes over")
+        .expect("the native watch reports its drop");
+    std::fs::write(&file, "two").unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(10), events_rx.recv())
+        .await
+        .expect("the stat fallback reports the edit")
+        .expect("the poller keeps its listener");
+    assert_eq!(event.1, Some(PathBuf::from("sub/settings.json")));
+    subscription.close().unwrap();
+}
+
+#[test]
+fn direct_subscription_returns_an_error_when_the_watch_cannot_be_created() {
+    use maho_ext_config_reload::watch_event_source::{FsWatchEventSource, WatchSubscribeOptions};
+    let root = tempfile::tempdir().unwrap();
+    let source = FsWatchEventSource::with_platform_factory(
+        "win32",
+        Arc::new(|_, _, _| Err(notify::Error::new(notify::ErrorKind::MaxFilesWatch))),
+    );
+    let errors = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let collected = Arc::clone(&errors);
+    let result = source.subscribe_with_options(
+        root.path().into(),
+        WatchSubscribeOptions {
+            recursive: false,
+            entries: None,
+            catch_up: false,
+            stat_fallback: false,
+        },
+        Arc::new(|_, _| {}),
+        Arc::new(move |error| collected.lock().unwrap().push(error)),
+    );
+    assert!(
+        result.is_err(),
+        "a failed watch with no fallback is an error"
+    );
+    assert_eq!(errors.lock().unwrap()[0].code.as_deref(), Some("ENOSPC"));
 }

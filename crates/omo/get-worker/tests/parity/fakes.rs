@@ -194,6 +194,12 @@ impl StaticFetcher {
         self.responses = Rc::new(table);
         self
     }
+
+    /// Every address the code under test asked, in order.
+    #[must_use]
+    pub fn calls(&self) -> Vec<FetchRequest> {
+        self.calls.borrow().clone()
+    }
 }
 
 impl HttpFetcher for StaticFetcher {
