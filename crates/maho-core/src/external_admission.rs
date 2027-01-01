@@ -24,6 +24,9 @@ pub struct ExternalAdmission {
     next_emitted_listener: Arc<std::sync::atomic::AtomicU64>,
     admitted_listeners: Arc<Mutex<Vec<(u64, AdmittedListener)>>>,
     next_admitted_listener: Arc<std::sync::atomic::AtomicU64>,
+    /// The provider scope this session was made in; none where sessions have none, as in the terminal
+    /// (senpi#10150).
+    scope: Option<maho_ai::node::provider_scope::ProviderScope>,
 }
 /// Removes an `on_emitted` listener when dropped.
 /// Removes a listener registered with `on_emitted` or `on_admitted` when dropped.
@@ -151,6 +154,15 @@ impl AdmissionLedger {
     }
 }
 impl ExternalAdmission {
+    /// senpi#10150: the scope is captured where the session is made, so a delivery that arrives through
+    /// another session's connection still starts its turn in this one's scope.
+    pub fn in_active_scope() -> Self {
+        Self {
+            scope: maho_ai::node::provider_scope::active_provider_scope(),
+            ..Self::default()
+        }
+    }
+
     /// Releases restored reservations no longer owned. The ownership closures read custody (session manager,
     /// work obligations), so they run after the ledger lock is released, never under it.
     fn release_restored(&self) {
@@ -371,8 +383,53 @@ impl ExternalAdmission {
     /// keeping a start from running, `held_peer_deliveries` is the line read under the ledger lock,
     /// `engine_turn_cap` the cap. A delivery admitted here is also noted (`delivery_note`), so a prompt reusing its
     /// id while the engine still holds it is answered as that delivery by the RPC client-admission ledger.
+    /// What a delivery starts belongs to this session, wherever it arrived: in another one's, perhaps
+    /// closed, scope (senpi#10150).
     #[allow(clippy::too_many_arguments)]
     pub fn admit_with_position(
+        &self,
+        input: &Value,
+        editor: &Value,
+        busy: bool,
+        held_by: &[String],
+        accept: Option<&(dyn Fn() -> bool + Send + Sync)>,
+        held_peer_deliveries: &dyn Fn() -> Vec<String>,
+        engine_turn_cap: Option<Value>,
+        deliver: impl FnOnce(Value, &str) -> Result<(), String>,
+    ) -> Result<Value, String> {
+        let Some(scope) = self
+            .scope
+            .as_ref()
+            .filter(|scope| scope.state() == maho_ai::node::provider_scope::ScopeState::Active)
+        else {
+            return self.admit_with_position_here(
+                input,
+                editor,
+                busy,
+                held_by,
+                accept,
+                held_peer_deliveries,
+                engine_turn_cap,
+                deliver,
+            );
+        };
+        maho_ai::node::provider_scope::run_with_provider_scope(scope, || {
+            self.admit_with_position_here(
+                input,
+                editor,
+                busy,
+                held_by,
+                accept,
+                held_peer_deliveries,
+                engine_turn_cap,
+                deliver,
+            )
+        })
+        .unwrap_or_else(|error| Err(error.to_string()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn admit_with_position_here(
         &self,
         input: &Value,
         editor: &Value,
@@ -2102,5 +2159,35 @@ mod id_space_tests {
         assert_eq!(raw_delivery_id("device:a/b/c"), "b/c");
         assert_eq!(raw_delivery_id("plain"), "plain");
         assert_eq!(raw_delivery_id("device:no-slash"), "device:no-slash");
+    }
+
+    /// senpi#10150: a delivery's turn runs in its own session's provider scope, not in the one it
+    /// arrived in, also when it came in through a connection that a closed session had opened.
+    #[test]
+    fn a_delivery_runs_in_its_own_sessions_provider_scope() {
+        use maho_ai::node::provider_scope::{
+            ProviderScope, active_provider_scope, run_with_provider_scope,
+        };
+        let own = ProviderScope::new();
+        let admission =
+            run_with_provider_scope(&own, ExternalAdmission::in_active_scope).expect("own scope");
+        let gateway = ProviderScope::new();
+        let answer = run_with_provider_scope(&gateway, || {
+            admission.admit(
+                &json!({"delivery_id":"peer-1","text":"hello"}),
+                &json!({}),
+                false,
+                |_message, lane| {
+                    assert_eq!(lane, "start");
+                    assert!(
+                        active_provider_scope().is_some_and(|scope| scope.ptr_eq(&own)),
+                        "the turn runs in the scope the gateway opened"
+                    );
+                    Ok(())
+                },
+            )
+        })
+        .expect("gateway scope");
+        assert_eq!(answer.expect("admit")["kind"], "started");
     }
 }
