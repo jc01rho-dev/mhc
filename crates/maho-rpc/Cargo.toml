@@ -54,6 +54,7 @@ windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Syst
 
 [dev-dependencies]
 maho-ext-host = { path = "../maho-ext-host" }
+maho-support = { path = "../maho-support", features = ["test-env"] }
 maho-test-support = { path = "../maho-test-support", features = ["sdk"] }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite = { version = "=0.28.0", features = ["rustls-tls-webpki-roots"] }

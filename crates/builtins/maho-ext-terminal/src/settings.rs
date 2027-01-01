@@ -230,6 +230,13 @@ impl Default for ShellPolicy {
     }
 }
 
+impl ShellPolicy {
+    /// The inherited variables that no text environment can hold, scrubbed like it.
+    pub fn non_utf8_env(&self) -> Vec<(String, std::ffi::OsString)> {
+        maho_tools::env_scrub::non_utf8_env(self.env_passthrough.as_deref())
+    }
+}
+
 pub fn load_session_settings(
     ctx: &maho_ext_api::types::ExtensionContext,
 ) -> (ResolvedTerminalSettings, ShellPolicy) {

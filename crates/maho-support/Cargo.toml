@@ -9,6 +9,8 @@ license = "MIT"
 [features]
 # HTTPS clients that trust the bundled roots and the operating system's certificates.
 http = ["dep:reqwest", "dep:rustls", "dep:rustls-native-certs", "dep:webpki-roots"]
+# For tests of other crates: runs a test again with variables that are not UTF-8.
+test-env = []
 
 [dependencies]
 serde_json = { workspace = true, features = ["preserve_order"] }

@@ -29,6 +29,9 @@ image = { version = "=0.25.10", default-features = false, features = ["png", "jp
 [target.'cfg(unix)'.dependencies]
 nix = { version = "=0.28.0", features = ["signal", "process", "fs"] }
 
+[dev-dependencies]
+maho-support = { path = "../maho-support", features = ["test-env"] }
+
 # Cargo will not inherit workspace lints and override one in the same manifest, so the workspace
 # lint set is restated here with only unsafe_code relaxed to deny: `darwin_process_table`'s libproc/`sysctl`
 # binding (`target_os = "macos"`) calls `libc` under a module-scoped allow with SAFETY notes, as `maho-core`

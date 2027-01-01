@@ -125,14 +125,16 @@ impl SubprocessProcess {
         args: &[String],
         cwd: &Path,
         env: &std::collections::HashMap<String, String>,
+        non_utf8_env: &[(String, std::ffi::OsString)],
     ) -> Result<Self, ProcessError> {
-        Self::spawn_with_frame_token(command, args, cwd, env, None)
+        Self::spawn_with_frame_token(command, args, cwd, env, non_utf8_env, None)
     }
     pub fn spawn_with_frame_token(
         command: impl AsRef<std::ffi::OsStr>,
         args: &[String],
         cwd: &Path,
         env: &std::collections::HashMap<String, String>,
+        non_utf8_env: &[(String, std::ffi::OsString)],
         token: Option<String>,
     ) -> Result<Self, ProcessError> {
         let mut command = tokio::process::Command::new(command);
@@ -140,6 +142,7 @@ impl SubprocessProcess {
             .args(args)
             .current_dir(cwd)
             .env_clear()
+            .envs(non_utf8_env.iter().map(|(name, value)| (name, value)))
             .envs(env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -503,9 +506,14 @@ mod tests {
     async fn exit_waits_for_a_reader_delayed_past_the_old_drain_window() {
         let cwd = Path::new(env!("CARGO_MANIFEST_DIR"));
         let env = maho_ext_api::process_env::vars().into_iter().collect();
-        let mut process =
-            SubprocessProcess::spawn("bun", &["-e".into(), "process.exit(0)".into()], cwd, &env)
-                .expect("worker");
+        let mut process = SubprocessProcess::spawn(
+            "bun",
+            &["-e".into(), "process.exit(0)".into()],
+            cwd,
+            &env,
+            &[],
+        )
+        .expect("worker");
         tokio::time::timeout(Duration::from_secs(5), process.wait())
             .await
             .expect("worker exits")

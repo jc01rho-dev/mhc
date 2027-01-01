@@ -7,6 +7,7 @@
 //! accepted risk. Host-side credential use (providers, MCP servers) is unaffected.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 
 /// The variables one session owns: the eval kernels and the host daemon both drop an inherited
 /// value of another session, so a name added to one list only would leak the value of another
@@ -79,6 +80,36 @@ pub fn is_secret_key(key: &str, passthrough: &[String]) -> bool {
 pub fn scrub_secrets(env: &mut BTreeMap<String, String>, passthrough: &[String]) {
     env.retain(|key, _| !is_secret_key(key, passthrough));
     withhold_registered(env);
+}
+
+/// The inherited variables whose value is not UTF-8, by the rule of [`scrub_secrets`]; `None` scrubs
+/// nothing. A text map cannot hold them, so the command gets them beside its map.
+pub fn non_utf8_env(passthrough: Option<&[String]>) -> Vec<(String, OsString)> {
+    maho_support::non_utf8_env(|name| {
+        !SESSION_ENV.contains(&name)
+            && passthrough.is_none_or(|passthrough| !is_secret_key(name, passthrough))
+    })
+}
+
+/// Drop from a non-UTF-8 environment the names the text scrub removes: a secret key, an engine-only name
+/// (senpi#7901) or a host hand-off name (see [`crate::host_identity_env::child_environment_of`]).
+pub fn retain_child_names(
+    non_utf8_env: &mut [(String, OsString)],
+    passthrough: Option<&[String]>,
+    engine_only: &[String],
+) {
+    let windows = cfg!(windows);
+    non_utf8_env.retain(|(name, _)| {
+        passthrough.is_none_or(|passthrough| !is_secret_key(name, passthrough))
+            && !crate::host_identity_env::is_host_handoff_env_name(name, windows)
+            && !engine_only.iter().any(|withheld| {
+                if windows {
+                    withheld.eq_ignore_ascii_case(name)
+                } else {
+                    withheld == name
+                }
+            })
+    });
 }
 
 /// The engine-only names a launch declared, and whether it declared at least one valid name.

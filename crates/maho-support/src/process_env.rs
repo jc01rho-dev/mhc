@@ -27,6 +27,15 @@ pub fn delete(key: &str) {
         .insert(key.to_owned(), None);
 }
 
+/// Whether `key` was deleted here and not set again.
+pub(crate) fn is_deleted(key: &str) -> bool {
+    OVERLAY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .any(|(name, value)| value.is_none() && crate::env::same_name(name, key))
+}
+
 /// `process.env[key]` after the recorded writes.
 pub fn var(key: &str) -> Option<String> {
     match OVERLAY
@@ -59,28 +68,12 @@ pub fn apply(env: &mut BTreeMap<String, String>) {
 
 /// The whole `process.env` after the recorded writes.
 ///
-/// Non-Unicode entries are converted lossily: `std::env::vars` panics on a key or value that is not
-/// valid Unicode, and a Unix environment may legitimately contain one, so a single such variable
-/// would break every bash call that inherits this map.
+/// A pair that is not UTF-8 is left out, as [`maho_support::env_vars`] leaves it: a text map cannot
+/// hold it, and a child that starts from an empty environment gets the value itself beside this map.
 pub fn vars() -> BTreeMap<String, String> {
-    let mut env = lossy_env(std::env::vars_os());
+    let mut env: BTreeMap<String, String> = crate::env_vars().collect();
     apply(&mut env);
     env
-}
-
-/// Converts an environment iterator into a map, replacing non-Unicode bytes instead of panicking.
-fn lossy_env<I>(env: I) -> BTreeMap<String, String>
-where
-    I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
-{
-    env.into_iter()
-        .map(|(key, value)| {
-            (
-                key.to_string_lossy().into_owned(),
-                value.to_string_lossy().into_owned(),
-            )
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -89,19 +82,21 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn non_unicode_entries_become_lossy_instead_of_panicking() {
+    fn an_entry_that_is_not_utf8_is_left_out_instead_of_panicking() {
         use std::ffi::OsString;
         use std::os::unix::ffi::OsStringExt;
         // `std::env::vars` would panic on this value, and any byte but NUL is legal here.
         let invalid = OsString::from_vec(vec![b'x', 0xff]);
-        let env = lossy_env(std::iter::once((invalid.clone(), invalid)));
-        assert_eq!(env.len(), 1);
-        assert_eq!(env.get("x\u{fffd}"), Some(&"x\u{fffd}".to_string()));
+        let kept: BTreeMap<String, String> =
+            crate::utf8_vars([(invalid.clone(), invalid.clone())]).collect();
+        assert!(kept.is_empty(), "{kept:?}");
+        let env = vars();
+        assert!(!env.keys().any(|key| key.contains('\u{fffd}')));
     }
 
     #[test]
     fn writes_and_deletes_reach_child_environments() {
-        let inherited = maho_support::env_vars()
+        let inherited = crate::env_vars()
             .map(|(key, _)| key)
             .next()
             .expect("an inherited variable");

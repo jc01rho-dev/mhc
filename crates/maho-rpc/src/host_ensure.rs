@@ -23,6 +23,8 @@ pub struct StartedHost {
 }
 pub struct HostStartOptions {
     pub env: HashMap<String, String>,
+    /// The names the caller's overrides deleted (`host_spawn_environment::removed_names`).
+    pub removed_env: Vec<String>,
     pub settings: crate::host_daemon_state::HostDaemonSettings,
     pub launch_profile_id: String,
     pub timeout: std::time::Duration,
@@ -371,6 +373,7 @@ pub fn start_host(
         let socket = socket.as_str();
         let HostStartOptions {
             env,
+            removed_env,
             settings,
             launch_profile_id,
             timeout,
@@ -412,9 +415,8 @@ pub fn start_host(
             ))
             .collect();
         let configure = |command: &mut tokio::process::Command| {
+            crate::host_spawn_environment::set_host_environment(command, env, &removed_env);
             command
-                .env_clear()
-                .envs(env)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(stderr);
@@ -1009,6 +1011,7 @@ async fn ensure_host_in_key_root(
     let launch_profile_id = launch_profile.map_or_else(String::new, |profile| profile.profile_id);
     let start = HostStartOptions {
         env: env.clone(),
+        removed_env: crate::host_spawn_environment::removed_names(&options.env),
         settings,
         launch_profile_id: launch_profile_id.clone(),
         timeout: std::time::Duration::from_millis(options.readiness_ms),
@@ -1245,6 +1248,7 @@ mod tests {
             },
             HostStartOptions {
                 env: HashMap::new(),
+                removed_env: Vec::new(),
                 settings: crate::host_daemon_state::HostDaemonSettings {
                     socket: socket.into(),
                     capabilities: vec![],

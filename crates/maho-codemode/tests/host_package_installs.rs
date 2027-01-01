@@ -127,6 +127,7 @@ async fn project_mode_and_provisioning_policy_are_session_owned() {
         cwd: root.path().into(),
         runtime: "bun".into(),
         env: Default::default(),
+        non_utf8_env: Vec::new(),
         settings: EnvironmentSettings {
             auto_provision: Some(false),
             ..Default::default()
@@ -337,6 +338,7 @@ async fn local_packages_accumulate_and_resolve_in_the_persistent_kernel() {
         cwd: cwd.clone(),
         runtime: "bun".into(),
         env: maho_support::env_vars().collect(),
+        non_utf8_env: Vec::new(),
         settings: Default::default(),
     }));
     let kernel = JavaScriptKernel::start(&cwd, "managed-installs", 2, None)
@@ -529,6 +531,7 @@ async fn cancelling_an_install_ends_the_processes_of_a_cmd_installer() {
             recorded_specs: &[],
             cwd: &cwd,
             env: &env,
+            non_utf8_env: &[],
             signal: &signal,
             on_output: None,
         })

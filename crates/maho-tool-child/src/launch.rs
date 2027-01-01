@@ -82,6 +82,7 @@ fn spawn_tool_child_withholding(
         .args(&options.command.args)
         .current_dir(&options.cwd)
         .env_clear()
+        .envs(maho_support::non_utf8_env(|_| true))
         .envs(&env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

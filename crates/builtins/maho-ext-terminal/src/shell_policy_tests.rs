@@ -38,6 +38,7 @@ async fn bash(
     let launch = TerminalChildLaunch {
         barrier: Arc::new(Admitting),
         env: maho_support::env_vars().collect(),
+        non_utf8_env: Vec::new(),
         cwd: cwd.to_path_buf(),
     };
     let result = crate::tools::bash::execute_configured_bash_with_launch(

@@ -176,6 +176,49 @@ fn typescript_checker_limits_files_to_250_pure_loc_unless_a_size_ok_marker_justi
 }
 
 #[test]
+fn typescript_checker_reports_a_missing_typescript_instead_of_letting_bun_auto_install_it() {
+    let Some(bun) = find_bun() else {
+        return;
+    };
+    let dir = tempdir().expect("create tempdir");
+    let caller = dir.path().join("caller");
+    fs::create_dir_all(&caller).expect("create caller dir");
+    let checker = dir.path().join("check-no-excuse-rules.ts");
+    fs::copy(
+        skills_root().join("programming/scripts/typescript/check-no-excuse-rules.ts"),
+        &checker,
+    )
+    .expect("copy checker beside the caller");
+    let file = caller.join("clean.ts");
+    fs::write(&file, export_const_lines(1)).expect("write fixture");
+    let cache = dir.path().join("bun-cache");
+    let output = Command::new(bun)
+        .arg("run")
+        .arg(&checker)
+        .arg(&file)
+        .current_dir(&caller)
+        .env("BUN_INSTALL_CACHE_DIR", &cache)
+        .output()
+        .expect("run TypeScript no-excuse checker");
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "stderr:\n{}",
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output).contains("cannot resolve \"typescript\" from the caller project"),
+        "stderr:\n{}",
+        stderr(&output)
+    );
+    assert!(
+        !cache.exists(),
+        "Bun auto-installed typescript into {}",
+        cache.display()
+    );
+}
+
+#[test]
 fn typescript_checker_counts_code_lines_and_reads_comment_markers_in_literals_as_text() {
     let Some(bun) = find_bun() else {
         return;

@@ -618,6 +618,7 @@ async fn exec_local(
                 signal: AbortSignal::default(),
                 timeout: None,
                 env,
+                non_utf8_env: Vec::new(),
                 session_id: None,
             },
         )

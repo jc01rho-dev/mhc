@@ -13,7 +13,8 @@ pub use lifecycle_api::*;
 pub mod mcp_wire;
 pub mod offload;
 pub mod private_dir;
-pub mod process_env;
+/// Process-environment writes made by extensions. They live beside the readers they must win over.
+pub use maho_support::process_env;
 pub mod provider_login_start;
 pub mod provider_request_refusal;
 pub mod rpc_remote_source;

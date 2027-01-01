@@ -66,9 +66,14 @@ async fn subprocess_exit_keeps_exit_code() {
     // Given a real Bun subprocess that exits before producing a result.
     let cwd = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let env = maho_ext_api::process_env::vars().into_iter().collect();
-    let mut process =
-        SubprocessProcess::spawn("bun", &["-e".into(), "process.exit(23)".into()], cwd, &env)
-            .expect("Bun subprocess");
+    let mut process = SubprocessProcess::spawn(
+        "bun",
+        &["-e".into(), "process.exit(23)".into()],
+        cwd,
+        &env,
+        &[],
+    )
+    .expect("Bun subprocess");
     // When the channel closes, await the exact closure with a bounded deadline.
     let error = tokio::time::timeout(std::time::Duration::from_secs(5), process.next_message())
         .await
@@ -86,7 +91,7 @@ async fn subprocess_rejects_an_oversized_unterminated_frame() {
     let cwd = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let env = maho_ext_api::process_env::vars().into_iter().collect();
     let args = ["-c".into(), "67108865".into(), "/dev/zero".into()];
-    let mut process = SubprocessProcess::spawn("head", &args, cwd, &env).expect("head");
+    let mut process = SubprocessProcess::spawn("head", &args, cwd, &env, &[]).expect("head");
     let message = tokio::time::timeout(std::time::Duration::from_secs(30), process.next_message())
         .await
         .expect("bounded frame")
@@ -113,7 +118,7 @@ async fn subprocess_drains_output_then_exits_when_descendant_holds_pipe() {
         "worker".into(),
         fifo.to_string_lossy().into_owned(),
     ];
-    let mut process = SubprocessProcess::spawn("/bin/sh", &args, cwd, &env).expect("shell");
+    let mut process = SubprocessProcess::spawn("/bin/sh", &args, cwd, &env, &[]).expect("shell");
     let ready = tokio::time::timeout(std::time::Duration::from_secs(5), process.next_message())
         .await
         .expect("ready in time")
@@ -152,8 +157,9 @@ async fn subprocess_drains_more_than_one_channel_capacity_after_exit() {
     let cwd = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let env = maho_ext_api::process_env::vars().into_iter().collect();
     let script = r#"i=0; while [ "$i" -lt 300 ]; do printf '{"type":"text","stream":"stdout","data":"%s"}\n' "$i"; i=$((i + 1)); done; exit 23"#;
-    let mut process = SubprocessProcess::spawn("/bin/sh", &["-c".into(), script.into()], cwd, &env)
-        .expect("shell");
+    let mut process =
+        SubprocessProcess::spawn("/bin/sh", &["-c".into(), script.into()], cwd, &env, &[])
+            .expect("shell");
     tokio::time::timeout(std::time::Duration::from_secs(5), process.wait())
         .await
         .expect("worker exits in time")
@@ -196,7 +202,7 @@ async fn subprocess_exits_when_a_descendant_keeps_writing_after_exit() {
         "worker".into(),
         fifo.to_string_lossy().into_owned(),
     ];
-    let mut process = SubprocessProcess::spawn("/bin/sh", &args, cwd, &env).expect("shell");
+    let mut process = SubprocessProcess::spawn("/bin/sh", &args, cwd, &env, &[]).expect("shell");
     let ready = tokio::time::timeout(std::time::Duration::from_secs(5), process.next_message())
         .await
         .expect("ready in time")
@@ -234,6 +240,7 @@ async fn subprocess_preserves_crash_cause_written_before_exit() {
         &["-c".into(), script.into()],
         cwd,
         &env,
+        &[],
         Some("secret".into()),
     )
     .expect("shell");

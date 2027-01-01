@@ -1374,12 +1374,23 @@ impl NodeExecutionEnv {
                 process.arg(arg);
             }
         }
+        process.current_dir(&cwd).env_clear();
+        let extra_env = options.as_ref().and_then(|options| options.env.as_ref());
+        if options
+            .as_ref()
+            .and_then(|options| options.inherit_env)
+            .unwrap_or(true)
+        {
+            process.envs(maho_support::non_utf8_env(|name| {
+                extra_env
+                    .and_then(|env| env.get(name))
+                    .is_none_or(|value| !value.is_null())
+            }));
+        }
         process
-            .current_dir(&cwd)
-            .env_clear()
             .envs(get_shell_env(
                 self.shell_env.as_ref(),
-                options.as_ref().and_then(|options| options.env.as_ref()),
+                extra_env,
                 options
                     .as_ref()
                     .and_then(|options| options.inherit_env)
