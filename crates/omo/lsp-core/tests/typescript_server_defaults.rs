@@ -104,6 +104,104 @@ fn given_a_project_entry_with_its_own_initialization_then_its_keys_win_over_the_
     );
 }
 
+// omo #11762: an entry that sets another tsserver option merges it into the builtin object, so the
+// syntax server stays off.
+#[test]
+fn given_a_user_entry_that_sets_another_tsserver_option_then_the_syntax_server_stays_off() {
+    let configured = json!({ "tsserver": { "path": "/opt/typescript/lib/tsserver.js" } });
+    let server = merged_typescript(
+        None,
+        Some(json!({ "lsp": { "typescript": { "initialization": configured.clone() } } })),
+    );
+    assert_eq!(
+        initialization(&server),
+        Some(json!({
+            "tsserver": {
+                "useSyntaxServer": "never",
+                "path": "/opt/typescript/lib/tsserver.js",
+            },
+            "disableAutomaticTypingAcquisition": true,
+        }))
+    );
+    assert_eq!(
+        server.configured_initialization.map(Value::Object),
+        Some(configured)
+    );
+}
+
+#[test]
+fn given_a_project_entry_that_sets_another_tsserver_option_then_the_syntax_server_stays_off() {
+    let server = merged_typescript(
+        Some(
+            json!({ "lsp": { "typescript": { "initialization": { "tsserver": { "logVerbosity": "verbose" } } } } }),
+        ),
+        None,
+    );
+    assert_eq!(
+        initialization(&server),
+        Some(json!({
+            "tsserver": { "useSyntaxServer": "never", "logVerbosity": "verbose" },
+            "disableAutomaticTypingAcquisition": true,
+        }))
+    );
+}
+
+#[test]
+fn given_a_user_entry_that_sets_the_syntax_server_itself_then_its_value_wins_next_to_its_other_options()
+ {
+    let server = merged_typescript(
+        None,
+        Some(
+            json!({ "lsp": { "typescript": { "initialization": { "tsserver": { "useSyntaxServer": "auto", "path": "/opt/ts.js" } } } } }),
+        ),
+    );
+    assert_eq!(
+        initialization(&server),
+        Some(json!({
+            "tsserver": { "useSyntaxServer": "auto", "path": "/opt/ts.js" },
+            "disableAutomaticTypingAcquisition": true,
+        }))
+    );
+}
+
+#[test]
+fn given_a_user_entry_whose_tsserver_is_null_or_an_array_then_it_replaces_the_builtin_object_whole()
+{
+    for tsserver in [Value::Null, json!(["custom"])] {
+        let server = merged_typescript(
+            None,
+            Some(
+                json!({ "lsp": { "typescript": { "initialization": { "tsserver": tsserver } } } }),
+            ),
+        );
+        assert_eq!(
+            initialization(&server),
+            Some(json!({
+                "tsserver": tsserver.clone(),
+                "disableAutomaticTypingAcquisition": true,
+            }))
+        );
+    }
+}
+
+/// The TS case also asserts no prototype is polluted; a `serde_json::Map` has no prototype, so the
+/// key only has to stay data and the builtin `useSyntaxServer` survives the merge.
+#[test]
+fn given_a_project_entry_with_a_proto_option_then_the_key_stays_data_and_the_defaults_survive() {
+    let server = merged_typescript(
+        Some(
+            json!({ "lsp": { "typescript": { "initialization": { "__proto__": { "polluted": true }, "tsserver": { "__proto__": { "polluted": true } } } } } }),
+        ),
+        None,
+    );
+    let merged = initialization(&server).expect("initialization");
+    assert_eq!(merged.get("__proto__"), Some(&json!({ "polluted": true })));
+    assert_eq!(
+        merged["tsserver"].get("useSyntaxServer"),
+        Some(&json!("never"))
+    );
+}
+
 #[test]
 fn given_a_user_entry_with_only_a_custom_command_then_no_builtin_defaults_are_injected() {
     let server = merged_typescript(

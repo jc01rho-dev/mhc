@@ -28,6 +28,9 @@ thread_local! {
 
 tokio::task_local! {
     static EXTENSION_EVENT_SIGNAL: maho_ext_api::AbortSignal;
+    /// The session (`Arc::as_ptr`) whose turn holds `prompt_admission` while its own
+    /// before_agent_start handlers run.
+    static PROMPT_PREPARATION: usize;
     static EXTENSION_COMPACTION_PREPARATION: maho_ext_api::CompactionPreparationDetails;
     static NESTED_TOOL_SCOPE: (String, Arc<Mutex<crate::session_record::NestedCallRecorder>>, Arc<AtomicU64>);
     static NESTED_TOOL_QUEUE_HELD: bool;
@@ -2079,6 +2082,8 @@ pub struct AgentSessionInner {
     settled_delivery: Mutex<crate::agent_settled_delivery::AgentSettledDelivery>,
     error_settle_wake_hold: Mutex<crate::error_settle_wake_hold::ErrorSettleWakeHold>,
     user_abort_generation: AtomicU64,
+    /// How often the user cancelled compaction ([`AgentSession::abort_compaction`]).
+    compaction_user_aborts: AtomicU64,
     /// Continuations whose run has not started. The agent has no run to abort yet, so an abort stops them here.
     scheduled_continuations: Arc<std::sync::atomic::AtomicUsize>,
     monitor_generation: AtomicU64,
@@ -3913,6 +3918,7 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
                 // included: the extension's resume send belongs to the callback below, and a
                 // runtime swapped in before it lands leaves that send with a stale ctx.
                 let _handoff = CompactionHandoffWindow::open(session.clone());
+                let user_aborts = session.compaction_user_aborts.load(Ordering::SeqCst);
                 let continues_run = options.continues_run;
                 let result = if continues_run {
                     session
@@ -3948,7 +3954,13 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
                     }
                     Err(error) => {
                         if let Some(callback) = options.on_error {
-                            callback(maho_ext_api::ExtensionFailure::new(error));
+                            let mut failure = maho_ext_api::ExtensionFailure::new(error);
+                            if session.compaction_user_aborts.load(Ordering::SeqCst) != user_aborts
+                            {
+                                failure.code =
+                                    Some(maho_ext_api::COMPACTION_USER_ABORT_CODE.to_owned());
+                            }
+                            callback(failure);
                         }
                     }
                 }
@@ -4137,12 +4149,19 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
                     return Ok(maho_ext_api::ApplyCompactionResult::Stale);
                 }
             }
-            let Ok(_admission) = session.prompt_admission.try_lock() else {
-                return reject_before_execution("Compaction did not apply: session busy");
+            let preparing_session = Arc::as_ptr(&session.inner) as usize;
+            let _admission = match session.prompt_admission.try_lock() {
+                Ok(admission) if !session.is_streaming() => Some(admission),
+                // before_agent_start: the turn being prepared holds admission and no run is active yet.
+                _ if PROMPT_PREPARATION
+                    .try_with(|id| *id == preparing_session)
+                    .unwrap_or(false)
+                    && !session.is_streaming() =>
+                {
+                    None
+                }
+                _ => return reject_before_execution("Compaction did not apply: session busy"),
             };
-            if session.is_streaming() {
-                return reject_before_execution("Compaction did not apply: session busy");
-            }
             // senpi#5510: the revision was checked before the admission lock, so another caller on
             // another thread may have appended a compaction before this apply took the lock. Re-check it.
             if options
@@ -6616,7 +6635,8 @@ impl AgentSession {
                 held_preparation: tokio::sync::Mutex::new(()),
                 reserved_held_inputs: Mutex::new(BTreeSet::new()),
                 observed_held_inputs: Mutex::new(BTreeSet::new()),
-                external_admission: Default::default(),
+                // senpi#10150: the session's own provider scope, captured where the session is made.
+                external_admission: crate::external_admission::ExternalAdmission::in_active_scope(),
                 stop_interrupt: Mutex::new(None),
                 lifecycle_human_pending: std::sync::atomic::AtomicBool::new(false),
                 lifecycle_restart_continues: std::sync::atomic::AtomicBool::new(false),
@@ -6736,6 +6756,7 @@ impl AgentSession {
                     crate::error_settle_wake_hold::ErrorSettleWakeHold::disabled(),
                 ),
                 user_abort_generation: AtomicU64::new(0),
+                compaction_user_aborts: AtomicU64::new(0),
                 scheduled_continuations: Arc::default(),
                 monitor_generation: AtomicU64::new(0),
                 settlement_epoch: AtomicU64::new(0),
@@ -11882,25 +11903,26 @@ impl AgentSession {
         if let Some(guard) = &_prompt_start {
             guard.at("before_agent_start");
         }
-        let Some(before) = race_prep_abort(&prep_signal, async {
-            let mut runner = self.extension_runner.lock().await.clone();
-            match runner.as_mut() {
-                Some(runner) => runner
-                    .emit_before_agent_start(maho_ext_api::BeforeAgentStartEvent {
-                        prompt: text.clone(),
-                        images: images.clone(),
-                        system_prompt: base_system_prompt,
-                        trigger: "prompt".into(),
-                        preview: false,
-                        system_prompt_options: self.extension_system_prompt_options(),
-                    })
-                    .await
-                    .map_err(|error| error.to_string()),
-                None => Ok(None),
-            }
-        })
-        .await
-        else {
+        // A before_agent_start compaction applies under the admission this prompt holds.
+        let before_agent_start =
+            PROMPT_PREPARATION.scope(Arc::as_ptr(&self.inner) as usize, async {
+                let mut runner = self.extension_runner.lock().await.clone();
+                match runner.as_mut() {
+                    Some(runner) => runner
+                        .emit_before_agent_start(maho_ext_api::BeforeAgentStartEvent {
+                            prompt: text.clone(),
+                            images: images.clone(),
+                            system_prompt: base_system_prompt,
+                            trigger: "prompt".into(),
+                            preview: false,
+                            system_prompt_options: self.extension_system_prompt_options(),
+                        })
+                        .await
+                        .map_err(|error| error.to_string()),
+                    None => Ok(None),
+                }
+            });
+        let Some(before) = race_prep_abort(&prep_signal, before_agent_start).await else {
             self.state()
                 .pending_next_turn_messages
                 .splice(0..0, consumed);
@@ -13379,7 +13401,7 @@ impl AgentSession {
         if system && streaming {
             if compacting == Some(crate::lifecycle_ledger::CompactingKind::Paused) {
                 // It waits for this run to end, and the next host compacts for itself.
-                self.abort_compaction();
+                self.cancel_compaction();
             }
             self.abort_for_deadline().await;
             self.cut_by_host_shutdown();
@@ -13504,7 +13526,8 @@ impl AgentSession {
             self.agent.abort(reason);
         }
         self.abort_retry();
-        self.abort_compaction();
+        // The abort stops the turn, not a compaction that already takes its place: an extension whose
+        // compaction is under way aborts a turn that started meanwhile this way.
         joined.abort_current_agent
     }
 
@@ -13584,7 +13607,11 @@ impl AgentSession {
         for signal in command_signals {
             signal.abort();
         }
-        self.abort_compaction();
+        if system {
+            self.cancel_compaction();
+        } else {
+            self.abort_compaction();
+        }
         self.state().pending_session_title_prompt = None;
         if let Some(controller) = self.state().session_title_abort_controller.take() {
             controller.abort(None);
@@ -13858,8 +13885,15 @@ impl AgentSession {
         self.abort_compaction_now();
     }
 
-    /// The user's or the host's explicit stop: ends any rerun an internal state change asked for.
+    /// The user's explicit cancel: stops the compaction and reports it as a user abort, so the
+    /// paused task resumes nothing.
     pub fn abort_compaction(&self) {
+        self.compaction_user_aborts.fetch_add(1, Ordering::SeqCst);
+        self.cancel_compaction();
+    }
+
+    /// Stops the compaction without counting it as a user cancellation: the work it paused may go on.
+    fn cancel_compaction(&self) {
         self.state().compaction_explicitly_aborted = true;
         self.state().compaction_invalidated = false;
         self.abort_compaction_now();
@@ -13882,7 +13916,8 @@ impl AgentSession {
         &self,
         instructions: Option<&str>,
     ) -> Result<crate::compaction::compaction::CompactionResult, String> {
-        self.compact_with_reason(instructions, "manual").await
+        self.compact_with_reason(instructions, "manual", false)
+            .await
     }
 
     /// An extension's `ctx.compact` (senpi's `compaction` context action): same admission, but labeled
@@ -13891,7 +13926,8 @@ impl AgentSession {
         &self,
         instructions: Option<&str>,
     ) -> Result<crate::compaction::compaction::CompactionResult, String> {
-        self.compact_with_reason(instructions, "extension").await
+        self.compact_with_reason(instructions, "extension", false)
+            .await
     }
 
     /// An extension compaction that continues the run (senpi#9537): the run is written as compacting for as long
@@ -13901,7 +13937,8 @@ impl AgentSession {
         instructions: Option<&str>,
     ) -> Result<crate::compaction::compaction::CompactionResult, String> {
         self.begin_compacting(crate::lifecycle_ledger::CompactingKind::Paused);
-        self.compact_with_reason(instructions, "extension").await
+        self.compact_with_reason(instructions, "extension", true)
+            .await
     }
 
     fn lifecycle_ended_by_person(&self) -> bool {
@@ -13933,6 +13970,7 @@ impl AgentSession {
         &self,
         instructions: Option<&str>,
         reason: &str,
+        continuing: bool,
     ) -> Result<crate::compaction::compaction::CompactionResult, String> {
         let pending = crate::compaction::lifecycle::CompactionAbortController::new();
         let pending_outcome = Arc::new(PendingCompactionAdmission {
@@ -14000,7 +14038,7 @@ impl AgentSession {
         let result = if pending.aborted() {
             Err("Compaction cancelled".to_owned())
         } else {
-            self.compact_for_model(instructions, &self.model(), reason)
+            self.compact_for_model_continuing(instructions, &self.model(), reason, continuing)
                 .await
         };
         pending_outcome
@@ -14028,13 +14066,26 @@ impl AgentSession {
         budget_model: &Model,
         reason: &str,
     ) -> Result<crate::compaction::compaction::CompactionResult, String> {
-        self.compact_for_model_with_retry(
+        self.compact_for_model_continuing(instructions, budget_model, reason, false)
+            .await
+    }
+
+    /// `continuing`: a compaction an extension runs to go on with its run (`continuesRun`, senpi#9649).
+    async fn compact_for_model_continuing(
+        &self,
+        instructions: Option<&str>,
+        budget_model: &Model,
+        reason: &str,
+        continuing: bool,
+    ) -> Result<crate::compaction::compaction::CompactionResult, String> {
+        self.compact_for_model_with_retry_continuing(
             instructions,
             budget_model,
             reason,
             !matches!(reason, "manual" | "extension"),
             false,
             None,
+            continuing,
         )
         .await
     }
@@ -14050,6 +14101,32 @@ impl AgentSession {
         will_retry: bool,
         allow_summary_only: bool,
         keep_recent_tokens_override: Option<i64>,
+    ) -> Result<crate::compaction::compaction::CompactionResult, String> {
+        self.compact_for_model_with_retry_continuing(
+            instructions,
+            budget_model,
+            reason,
+            will_retry,
+            allow_summary_only,
+            keep_recent_tokens_override,
+            false,
+        )
+        .await
+    }
+
+    /// `continuing`: a compaction that continues a paused run. A model change cancels it as it does a required one,
+    /// and it is made again on the new model; when it cannot be made again, the paused run is told its last message
+    /// was not answered instead of staying silent (senpi#9649).
+    #[allow(clippy::too_many_arguments)]
+    async fn compact_for_model_with_retry_continuing(
+        &self,
+        instructions: Option<&str>,
+        budget_model: &Model,
+        reason: &str,
+        will_retry: bool,
+        allow_summary_only: bool,
+        keep_recent_tokens_override: Option<i64>,
+        continuing: bool,
     ) -> Result<crate::compaction::compaction::CompactionResult, String> {
         let mut invalidated_reruns: usize = 0;
         let mut failed_release = FailedCompactionReleaseGuard {
@@ -14078,16 +14155,43 @@ impl AgentSession {
                 )
             })
             .await;
-            let invalidated = std::mem::take(&mut self.state().compaction_invalidated);
+            let (invalidated, user_aborted, compaction_explicitly_aborted) = {
+                let mut state = self.state();
+                (
+                    std::mem::take(&mut state.compaction_invalidated),
+                    state.user_aborted,
+                    state.compaction_explicitly_aborted,
+                )
+            };
             let required = !matches!(reason, "manual" | "extension");
-            if result.is_ok()
-                || !required
-                || !invalidated
-                || self.state().user_aborted
-                || self.state().compaction_explicitly_aborted
-                || invalidated_reruns >= MAX_INVALIDATED_COMPACTION_RERUNS
-            {
+            let ended_by_person = self.lifecycle_ended_by_person();
+            let reruns = (required || continuing)
+                && result.is_err()
+                && invalidated
+                && !user_aborted
+                && !compaction_explicitly_aborted
+                && invalidated_reruns < MAX_INVALIDATED_COMPACTION_RERUNS
+                && !(continuing && ended_by_person);
+            if !reruns {
+                // senpi#9649: a continuing compaction a model change cancelled, and that cannot run again, leaves the
+                // paused run with no answer at all unless it says so. Only a rerun the bound refused gets the notice:
+                // a stop someone asked for, or a run already ended, keeps its silence.
+                let report_open_question = continuing
+                    && result.is_err()
+                    && invalidated
+                    && !user_aborted
+                    && !compaction_explicitly_aborted
+                    && invalidated_reruns >= MAX_INVALIDATED_COMPACTION_RERUNS
+                    && !ended_by_person;
                 failed_release.armed = result.is_err();
+                // The failed compaction's cached branch is released before the run is told, so a subscriber sees the
+                // settled state rather than the cache of an attempt that is over.
+                drop(failed_release);
+                if report_open_question {
+                    self.emit(AgentSessionEvent::ContinuationError {
+                        error_message: "The model changed again while the conversation was being summarized, so your last message was not answered. Send it again.".to_owned(),
+                    });
+                }
                 return result;
             }
             let mut data = Map::new();
@@ -21353,6 +21457,25 @@ impl AgentSession {
         self.rebuild_runtime_for_reload().await.map(|_| ())
     }
 
+    /// senpi#9582: a session closed after its extensions were shut down for a reload still tells them they were removed,
+    /// as the reload's own clean-up does. Nothing else would: the closed session installs no next runtime.
+    async fn report_reload_removed_for_closed_session(&self, old: &Option<ExtensionRunner>) {
+        let Some(old) = old.as_ref() else {
+            return;
+        };
+        let removed: Vec<_> = old
+            .extensions
+            .iter()
+            .map(|extension| extension.identity.clone())
+            .collect();
+        if removed.is_empty() {
+            return;
+        }
+        let mut old = old.clone();
+        old.emit_removed_extensions(maho_ext_api::SessionReason::Reload, removed)
+            .await;
+    }
+
     async fn rebuild_runtime_for_reload(&self) -> Result<maho_ext_api::ReloadVetoDecision, String> {
         // A rebuild queued behind another must not run on a session disposed while it waited: nothing would ever
         // retire the runner it installed (senpi#2852 review). `dispose` can also land at any await below, so the
@@ -21448,6 +21571,9 @@ impl AgentSession {
                 if let Some(candidate) = next.take() {
                     candidate.invalidate(stale);
                 }
+                if retired {
+                    self.report_reload_removed_for_closed_session(&old).await;
+                }
                 return Ok(maho_ext_api::ReloadVetoDecision::default());
             }
             // The old extensions stay, and so does what they contributed and the skills they hid.
@@ -21468,6 +21594,9 @@ impl AgentSession {
             if let Some(candidate) = next.take() {
                 candidate.invalidate(stale);
             }
+            if retired {
+                self.report_reload_removed_for_closed_session(&old).await;
+            }
             return Ok(maho_ext_api::ReloadVetoDecision::default());
         }
         // Only a rebuild that got this far retires the old runner (senpi `_rebuildRuntimeForReload`).
@@ -21479,6 +21608,7 @@ impl AgentSession {
             if let Some(candidate) = next.take() {
                 candidate.invalidate(stale);
             }
+            self.report_reload_removed_for_closed_session(&old).await;
             return Ok(maho_ext_api::ReloadVetoDecision::default());
         }
         let retiring = self.install_session_control();
@@ -21639,6 +21769,14 @@ impl AgentSession {
             || lock(&self.settled_delivery).active()
         {
             return Some("A turn is settling.");
+        }
+        // A run that stopped for a compaction looks idle until its continuation starts, and the extension that
+        // sends it forgets it on a reload (senpi#9998). Under a hold it has become a notice, which a reload keeps.
+        if lock(&self.lifecycle).compacting == Some(crate::lifecycle_ledger::CompactingKind::Paused)
+            && (self.state().pending_compaction_admission.is_some()
+                || !self.engine_turn_hold.lock().is_held())
+        {
+            return Some("A compacted turn is about to continue.");
         }
         None
     }
@@ -23952,6 +24090,7 @@ impl AgentSession {
                 error_message: None,
                 thought_signature: None,
                 namespace: None,
+                open_ai_completions_google_thought_signature: None,
             },
             result,
             is_error,
@@ -29069,23 +29208,27 @@ impl AgentSession {
             };
             let base_system_prompt = self.state().base_system_prompt.clone();
             self.prompt_cache_prefix_builds.cancel_all();
-            let before_agent_start = Box::pin(async {
-                let mut runner = self.extension_runner.lock().await.clone();
-                match runner.as_mut() {
-                    Some(runner) => runner
-                        .emit_before_agent_start(maho_ext_api::BeforeAgentStartEvent {
-                            prompt,
-                            images: None,
-                            system_prompt: base_system_prompt,
-                            trigger: if delivery { "delivery" } else { "extension" }.into(),
-                            preview: false,
-                            system_prompt_options: self.extension_system_prompt_options(),
-                        })
-                        .await
-                        .map_err(|error| error.to_string()),
-                    None => Ok(None),
-                }
-            });
+            // A before_agent_start compaction applies under the admission this turn holds.
+            let before_agent_start = Box::pin(PROMPT_PREPARATION.scope(
+                Arc::as_ptr(&self.inner) as usize,
+                async {
+                    let mut runner = self.extension_runner.lock().await.clone();
+                    match runner.as_mut() {
+                        Some(runner) => runner
+                            .emit_before_agent_start(maho_ext_api::BeforeAgentStartEvent {
+                                prompt,
+                                images: None,
+                                system_prompt: base_system_prompt,
+                                trigger: if delivery { "delivery" } else { "extension" }.into(),
+                                preview: false,
+                                system_prompt_options: self.extension_system_prompt_options(),
+                            })
+                            .await
+                            .map_err(|error| error.to_string()),
+                        None => Ok(None),
+                    }
+                },
+            ));
             let before =
                 delivery_gate(delivery, DeliveryGate::BeforeAgentStart, before_agent_start).await?;
             if user_abort_generation != self.user_abort_generation.load(Ordering::SeqCst) {
@@ -29854,7 +29997,7 @@ impl AgentSession {
         }
         self.cancel_probe_back();
         self.abort_retry();
-        self.abort_compaction();
+        self.cancel_compaction();
         self.abort_branch_summary();
         self.abort_bash();
         self.agent.abort(None);

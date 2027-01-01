@@ -23,7 +23,7 @@ pub use bindings::{
     EdgeCache, FetchError, FetchRequest, FetchResponse, HttpFetcher, HttpMetadata, ObjectMeta,
     ReleaseStore, Row, Statement, StoreError, StoredObject, Value,
 };
-pub use channels::{NPM_DIST_TAGS, POINTER_TTL_SECONDS, Resolved, serve_channel};
+pub use channels::{POINTER_TTL_SECONDS, serve_channel};
 pub use datapoint::{
     DownloadEvent, RequestKind, ServedFrom, is_qa_install, record_download, request_country,
 };
@@ -39,7 +39,7 @@ pub use http::{Body, Headers, Method, Request, Response};
 pub use release_names::{
     AssetKind, CHANNELS, Channel, GITHUB_REPOSITORY, asset_kind, channel_of, channel_pointer_key,
     completion_marker_key, github_asset_url, is_beta_version, is_channel, is_release_version,
-    release_object_key, release_version_of_npm_version,
+    release_object_key,
 };
 pub use scripts::{
     DOCS_URL, INSTALL_PS1, INSTALL_SH, SCRIPT_TTL_SECONDS, ScriptName, docs_redirect,

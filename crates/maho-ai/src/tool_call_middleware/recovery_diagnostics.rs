@@ -96,6 +96,7 @@ mod tests {
             error_message: None,
             thought_signature: None,
             namespace: None,
+            open_ai_completions_google_thought_signature: None,
         };
         append_recovery_diagnostic(&mut projection, &tool_call, ToolCallFormat::Antml.into());
         let diagnostic = projection
@@ -139,6 +140,7 @@ mod tests {
             error_message: None,
             thought_signature: None,
             namespace: None,
+            open_ai_completions_google_thought_signature: None,
         };
         append_recovery_diagnostic(&mut projection, &tool_call, ToolCallFormat::Antml.into());
         let diagnostic = projection
