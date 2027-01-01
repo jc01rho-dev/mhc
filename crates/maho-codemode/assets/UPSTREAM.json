@@ -173,7 +173,7 @@
       "status": "patched",
       "upstreamCommit": "0c4492ccc8b27fe2f0801432b466f0a866a545d9",
       "change": "pass the Windows tree-kill report through to killWindowsTree (senpi#9446)",
-      "sha256": "e47195721ef25fd5939afebe348f74e7334ae0e1542866d89e3037538d350e13",
+      "sha256": "7c382bf49f2f33068a15f4f1e6b10e38c4160a5765f8042d917383e1ff7b5207",
       "reviewedThrough": "63bad86b4385e0938546d9d12b4ba0e7c0fb558a",
       "divergence": "verbatim at 59d58cee5 except the senpi#9446 report pass-through; the later initializeProcessCleanup hook is after the senpi pin 59d58cee5 (v2026.10.27-2), part of the JS eval permission core / interposition (42e0e2707c, b4e76ace01)"
     },
