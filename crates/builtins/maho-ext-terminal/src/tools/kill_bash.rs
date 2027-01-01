@@ -1,12 +1,12 @@
 use super::context::{TerminalToolResult, error_result, resolve_terminal_id, text_result};
 use crate::manager::{ProgramsMayRemain, TerminalManager, lock_manager};
 
-fn pid_text(pid: Option<u32>) -> String {
+pub(crate) fn pid_text(pid: Option<u32>) -> String {
     pid.map_or_else(|| "unknown".to_owned(), |pid| pid.to_string())
 }
 
 /// kill-bash.ts `programsMayRemainText`: what the model needs to look for the programs itself; which ones they are is
-/// not known (senpi#9454).
+/// not known (senpi#9454). The bash tool names the same doubt when a timeout leaves programs behind (senpi#9691).
 pub(crate) fn programs_may_remain_text(doubt: &ProgramsMayRemain, shell: &str) -> String {
     format!(
         "Programs it started may still be running: its shell (process id {}) {shell}, but senpi could not look for the programs that shell started, or could not end them ({}). The command was: {}",
