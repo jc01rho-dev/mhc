@@ -127,6 +127,10 @@ pub fn heap_stats() -> Option<HeapStats> {
 }
 
 /// Flush the calling thread's cache and purge every arena after a large release.
+///
+/// jemalloc drops a forced purge that lands while its background decay thread is mid-pass
+/// (`pac_decay_to_limit` returns early while `decay->purging` is set), so one call can leave the
+/// pages it was meant to return to the next decay tick instead.
 pub fn reclaim_unused_heap() {
     #[cfg(unix)]
     {
@@ -264,12 +268,23 @@ mod tests {
         let grown = resident_kb();
         assert!(grown >= before + 48 * 1024, "{before} -> {grown}");
         drop(transient);
-        reclaim_unused_heap();
-        let after = resident_kb();
-        assert!(
-            after < before + 16 * 1024,
-            "RssAnon stayed at {after} kB with {} small survivors (was {before}, peak {grown})",
-            survivors.len()
-        );
+        // The Linux decay window (LINUX_DECAY_MS) hands freed pages back through jemalloc's
+        // background decay thread, and a forced purge that lands while that thread is mid-pass is
+        // dropped (`pac_decay_to_limit` returns early on `decay->purging`). Ask again until the
+        // pages are back, bounded so a regression fails instead of hanging.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            reclaim_unused_heap();
+            let after = resident_kb();
+            if after < before + 16 * 1024 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "RssAnon stayed at {after} kB with {} small survivors (was {before}, peak {grown})",
+                survivors.len()
+            );
+            std::thread::yield_now();
+        }
     }
 }
