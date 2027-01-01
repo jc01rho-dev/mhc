@@ -1034,12 +1034,17 @@ async fn root_file_link_is_followed_and_watched() {
 #[test]
 fn missing_target_created_later_is_promoted_to_a_native_watch_on_macos_and_windows() {
     use maho_ext_config_reload::watch_event_source::FsWatchEventSource;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
     for platform in ["darwin", "win32"] {
         let root = tempfile::tempdir().unwrap();
         let target_path = root.path().join("skills");
         let calls = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&calls);
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&errors);
         let source = FsWatchEventSource::with_platform_factory(
             platform,
             Arc::new(move |path, _, _| {
@@ -1060,7 +1065,9 @@ fn missing_target_created_later_is_promoted_to_a_native_watch_on_macos_and_windo
         };
         let mut engine = NativeWatchEngine::with_source(
             vec![target],
-            Arc::new(|error| panic!("{error}")),
+            Arc::new(move |error| {
+                recorded.lock().expect("errors").push(error);
+            }),
             Duration::ZERO,
             source,
         )
@@ -1075,6 +1082,14 @@ fn missing_target_created_later_is_promoted_to_a_native_watch_on_macos_and_windo
             calls.load(Ordering::SeqCst),
             2,
             "{platform}: a directory created after start must move to a native watch"
+        );
+        assert!(
+            errors
+                .lock()
+                .expect("errors")
+                .iter()
+                .all(|error| error.code.as_deref() == Some("ENOENT")),
+            "{platform}: only the initial missing path may be reported"
         );
         engine.close().unwrap();
     }
