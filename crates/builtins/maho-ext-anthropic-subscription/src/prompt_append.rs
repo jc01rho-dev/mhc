@@ -24,28 +24,73 @@ pub fn agents(
     agent_dir: &std::path::Path,
     config_directory: &str,
 ) -> Option<String> {
-    let home = maho_core::config::home_dir();
-    arms_with_scope(cwd, agent_dir, config_directory, false, &home)
+    let scope = InstructionScope {
+        agent_dir_only: false,
+        stop_at_key: None,
+        home: maho_core::config::home_dir(),
+    };
+    arms_with_scope(cwd, agent_dir, config_directory, &scope)
 }
 
-/// senpi `preset-append.ts` (`agentDirOnly`): with `contextFiles.agentDirOnly` on, the nearest
-/// AGENTS.md walk does not take the home directory's own file, so a Claude-subscription turn reads
-/// no home instruction; the agent dir's file still applies. `home` is injected so a fixture can
-/// name a temporary home (the HOME env var is never mutated).
+/// senpi `instruction-scope.ts` (`InstructionScope`): where an upward AGENTS.md walk may read.
+/// `home` and `stop_at_key` are injected so a fixture can name a temporary home (the HOME env var
+/// is never mutated).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstructionScope {
+    pub agent_dir_only: bool,
+    /// The resolved [`maho_core::context_files::ContextFileLimits::stop_at_key`] of `contextFiles.stopAt`.
+    pub stop_at_key: Option<String>,
+    pub home: String,
+}
+
+/// What one directory of an upward walk does (senpi `instructionWalkStep`): read it and go on,
+/// read it and stop, or stop before it.
+enum WalkStep {
+    Continue,
+    Last,
+    Stop,
+}
+
+impl InstructionScope {
+    fn step(&self, dir: &std::path::Path) -> WalkStep {
+        if !self.agent_dir_only && self.stop_at_key.is_none() {
+            return WalkStep::Continue;
+        }
+        let key = maho_core::context_files::instruction_path_key(&dir.to_string_lossy());
+        if self.agent_dir_only
+            && !self.home.is_empty()
+            && key == maho_core::context_files::instruction_path_key(&self.home)
+        {
+            return WalkStep::Stop;
+        }
+        if self.stop_at_key.as_deref() == Some(key.as_str()) {
+            return WalkStep::Last;
+        }
+        WalkStep::Continue
+    }
+}
+
+/// senpi `preset-append.ts` (`agentDirOnly` / `stopAt`): the nearest AGENTS.md walk honours the
+/// instruction scope, so under `contextFiles.agentDirOnly` it stops below the home directory (no
+/// instruction above home or in home reaches a Claude-subscription turn) and `stopAt` is the last
+/// directory it reads. The agent dir's file still applies.
 pub fn arms_with_scope(
     cwd: &std::path::Path,
     agent_dir: &std::path::Path,
     config_directory: &str,
-    agent_dir_only: bool,
-    home: &str,
+    scope: &InstructionScope,
 ) -> Option<String> {
     let mut current = std::path::absolute(cwd).ok()?;
     let path = loop {
+        let step = scope.step(&current);
+        if matches!(step, WalkStep::Stop) {
+            break agent_dir.join("AGENTS.md");
+        }
         let candidate = current.join("AGENTS.md");
-        if candidate.exists() && !(agent_dir_only && candidate_is_home_file(&candidate, home)) {
+        if candidate.exists() {
             break candidate;
         }
-        if !current.pop() {
+        if matches!(step, WalkStep::Last) || !current.pop() {
             break agent_dir.join("AGENTS.md");
         }
     };
@@ -61,15 +106,6 @@ pub fn arms_with_scope(
     } else {
         Some(format!("# CLAUDE.md\n\n{content}"))
     }
-}
-/// Whether `path` is the home directory's own instruction file (canonicalized, lexical fallback).
-fn candidate_is_home_file(path: &std::path::Path, home: &str) -> bool {
-    if home.is_empty() {
-        return false;
-    }
-    let home = maho_core::paths::canonicalize_path(home);
-    let candidate = maho_core::paths::canonicalize_path(&path.to_string_lossy());
-    std::path::Path::new(&candidate).parent() == Some(std::path::Path::new(&home))
 }
 pub fn project_rules(prompt: Option<&str>) -> Option<&str> {
     let prompt = prompt?;
@@ -318,21 +354,88 @@ mod tests {
         std::fs::write(agent_dir.join("AGENTS.md"), "agent instructions").expect("agent file");
         let home_str = home.to_string_lossy().into_owned();
 
+        let open = InstructionScope {
+            agent_dir_only: false,
+            stop_at_key: None,
+            home: home_str.clone(),
+        };
+        let confined = InstructionScope {
+            agent_dir_only: true,
+            stop_at_key: None,
+            home: home_str.clone(),
+        };
         assert_eq!(
-            arms_with_scope(&child, &agent_dir, ".omo", false, &home_str).expect("agents"),
+            arms_with_scope(&child, &agent_dir, ".omo", &open).expect("agents"),
             "# CLAUDE.md\n\nhome instructions",
             "flag off keeps the home file"
         );
         assert_eq!(
-            arms_with_scope(&child, &agent_dir, ".omo", true, &home_str).expect("agents"),
+            arms_with_scope(&child, &agent_dir, ".omo", &confined).expect("agents"),
             "# CLAUDE.md\n\nagent instructions",
             "agentDirOnly skips the home file and falls to the agent dir"
         );
         // A project file below home still wins either way.
         std::fs::write(project.join("AGENTS.md"), "project instructions").expect("project file");
         assert_eq!(
-            arms_with_scope(&child, &agent_dir, ".omo", true, &home_str).expect("agents"),
+            arms_with_scope(&child, &agent_dir, ".omo", &confined).expect("agents"),
             "# CLAUDE.md\n\nproject instructions"
+        );
+    }
+
+    /// senpi#7774: under `agentDirOnly` the walk stops below home, so an AGENTS.md above home
+    /// never reaches a Claude-subscription turn; `stopAt` bounds the walk inclusively.
+    #[test]
+    fn agent_dir_only_and_stop_at_bound_the_upward_walk() {
+        let directory = tempfile::tempdir().expect("dir");
+        let outer = directory.path();
+        let home = outer.join("home");
+        let project = home.join("project");
+        let child = project.join("child");
+        let agent_dir = home.join("agent");
+        std::fs::create_dir_all(&child).expect("mkdir");
+        std::fs::create_dir_all(&agent_dir).expect("mkdir");
+        std::fs::write(outer.join("AGENTS.md"), "above home").expect("outer file");
+        std::fs::write(agent_dir.join("AGENTS.md"), "agent instructions").expect("agent file");
+        let home_str = home.to_string_lossy().into_owned();
+
+        let open = InstructionScope {
+            agent_dir_only: false,
+            stop_at_key: None,
+            home: home_str.clone(),
+        };
+        let confined = InstructionScope {
+            agent_dir_only: true,
+            stop_at_key: None,
+            home: home_str.clone(),
+        };
+        assert_eq!(
+            arms_with_scope(&child, &agent_dir, ".omo", &open).expect("agents"),
+            "# CLAUDE.md\n\nabove home"
+        );
+        assert_eq!(
+            arms_with_scope(&child, &agent_dir, ".omo", &confined).expect("agents"),
+            "# CLAUDE.md\n\nagent instructions",
+            "the walk stops below home instead of reading above it"
+        );
+
+        // stopAt names the last directory read, its own AGENTS.md included.
+        std::fs::write(project.join("AGENTS.md"), "project instructions").expect("project file");
+        let stop = InstructionScope {
+            agent_dir_only: false,
+            stop_at_key: Some(maho_core::context_files::instruction_path_key(
+                &project.to_string_lossy(),
+            )),
+            home: home_str,
+        };
+        assert_eq!(
+            arms_with_scope(&child, &agent_dir, ".omo", &stop).expect("agents"),
+            "# CLAUDE.md\n\nproject instructions"
+        );
+        // Nothing at stopAt: the walk stops there and falls back to the agent dir.
+        std::fs::remove_file(project.join("AGENTS.md")).expect("remove");
+        assert_eq!(
+            arms_with_scope(&child, &agent_dir, ".omo", &stop).expect("agents"),
+            "# CLAUDE.md\n\nagent instructions"
         );
     }
 
