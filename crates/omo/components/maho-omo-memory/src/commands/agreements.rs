@@ -649,10 +649,8 @@ mod tests {
             "{}",
             hit.text
         );
-        for reply in [&hit] {
-            assert!(!reply.text.contains(text), "{}", reply.text);
-            assert!(!reply.text.contains(&id), "{}", reply.text);
-        }
+        assert!(!hit.text.contains(text), "{}", hit.text);
+        assert!(!hit.text.contains(&id), "{}", hit.text);
         let wrong = handle_agreements(
             &fake.deps,
             &context.ctx,
