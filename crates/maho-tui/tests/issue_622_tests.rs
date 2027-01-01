@@ -71,7 +71,7 @@ impl Terminal for MockTerminal {
     fn query_resized_cursor(&mut self) -> Option<ResizedCursorTicket> {
         self.resized_cursor
             .take()
-            .map(|cursor| ResizedCursorTicket::resolved(cursor))
+            .map(ResizedCursorTicket::resolved)
     }
     fn read_pane(&mut self) -> Option<PaneText> {
         self.pane.take()

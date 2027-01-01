@@ -433,9 +433,11 @@ mod tests {
         }
     }
 
+    type CursorCase<'a> = (&'a str, Vec<&'a str>, &'a str, usize, usize, ScreenPosition);
+
     #[test]
     fn finds_the_first_row_of_a_cursor_in_a_row_that_wraps() {
-        let cases: [(&str, Vec<&str>, &str, usize, usize, ScreenPosition); 2] = [
+        let cases: [CursorCase; 2] = [
             (
                 "with the wrap still pending",
                 vec!["L00", "L01", "L02"],
