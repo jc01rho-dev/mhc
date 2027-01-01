@@ -12,13 +12,17 @@ use maho_ext_api::{
 };
 use serde_json::{Value, json};
 use std::{
+    cell::Cell,
     collections::HashMap,
     ffi::OsString,
     future::Future,
     io::Read,
     path::{Path, PathBuf},
     pin::Pin,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use tokio::task::JoinHandle;
 
@@ -106,13 +110,99 @@ struct CachedRecord {
     owners: Vec<String>,
 }
 
-type TaskDirectoryCache = HashMap<PathBuf, HashMap<OsString, CachedRecord>>;
+/// One task directory's records, shared by every reader in the process (senpi#8168): each session used
+/// to list and parse every record on its own 4 s poll, so a host holding many restored sessions over a
+/// busy directory parsed thousands of files a second while every session was idle. A record is parsed
+/// again only when its size or mtime changed, and inside one [`with_shared_listing`] batch (the process
+/// poll) a directory is listed once for every session that reads it.
+#[derive(Default)]
+struct TaskDirectory {
+    records: HashMap<OsString, CachedRecord>,
+    counts: HashMap<String, u64>,
+    listed_in_batch: Option<u64>,
+}
 
-/// One task directory's records, shared by every reader in the process (senpi#8168): a record is parsed
-/// again only when its size or mtime changed, so a poll over an idle directory parses nothing.
-fn task_directories() -> &'static Mutex<TaskDirectoryCache> {
-    static DIRECTORIES: OnceLock<Mutex<TaskDirectoryCache>> = OnceLock::new();
+impl TaskDirectory {
+    fn refresh(&mut self, directory: &Path) {
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            self.records.clear();
+            self.counts.clear();
+            return;
+        };
+        let files: Vec<(OsString, PathBuf)> = entries
+            .filter_map(Result::ok)
+            .map(|entry| (entry.file_name(), entry.path()))
+            .filter(|(_, path)| path.extension().is_some_and(|ext| ext == "json"))
+            .collect();
+        self.records
+            .retain(|name, _| files.iter().any(|(file, _)| file == name));
+        let mut counts: HashMap<String, u64> = HashMap::new();
+        for (name, path) in files {
+            let Ok(metadata) = std::fs::metadata(&path) else {
+                self.records.remove(&name);
+                continue;
+            };
+            // A FIFO or device behind a `*.json` name would block `read` forever, with the directory table locked.
+            if !metadata.is_file() {
+                self.records.remove(&name);
+                continue;
+            }
+            let modified = metadata.modified().ok();
+            let size = metadata.len();
+            let unchanged = self
+                .records
+                .get(&name)
+                .is_some_and(|cached| cached.modified == modified && cached.size == size);
+            if !unchanged {
+                // Task records are an external, concurrently-written boundary: an unreadable record is
+                // not cached, so the next refresh retries it.
+                let parsed = std::fs::read(&path)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+                let Some(record) = parsed else {
+                    self.records.remove(&name);
+                    continue;
+                };
+                self.records.insert(
+                    name.clone(),
+                    CachedRecord {
+                        modified,
+                        size,
+                        owners: active_owners(&record),
+                    },
+                );
+            }
+            if let Some(cached) = self.records.get(&name) {
+                for owner in &cached.owners {
+                    *counts.entry(owner.clone()).or_default() += 1;
+                }
+            }
+        }
+        self.counts = counts;
+    }
+}
+
+fn task_directories() -> &'static Mutex<HashMap<PathBuf, TaskDirectory>> {
+    static DIRECTORIES: OnceLock<Mutex<HashMap<PathBuf, TaskDirectory>>> = OnceLock::new();
     DIRECTORIES.get_or_init(Default::default)
+}
+
+thread_local! {
+    /// The shared-listing batch this thread reads in; unset means every read lists the directory.
+    static CURRENT_BATCH: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+fn next_batch() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Runs `poll` as one shared-listing batch: every task directory it reads is listed at most once
+/// however many sessions read it (senpi#8168).
+pub fn with_shared_listing(poll: impl FnOnce()) {
+    let outer = CURRENT_BATCH.with(|cell| cell.replace(Some(next_batch())));
+    poll();
+    CURRENT_BATCH.with(|cell| cell.set(outer));
 }
 
 fn active_owners(record: &Value) -> Vec<String> {
@@ -134,64 +224,144 @@ fn active_owners(record: &Value) -> Vec<String> {
 }
 
 pub fn count_running_child_tasks(cwd: &Path, session: &str) -> u64 {
+    count_running_child_tasks_in_batch(cwd, session, CURRENT_BATCH.with(Cell::get))
+}
+
+/// Counts this session's pending or running child tasks; inside one shared batch the directory is
+/// listed at most once for every session that reads it (senpi#8168).
+pub fn count_running_child_tasks_in_batch(cwd: &Path, session: &str, batch: Option<u64>) -> u64 {
     let directory = cwd.join(".omo/senpi-task/tasks");
     let mut directories = task_directories()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Ok(entries) = std::fs::read_dir(&directory) else {
-        directories.remove(&directory);
-        return 0;
-    };
-    let files: Vec<(OsString, PathBuf)> = entries
-        .filter_map(Result::ok)
-        .map(|entry| (entry.file_name(), entry.path()))
-        .filter(|(_, path)| path.extension().is_some_and(|ext| ext == "json"))
-        .collect();
-    let records = directories.entry(directory).or_default();
-    records.retain(|name, _| files.iter().any(|(file, _)| file == name));
-    let mut count: u64 = 0;
-    for (name, path) in files {
-        let Ok(metadata) = std::fs::metadata(&path) else {
-            records.remove(&name);
-            continue;
-        };
-        // A FIFO or device behind a `*.json` name would block `read` forever, with the directory table locked.
-        if !metadata.is_file() {
-            records.remove(&name);
-            continue;
-        }
-        let modified = metadata.modified().ok();
-        let size = metadata.len();
-        let unchanged = records
-            .get(&name)
-            .is_some_and(|cached| cached.modified == modified && cached.size == size);
-        if !unchanged {
-            // Task records are an external, concurrently-written boundary: an unreadable record is not
-            // cached, so the next poll retries it.
-            let parsed = std::fs::read(&path)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-            let Some(record) = parsed else {
-                records.remove(&name);
-                continue;
-            };
-            records.insert(
-                name.clone(),
-                CachedRecord {
-                    modified,
-                    size,
-                    owners: active_owners(&record),
-                },
-            );
-        }
-        if records
-            .get(&name)
-            .is_some_and(|cached| cached.owners.iter().any(|owner| owner == session))
-        {
-            count += 1;
-        }
+    let state = directories.entry(directory.clone()).or_default();
+    if batch.is_none() || state.listed_in_batch != batch {
+        state.refresh(&directory);
+        state.listed_in_batch = batch;
     }
-    count
+    state.counts.get(session).copied().unwrap_or(0)
+}
+
+/// One unref'd interval per period for every session of the process, not one per session (senpi#8168).
+pub type SharedPollTick =
+    Arc<dyn Fn(u64) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+struct SharedPoll {
+    ticks: Vec<(u64, SharedPollTick)>,
+    next_tick: u64,
+    task: JoinHandle<()>,
+}
+
+type SharedPollKey = (tokio::runtime::Id, u64);
+
+fn shared_polls() -> &'static Mutex<HashMap<SharedPollKey, SharedPoll>> {
+    static POLLS: OnceLock<Mutex<HashMap<SharedPollKey, SharedPoll>>> = OnceLock::new();
+    POLLS.get_or_init(Default::default)
+}
+
+/// A tick registered on a process-wide poll; leaving it removes the tick, and the timer ends with the
+/// last one. A poll belongs to the tokio runtime that started it: one process runs one runtime, and a
+/// test binary that builds several keeps each runtime's timer to itself.
+pub struct SharedPollRegistration {
+    key: SharedPollKey,
+    id: u64,
+    in_flight: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl SharedPollRegistration {
+    /// Leaves the shared poll, awaiting a tick already running so teardown can wait for its report.
+    pub async fn unregister(&self) {
+        let ended = {
+            let mut polls = shared_polls()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(poll) = polls.get_mut(&self.key) else {
+                return;
+            };
+            poll.ticks.retain(|(id, _)| *id != self.id);
+            if poll.ticks.is_empty() {
+                polls.remove(&self.key).map(|poll| poll.task)
+            } else {
+                None
+            }
+        };
+        if let Some(task) = ended {
+            task.abort();
+        }
+        let _finished = self.in_flight.lock().await;
+    }
+}
+
+pub fn schedule_shared_poll(
+    period: std::time::Duration,
+    tick: SharedPollTick,
+) -> SharedPollRegistration {
+    let period_ms = u64::try_from(period.as_millis()).unwrap_or(u64::MAX);
+    let key = (tokio::runtime::Handle::current().id(), period_ms);
+    let in_flight = Arc::new(tokio::sync::Mutex::new(()));
+    let gate = in_flight.clone();
+    let tick: SharedPollTick = Arc::new(move |batch| {
+        let future = tick(batch);
+        let gate = gate.clone();
+        Box::pin(async move {
+            let _running = gate.lock().await;
+            future.await;
+        })
+    });
+    let mut polls = shared_polls()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(poll) = polls.get_mut(&key) {
+        poll.next_tick += 1;
+        let id = poll.next_tick;
+        poll.ticks.push((id, tick));
+        return SharedPollRegistration { key, id, in_flight };
+    }
+    let task = tokio::spawn(run_shared_poll(key, period));
+    polls.insert(
+        key,
+        SharedPoll {
+            ticks: vec![(1, tick)],
+            next_tick: 1,
+            task,
+        },
+    );
+    SharedPollRegistration {
+        key,
+        id: 1,
+        in_flight,
+    }
+}
+
+async fn run_shared_poll(key: SharedPollKey, period: std::time::Duration) {
+    let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    // A late wake (a stopped process, a slow report) re-runs once, not once per missed tick.
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        interval.tick().await;
+        let ticks = {
+            let mut polls = shared_polls()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(poll) = polls.get_mut(&key) else {
+                break;
+            };
+            if poll.ticks.is_empty() {
+                polls.remove(&key);
+                break;
+            }
+            poll.ticks
+                .iter()
+                .map(|(_, tick)| tick.clone())
+                .collect::<Vec<_>>()
+        };
+        let batch = next_batch();
+        let mut pending = tokio::task::JoinSet::new();
+        for tick in ticks {
+            pending.spawn(tick(batch));
+        }
+        while pending.join_next().await.is_some() {}
+    }
 }
 struct ReporterState {
     deps: HerdrDependencies,
@@ -204,7 +374,7 @@ struct ReporterState {
     last_report: Option<String>,
     title: Option<String>,
     subscriptions: Vec<BusSubscription>,
-    poll: Option<JoinHandle<()>>,
+    poll: Option<SharedPollRegistration>,
     resume_timer: Option<JoinHandle<()>>,
     pending: Vec<JoinHandle<()>>,
 }
@@ -456,17 +626,18 @@ impl Extension for HerdrExtension {
                         }
                     }));
                 }
-                let poll_state=state.clone();let poll_ctx=ctx.clone();guard.poll=Some(tokio::spawn(async move{
-                    let mut interval=tokio::time::interval_at(tokio::time::Instant::now()+std::time::Duration::from_secs(4),std::time::Duration::from_secs(4));
-                    loop{
-                        interval.tick().await;
-                        if poll_state.lock().expect("reporter lock").stopped{break;}
+                let poll_state=state.clone();let poll_ctx=ctx.clone();
+                let tick: SharedPollTick=Arc::new(move|batch|{
+                    let poll_state=poll_state.clone();let poll_ctx=poll_ctx.clone();
+                    Box::pin(async move{
+                        if poll_state.lock().expect("reporter lock").stopped{return;}
                         let cwd=poll_ctx.cwd.clone();let session=poll_ctx.session_manager.session_id().to_owned();
-                        let Ok(count)=tokio::task::spawn_blocking(move||count_running_child_tasks(&cwd,&session)).await else{break};
-                        {let mut guard=poll_state.lock().expect("reporter lock");if guard.stopped{break;}guard.state.child_count=count;}
+                        let Ok(count)=tokio::task::spawn_blocking(move||count_running_child_tasks_in_batch(&cwd,&session,Some(batch))).await else{return};
+                        {let mut guard=poll_state.lock().expect("reporter lock");if guard.stopped{return;}guard.state.child_count=count;}
                         publish(poll_state.clone()).await;
-                    }
-                }));
+                    })
+                });
+                guard.poll=Some(schedule_shared_poll(std::time::Duration::from_secs(4),tick));
                 Ok(EventResult::None)
             })
         }));
@@ -497,9 +668,6 @@ impl Extension for HerdrExtension {
                                 }
                                 guard.stopped = true;
                                 let poll = guard.poll.take();
-                                if let Some(poll) = &poll {
-                                    poll.abort();
-                                }
                                 let resume_timer = guard.resume_timer.take();
                                 if let Some(resume_timer) = &resume_timer {
                                     resume_timer.abort();
@@ -511,7 +679,7 @@ impl Extension for HerdrExtension {
                                 ctx.ui.set_program_status(None);
                             }
                             if let Some(poll) = poll {
-                                let _result = poll.await;
+                                poll.unregister().await;
                             }
                             if let Some(resume_timer) = resume_timer {
                                 let _result = resume_timer.await;
@@ -565,5 +733,76 @@ impl Extension for HerdrExtension {
                 }),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod shared_poll_tests {
+    use super::*;
+
+    fn recording_tick(seen: Arc<Mutex<Vec<u64>>>) -> SharedPollTick {
+        Arc::new(move |batch| {
+            let seen = seen.clone();
+            Box::pin(async move {
+                seen.lock().expect("ticks").push(batch);
+            })
+        })
+    }
+
+    async fn wait_for_ticks(seen: &Arc<Mutex<Vec<u64>>>, expected: usize) {
+        for _ in 0..10_000 {
+            if seen.lock().expect("ticks").len() >= expected {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!(
+            "expected {expected} ticks, saw {}",
+            seen.lock().expect("ticks").len()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_timer_per_period_serves_every_session_and_ends_with_the_last() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let first = schedule_shared_poll(
+            std::time::Duration::from_secs(4),
+            recording_tick(seen.clone()),
+        );
+        let second = schedule_shared_poll(
+            std::time::Duration::from_secs(4),
+            recording_tick(seen.clone()),
+        );
+        {
+            let polls = shared_polls().lock().expect("polls");
+            assert_eq!(polls.len(), 1, "one process timer for every session");
+            assert_eq!(polls.values().next().expect("poll").ticks.len(), 2);
+        }
+        tokio::time::advance(std::time::Duration::from_secs(4)).await;
+        wait_for_ticks(&seen, 2).await;
+        let batches = seen.lock().expect("ticks").clone();
+        assert_eq!(batches[0], batches[1], "both ticks ran in one shared batch");
+        first.unregister().await;
+        tokio::time::advance(std::time::Duration::from_secs(4)).await;
+        wait_for_ticks(&seen, 3).await;
+        assert_eq!(
+            seen.lock().expect("ticks").len(),
+            3,
+            "the remaining session still polls"
+        );
+        second.unregister().await;
+        assert!(
+            shared_polls().lock().expect("polls").is_empty(),
+            "the timer ends with the last session"
+        );
+        tokio::time::advance(std::time::Duration::from_secs(8)).await;
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            seen.lock().expect("ticks").len(),
+            3,
+            "nothing polls after the last session left"
+        );
     }
 }
