@@ -27,7 +27,8 @@ pub(crate) fn spawn_reader(
 ) -> ReaderThread {
     let (running, ended) = mpsc::channel();
     let chunks = Arc::new(AtomicUsize::new(0));
-    let on_chunk: Arc<Mutex<Option<OnChunk>>> = Arc::new(Mutex::new(Some(Box::new(on_chunk))));
+    let callback: OnChunk = Box::new(on_chunk);
+    let on_chunk: Arc<Mutex<Option<OnChunk>>> = Arc::new(Mutex::new(Some(callback)));
     let thread_chunks = Arc::clone(&chunks);
     let thread_on_chunk = Arc::clone(&on_chunk);
     let thread = std::thread::spawn(move || {
@@ -240,7 +241,7 @@ mod tests {
         let started = Instant::now();
         reader.finish_with(&mut killer, Duration::from_secs(5), Duration::from_secs(5));
         assert!(started.elapsed() < Duration::from_secs(2));
-        assert_eq!(*output.lock().unwrap(), b"hello");
+        assert_eq!(output.lock().unwrap().as_slice(), b"hello".as_slice());
         assert_eq!(kills.load(Ordering::SeqCst), 0);
     }
 
@@ -268,7 +269,7 @@ mod tests {
         assert_eq!(kills.load(Ordering::SeqCst), 1);
         assert!(elapsed >= Duration::from_millis(100), "{elapsed:?}");
         assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
-        assert_eq!(*output.lock().unwrap(), b"late");
+        assert_eq!(output.lock().unwrap().as_slice(), b"late".as_slice());
     }
 
     #[test]
