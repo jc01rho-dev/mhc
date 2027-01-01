@@ -325,7 +325,12 @@ impl RpcChildHandle {
             task_id: options.task_id.clone(),
             store: options.input_store,
             send: Arc::new(move |command: &IdentifiedInput| {
-                write_command(send_client.as_ref(), command.wire(), command.kind.wire())
+                let mut wire = command.wire();
+                if command.kind == InputCommandType::Steer {
+                    // A steer to a child that runs no turn starts one (omo fa3820adfe).
+                    wire["whenIdle"] = serde_json::json!("start");
+                }
+                write_command(send_client.as_ref(), wire, command.kind.wire())
                     .map_err(input_write_error)
             }),
             read: Some(Arc::new(move |ids: &[String]| {
@@ -552,7 +557,12 @@ impl RpcChildHandle {
         text: &str,
         client_message_id: Option<&str>,
     ) -> Result<(), RpcClientError> {
-        self.begin_turn();
+        // Steering an idle session starts a new run. Once the turn settled, its outcome stays until
+        // that run's agent_start, which is what tells the manager to reopen the finished record.
+        let settled = self.shared.lock().turn_outcome.is_some();
+        if !settled {
+            self.begin_turn();
+        }
         match self.send_input(InputCommandType::Steer, text, None, client_message_id) {
             Err(error) if is_busy_child_rejection(&error) => {
                 self.deliver_prompt(text, true, client_message_id)

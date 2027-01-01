@@ -803,3 +803,39 @@ fn given_a_woken_turn_that_is_continued_when_it_settles_then_the_continuation_an
 
     assert_eq!(handle.wait_for_idle(), RunnerOutcome::completed("all done"));
 }
+
+#[test]
+fn given_an_idle_child_when_steered_then_a_tracked_turn_starts_instead_of_queueing() {
+    let fake = FakeSession::new("child-session-1");
+    fake.set_last_text("previous result");
+    let handle = InProcessChildHandle::restored("task-1", fake.clone());
+    handle.steer_turn("change direction", None).expect("steer");
+    fake.wait_prompt_calls(1);
+    assert!(fake.steer_calls().is_empty());
+    fake.set_last_text("new result");
+    fake.resolve_prompt();
+    assert_eq!(
+        handle.wait_for_idle(),
+        RunnerOutcome::completed("new result")
+    );
+}
+
+#[test]
+fn given_a_session_reporting_a_run_when_steered_then_the_steer_joins_it() {
+    let fake = FakeSession::new("child-session-1");
+    let handle = InProcessChildHandle::restored("task-1", fake.clone());
+    fake.set_streaming(Some(true));
+    handle.steer_turn("join the run", None).expect("steer");
+    assert_eq!(fake.steer_calls(), vec!["join the run".to_string()]);
+    assert_eq!(fake.prompt_calls(), 0);
+}
+
+#[test]
+fn given_a_session_reporting_a_run_when_followed_up_then_the_follow_up_joins_it() {
+    let fake = FakeSession::new("child-session-1");
+    let handle = InProcessChildHandle::restored("task-1", fake.clone());
+    fake.set_streaming(Some(true));
+    handle.follow_up_turn("more context").expect("follow up");
+    assert_eq!(fake.follow_up_calls(), vec!["more context".to_string()]);
+    assert_eq!(fake.prompt_calls(), 0);
+}

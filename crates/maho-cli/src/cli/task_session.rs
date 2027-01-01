@@ -610,6 +610,9 @@ impl ChildSession for NativeChild {
     fn is_idle(&self) -> Option<bool> {
         self.live_session().map(|session| session.is_idle())
     }
+    fn is_streaming(&self) -> Option<bool> {
+        self.live_session().map(|session| session.is_streaming())
+    }
     fn wait_until_settled(&self) {
         if let Some(session) = self.live_session() {
             self.executor.block_on(session.wait_for_idle());

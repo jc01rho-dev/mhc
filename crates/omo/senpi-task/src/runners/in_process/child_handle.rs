@@ -254,6 +254,10 @@ pub trait ChildSession: Send + Sync {
     fn is_idle(&self) -> Option<bool> {
         None
     }
+    /// Whether a run is active in the engine; `None` when its state cannot be read.
+    fn is_streaming(&self) -> Option<bool> {
+        None
+    }
     /// Blocks until the turn that just ended has settled, a turn its end queued (an open-todo reminder)
     /// included. Called only from the reply thread.
     fn wait_until_settled(&self) {}
@@ -996,7 +1000,7 @@ impl InProcessChildHandle {
 
     pub fn follow_up_turn(&self, text: &str) -> Result<(), HostError> {
         let options = slash_text_options(text);
-        if self.turn_active() {
+        if self.turn_active() || self.session.is_streaming() == Some(true) {
             return match &options {
                 Some(options) => self
                     .session
@@ -1012,7 +1016,7 @@ impl InProcessChildHandle {
     /// a fresh turn whose prompt carries the id.
     pub fn follow_up_turn_as(&self, text: &str, identity: &InputIdentity) -> Result<(), HostError> {
         let options = slash_text_options(text);
-        if self.turn_active() {
+        if self.turn_active() || self.session.is_streaming() == Some(true) {
             return match &options {
                 Some(options) => {
                     self.session
@@ -1022,6 +1026,29 @@ impl InProcessChildHandle {
             };
         }
         self.begin_turn_with(text, Some(identity.clone()), options);
+        Ok(())
+    }
+
+    /// Steering a child that runs no turn starts one (omo fa3820adfe); a run the engine started is
+    /// active before its events reach here, so the session is asked as well.
+    pub fn steer_turn(
+        &self,
+        text: &str,
+        identity: Option<&InputIdentity>,
+    ) -> Result<(), HostError> {
+        let options = slash_text_options(text);
+        if self.turn_active() || self.session.is_streaming() == Some(true) {
+            return match (identity, &options) {
+                (Some(identity), Some(options)) => {
+                    self.session
+                        .steer_with_text_options(text, Some(identity), options)
+                }
+                (Some(identity), None) => self.session.steer_with_identity(text, identity),
+                (None, Some(options)) => self.session.steer_with_text_options(text, None, options),
+                (None, None) => self.session.steer(text),
+            };
+        }
+        self.begin_turn_with(text, identity.cloned(), options);
         Ok(())
     }
 
@@ -1080,10 +1107,7 @@ impl ManagedChildHandle for InProcessChildHandle {
     }
 
     fn steer(&self, text: &str) -> Result<(), HostError> {
-        match slash_text_options(text) {
-            Some(options) => self.session.steer_with_text_options(text, None, &options),
-            None => self.session.steer(text),
-        }
+        self.steer_turn(text, None)
     }
 
     fn follow_up(&self, text: &str) -> Result<(), HostError> {
@@ -1091,12 +1115,7 @@ impl ManagedChildHandle for InProcessChildHandle {
     }
 
     fn steer_with_identity(&self, text: &str, identity: &InputIdentity) -> Result<(), HostError> {
-        match slash_text_options(text) {
-            Some(options) => self
-                .session
-                .steer_with_text_options(text, Some(identity), &options),
-            None => self.session.steer_with_identity(text, identity),
-        }
+        self.steer_turn(text, Some(identity))
     }
 
     fn follow_up_with_identity(
