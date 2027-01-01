@@ -223,10 +223,11 @@ pub fn place_after_pane_text(
             let ends = last.is_some_and(|(start, last_row)| {
                 row_content(&pane.rows[*last_row]).len() + *start == best_at + best_length
             });
-            pane_row = ends.and_then(|ends| {
-                ends.then(|| last.map(|(_, last_row)| *last_row + 1))
-                    .flatten()
-            });
+            pane_row = if ends {
+                last.map(|(_, last_row)| *last_row + 1)
+            } else {
+                None
+            };
         }
         if let Some(mut pane_row) = pane_row {
             let mut first = *row;
