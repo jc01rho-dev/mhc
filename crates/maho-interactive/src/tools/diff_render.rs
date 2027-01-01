@@ -362,7 +362,7 @@ mod tests {
     fn cached_highlighted_lines_match_a_fresh_render_under_each_theme() {
         use super::render_tool_diff;
         use crate::theme::{ColorMode, Theme};
-        let diff = "@@ -1 +1 @@\n-let value = \"old\";\n+let value = \"new\";\n context\tline\n";
+        let diff = "-1 old\n+2 new\n 3 context\tline";
         let dark = Theme::builtin("dark", ColorMode::Color256).expect("dark theme");
         let light = Theme::builtin("light", ColorMode::Color256).expect("light theme");
         let first_dark = render_tool_diff(diff, Some("src/a.rs"), &dark);
