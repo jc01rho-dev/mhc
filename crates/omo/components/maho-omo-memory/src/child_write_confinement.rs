@@ -58,6 +58,7 @@ impl Roots {
 
     fn allows_read(&self, target: &Path) -> bool {
         target == self.root.as_path()
+            || self.commit_message.as_deref() == Some(target)
             || self.inside_tree(target)
             || self.inputs.iter().any(|path| path.as_path() == target)
     }
