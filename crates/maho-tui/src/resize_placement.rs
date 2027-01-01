@@ -225,12 +225,8 @@ pub fn place_after_resize(
                 .and_then(|i| places.get(i))
                 .copied()
         };
-        let Some(at) = at else {
-            return None;
-        };
-        let Some(mut target) = next_ends.get(&(at + text.len())).copied() else {
-            return None;
-        };
+        let at = at?;
+        let mut target = next_ends.get(&(at + text.len())).copied()?;
         let mut empty = kept + 1;
         while empty < left
             && next
