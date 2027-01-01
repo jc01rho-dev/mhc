@@ -32,7 +32,7 @@ pub fn scroll_region(
     if distance == 0 || distance >= rows.height {
         return None;
     }
-    let bottom = rows.top + rows.height;
+    let bottom = rows.top.checked_add(rows.height)?;
     let mut screen = previous.to_vec();
     if screen.len() < bottom {
         screen.resize(bottom, String::new());
@@ -115,5 +115,23 @@ mod tests {
         assert!(scroll_region(&previous, &next, rows, 0).is_none());
         assert!(scroll_region(&previous, &next, rows, 4).is_none());
         assert!(scroll_region(&previous, &next, rows, -4).is_none());
+    }
+
+    #[test]
+    fn refuses_a_region_whose_bottom_overflows() {
+        let previous = lines(&["a", "b"]);
+        let next = lines(&["b", ""]);
+        assert!(
+            scroll_region(
+                &previous,
+                &next,
+                ScrollRows {
+                    top: usize::MAX,
+                    height: 2
+                },
+                1
+            )
+            .is_none()
+        );
     }
 }

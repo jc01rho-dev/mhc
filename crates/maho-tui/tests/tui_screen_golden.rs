@@ -4247,6 +4247,55 @@ mod alt_screen_viewport {
     }
 
     #[test]
+    fn lets_the_terminal_move_the_rows_a_fullscreen_scroll_forward_keeps() {
+        let mut alt = Alt::new(20, 4);
+        alt.tui.base.add_child(text(&numbered(12)));
+        alt.start();
+        alt.tui.scroll_by(-1);
+        alt.render();
+        assert_eq!(alt.viewport(), ["line 8", "line 9", "line 10", "line 11"]);
+        let before = alt.terminal.writes.len();
+        alt.tui.scroll_by(1);
+        alt.render();
+        let written = &alt.terminal.writes[before..];
+        assert!(written.contains("\x1b[1;4r\x1b[1S\x1b[r"), "{written:?}");
+        assert_eq!(alt.viewport(), ["line 9", "line 10", "line 11", "line 12"]);
+    }
+
+    #[test]
+    fn keeps_the_dock_cursor_after_a_scroll_that_writes_no_rows() {
+        use maho_tui::tui::CURSOR_MARKER;
+
+        let mut alt = Alt::new(20, 4);
+        alt.tui.base.set_show_hardware_cursor(true);
+        let transcript = scroll_view(
+            text("line 1\nline 2\nline 3\n\nline 4\nline 5\nline 6"),
+            ScrollViewFollow::End,
+            true,
+            ScrollViewScrollbar::Hidden,
+        );
+        alt.tui.set_layout_root(Some(transcript_over_dock(
+            transcript,
+            text(&format!("{CURSOR_MARKER}dock")),
+        )));
+        alt.start();
+        assert_eq!(alt.viewport(), ["line 4", "line 5", "line 6", "dock"]);
+        let before = alt.terminal.writes.len();
+        alt.tui.scroll_by(-1);
+        alt.render();
+        let written = &alt.terminal.writes[before..];
+        assert!(
+            written.contains("\x1b[0m\x1b[1;3r\x1b[1T\x1b[r"),
+            "{written:?}"
+        );
+        assert!(!written.contains("\x1b[1;1H"), "{written:?}");
+        assert!(written.contains("\x1b[4;1H"), "{written:?}");
+        assert_eq!(alt.viewport(), ["", "line 4", "line 5", "dock"]);
+        let cursor = alt.terminal.vt.cursor_position();
+        assert_eq!((cursor.x, cursor.y), (0, 3));
+    }
+
+    #[test]
     fn scrolls_faster_while_alt_is_held_during_wheel_input() {
         let mut alt = Alt::new(20, 4);
         alt.tui.base.add_child(text(&numbered(12)));

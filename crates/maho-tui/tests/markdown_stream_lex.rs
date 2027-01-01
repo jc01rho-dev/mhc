@@ -101,6 +101,11 @@ fn gives_them_for_blocks_that_later_text_joins_or_closes() {
         "<div>\n\ntext\n\n</div>\n\n<!-- a\n\nb -->\n\ntext",
         "    code\n\n    more\n\ntext",
         "> a\n\n> b\n\ntext",
+        "hello\n#tag",
+        "hello\n#######",
+        "hello\n***bold***",
+        "hello\n___bold___",
+        "hello\n- - -a",
     ] {
         let mut last: Option<LexedMarkdown> = None;
         for end in boundaries(source).into_iter().skip(1) {

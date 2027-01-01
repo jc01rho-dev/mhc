@@ -867,14 +867,14 @@ impl TuiAltScreen {
                 if image_stub::is_image_line(&line) {
                     return line;
                 }
-                if let Some(row) = last_fitted.remove(&line) {
+                if let Some((key, row)) = last_fitted.remove_entry(&line) {
                     return match row {
                         FittedRow::Fits => {
-                            fitted.insert(line.clone(), FittedRow::Fits);
+                            fitted.insert(key, FittedRow::Fits);
                             line
                         }
                         FittedRow::Sliced(row) => {
-                            fitted.insert(line, FittedRow::Sliced(row.clone()));
+                            fitted.insert(key, FittedRow::Sliced(row.clone()));
                             row
                         }
                     };
@@ -1347,7 +1347,13 @@ impl TuiAltScreen {
             return None;
         }
         let rect = get_scroll_view_box(layout, view)?.clip;
-        if rect.x != 0 || rect.width != layout.width || rect.y < 0 {
+        if rect.x != 0
+            || rect.width != layout.width
+            || rect.y < 0
+            || !(rect.y as usize)
+                .checked_add(rect.height)
+                .is_some_and(|bottom| bottom <= layout.height)
+        {
             return None;
         }
         let top = view.borrow().scroll_top();

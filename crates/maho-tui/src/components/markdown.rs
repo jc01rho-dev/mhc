@@ -397,6 +397,7 @@ fn settled_blocks(text: &str, tokens: &[Token]) -> Option<(usize, usize)> {
         if token.type_name() == "space"
             && index > 0
             && BLANK_LINE_ENDS.contains(&tokens[index - 1].type_name())
+            && is_blank_line_space(raw, tokens[index - 1].raw())
         {
             count = index + 1;
             end = offset;
@@ -413,6 +414,14 @@ fn settled_blocks(text: &str, tokens: &[Token]) -> Option<(usize, usize)> {
     Some((count, end))
 }
 
+/// Whether a `space` token after `previous` holds a blank line, the only space that settles the
+/// block before it (senpi `BLANK_LINE_ENDS`). A single newline at the end of a line only separates
+/// the next line, which later text can still join to the block.
+fn is_blank_line_space(space: &str, previous: &str) -> bool {
+    let newlines = space.bytes().filter(|&byte| byte == b'\n').count();
+    newlines >= 2 || (previous.ends_with('\n') && newlines >= 1)
+}
+
 /// [`lex_markdown`] for a `text` that usually extends `last`: only what follows its settled blocks
 /// is lexed (senpi `lexGrownMarkdown`).
 pub fn lex_grown_markdown(text: &str, last: Option<LexedMarkdown>) -> Vec<Token> {
@@ -426,9 +435,12 @@ pub fn lex_grown_markdown(text: &str, last: Option<LexedMarkdown>) -> Vec<Token>
         return lex_markdown(text);
     };
     let tail_text = &text[end..];
-    let tail = lex_markdown(tail_text);
     // A definition resolves references in every block, the settled ones included.
-    if tail_text.contains("]:") || holds_link_definition(&tail) {
+    if tail_text.contains("]:") {
+        return lex_markdown(text);
+    }
+    let tail = lex_markdown(tail_text);
+    if holds_link_definition(&tail) {
         return lex_markdown(text);
     }
     let mut tokens = match Arc::try_unwrap(last.tokens) {
