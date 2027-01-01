@@ -406,6 +406,61 @@ mod tests {
         );
     }
 
+    /// senpi#4577: the walk skips the gateway upstream that is held, not every rung of the gateway
+    /// provider: another upstream of the same provider stays a candidate.
+    #[test]
+    fn skips_only_the_held_upstream_of_a_gateway_provider() {
+        let template = maho_ai::providers::all::get_builtin_models("openai").remove(0);
+        let model = |id: &str| {
+            let mut model = template.clone();
+            model.provider = "gw".into();
+            model.id = id.into();
+            model
+        };
+        let models = vec![
+            model("anthropic/claude-opus-5-5"),
+            model("anthropic/claude-sonnet-5"),
+            model("gpt-6.1-sol"),
+        ];
+        let entries: Vec<String> = ["gw/anthropic/claude-sonnet-5", "gw/gpt-6.1-sol"]
+            .iter()
+            .map(|entry| (*entry).to_owned())
+            .collect();
+        let tried = HashSet::new();
+        let mut is_suppressed = |_: &str| false;
+        let is_spent = |selector: &FallbackSelector| {
+            crate::retry_fallback::upstream::model_upstream(&selector.id) == Some("anthropic")
+        };
+        let mut skipped: Vec<(String, String)> = Vec::new();
+        let mut skip = |raw: &str, reason: &str| skipped.push((raw.to_owned(), reason.to_owned()));
+        let mut filters = CandidateFilters {
+            models: &models,
+            tried: &tried,
+            is_suppressed: &mut is_suppressed,
+            is_auth_available: &|_| true,
+            is_circuit_open: &|_| false,
+            skipped_model: None,
+            is_spent: Some(&is_spent),
+            skip: &mut skip,
+        };
+        let current = CurrentRung {
+            model: &models[0],
+            thinking_level: None,
+        };
+        let found = first_usable_candidate(&entries, &current, &mut filters);
+        assert_eq!(
+            found.map(|candidate| candidate.model.id),
+            Some("gpt-6.1-sol".to_owned())
+        );
+        assert_eq!(
+            skipped,
+            vec![(
+                "gw/anthropic/claude-sonnet-5".to_owned(),
+                "account-limit".to_owned()
+            )]
+        );
+    }
+
     #[test]
     fn treats_the_running_model_as_self_and_unknown_entries_as_unknown() {
         let mut probe = Probe {

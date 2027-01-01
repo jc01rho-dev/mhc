@@ -934,6 +934,141 @@ async fn managed_turn(
     )
 }
 
+/// senpi#8628: a one-shot request refused for its cache breakpoint before any visible output is sent
+/// once more without senpi's breakpoint; the retry carries no cache_control and reports the diagnostic.
+#[tokio::test]
+async fn a_one_shot_cache_breakpoint_refusal_retries_once_without_the_breakpoint() {
+    let body = "blocks=f['message']['content']\nif any(isinstance(block, dict) and 'cache_control' in block for block in blocks):\n print(json.dumps({'type':'result','subtype':'success','is_error':True,'api_error_status':400,'result':'API Error: 400 invalid_request_error: cache_control block must not come after a 5-minute block'}),flush=True)\nelse:\n print(json.dumps({'type':'result','subtype':'success','result':'retried without breakpoint','usage':{},'stop_reason':'end_turn'}),flush=True)";
+    let (output, attempts, prompts) = managed_turn(body, serde_json::json!({}), true).await;
+    assert_eq!(
+        output.stop_reason,
+        StopReason::Stop,
+        "{:?}",
+        output.error_message
+    );
+    assert!(
+        output.content.iter().any(|block| {
+            matches!(block, ContentBlock::Text(text) if text.text == "retried without breakpoint")
+        }),
+        "{:?}",
+        output.content
+    );
+    assert_eq!(
+        attempts.lines().count(),
+        2,
+        "the refused attempt, then one retry without the breakpoint"
+    );
+    let prompts: Vec<Vec<serde_json::Value>> = prompts
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("prompt"))
+        .collect();
+    assert_eq!(prompts.len(), 2);
+    assert!(
+        prompts[0]
+            .iter()
+            .any(|block| block.get("cache_control").is_some()),
+        "{:?}",
+        prompts[0]
+    );
+    assert!(
+        prompts[1]
+            .iter()
+            .all(|block| block.get("cache_control").is_none()),
+        "{:?}",
+        prompts[1]
+    );
+    assert!(output.diagnostics.as_ref().is_some_and(|diagnostics| {
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.kind == "claude_sdk_oauth_cache_breakpoint_rejected")
+    }));
+}
+
+/// senpi#8628: the resident lane never enters the one-shot breakpoint retry: its registry re-seeds
+/// once itself and the second refusal ends the turn without a third process.
+#[tokio::test]
+async fn a_resident_cache_breakpoint_refusal_does_not_enter_the_one_shot_retry() {
+    let directory = tempfile::tempdir().expect("directory");
+    let executable = directory.path().join("claude");
+    let starts = directory.path().join("starts");
+    std::fs::write(&executable, format!("#!/usr/bin/python3\nimport json,sys\nstarts={}\nopen(starts,'a').write('x')\nfor line in sys.stdin:\n f=json.loads(line)\n if f['type']=='control_request':\n  print(json.dumps({{'type':'control_response','response':{{'subtype':'success','request_id':f['request_id'],'response':{{}}}}}}),flush=True)\n  continue\n print(json.dumps({{'type':'user','isReplay':True,'uuid':f['uuid']}}),flush=True)\n print(json.dumps({{'type':'result','subtype':'success','is_error':True,'api_error_status':400,'result':'API Error: 400 invalid_request_error: cache_control block must not come after a 5-minute block','user_message_uuid':f['uuid']}}),flush=True)\n", serde_json::to_string(starts.to_str().expect("path")).expect("literal"))).expect("script");
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))
+        .expect("permissions");
+    let settings = Arc::new(|| {
+        maho_ext_anthropic_subscription::settings::load(
+            &serde_json::json!({}),
+            &serde_json::Value::Null,
+            &Default::default(),
+        )
+    });
+    let oauth = Arc::new(AnthropicSubscriptionOAuth::native(
+        Arc::new(maho_ai::auth::credential_store::InMemoryCredentialStore::new()),
+        settings,
+        executable.clone(),
+    ));
+    let extension = AnthropicSubscriptionExtension::native(
+        oauth,
+        executable,
+        None,
+        directory.path().into(),
+        directory.path().join("agent"),
+        BTreeMap::new(),
+    );
+    let model = maho_ai::models_generated::MODELS["anthropic"]
+        .values()
+        .next()
+        .expect("model")
+        .clone();
+    let mut options = maho_ai::types::SimpleStreamOptions::default();
+    options.stream.session_id = Some("resident".into());
+    options.stream.request.stream_kind = Some(maho_ai::types::StreamKind::Main);
+    let stream = (extension.stream)(
+        &model,
+        &Context {
+            messages: vec![Message::User(UserMessage {
+                content: UserContent::Text("hello".into()),
+                timestamp: 1,
+                client_message_id: None,
+                client_turn_id: None,
+                details: None,
+                prompt_cache_breakpoint: None,
+            })],
+            ..Default::default()
+        },
+        Some(options),
+    );
+    let output = tokio::time::timeout(std::time::Duration::from_secs(10), stream.result())
+        .await
+        .expect("bounded resident turn")
+        .expect("output");
+    assert_eq!(output.stop_reason, StopReason::Error);
+    assert!(
+        output
+            .error_message
+            .as_deref()
+            .is_some_and(|message| message.contains("cache_control block must not come after")),
+        "{:?}",
+        output.error_message
+    );
+    assert_eq!(
+        std::fs::read_to_string(&starts).expect("starts"),
+        "xx",
+        "the rejected resident attempt and its registry re-seed, with no one-shot retry after them"
+    );
+    assert!(!output.diagnostics.as_ref().is_some_and(|diagnostics| {
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.kind == "claude_sdk_oauth_cache_breakpoint_rejected")
+    }));
+    extension
+        .registry
+        .lock()
+        .await
+        .close_all()
+        .await
+        .expect("cleanup");
+}
+
 const RATE_LIMIT_ON_A: &str = "if slot=='fixture-a':\n print(json.dumps({'type':'result','subtype':'error_during_execution','errors':['rate_limit'],'is_error':True}),flush=True)\nelse:\n print(json.dumps({'type':'result','subtype':'success','result':'rotated','usage':{},'stop_reason':'end_turn'}),flush=True)";
 
 #[tokio::test]

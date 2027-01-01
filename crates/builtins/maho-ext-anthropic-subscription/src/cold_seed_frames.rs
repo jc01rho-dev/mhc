@@ -389,4 +389,19 @@ mod tests {
             ]
         );
     }
+
+    /// senpi#8628: both cache-breakpoint refusals the API can answer (a fifth marker, or a 1-hour marker
+    /// after a 5-minute one) are recognised, and an ordinary request error is not.
+    #[test]
+    fn recognises_the_cache_breakpoint_refusal_wordings() {
+        assert!(is_cache_breakpoint_rejection(
+            "API Error: 400 invalid_request_error: A maximum of 4 blocks with cache_control may be provided. Found 5"
+        ));
+        assert!(is_cache_breakpoint_rejection(
+            "API Error: 400 invalid_request_error: cache_control block must not come after a 5-minute block"
+        ));
+        assert!(!is_cache_breakpoint_rejection(
+            "API Error: 400 invalid_request_error: unexpected tool_use_id"
+        ));
+    }
 }
