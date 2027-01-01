@@ -630,6 +630,7 @@ async fn binding_registered_tools_serve_only_calls_from_the_bound_session() {
         root.path(),
         "fx",
         maho_ext_mcp::catalog_cache::McpCachedServerCatalog {
+            folder_free_hash: None,
             modern: false,
             credential_identity: None,
             config_hash: hash,

@@ -164,6 +164,19 @@ fn skips_the_wsl_launcher_under_a_renamed_system_root_with_a_trailing_backslash_
 }
 
 #[test]
+fn skips_the_stores_wsl_alias_on_path() {
+    let alias = r"C:\Users\Jane\AppData\Local\Microsoft\WindowsApps\bash.exe";
+    let is_file = windows_disk(&[alias]);
+    let probe: &(dyn Fn(&str) -> bool + Send + Sync) = &is_file;
+    let entry = entry_for(
+        &windows_env(&[("Path", r"C:\Users\Jane\AppData\Local\Microsoft\WindowsApps")]),
+        None,
+        probe,
+    );
+    assert_eq!(entry, no_bash());
+}
+
+#[test]
 fn finds_a_bash_later_on_path_past_the_wsl_launcher_without_running_where() {
     let usr_bin = r"C:\msys64\usr\bin";
     let usr_bash = r"C:\msys64\usr\bin\bash.exe";
@@ -320,6 +333,26 @@ fn puts_senpi_git_bash_paths_git_bin_first_over_the_default_install() {
     assert_eq!(
         entry.get(KERNEL_BASH_ENV).map(String::as_str),
         Some(override_bash)
+    );
+}
+
+#[test]
+fn shell_path_system_uses_the_machines_own_git_bash() {
+    let is_file = windows_disk(&[GIT_BASH, SH_EXE]);
+    let probe: &(dyn Fn(&str) -> bool + Send + Sync) = &is_file;
+    let read = || Some("system".to_owned());
+    let entry = entry_for(
+        &windows_env(&[("ProgramFiles", r"C:\Program Files")]),
+        Some(&read),
+        probe,
+    );
+    assert_eq!(
+        entry.get("Path").map(String::as_str),
+        Some(format!("{GIT_BIN};{SYSTEM32};{GIT_CMD}").as_str())
+    );
+    assert_eq!(
+        entry.get(KERNEL_BASH_ENV).map(String::as_str),
+        Some(GIT_BASH)
     );
 }
 

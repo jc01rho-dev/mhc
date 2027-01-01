@@ -83,6 +83,7 @@ pub mod resource_loader;
 pub mod retained_message_projection;
 pub mod retained_message_safety;
 pub mod retry_fallback;
+pub mod route_input_limits;
 pub mod schedule;
 pub mod session_brief;
 pub mod session_grants;

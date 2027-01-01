@@ -81,6 +81,45 @@ impl EvalNotifier {
         }
         Ok(())
     }
+
+    /// Cells the session's last process left without an end (senpi#10052). They wake the session as
+    /// a completion does; a print or JSON run reads them with its own prompt. False when nothing
+    /// was sent because no model could read it yet.
+    pub fn notify_lost(
+        &mut self,
+        api: &ExtensionApi,
+        context: Option<&ExtensionContext>,
+        cells: &[EvalDetachedCellNotification],
+    ) -> Result<bool, ExtensionFailure> {
+        let Some(context) = context else {
+            return Ok(false);
+        };
+        if context.model.is_none() {
+            return Ok(false);
+        }
+        for cell in cells {
+            self.notified.insert(cell.cell_id.clone());
+        }
+        let quiet = matches!(context.mode, ExtensionMode::Print | ExtensionMode::Json);
+        let pending: Vec<&EvalDetachedCellNotification> = cells.iter().collect();
+        api.send_message(
+            CustomMessage {
+                custom_type: EVAL_NOTIFICATION_CUSTOM_TYPE.into(),
+                content: notification_content(&pending),
+                display: false,
+                details: None,
+            },
+            SendMessageOptions {
+                trigger_turn: !quiet,
+                deliver_as: Some(if quiet {
+                    DeliverAs::NextTurn
+                } else {
+                    DeliverAs::Steer
+                }),
+            },
+        )?;
+        Ok(true)
+    }
 }
 
 fn notification_content(cells: &[&EvalDetachedCellNotification]) -> Vec<ToolContent> {

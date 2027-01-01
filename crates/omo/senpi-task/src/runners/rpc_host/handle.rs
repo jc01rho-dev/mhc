@@ -249,6 +249,8 @@ impl HostSessionHandle {
                 message: text.to_string(),
                 streaming_behavior: None,
                 client_message_id: client_message_id.map(str::to_string),
+                expand_prompt_templates: None,
+                unknown_command_as_text: false,
             })
             .map_err(|error| HostError {
                 message: error.to_string(),

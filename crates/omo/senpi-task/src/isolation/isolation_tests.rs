@@ -33,6 +33,8 @@ use crate::state::{
 struct FakeRuntime {
     repo_root: Option<PathBuf>,
     baseline_fails: bool,
+    drop_fails: bool,
+    handle: Mutex<Option<IsolationHandle>>,
     merge_fails: bool,
     cleanup_fails: bool,
     calls: Mutex<Vec<String>>,
@@ -84,11 +86,24 @@ impl IsolationRuntime for FakeRuntime {
     }
 
     fn ensure(&self, _input: &EnsureInput) -> Result<IsolationHandle, IsolationError> {
-        // The producer's IsolationHandle has private fields, so a fake cannot build one.
         self.recording("ensure");
-        Err(IsolationError::other(
-            "fake runtime does not build a real handle",
-        ))
+        self.handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .ok_or_else(|| IsolationError::other("fake runtime does not build a real handle"))
+    }
+
+    fn drop_uncloned_ignored_repos(
+        &self,
+        _isolation_dir: &Path,
+        baseline: WorktreeBaseline,
+    ) -> Result<WorktreeBaseline, IsolationError> {
+        self.recording("drop_uncloned_ignored_repos");
+        if self.drop_fails {
+            return Err(IsolationError::other("clone is missing"));
+        }
+        Ok(baseline)
     }
 
     fn capture_delta(
@@ -243,6 +258,53 @@ fn prepare_refuses_when_the_baseline_cannot_be_captured() {
     });
     assert!(
         matches!(preparation, IsolationPreparation::Refused { ref reason } if reason.starts_with("baseline capture failed"))
+    );
+}
+
+#[test]
+fn prepare_cleans_up_and_refuses_when_the_clone_cannot_be_matched_to_the_baseline() {
+    let fixture = isolation_core::test_support::fixture();
+    let handle = isolation_core::ensure_isolation(isolation_core::EnsureIsolationOptions {
+        repo_root: fixture.repo_root.clone(),
+        id: "st_00000001".into(),
+        preferred: Some(BackendKind::Rcopy),
+        backends: vec![isolation_core::test_support::backend()],
+        platform: None,
+        home_dir: Some(fixture.home_dir.clone()),
+        owner: None,
+        max_copy_bytes: None,
+    })
+    .expect("isolation handle");
+    let runtime = FakeRuntime {
+        repo_root: Some(fixture.repo_root.clone()),
+        drop_fails: true,
+        handle: Mutex::new(Some(handle)),
+        ..FakeRuntime::default()
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let preparation = prepare_isolation(&PrepareIsolationInput {
+        runtime: &runtime,
+        cwd: &fixture.repo_root,
+        task_id: "st_00000001",
+        state_dir: dir.path(),
+        backend: Some(BackendKind::Rcopy),
+        mode: IsolationMergeMode::Patch,
+        apply: true,
+        host_pid: 1,
+    });
+    assert!(
+        matches!(preparation, IsolationPreparation::Refused { ref reason } if reason.starts_with("baseline could not be matched to the clone: clone is missing")),
+        "the failed match must refuse the spawn"
+    );
+    assert_eq!(
+        runtime.calls(),
+        vec![
+            "resolve_repo_root".to_string(),
+            "capture_baseline".to_string(),
+            "ensure".to_string(),
+            "drop_uncloned_ignored_repos".to_string(),
+            "cleanup".to_string(),
+        ]
     );
 }
 

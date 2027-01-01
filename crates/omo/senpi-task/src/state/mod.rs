@@ -24,8 +24,9 @@ pub use run_fence::{
     current_run_start_epoch, fence_run, next_run_epoch,
 };
 pub use transitions::{
-    LostReason, mark_record_lost_for_reconciliation, messageability, messageability_with_runner,
-    read_resolved_reasoning, resolved_reasoning_fields, transition_task_record,
+    LostReason, inherit_reasoning, mark_record_lost_for_reconciliation, messageability,
+    messageability_with_runner, read_resolved_reasoning, resolved_reasoning_fields,
+    transition_task_record,
 };
 pub use types::{
     AwaitingInputReason, BackgroundMode, COST_REPORT_STATUSES, CancelRequest, CostReportStatus,

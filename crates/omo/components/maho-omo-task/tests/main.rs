@@ -107,6 +107,8 @@ pub mod resumption_queue;
 pub mod runtime_context;
 #[path = "session_transition_bridge.rs"]
 pub mod session_transition_bridge;
+#[path = "session_transition_component.rs"]
+pub mod session_transition_component;
 #[path = "skill_invocation_tracker.rs"]
 pub mod skill_invocation_tracker;
 #[path = "spawn_policy_consumers.rs"]

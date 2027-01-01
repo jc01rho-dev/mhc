@@ -1,9 +1,11 @@
-use super::sink::search_reader;
+use super::sink::{build_searcher, search_reader};
 use crate::cancel::{CancelToken, Checkpoint};
 use crate::identity::Identities;
 use crate::walk::Candidate;
-use crate::{GrepMatch, GrepOptions, GrepWarning};
+use crate::{GrepMatch, GrepMode, GrepOptions, GrepWarning};
 use grep_regex::RegexMatcher;
+use grep_searcher::Searcher;
+use std::cell::RefCell;
 use std::fs::File;
 use std::io;
 use std::path::Path;
@@ -14,7 +16,69 @@ pub(super) struct FileResult {
     pub(super) matching: u32,
     pub(super) per_file_limit: bool,
     pub(super) binary: bool,
-    pub(super) warning: Option<GrepWarning>,
+    pub(super) warning: Option<Box<GrepWarning>>,
+}
+
+/// Per-worker reusable search state so each rayon worker allocates one
+/// `Searcher` line buffer (and, lazily, one NUL tail-scan buffer) instead of
+/// allocating 128 KiB per file.
+pub(super) struct WorkerState {
+    searcher: Searcher,
+    nul_buf: Vec<u8>,
+}
+
+/// Searcher-shaping options: (context before, context after, multiline).
+type WorkerKey = (usize, usize, bool);
+
+fn worker_key(options: &GrepOptions) -> WorkerKey {
+    let content = options.mode() == GrepMode::Content;
+    (
+        if content {
+            options.context_before.unwrap_or(0) as usize
+        } else {
+            0
+        },
+        if content {
+            options.context_after.unwrap_or(0) as usize
+        } else {
+            0
+        },
+        options.multiline.unwrap_or(false),
+    )
+}
+
+thread_local! {
+    static WORKER: RefCell<Option<(WorkerKey, WorkerState)>> = const { RefCell::new(None) };
+}
+
+impl WorkerState {
+    pub(super) fn new(options: &GrepOptions) -> Self {
+        Self {
+            searcher: build_searcher(options),
+            nul_buf: Vec::new(),
+        }
+    }
+
+    /// Runs `f` with this thread's reusable worker, rebuilding it only when the
+    /// searcher-shaping options changed, so each worker thread keeps one
+    /// `Searcher` across rayon splits and chunks.
+    pub(super) fn with<R>(options: &GrepOptions, f: impl FnOnce(&mut WorkerState) -> R) -> R {
+        let key = worker_key(options);
+        WORKER.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let stale = match slot.as_ref() {
+                Some((current, _)) => *current != key,
+                None => true,
+            };
+            if stale {
+                *slot = Some((key, Self::new(options)));
+            }
+            let Some((_, worker)) = slot.as_mut() else {
+                unreachable!("worker state initialized above")
+            };
+            f(worker)
+        })
+    }
 }
 
 fn open_candidate(path: &Path) -> io::Result<File> {
@@ -87,6 +151,7 @@ fn search_file(
     regex: &RegexMatcher,
     cancel: &CancelToken,
     identities: &Identities,
+    worker: &mut WorkerState,
 ) -> io::Result<FileResult> {
     cancel.check(Checkpoint::BeforeRead)?;
     let file = open_candidate(&candidate.path)?;
@@ -111,7 +176,15 @@ fn search_file(
         return Err(identity_refused(identity));
     }
     cancel.check(Checkpoint::Read)?;
-    search_reader(candidate, options, regex, cancel, file)
+    search_reader(
+        &mut worker.searcher,
+        candidate,
+        options,
+        regex,
+        cancel,
+        &mut worker.nul_buf,
+        file,
+    )
 }
 
 #[cfg(unix)]
@@ -139,16 +212,17 @@ pub(super) fn search_one(
     regex: &RegexMatcher,
     cancel: &CancelToken,
     identities: &Identities,
+    worker: &mut WorkerState,
 ) -> io::Result<FileResult> {
-    match search_file(candidate, options, regex, cancel, identities) {
+    match search_file(candidate, options, regex, cancel, identities, worker) {
         Ok(result) => Ok(result),
         Err(error) if cancel.is_aborted() || cancel.timed_out() => Err(error),
         Err(error) => Ok(FileResult {
-            warning: Some(GrepWarning {
+            warning: Some(Box::new(GrepWarning {
                 path: Some(candidate.display.clone()),
                 code: "IO_ERROR".into(),
                 message: error.to_string(),
-            }),
+            })),
             ..FileResult::default()
         }),
     }
@@ -164,6 +238,7 @@ mod tests {
         use std::sync::mpsc;
         use std::time::Duration;
 
+        let _gate = crate::test_stats::shared();
         let temp = tempfile::tempdir().expect("tempdir");
         let path = temp.path().join("candidate");
         std::fs::write(&path, "regular file").expect("candidate");
@@ -184,12 +259,14 @@ mod tests {
                 ..Default::default()
             };
             let regex = crate::matcher::compile(&options).expect("regex");
+            let mut worker = WorkerState::new(&options);
             let result = search_file(
                 &candidate,
                 &options,
                 &regex,
                 &CancelToken::new(None),
                 &Identities::new::<&Path>(&[]),
+                &mut worker,
             );
             tx.send(result.err().map(|error| error.kind())).expect("result");
         });
@@ -222,6 +299,7 @@ mod tests {
     #[test]
     fn a_candidate_that_is_an_identity_when_opened_is_skipped_unread() {
         // Given: the walk saw alias.txt as an ordinary file; opened now, it is a hard link to the identity
+        let _gate = crate::test_stats::shared();
         let dir = tempfile::tempdir().unwrap();
         let identity = dir.path().join("device-identity.json");
         std::fs::write(&identity, "needle in the identity\n").unwrap();
@@ -236,10 +314,27 @@ mod tests {
         };
         let regex = crate::matcher::compile(&options).unwrap();
         let cancel = CancelToken::new(None);
+        let mut worker = WorkerState::new(&options);
 
         // When
-        let refused = search_one(&candidate(&alias), &options, &regex, &cancel, &identities).unwrap();
-        let control = search_one(&candidate(&plain), &options, &regex, &cancel, &identities).unwrap();
+        let refused = search_one(
+            &candidate(&alias),
+            &options,
+            &regex,
+            &cancel,
+            &identities,
+            &mut worker,
+        )
+        .unwrap();
+        let control = search_one(
+            &candidate(&plain),
+            &options,
+            &regex,
+            &cancel,
+            &identities,
+            &mut worker,
+        )
+        .unwrap();
 
         // Then: nothing of the identity is read and the skip is reported; a normal file is still searched
         assert_eq!(refused.matching, 0);

@@ -678,6 +678,20 @@ async fn returns_shell_unavailable_and_spawn_errors() {
 }
 
 #[tokio::test]
+async fn shell_path_system_uses_the_shell_of_the_machine() {
+    let dir = unique_dir("systemshell");
+    let env = env_for(&dir).with_shell_path(Some("system".to_string()));
+    let context = bg_context();
+
+    let result = env
+        .exec("printf 'x'", Some(ShellExecOptions::default()), &context)
+        .await
+        .expect("the machine's shell runs");
+    assert_eq!(result.exit_code, 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn returns_an_aborted_result_for_aborted_commands() {
     let dir = unique_dir("abortexec");
     let env = env_for(&dir);
