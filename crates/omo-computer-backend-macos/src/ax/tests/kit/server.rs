@@ -33,6 +33,10 @@ impl AxServer for FakeAx {
         self.menu_bars.get(&pid).copied()
     }
 
+    fn focused(&mut self, _pid: u32, _slice_ms: u64) -> Option<Element> {
+        self.page_focus
+    }
+
     fn read(&mut self, element: Element, _slice_ms: u64) -> Slice<Option<Attributes>> {
         self.now += self.read_cost_ms;
         self.arrive();
@@ -46,6 +50,7 @@ impl AxServer for FakeAx {
         }
         Slice::Read(self.nodes.get(&element).map(|(a, c)| Attributes {
             child_count: u32::try_from(c.len()).unwrap_or(u32::MAX),
+            focused: self.page_focus.map_or(a.focused, |f| Some(f == element)),
             ..a.clone()
         }))
     }
@@ -127,10 +132,13 @@ impl AxServer for FakeAx {
     }
 
     fn set(&mut self, element: Element, attribute: &str, value: AxValue) -> AxStatus {
-        if let (AxValue::Text(text), Some((attributes, _))) = (&value, self.nodes.get_mut(&element))
-        {
+        if let Some(field) = self.focus_moves_to.take() {
+            self.page_focus = Some(field);
+        }
+        let to = self.page_focus.unwrap_or(element);
+        if let (AxValue::Text(text), Some((attributes, _))) = (&value, self.nodes.get_mut(&to)) {
             if attribute == "AXValue" {
-                attributes.value = Some(text.clone());
+                attributes.value = Some(self.reformatted.take().unwrap_or_else(|| text.clone()));
             }
         }
         if attribute == "AXManualAccessibility" {
@@ -139,11 +147,14 @@ impl AxServer for FakeAx {
             }
         }
         self.writes.push((element, attribute.to_owned(), value));
+        if self.failing.contains(&element) {
+            return AxStatus::Failed;
+        }
         AxStatus::Done
     }
 
     fn is_in_page(&mut self, _element: Element, _slice_ms: u64) -> Option<bool> {
-        Some(self.in_page)
+        (!self.is_chain_unread).then_some(self.page_focus.is_some())
     }
 
     fn process_of_bundle(&mut self, bundle: &str) -> Option<u32> {

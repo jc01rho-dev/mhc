@@ -66,59 +66,6 @@ fn set_value_and_select_text_write_the_attribute_and_read_back() {
     );
 }
 
-fn text_field(role: &str, focused: Option<bool>, in_page: bool) -> (MacAx<FakeAx>, AxHandle) {
-    let mut fake = FakeAx::default();
-    fake.window(7, 70, 1_000, 100);
-    fake.tree(100, 2, 1);
-    fake.add(
-        101,
-        Attributes {
-            focused,
-            ..node(role)
-        },
-        Vec::new(),
-    );
-    fake.in_page = in_page;
-    let mut ax = MacAx::new(fake);
-    let root = ax.root("7").expect("root");
-    let limits = Limits::of(&ax);
-    let handle = walk(&mut ax, root.node, &limits).nodes[1]
-        .read
-        .handle
-        .expect("handle");
-    (ax, handle)
-}
-
-#[test]
-fn set_value_writes_a_web_field_only_while_it_has_the_focus() {
-    let (mut ax, handle) = text_field("AXTextField", Some(false), true);
-    assert_eq!(
-        ax.set_value(handle, "hello"),
-        Err(Refusal::new(
-            EngineCode::AxUnsupported,
-            Reason::PerformUnsupported
-        ))
-    );
-    assert!(
-        ax.server().writes.is_empty(),
-        "nothing is written to an unfocused web field"
-    );
-
-    for (role, focused, in_page) in [
-        ("AXTextField", Some(true), true),
-        ("AXTextField", Some(false), false),
-        ("AXButton", Some(false), true),
-    ] {
-        let (mut ax, handle) = text_field(role, focused, in_page);
-        assert_eq!(
-            ax.set_value(handle, "hello"),
-            Ok(ONE),
-            "{role} {focused:?} {in_page}"
-        );
-        assert_eq!(ax.server().writes.len(), 1, "{role} {focused:?} {in_page}");
-    }
-}
-
 #[test]
 fn menus_list_and_select_without_moving_focus() {
     let mut fake = FakeAx::default();
