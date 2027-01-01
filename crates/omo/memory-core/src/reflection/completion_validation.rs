@@ -328,7 +328,10 @@ fn screen_entries(
             find_frontmatter_failures(exec, dir, recorded_base, &tip_sha, &changed_paths)?;
         let protected = find_protected_notes(exec, dir, recorded_base, &tip_sha, dream)?;
         for (path, reason) in protected {
-            match frontmatter.iter_mut().find(|(seen, _)| seen == &path) {
+            match frontmatter
+                .iter_mut()
+                .find(|(seen, _)| seen.as_str() == path.as_str())
+            {
                 Some(entry) => entry.1 = reason,
                 None => frontmatter.push((path, reason)),
             }

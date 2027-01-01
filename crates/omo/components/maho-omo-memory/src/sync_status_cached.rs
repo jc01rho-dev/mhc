@@ -53,6 +53,9 @@ pub trait SyncNoticeUi {
 pub struct SyncStatusNotifier {
     read: SyncStatusReader,
     announced: Mutex<BTreeMap<String, String>>,
+    // One transition at a time per repo: two transitions in flight could pass the announced check
+    // together or finish out of order and keep an older state (#17970).
+    queues: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
 }
 
 impl SyncStatusNotifier {
@@ -60,12 +63,22 @@ impl SyncStatusNotifier {
         Self {
             read,
             announced: Mutex::new(BTreeMap::new()),
+            queues: Mutex::new(BTreeMap::new()),
         }
     }
 
     pub fn changed(&self, repo: &Path, ui: Option<&dyn SyncNoticeUi>) {
-        let status = (self.read)(repo);
         let key_repo = repo.to_string_lossy().into_owned();
+        let queue = {
+            let mut queues = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(
+                queues
+                    .entry(key_repo.clone())
+                    .or_insert_with(|| Arc::new(Mutex::new(()))),
+            )
+        };
+        let _serialized = queue.lock().unwrap_or_else(PoisonError::into_inner);
+        let status = (self.read)(repo);
         let mut announced = self
             .announced
             .lock()
