@@ -61,7 +61,7 @@ struct World {
 fn world(platform: ServicePlatform) -> World {
     let home = tempfile::tempdir().expect("home");
     let runner = Arc::new(FakeRunner::default());
-    let runner_for_host: Arc<dyn CommandRunner> = Arc::clone(&runner);
+    let runner_for_host: Arc<dyn CommandRunner> = runner.clone();
     let host = ColdWakeHost {
         platform,
         home: home.path().to_path_buf(),
