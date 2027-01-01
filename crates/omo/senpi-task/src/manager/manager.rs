@@ -5464,7 +5464,7 @@ impl Inner {
             {
                 return;
             }
-            let Some(mut record) = inner.try_load(&resumed_id) else {
+            let Some(record) = inner.try_load(&resumed_id) else {
                 return;
             };
             if !record.status.is_terminal() {

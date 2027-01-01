@@ -151,22 +151,12 @@ pub struct TaskRecordStore {
 
 /// The commit versions of tasks with waiters plus store-wide wake/forget versions; one condvar
 /// wakes every parked waiter and each predicate rechecks its own task or the store versions.
+#[derive(Default)]
 struct TaskChangeState {
     sequences: std::collections::HashMap<String, u64>,
     version: u64,
     wake_all_version: u64,
     last_forget_version: u64,
-}
-
-impl Default for TaskChangeState {
-    fn default() -> Self {
-        Self {
-            sequences: std::collections::HashMap::new(),
-            version: 0,
-            wake_all_version: 0,
-            last_forget_version: 0,
-        }
-    }
 }
 
 type TaskChangeSignal = std::sync::Arc<(std::sync::Mutex<TaskChangeState>, std::sync::Condvar)>;
@@ -344,9 +334,7 @@ impl TaskRecordStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.wake_all_version > since
-            || (since > 0
-                && !state.sequences.contains_key(task_id)
-                && state.last_forget_version > since)
+            || (!state.sequences.contains_key(task_id) && state.last_forget_version > since)
         {
             return true;
         }
