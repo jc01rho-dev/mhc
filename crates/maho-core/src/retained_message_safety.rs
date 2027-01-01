@@ -60,7 +60,7 @@ fn signature(value: &Value, google: bool) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
 }
-fn assistant_content(value: &Value, google: bool) -> bool {
+fn assistant_content(value: &Value, google: bool, api: Option<&str>) -> bool {
     value.as_array().is_some_and(|blocks| {
         blocks.iter().all(|b| {
             if !b.is_object() {
@@ -87,6 +87,9 @@ fn assistant_content(value: &Value, google: bool) -> bool {
                         && optional(b, "incomplete", |v| v == &Value::Bool(true))
                         && optional(b, "errorMessage", Value::is_string)
                         && optional(b, "thoughtSignature", |v| signature(v, google))
+                        && optional(b, "openAICompletionsGoogleThoughtSignature", |v| {
+                            api == Some("openai-completions") && signature(v, true)
+                        })
                 }
                 _ => false,
             }
@@ -98,6 +101,7 @@ fn safe_assistant(value: &Value) -> bool {
         value.get("provider").and_then(Value::as_str),
         Some("google" | "google-vertex")
     );
+    let api = value.get("api").and_then(Value::as_str);
     ["api", "provider", "model"]
         .iter()
         .all(|key| string(value, key))
@@ -124,7 +128,7 @@ fn safe_assistant(value: &Value) -> bool {
         && optional(value, "diagnostics", Value::is_array)
         && value
             .get("content")
-            .is_some_and(|v| assistant_content(v, google))
+            .is_some_and(|v| assistant_content(v, google, api))
 }
 fn safe_result(value: &Value) -> bool {
     ["toolCallId", "toolName"].iter().all(|key| {
