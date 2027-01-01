@@ -169,6 +169,11 @@ impl Session {
         if stage == Gate::Route
             && acquirable
             && out.refusal.code == omo_computer_core::error::EngineCode::BackgroundUnavailable
+            && self
+                .funnel
+                .control
+                .no_lease_here(self.backend.as_mut())
+                .is_none()
         {
             out.detail = Some(Box::new(
                 serde_json::json!({"nextCall":"computer.control.acquire({ reason })"}),

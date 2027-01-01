@@ -38,6 +38,8 @@ pub struct GoalContinuationInput<'a> {
     pub consecutive_continuations: u64,
     pub last_continuation_signature: Option<&'a str>,
     pub current_signature: Option<&'a str>,
+    /// The last turn's tools did something they had not done lately (`tool_effect_fingerprint`).
+    pub new_tool_effect: bool,
     pub consecutive_length_recoveries: u64,
     pub recent_normalized_output_hashes: &'a [String],
     pub toolless_continuation_streak: u64,
@@ -251,7 +253,11 @@ pub fn evaluate_goal_continuation(input: &GoalContinuationInput<'_>) -> GoalCont
     if matches!(
         input.path,
         GoalContinuationPath::Immediate | GoalContinuationPath::UserGrace
-    ) && input.last_continuation_signature.is_some()
+    ) &&
+        // The signature holds the todo counts and the closing text only. A first tool turn can repeat both (#10156); later
+        // ones clear the signature as progress before it is compared.
+        !input.new_tool_effect
+        && input.last_continuation_signature.is_some()
         && input.last_continuation_signature == input.current_signature
     {
         return Deny(DenyReason::Stale);
@@ -498,6 +504,7 @@ mod tests {
             consecutive_continuations: 0,
             last_continuation_signature: None,
             current_signature: None,
+            new_tool_effect: false,
             consecutive_length_recoveries: 0,
             recent_normalized_output_hashes: &[],
             idle_reply_streak: 0,
@@ -735,6 +742,35 @@ mod tests {
         input.current_signature = Some("same");
         let result = evaluate_goal_continuation(&input);
         assert_eq!(result, GoalContinuationVerdict::Deny(DenyReason::Stale));
+    }
+    /// senpi ea2d418a8d (#10156): a first tool turn only seeds the progress guard, so the signature alone
+    /// cannot call it stale on the paths that compare it.
+    #[test]
+    fn a_new_tool_effect_is_not_stale_on_immediate_or_user_grace() {
+        let goal = goal();
+        for path in [
+            GoalContinuationPath::Immediate,
+            GoalContinuationPath::UserGrace,
+        ] {
+            let mut input = input(&goal);
+            input.path = path;
+            input.last_continuation_signature = Some("goal-1:1/2:abc123");
+            input.current_signature = Some("goal-1:1/2:abc123");
+            input.new_tool_effect = true;
+            assert!(
+                matches!(
+                    evaluate_goal_continuation(&input),
+                    GoalContinuationVerdict::Continue { .. }
+                ),
+                "{path:?}"
+            );
+            input.new_tool_effect = false;
+            assert_eq!(
+                evaluate_goal_continuation(&input),
+                GoalContinuationVerdict::Deny(DenyReason::Stale),
+                "{path:?}"
+            );
+        }
     }
     #[test]
     fn normalized_hash_ignores_case_and_spacing() {
