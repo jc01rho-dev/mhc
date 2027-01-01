@@ -331,9 +331,43 @@ async fn acceptance_01_chain_runs_in_order() {
         .expect("snapshot");
     assert_eq!(snapshot.graph.waves.len(), 3);
     assert_eq!(
-        h.scheduler.store().read_result(&run, "c").as_deref(),
+        h.scheduler.store().read_result(&run, "c").ok().as_deref(),
         Some(format!("result of {}", c.task).as_str())
     );
+}
+
+/// A run stored under earlier limits is still found by its definition when the current limits
+/// would reject it; any other definition is refused.
+#[tokio::test]
+async fn identical_definition_stored_under_earlier_limits_is_reused() {
+    let mut h = harness();
+    let definition = def("old", vec![node("a", &[]), node("b", &[])]);
+    let out = h
+        .scheduler
+        .start(&h.caller, definition.clone())
+        .expect("start");
+    h.next_start().await;
+    h.next_start().await;
+    h.scheduler.shutdown();
+    let tight = DagSettings {
+        max_prompt_bytes: 1,
+        ..DagSettings::default()
+    };
+    let successor = scheduler_at(h.dir.path(), &h.exec, tight);
+    let again = successor
+        .start(&h.caller, definition.clone())
+        .expect("reused");
+    assert!(again.reused);
+    assert_eq!(again.run.run_id, out.run.run_id);
+    h.no_pending_start();
+    let mut changed = definition.clone();
+    changed.nodes[0].prompt = "a much longer prompt".into();
+    let refused = successor.start(&h.caller, changed).expect_err("refused");
+    assert_eq!(refused.code, "invalid_definition");
+    let mut other = definition;
+    other.key = "new".into();
+    let refused = successor.start(&h.caller, other).expect_err("new");
+    assert_eq!(refused.code, "invalid_definition");
 }
 
 #[tokio::test]
@@ -1186,6 +1220,357 @@ async fn acceptance_17_skills_prepended_once() {
     let record = h.scheduler.store().load(&out.run.run_id).expect("record");
     assert!(record.nodes["a"].prompt.contains("Use short names."));
     assert!(!record.nodes["a"].prompt.contains("Changed."));
+}
+
+/// Skill text can contain `{{...}}`; only the node's own prompt is rendered, so placeholders
+/// in a skill stay literal.
+#[tokio::test]
+async fn skill_text_placeholders_are_not_substituted() {
+    let mut h = harness();
+    let skill_dir = h.dir.path().join("skills").join("style");
+    std::fs::create_dir_all(&skill_dir).expect("mkdir");
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: style\n---\nKeep {{a}} as written.",
+    )
+    .expect("write");
+    let mut b = node("b", &["a"]);
+    b.prompt = "use {{a}}".into();
+    b.load_skills = vec!["style".into()];
+    h.scheduler
+        .start(&h.caller, def("skillref", vec![node("a", &[]), b]))
+        .expect("start");
+    let a = h.next_start().await;
+    h.exec.complete(&a.task);
+    let b = h.next_start().await;
+    assert!(b.prompt.contains("Keep {{a}} as written."), "{}", b.prompt);
+    assert!(
+        b.prompt.ends_with(&format!("\nuse result of {}", a.task)),
+        "{}",
+        b.prompt
+    );
+}
+
+/// A record whose stored prompt does not start with its skill prefix still renders only the
+/// definition's prompt: the prefix is prepended as stored and skill text never becomes the body.
+#[tokio::test]
+async fn a_record_without_its_skill_prefix_renders_the_definition_prompt() {
+    let mut h = harness();
+    let skill_dir = h.dir.path().join("skills").join("style");
+    std::fs::create_dir_all(&skill_dir).expect("mkdir");
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: style\n---\nSkill text with {{a}}.",
+    )
+    .expect("write");
+    let mut b = node("b", &["a"]);
+    b.prompt = "use {{a}}".into();
+    b.load_skills = vec!["style".into()];
+    let out = h
+        .scheduler
+        .start(&h.caller, def("mismatch", vec![node("a", &[]), b]))
+        .expect("start");
+    let run = out.run.run_id.clone();
+    let first = h.next_start().await;
+    h.scheduler.shutdown();
+    let mut record = h.scheduler.store().load(&run).expect("record");
+    record.nodes.get_mut("b").expect("node b").skill_prefix = "Stored prefix.\n".into();
+    h.scheduler.store().save(&record).expect("save");
+    h.scheduler = scheduler_at(h.dir.path(), &h.exec, DagSettings::default());
+    h.events = h.scheduler.subscribe();
+    h.scheduler.recover(&h.caller.session_id);
+    h.exec.complete(&first.task);
+    let b = h.next_start().await;
+    assert_eq!(b.node, "b");
+    assert!(b.prompt.starts_with("Stored prefix.\n"), "{}", b.prompt);
+    assert!(!b.prompt.contains("Skill text with {{a}}."), "{}", b.prompt);
+    assert!(
+        b.prompt
+            .ends_with(&format!("\nuse result of {}", first.task)),
+        "{}",
+        b.prompt
+    );
+}
+
+/// Issue #35: the child gets the output; key reuse still sees the definition as submitted.
+#[tokio::test]
+async fn dependent_child_receives_upstream_output_and_stored_prompt_keeps_placeholder() {
+    let mut h = harness();
+    let mut b = node("b", &["a"]);
+    b.prompt = "join {{a}} {{ template }}".into();
+    let definition = def("handoff", vec![node("a", &[]), b]);
+    let out = h
+        .scheduler
+        .start(&h.caller, definition.clone())
+        .expect("start");
+    let run = out.run.run_id.clone();
+    let a = h.next_start().await;
+    assert_eq!(a.prompt, "do a");
+    h.exec.complete(&a.task);
+    let b = h.next_start().await;
+    assert!(
+        b.prompt
+            .ends_with(&format!("\njoin result of {} {{{{ template }}}}", a.task)),
+        "{}",
+        b.prompt
+    );
+    let path = h.scheduler.store().result_path(&run, "a");
+    assert!(b.prompt.contains(&path.display().to_string()));
+    let record = h.scheduler.store().load(&run).expect("record");
+    assert_eq!(record.nodes["b"].prompt, "join {{a}} {{ template }}");
+    assert_eq!(record.definition, definition);
+    let again = h.scheduler.start(&h.caller, definition).expect("reuse");
+    assert!(again.reused);
+    assert_eq!(again.run.run_id, run);
+}
+
+/// Issue #35: recovery, retry and amend each hand over the upstream output of that moment.
+#[tokio::test]
+async fn recovered_retried_and_amended_dependents_get_the_current_output() {
+    let mut h = harness();
+    let mut b = node("b", &["a"]);
+    b.prompt = "join {{a}}".into();
+    let mut definition = def("again", vec![node("a", &[]), b]);
+    let out = h
+        .scheduler
+        .start(&h.caller, definition.clone())
+        .expect("start");
+    let run = out.run.run_id.clone();
+    let first = h.next_start().await;
+    // The owning process "dies" before `b` is dispatched.
+    h.scheduler.shutdown();
+    h.scheduler = scheduler_at(h.dir.path(), &h.exec, DagSettings::default());
+    h.events = h.scheduler.subscribe();
+    h.scheduler.recover(&h.caller.session_id);
+    h.exec.complete(&first.task);
+    let joined = format!("\njoin result of {}", first.task);
+    let b = h.next_start().await;
+    assert!(b.prompt.ends_with(&joined), "{}", b.prompt);
+    h.exec.finish(
+        &b.task,
+        ChildOutcome::Failed {
+            message: "boom".into(),
+            infrastructure: false,
+        },
+    );
+    assert_eq!(h.settled(&run).await, RunStatus::Failed);
+
+    let retried = h.tool(json!({"action": "retry", "run_id": run})).await;
+    assert!(!retried.is_error, "{}", retried.text);
+    let b = h.next_start().await;
+    assert_eq!((b.node.as_str(), b.attempt), ("b", 2));
+    assert!(b.prompt.ends_with(&joined), "{}", b.prompt);
+    h.exec.complete(&b.task);
+    assert_eq!(h.settled(&run).await, RunStatus::Completed);
+
+    definition.nodes[0].prompt = "do a differently".into();
+    let amended = h
+        .tool(json!({"action": "amend", "run_id": run, "definition": definition}))
+        .await;
+    assert!(!amended.is_error, "{}", amended.text);
+    let second = h.next_start().await;
+    assert_eq!(second.node, "a");
+    h.exec.complete(&second.task);
+    let b = h.next_start().await;
+    assert!(
+        b.prompt
+            .ends_with(&format!("\njoin result of {}", second.task)),
+        "{}",
+        b.prompt
+    );
+}
+
+#[tokio::test]
+async fn dependent_is_not_started_without_a_readable_upstream_result() {
+    let mut h = harness();
+    let out = h
+        .scheduler
+        .start(
+            &h.caller,
+            def("lost", vec![node("a", &[]), node("b", &["a"])]),
+        )
+        .expect("start");
+    let run = out.run.run_id.clone();
+    let a = h.next_start().await;
+    h.exec.complete(&a.task);
+    let b = h.next_start().await;
+    h.exec.finish(
+        &b.task,
+        ChildOutcome::Failed {
+            message: "boom".into(),
+            infrastructure: false,
+        },
+    );
+    h.settled(&run).await;
+    std::fs::remove_file(h.scheduler.store().result_path(&run, "a")).expect("remove");
+    h.tool(json!({"action": "retry", "run_id": run})).await;
+    h.no_pending_start();
+    let record = h.scheduler.store().load(&run).expect("record");
+    assert_eq!(record.status, RunStatus::Failed);
+    let error = record.nodes["b"].error.as_ref().expect("error");
+    assert_eq!(error.code, "start_failed");
+    let cause = h
+        .scheduler
+        .store()
+        .read_result(&run, "a")
+        .expect_err("gone");
+    assert!(error.message.contains(&cause.to_string()));
+}
+
+#[tokio::test]
+async fn placeholder_naming_an_undeclared_node_is_rejected_at_start() {
+    let h = harness();
+    let mut b = node("b", &[]);
+    b.prompt = "join {{a}} {{ template }}".into();
+    let definition = def("undeclared", vec![node("a", &[]), b]);
+    let error = h
+        .scheduler
+        .start(&h.caller, definition.clone())
+        .expect_err("rejected");
+    assert_eq!(error.code, "invalid_definition");
+    assert_eq!(error.errors.len(), 1);
+    assert_eq!(error.errors[0].code, "undeclared_dependency_reference");
+    assert_eq!(error.node_ids, ["b"]);
+    assert!(h.scheduler.list(&h.caller.session_id).is_empty());
+    // The model sees only the text: it carries the problem, not just a count.
+    let outcome = h
+        .tool(json!({"action": "start", "definition": definition}))
+        .await;
+    assert_eq!(outcome.code(), Some("invalid_definition"));
+    assert!(outcome.text.contains(&error.errors[0].message));
+}
+
+#[tokio::test]
+async fn retry_prompt_naming_an_undeclared_node_changes_nothing() {
+    let mut h = harness();
+    let run = failed_run(&mut h).await;
+    let before = h.scheduler.store().load(&run).expect("record");
+    let outcome = h
+        .tool(json!({"action": "retry", "run_id": run, "node_id": "b", "prompt": "use {{c}}"}))
+        .await;
+    assert_eq!(outcome.code(), Some("invalid_definition"));
+    h.no_pending_start();
+    assert_eq!(h.scheduler.store().load(&run).expect("record"), before);
+}
+
+/// Issue #35: a child that ends by saying it did nothing is still `completed`, so what it said
+/// has to be in the text the parent reads, whichever way the parent waits.
+#[tokio::test]
+async fn settled_run_text_carries_node_outputs() {
+    let mut h = harness();
+    let out = h
+        .scheduler
+        .start(&h.caller, def("said", vec![node("a", &[])]))
+        .expect("start");
+    let run = out.run.run_id.clone();
+    let a = h.next_start().await;
+    let (notifier, mut notices) = collector();
+    let wait = json!({"action": "wait", "run_id": run});
+    let detached = tool::run(&h.scheduler, &h.caller, &wait, Some(notifier)).await;
+    assert_eq!(detached.details["kind"], "detached");
+    let said = "The placeholders were never filled in; nothing was written.";
+    h.exec.finish(
+        &a.task,
+        ChildOutcome::Completed {
+            output: said.into(),
+        },
+    );
+    let notice = tokio::time::timeout(LIMIT, async {
+        loop {
+            let (text, details) = notices.recv().await.expect("open");
+            if details["kind"] == "run_settled" {
+                return text;
+            }
+        }
+    })
+    .await
+    .expect("run notice");
+    assert!(notice.contains(said), "{notice}");
+    let settled = h.tool(wait).await;
+    assert_eq!(settled.details["kind"], "waited");
+    assert!(settled.text.contains(said), "{}", settled.text);
+    let blocking = h
+        .tool(json!({"action": "wait", "run_id": run, "detach": false}))
+        .await;
+    assert!(blocking.text.contains(said), "{}", blocking.text);
+}
+
+/// Issue #35: a large skill and many dependencies reach the child whole, with bounded framing.
+#[tokio::test]
+async fn large_skill_and_63_dependencies_keep_the_prompt_bounded() {
+    let mut h = harness();
+    let skill_dir = h.dir.path().join("skills").join("big");
+    std::fs::create_dir_all(&skill_dir).expect("mkdir");
+    let skill = "s".repeat(26_000);
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        format!("---\nname: big\n---\n{skill}"),
+    )
+    .expect("write");
+    let ids: Vec<String> = (0..63).map(|i| format!("n{i}")).collect();
+    let deps: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let mut nodes: Vec<WorkflowNode> = deps.iter().map(|id| node(id, &[])).collect();
+    let mut join = node("join", &deps);
+    join.load_skills = vec!["big".into()];
+    nodes.push(join);
+    let out = h
+        .scheduler
+        .start(&h.caller, def("wide", nodes))
+        .expect("start");
+    for _ in 0..63 {
+        let started = h.next_start().await;
+        h.exec.finish(
+            &started.task,
+            ChildOutcome::Completed {
+                output: "o".repeat(20_000),
+            },
+        );
+    }
+    let join = h.next_start().await;
+    assert_eq!(join.node, "join");
+    assert!(join.prompt.contains(&skill));
+    assert!(join.prompt.ends_with("do join"));
+    let store = h.scheduler.store();
+    let path = store.result_path(&out.run.run_id, "n62");
+    // The skill, the output bound, and per dependency its path twice and some framing.
+    let bound =
+        27_000 + maho_workflow::handoff::INLINE_BYTES + 63 * (2 * path.as_os_str().len() + 300);
+    assert!(join.prompt.len() <= bound, "{}", join.prompt.len());
+}
+
+/// A run stored before undeclared placeholders were rejected is still found by its definition;
+/// any other definition with one is refused.
+#[tokio::test]
+async fn identical_definition_stored_under_earlier_rules_is_reused() {
+    let mut h = harness();
+    let mut definition = def("old", vec![node("a", &[]), node("b", &[])]);
+    let out = h
+        .scheduler
+        .start(&h.caller, definition.clone())
+        .expect("start");
+    h.next_start().await;
+    h.next_start().await;
+    h.scheduler.shutdown();
+    definition.nodes[1].prompt = "use {{a}}".into();
+    let mut record = h.scheduler.store().load(&out.run.run_id).expect("record");
+    record.fingerprint = maho_workflow::definition::fingerprint(&definition);
+    record.definition = definition.clone();
+    h.scheduler.store().save(&record).expect("seed");
+    let successor = scheduler_at(h.dir.path(), &h.exec, DagSettings::default());
+    let again = successor
+        .start(&h.caller, definition.clone())
+        .expect("reused");
+    assert!(again.reused);
+    assert_eq!(again.run.run_id, out.run.run_id);
+    h.no_pending_start();
+    definition.nodes[1].prompt = "now use {{a}}".into();
+    let changed = successor
+        .start(&h.caller, definition.clone())
+        .expect_err("changed");
+    assert_eq!(changed.code, "invalid_definition");
+    definition.key = "new".into();
+    let new = successor.start(&h.caller, definition).expect_err("new");
+    assert_eq!(new.code, "invalid_definition");
 }
 
 #[tokio::test]

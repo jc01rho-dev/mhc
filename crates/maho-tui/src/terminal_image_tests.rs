@@ -427,3 +427,23 @@ fn native_kitty_placeholders_follow_term_program_version_and_term_program() {
     assert_eq!(caps.images, Some(ImageProtocol::Kitty));
     assert_eq!(caps.kitty_unicode_placeholders, None);
 }
+
+/// senpi 896876b0e5: a PNG's dimensions come from its header alone, so a screenshot's whole base64 is never
+/// decoded for them.
+#[test]
+fn png_dimensions_are_read_from_the_header_alone() {
+    // PNG signature, IHDR length and type, 1280x720, bit depth, color type and compression (27 bytes, no padding).
+    let header = "iVBORw0KGgoAAAANSUhEUgAABQAAAALQCAYA";
+    assert_eq!(
+        get_png_dimensions(&format!("{header}{}", "A".repeat(4 * 1024 * 1024))),
+        Some(ImageDimensions {
+            width_px: 1280,
+            height_px: 720
+        })
+    );
+    assert_eq!(
+        get_png_dimensions("iVBORw0KGgo="),
+        None,
+        "a header shorter than 24 bytes names no size"
+    );
+}
