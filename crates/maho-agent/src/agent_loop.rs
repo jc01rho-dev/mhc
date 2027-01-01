@@ -1066,7 +1066,7 @@ impl<'a> ResponseOpenGuard<'a> {
         if !self.closed.swap(true, Ordering::SeqCst)
             && let Some(callback) = self.callback
         {
-            callback(None);
+            let _ = callback(None);
         }
     }
 }
@@ -1137,7 +1137,7 @@ async fn stream_assistant_response(
     // run it belongs to goes on.
     let response_end_state: Arc<Mutex<ResponseEndState>> = Arc::default();
     let response_open_guard = ResponseOpenGuard::new(&config.on_response_open);
-    if let Some(on_response_open) = config.on_response_open.as_ref() {
+    let response_id = if let Some(on_response_open) = config.on_response_open.as_ref() {
         let controller = request_abort_controller.clone();
         let state = Arc::clone(&response_end_state);
         let tool_results = Arc::clone(&provider_tool_results);
@@ -1161,8 +1161,10 @@ async fn stream_assistant_response(
             }
             controller.abort(Some(ResponseEndedError.into_abort_reason()));
             true
-        })));
-    }
+        })))
+    } else {
+        None
+    };
 
     let silence_watch: Arc<Mutex<Option<crate::transport_silence::TransportSilenceWatch>>> =
         Arc::new(Mutex::new(None));
@@ -1322,6 +1324,9 @@ async fn stream_assistant_response(
                     }
                     let captured = match record {
                         AssistantRecord::Progress(progress) => {
+                            if response_was_ended(&request_abort_controller.signal()) {
+                                return Err(AgentStreamError::ResponseEnded);
+                            }
                             if let Some(sink) = &sink {
                                 sink(progress).await;
                             }
@@ -1356,6 +1361,9 @@ async fn stream_assistant_response(
                         if response_was_ended(&request_abort_controller.signal()) {
                             return Err(AgentStreamError::ResponseEnded);
                         }
+                        // The response is final once its terminal event is in: a verdict arriving while
+                        // the final message settles answers `false`.
+                        response_open_guard.close();
                         let final_message = settle_stop_reason(
                             normalize_terminal_assistant_message(result().await?, terminal),
                         );
@@ -1393,6 +1401,9 @@ async fn stream_assistant_response(
                                 ),
                             )
                             .await;
+                            if response_was_ended(&request_abort_controller.signal()) {
+                                return Err(AgentStreamError::ResponseEnded);
+                            }
                         }
                         AssistantMessageEvent::ThinkingStart {
                             content_index,
@@ -1413,16 +1424,18 @@ async fn stream_assistant_response(
                                     started_at,
                                     ended_at,
                                 );
-                                emit_message_update(
+                                if emit_message_update(
                                     emit,
                                     captured_sink,
                                     context,
                                     updated,
                                     &captured,
                                     &response_end_state,
+                                    response_id,
                                 )
-                                .await;
-                                if response_was_ended(&request_abort_controller.signal()) {
+                                .await
+                                    || response_was_ended(&request_abort_controller.signal())
+                                {
                                     return Err(AgentStreamError::ResponseEnded);
                                 }
                                 if stamped {
@@ -1453,16 +1466,18 @@ async fn stream_assistant_response(
                                         timing.ended_at,
                                     );
                                 }
-                                emit_message_update(
+                                if emit_message_update(
                                     emit,
                                     captured_sink,
                                     context,
                                     updated,
                                     &captured,
                                     &response_end_state,
+                                    response_id,
                                 )
-                                .await;
-                                if response_was_ended(&request_abort_controller.signal()) {
+                                .await
+                                    || response_was_ended(&request_abort_controller.signal())
+                                {
                                     return Err(AgentStreamError::ResponseEnded);
                                 }
                             }
@@ -1488,16 +1503,18 @@ async fn stream_assistant_response(
                                         stamped = Some((started_at, ended_at));
                                     }
                                 }
-                                emit_message_update(
+                                if emit_message_update(
                                     emit,
                                     captured_sink,
                                     context,
                                     updated,
                                     &captured,
                                     &response_end_state,
+                                    response_id,
                                 )
-                                .await;
-                                if response_was_ended(&request_abort_controller.signal()) {
+                                .await
+                                    || response_was_ended(&request_abort_controller.signal())
+                                {
                                     return Err(AgentStreamError::ResponseEnded);
                                 }
                                 if let Some((started_at, ended_at)) = stamped {
@@ -1520,16 +1537,18 @@ async fn stream_assistant_response(
                         | AssistantMessageEvent::ToolcallEnd { partial, .. } => {
                             if added_partial {
                                 response_timing.observe(event);
-                                emit_message_update(
+                                if emit_message_update(
                                     emit,
                                     captured_sink,
                                     context,
                                     partial.clone(),
                                     &captured,
                                     &response_end_state,
+                                    response_id,
                                 )
-                                .await;
-                                if response_was_ended(&request_abort_controller.signal()) {
+                                .await
+                                    || response_was_ended(&request_abort_controller.signal())
+                                {
                                     return Err(AgentStreamError::ResponseEnded);
                                 }
                             }
@@ -1809,6 +1828,7 @@ async fn stream_assistant_response(
     }
 }
 
+/// Emits one partial-message update and answers whether this response has already ended (senpi#10148).
 async fn emit_message_update(
     emit: &AgentEventSink,
     captured_sink: Option<&CapturedEventSink>,
@@ -1816,23 +1836,34 @@ async fn emit_message_update(
     updated: AssistantMessage,
     event: &CapturedEvent,
     response_end: &Mutex<ResponseEndState>,
-) {
+    response_id: Option<u64>,
+) -> bool {
     let updated = snapshot_at_push(event, &updated);
     let message = AgentMessage::Llm(Message::Assistant(std::sync::Arc::new(updated)));
-    if let Some(last) = context.messages.last_mut() {
-        *last = message.clone();
-    }
-    // The partial is in place before the update is emitted, so a handler that ends this response sees
-    // any tool call it already holds (senpi#10148).
-    if !lock(response_end).tool_call
-        && message.as_assistant().is_some_and(|assistant| {
-            assistant
-                .content
-                .iter()
-                .any(|block| matches!(block, ContentBlock::ToolCall(_)))
-        })
+    // One lock covers the verdict check and the partial update: once a verdict ended this response, a
+    // late update must not overwrite its reply or mark a tool call. The partial is in place before the
+    // update is emitted, so a handler that ends this response sees any tool call it already holds.
     {
-        lock(response_end).tool_call = true;
+        let mut state = lock(response_end);
+        if state.ended {
+            return true;
+        }
+        if !state.tool_call
+            && message.as_assistant().is_some_and(|assistant| {
+                assistant
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, ContentBlock::ToolCall(_)))
+            })
+        {
+            state.tool_call = true;
+        }
+        if let Some(last) = context.messages.last_mut() {
+            *last = message.clone();
+        }
+    }
+    if lock(response_end).ended {
+        return true;
     }
     send_captured(
         emit,
@@ -1842,11 +1873,13 @@ async fn emit_message_update(
             AgentEvent::MessageUpdate {
                 message,
                 assistant_message_event: event.value.clone(),
+                response_id,
             },
             None,
         ),
     )
     .await;
+    lock(response_end).ended
 }
 
 /// Agent-stamped thinking timing, stamped after provider capture: it amends this event's seed or

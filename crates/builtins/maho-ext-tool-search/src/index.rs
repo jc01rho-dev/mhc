@@ -57,14 +57,13 @@ impl ToolSearchExtension {
         // `pi.getToolSearchCatalog()` from a synchronous read-only snapshot, so a reader never waits on the
         // service's async lock and holds no strong reference back to the runtime.
         let catalog_snapshot = handles.catalog_snapshot;
-        let catalog_actions = self.actions.clone();
         api.runtime
-            .bind_tool_search_catalog(std::sync::Arc::new(move || {
+            .bind_tool_search_catalog(std::sync::Arc::new(move |actions| {
                 let snapshot = catalog_snapshot
                     .read()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .clone();
-                crate::service::catalog_documents(&snapshot, catalog_actions.as_ref())
+                crate::service::catalog_documents(&snapshot, actions)
                     .into_iter()
                     .map(tool_search_catalog_entry)
                     .collect()
@@ -717,6 +716,7 @@ mod tests {
         );
         api.runtime
             .bind_session_actions(std::sync::Arc::new(SessionActions::default()));
+        api.runtime.bind(std::sync::Arc::new(LazyActions));
         let service = crate::service::ToolSearchService::new(
             api.runtime.clone(),
             std::sync::Arc::new(LazyActions),
@@ -838,5 +838,29 @@ mod tests {
         assert!(api.get_tool_search_catalog().expect("catalog").is_empty());
         api.runtime.invalidate("retired");
         assert!(api.get_tool_search_catalog().is_err());
+    }
+    /// senpi#9784: `peekCatalog` reflects the MCP feed until `begin_session` clears it.
+    #[test]
+    fn peek_catalog_lists_mcp_documents_until_begin_session_clears_them() {
+        let runtime = maho_ext_api::ExtensionRuntime::default();
+        runtime.bind_session_actions(std::sync::Arc::new(SessionActions::default()));
+        let mut service =
+            crate::service::ToolSearchService::new(runtime, std::sync::Arc::new(EmptyActions));
+        service
+            .feed(
+                vec![document(ToolSearchSource::Mcp)],
+                std::sync::Arc::new(|_| Ok(())),
+            )
+            .expect("feed");
+        assert_eq!(
+            service
+                .peek_catalog()
+                .iter()
+                .map(|doc| doc.name.clone())
+                .collect::<Vec<_>>(),
+            vec!["read".to_owned()]
+        );
+        service.begin_session().expect("begin session");
+        assert!(service.peek_catalog().is_empty());
     }
 }

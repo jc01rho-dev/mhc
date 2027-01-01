@@ -7871,10 +7871,10 @@ impl AgentSession {
     ) {
         use maho_agent::types::AgentEvent;
         use maho_ext_api::{EventKind, ExtensionEvent};
-        // senpi `_updateResponseIds` (senpi#10148): the response this update came from, read before any await so
-        // `ctx.endResponse()` answers a verdict about it and not about the response after it.
+        // senpi `_updateResponseIds` (senpi#10148): the response this update came from, captured when the
+        // event was emitted so a late subscriber still answers a verdict about that response.
         let response_id = match event {
-            AgentEvent::MessageUpdate { .. } => self.agent.response_id(),
+            AgentEvent::MessageUpdate { response_id, .. } => *response_id,
             _ => None,
         };
         if matches!(event, AgentEvent::AgentEnd { .. }) {
@@ -7925,6 +7925,7 @@ impl AgentSession {
             AgentEvent::MessageUpdate {
                 message,
                 assistant_message_event,
+                ..
             } => ExtensionEvent::MessageUpdate {
                 message: message.clone(),
                 assistant_message_event: extension_assistant_message_event(assistant_message_event),

@@ -1287,6 +1287,7 @@ fn a_key_typed_while_an_answer_streams_does_not_replay_the_scrollback() {
                 delta: String::new(),
                 partial,
             },
+            response_id: None,
         });
     };
     let mut terminal = ScreenTerminal {
@@ -1385,6 +1386,7 @@ fn streamed_updates_draw_each_text_segment_once_on_its_side_of_the_tool_cards() 
                 delta: String::new(),
                 partial,
             },
+            response_id: None,
         });
 
         let lines = mode.render(80).join("\n");
@@ -1431,6 +1433,7 @@ fn streamed_tool_arguments_finish_with_exact_parsed_arguments() {
             delta: "{\"value\":\"partial".into(),
             partial: message.as_assistant().expect("assistant").clone(),
         },
+        response_id: None,
     });
     mode.handle_event(&AgentEvent::MessageEnd { message });
     mode.tick(1000.0);
@@ -1558,6 +1561,7 @@ async fn smooth_reveal_ticks_show_buffered_text_and_final_event_flushes_it() {
             delta: "paced-reply".into(),
             partial: assistant,
         },
+        response_id: None,
     });
     for frame in 100..200 {
         mode.tick(f64::from(frame) * 100.0);

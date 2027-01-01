@@ -751,6 +751,11 @@ pub enum AgentEvent {
     MessageUpdate {
         message: AgentMessage,
         assistant_message_event: maho_ai::types::AssistantMessageEvent,
+        /// The response this update belongs to (senpi#10148), captured when the event is created so a
+        /// subscriber that receives it late still answers a verdict about that response. Internal only:
+        /// the wire shape is unchanged.
+        #[serde(skip)]
+        response_id: Option<u64>,
     },
     MessageEnd {
         message: AgentMessage,

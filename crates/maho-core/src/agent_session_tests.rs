@@ -23802,6 +23802,7 @@ fn a_typed_assistant_stream_keeps_one_recovery_carrier() {
                 reason: maho_ai::types::DoneReason::Stop,
                 message: partial,
             },
+            response_id: None,
         })
         .expect("update carries the start carrier");
     let end = session
@@ -40575,8 +40576,20 @@ async fn extension_end_response_ends_the_streamed_reply_from_message_update() {
     use maho_ai::types::{AssistantMessageEvent, ContentBlock, StopReason};
     use maho_ext_api::{EventKind, EventResult};
     let session = retry_session(Vec::new(), 0);
-    session.agent.set_stream_function(Arc::new(|_, _, _| {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let call_count = calls.clone();
+    session.agent.set_stream_function(Arc::new(move |_, _, _| {
         let stream = maho_ai::utils::event_stream::create_assistant_message_event_stream();
+        if call_count.fetch_add(1, Ordering::SeqCst) > 0 {
+            stream.push(AssistantMessageEvent::Done {
+                reason: maho_ai::types::DoneReason::Stop,
+                message: maho_ai::providers::faux::faux_assistant_message(
+                    "second answer",
+                    Default::default(),
+                ),
+            });
+            return stream;
+        }
         let mut partial = maho_ai::providers::faux::faux_assistant_message("", Default::default());
         partial.stop_reason = StopReason::Pending;
         stream.push(AssistantMessageEvent::Start {
@@ -40590,12 +40603,24 @@ async fn extension_end_response_ends_the_streamed_reply_from_message_update() {
             delta: "answer".into(),
             partial: partial.clone(),
         });
+        if let Some(ContentBlock::Text(text)) = partial.content.first_mut() {
+            text.text = "answer leak".into();
+        }
+        stream.push(AssistantMessageEvent::TextDelta {
+            content_index: 0,
+            delta: " leak".into(),
+            partial: partial.clone(),
+        });
         stream.push(AssistantMessageEvent::Done {
             reason: maho_ai::types::DoneReason::Stop,
-            message: maho_ai::providers::faux::faux_assistant_message("answer", Default::default()),
+            message: maho_ai::providers::faux::faux_assistant_message(
+                "answer leak",
+                Default::default(),
+            ),
         });
         stream
     }));
+    let agent = session.agent.clone();
     let results: Arc<Mutex<Vec<(&'static str, bool)>>> = Arc::new(Mutex::new(Vec::new()));
     let mut extension = maho_ext_api::LoadedExtension::new(
         "<inline:end-response>",
@@ -40618,11 +40643,13 @@ async fn extension_end_response_ends_the_streamed_reply_from_message_update() {
         })],
     );
     let seen = results.clone();
+    let update_agent = agent.clone();
     extension.handlers.insert(
         EventKind::MessageUpdate,
         vec![Arc::new(move |_, ctx| {
             let seen = seen.clone();
             let ctx = ctx.clone();
+            let update_agent = update_agent.clone();
             Box::pin(async move {
                 let spawned_ctx = ctx.clone();
                 let spawned = tokio::spawn(async move { spawned_ctx.end_response() })
@@ -40634,6 +40661,18 @@ async fn extension_end_response_ends_the_streamed_reply_from_message_update() {
                     .push(("spawned", spawned));
                 ctx.check_reload_veto().await.expect("reload veto");
                 let ended = ctx.end_response().expect("end_response");
+                if ended {
+                    update_agent.follow_up(AgentMessage::Llm(maho_ai::types::Message::User(
+                        maho_ai::types::UserMessage {
+                            client_message_id: None,
+                            client_turn_id: None,
+                            content: maho_ai::types::UserContent::Text("next".into()),
+                            timestamp: 1,
+                            details: None,
+                            prompt_cache_breakpoint: None,
+                        },
+                    )));
+                }
                 seen.lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .push(("message_update", ended));
@@ -40704,17 +40743,25 @@ async fn extension_end_response_ends_the_streamed_reply_from_message_update() {
     assert_eq!(ended("nested_reload_veto"), Some(false), "{results:?}");
     assert_eq!(ended("message_update"), Some(true), "{results:?}");
     assert_eq!(ended("agent_end"), Some(false), "{results:?}");
-    let assistant = session
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "the follow-up runs");
+    let replies: Vec<(StopReason, String)> = session
         .messages()
         .iter()
         .filter_map(AgentMessage::as_assistant)
-        .last()
-        .cloned()
-        .expect("assistant reply");
-    assert_eq!(assistant.stop_reason, StopReason::Stop);
+        .map(|message| {
+            (
+                message.stop_reason,
+                maho_ai::utils::text::content_text(&message.content, ""),
+            )
+        })
+        .collect();
     assert_eq!(
-        maho_ai::utils::text::content_text(&assistant.content, ""),
-        "answer"
+        replies,
+        vec![
+            (StopReason::Stop, "answer".to_owned()),
+            (StopReason::Stop, "second answer".to_owned()),
+        ],
+        "the buffered leak delta is cut and the run continues with the follow-up"
     );
     session.dispose().await;
 }

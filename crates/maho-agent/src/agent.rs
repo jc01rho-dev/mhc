@@ -1478,13 +1478,20 @@ impl Agent {
             let agent = Arc::downgrade(&self.inner);
             config.on_response_open = Some(Arc::new(move |end| {
                 let Some(inner) = agent.upgrade() else {
-                    return;
+                    return None;
                 };
                 let mut open = lock(&inner.open_response);
-                *open = end.map(|end| OpenResponse {
-                    id: NEXT_RESPONSE_ID.fetch_add(1, Ordering::SeqCst) + 1,
-                    end,
-                });
+                match end {
+                    Some(end) => {
+                        let id = NEXT_RESPONSE_ID.fetch_add(1, Ordering::SeqCst) + 1;
+                        *open = Some(OpenResponse { id, end });
+                        Some(id)
+                    }
+                    None => {
+                        *open = None;
+                        None
+                    }
+                }
             }));
         }
         if config.internal_progress_sink.is_some() {

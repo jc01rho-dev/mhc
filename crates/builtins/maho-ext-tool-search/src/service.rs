@@ -357,7 +357,7 @@ impl ToolSearchService {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        catalog_documents(&snapshot, self.actions.as_ref())
+        catalog_documents(&snapshot, Some(self.actions.as_ref()))
     }
     fn refresh_extension_docs(&mut self) -> Result<(), ExtensionFailure> {
         let docs = extension_documents(self.actions.get_all_tools()?);
@@ -401,14 +401,14 @@ impl ToolSearchService {
 /// the runtime lists now (a pre-bind runtime keeps the docs the snapshot already holds).
 pub fn catalog_documents(
     snapshot: &CatalogSnapshot,
-    actions: &dyn ExtensionActions,
+    actions: Option<&dyn ExtensionActions>,
 ) -> Vec<ToolSearchDocument> {
     if snapshot.disposed {
         return Vec::new();
     }
-    let extension_docs = match actions.get_all_tools() {
-        Ok(tools) => extension_documents(tools),
-        Err(_) => snapshot.extension_docs.clone(),
+    let extension_docs = match actions.map(|actions| actions.get_all_tools()) {
+        Some(Ok(tools)) => extension_documents(tools),
+        _ => snapshot.extension_docs.clone(),
     };
     snapshot
         .mcp_docs

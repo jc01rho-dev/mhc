@@ -172,6 +172,7 @@ async fn serve(
             update @ maho_ext_api::AgentEvent::MessageUpdate {
                 message,
                 assistant_message_event,
+                ..
             },
         ) = event
             && let Some(mut record) =
