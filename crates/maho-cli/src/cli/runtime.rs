@@ -149,7 +149,7 @@ pub fn start_usage_polling(agent_dir: &str, report: Arc<dyn Fn(String) + Send + 
         }),
         list_unaskable: Some(Arc::new(move || {
             let sources = unaskable_sources.clone();
-            Box::pin(async move { Ok(list_unaskable_accounts(&sources).await) })
+            Box::pin(async move { list_unaskable_accounts(&sources).await })
         })),
     });
 }

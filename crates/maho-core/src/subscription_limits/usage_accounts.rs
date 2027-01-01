@@ -172,19 +172,21 @@ pub struct UnaskableAccount {
 }
 
 /// The stored accounts `list_poll_accounts` leaves out, each with the reason (senpi `listUnaskableAccounts`).
-pub async fn list_unaskable_accounts(sources: &AccountSources) -> Vec<UnaskableAccount> {
+/// A store that cannot be read is an error, not an empty list, so the readings report `accounts_unreadable`
+/// instead of claiming every account is finished.
+pub async fn list_unaskable_accounts(
+    sources: &AccountSources,
+) -> Result<Vec<UnaskableAccount>, String> {
     let claude = sources
         .store
         .read("anthropic-subscription", None)
         .await
-        .ok()
-        .flatten();
+        .map_err(|error| error.to_string())?;
     let chatgpt = sources
         .store
         .read("chatgpt-subscription", None)
         .await
-        .ok()
-        .flatten();
+        .map_err(|error| error.to_string())?;
     let mut unaskable = Vec::new();
     if let Some(Credential::OAuth(credential)) = &claude
         && let Some(accounts) = credential.extra.get("accounts").and_then(Value::as_array)
@@ -237,7 +239,7 @@ pub async fn list_unaskable_accounts(sources: &AccountSources) -> Vec<UnaskableA
             }
         }
     }
-    unaskable
+    Ok(unaskable)
 }
 
 fn claude_accounts(stored: Option<Credential>, sources: &AccountSources) -> Vec<PollAccount> {
@@ -993,7 +995,7 @@ mod tests {
             read_claude_cli_keychain: None,
         };
         assert_eq!(
-            list_unaskable_accounts(&sources).await,
+            list_unaskable_accounts(&sources).await.expect("list"),
             vec![
                 UnaskableAccount {
                     provider: UsageProvider::AnthropicSubscription,
@@ -1022,5 +1024,84 @@ mod tests {
             accounts[0].expired.as_ref().expect("expired check")(),
             "a token past its expiry reports expired"
         );
+    }
+
+    struct UnreadableStore;
+
+    #[async_trait::async_trait]
+    impl CredentialStore for UnreadableStore {
+        async fn read(
+            &self,
+            _provider_id: &str,
+            _options: Option<maho_ai::auth::types::AuthOperationOptions>,
+        ) -> anyhow::Result<Option<Credential>> {
+            Err(anyhow::anyhow!("auth.json unreadable"))
+        }
+
+        async fn list(
+            &self,
+            _options: Option<maho_ai::auth::types::AuthOperationOptions>,
+        ) -> anyhow::Result<Vec<maho_ai::auth::types::CredentialInfo>> {
+            Err(anyhow::anyhow!("auth.json unreadable"))
+        }
+
+        async fn modify(
+            &self,
+            _provider_id: &str,
+            _f: Box<
+                dyn FnOnce(
+                        Option<Credential>,
+                    ) -> Pin<
+                        Box<
+                            dyn std::future::Future<Output = anyhow::Result<Option<Credential>>>
+                                + Send,
+                        >,
+                    > + Send,
+            >,
+            _options: Option<maho_ai::auth::types::AuthOperationOptions>,
+        ) -> anyhow::Result<Option<Credential>> {
+            Err(anyhow::anyhow!("auth.json unreadable"))
+        }
+
+        async fn modify_or_delete(
+            &self,
+            _provider_id: &str,
+            _f: Box<
+                dyn FnOnce(
+                        Option<Credential>,
+                    ) -> Pin<
+                        Box<
+                            dyn std::future::Future<Output = anyhow::Result<Option<Credential>>>
+                                + Send,
+                        >,
+                    > + Send,
+            >,
+            _options: Option<maho_ai::auth::types::AuthOperationOptions>,
+        ) -> anyhow::Result<Option<Credential>> {
+            Err(anyhow::anyhow!("auth.json unreadable"))
+        }
+
+        async fn delete(
+            &self,
+            _provider_id: &str,
+            _options: Option<maho_ai::auth::types::AuthOperationOptions>,
+        ) -> anyhow::Result<()> {
+            Err(anyhow::anyhow!("auth.json unreadable"))
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_credential_store_is_an_error_not_an_empty_list() {
+        let sources = AccountSources {
+            store: Arc::new(UnreadableStore),
+            env: Arc::new(|_| None),
+            now: Arc::new(|| 5_000),
+            agent_dir: None,
+            read_claude_cli_keychain: None,
+        };
+        let error = list_unaskable_accounts(&sources)
+            .await
+            .expect_err("a store read error propagates");
+        assert!(error.contains("auth.json unreadable"));
     }
 }

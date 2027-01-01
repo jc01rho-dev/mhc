@@ -234,10 +234,16 @@ pub enum RpcCommandBody {
         #[serde(rename = "whenIdle", skip_serializing_if = "Option::is_none")]
         when_idle: Option<String>,
         /// senpi#9594: `false` sends the message as it is: no command, skill or template is looked up.
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(
+            rename = "expandPromptTemplates",
+            skip_serializing_if = "Option::is_none"
+        )]
         expand_prompt_templates: Option<bool>,
         /// Templates still expand; a name that no command handles is sent as text instead of being refused.
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(
+            rename = "unknownCommandAsText",
+            skip_serializing_if = "Option::is_none"
+        )]
         unknown_command_as_text: Option<bool>,
     },
     FollowUp {
@@ -253,10 +259,16 @@ pub enum RpcCommandBody {
         #[serde(rename = "whenIdle", skip_serializing_if = "Option::is_none")]
         when_idle: Option<String>,
         /// senpi#9594: `false` sends the message as it is: no command, skill or template is looked up.
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(
+            rename = "expandPromptTemplates",
+            skip_serializing_if = "Option::is_none"
+        )]
         expand_prompt_templates: Option<bool>,
         /// Templates still expand; a name that no command handles is sent as text instead of being refused.
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(
+            rename = "unknownCommandAsText",
+            skip_serializing_if = "Option::is_none"
+        )]
         unknown_command_as_text: Option<bool>,
     },
     HoldInput {

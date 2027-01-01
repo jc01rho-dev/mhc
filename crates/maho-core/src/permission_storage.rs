@@ -323,15 +323,9 @@ pub enum RememberedPermissionRemoval {
     One(RememberedPermission),
 }
 
-/// The project's remembered "Always" rules, each once, in store order. Unlike `load_approved`, which drops what it
-/// cannot read because fewer rules only means more questions, this returns an error: a person must not be shown
-/// "none" for a store that could not be read (senpi#8870).
-pub fn list_remembered_permissions(
-    agent_dir: &Path,
-    project_dir: &Path,
-) -> io::Result<Vec<RememberedPermission>> {
-    let store = approved_store_path(agent_dir, project_dir);
-    match fs::symlink_metadata(&store) {
+/// Whether the store exists, refusing a link or a non-file. `Ok(false)` when no store has been written yet.
+fn remembered_store_present(store: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(store) {
         Ok(metadata) => {
             if metadata.file_type().is_symlink() {
                 return Err(io::Error::new(
@@ -345,11 +339,24 @@ pub fn list_remembered_permissions(
                     "The remembered permissions path is not a file.",
                 ));
             }
-            // Readability is checked like `fs.accessSync(storePath, R_OK)`.
-            fs::File::open(&store)?;
+            Ok(true)
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// The project's remembered "Always" rules, each once, in store order. Unlike `load_approved`, which drops what it
+/// cannot read because fewer rules only means more questions, this returns an error: a person must not be shown
+/// "none" for a store that could not be read (senpi#8870).
+pub fn list_remembered_permissions(
+    agent_dir: &Path,
+    project_dir: &Path,
+) -> io::Result<Vec<RememberedPermission>> {
+    let store = approved_store_path(agent_dir, project_dir);
+    if remembered_store_present(&store)? {
+        // Readability is checked like `fs.accessSync(storePath, R_OK)`.
+        fs::File::open(&store)?;
     }
     let mut unique = Vec::new();
     let mut seen = HashSet::new();
@@ -365,12 +372,21 @@ pub fn list_remembered_permissions(
 }
 
 /// Removes one remembered rule, or all, and returns how many there were. Every open session of the project re-reads
-/// the store on its next decision, so the removed rule asks again there too.
+/// the store on its next decision, so the removed rule asks again there too. The read, the rewrite and the rename
+/// run under the store lock, so a concurrent `append_approved` cannot have its new rules overwritten by the old
+/// snapshot and a withdrawn rule cannot come back.
 pub fn remove_remembered_permissions(
     agent_dir: &Path,
     project_dir: &Path,
     remove: &RememberedPermissionRemoval,
 ) -> io::Result<usize> {
+    let store = approved_store_path(agent_dir, project_dir);
+    if !remembered_store_present(&store)? && !project_dir.join(LEGACY_FILE).exists() {
+        return Ok(0);
+    }
+    fs::create_dir_all(store.parent().expect("store parent"))?;
+    let _lock = StoreLock::acquire(&store)?;
+    // Re-checked under the lock: another process may have replaced the path since the first look.
     let rules = list_remembered_permissions(agent_dir, project_dir)?;
     let kept: Vec<&RememberedPermission> = match remove {
         RememberedPermissionRemoval::All => Vec::new(),
@@ -383,7 +399,6 @@ pub fn remove_remembered_permissions(
         return Ok(0);
     }
     static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-    let store = approved_store_path(agent_dir, project_dir);
     let temp = format!(
         "{}.{}.{}.tmp",
         store.display(),
@@ -392,7 +407,7 @@ pub fn remove_remembered_permissions(
     );
     let write_result = (|| -> io::Result<()> {
         let mut options = fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
+        options.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -524,5 +539,28 @@ mod remembered_permission_tests {
         let error = list_remembered_permissions(agent.path(), project.path())
             .expect_err("a link is refused");
         assert!(error.to_string().contains("is a link"));
+        let error = remove_remembered_permissions(
+            agent.path(),
+            project.path(),
+            &RememberedPermissionRemoval::All,
+        )
+        .expect_err("removal through a link is refused");
+        assert!(error.to_string().contains("is a link"));
+        assert_eq!(fs::read(&target).expect("target untouched"), b"");
+    }
+
+    #[test]
+    fn removing_from_a_project_without_a_store_returns_zero() {
+        let agent = tempfile::tempdir().expect("agent dir");
+        let project = tempfile::tempdir().expect("project dir");
+        let store = approved_store_path(agent.path(), project.path());
+        let removed = remove_remembered_permissions(
+            agent.path(),
+            project.path(),
+            &RememberedPermissionRemoval::All,
+        )
+        .expect("nothing to remove");
+        assert_eq!(removed, 0);
+        assert!(!store.parent().expect("store parent").exists());
     }
 }
