@@ -1,5 +1,7 @@
 //! Port of senpi `websearch/websearch/providers/ecosia.ts` (pin 903b8336).
-use crate::websearch::html_document::{closest, parse_html_document, query_selector, text_content};
+use crate::websearch::html_document::{
+    Document, closest, parse_html_document, query_selector, text_content,
+};
 use crate::websearch::providers::shared::{
     BuildContext, BuiltSearchRequest, FetchedPage, SearchResultItem, append_domain_filters,
     browser_headers, clean_text, collect, external_result_url, result, unique_by_url,
@@ -18,7 +20,11 @@ pub fn detect_challenge(page: &FetchedPage) -> Option<&'static str> {
 }
 
 pub fn normalize_html(html: &str) -> Vec<SearchResultItem> {
-    let document = parse_html_document(html);
+    normalize_document(&parse_html_document(html))
+}
+
+/// Normalizes a results document the caller already parsed.
+pub fn normalize_document(document: &Document) -> Vec<SearchResultItem> {
     let articles = document.select(r#"article[data-test-id="organic-result"]"#);
     unique_by_url(collect(articles.nodes().iter().map(|article| {
         let heading = query_selector(article, r#"[data-test-id="result-title"]"#);
