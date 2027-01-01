@@ -558,6 +558,7 @@ mod tests {
         now.store(1_420_000, Ordering::SeqCst);
         assert!(!sender.is_paused());
 
+        sender.next_cycle();
         sender.pump().await;
         assert_eq!(calls.load(Ordering::SeqCst), 4);
         now.store(1_420_000 + 1_000, Ordering::SeqCst);
