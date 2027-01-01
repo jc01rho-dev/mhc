@@ -554,3 +554,400 @@ out = {
         })
     );
 }
+
+#[test]
+fn js_stopped_receipts_reject_both_bridge_paths_and_forward_the_next_refusal() {
+    let responder = r#"
+        globalThis.__stopCalls = (globalThis.__stopCalls ?? 0) + 1;
+        if (globalThis.__stopCalls === 2) {
+            const refusal = new Error('observe first');
+            refusal.code = 'ControlRequired';
+            refusal.reason = 'needs_observe';
+            throw refusal;
+        }
+        if (globalThis.__stopCalls === 1) {
+            return {
+                stop: { step: 2, effect: 'refused' },
+                report: { effect: 'refused', observation: { untrustedText: true } },
+                observation: { generation: 7 },
+                toolCallId: 'stop-call',
+                reports: [{ effect: 'unverifiable' }, { effect: 'refused' }],
+                auditIds: ['a', 'b'],
+            };
+        }
+        return { stop: { step: 1, effect: 'partial' } };
+    "#;
+    let res = run_js_driver(
+        V3_JS_DRIVER,
+        ComputerV3PreludeAssets::javascript(),
+        r#"
+        const capture = async promise => {
+            try {
+                await promise;
+                return { ok: true };
+            } catch (err) {
+                return {
+                    ok: false,
+                    name: err.name,
+                    message: err.message,
+                    code: err.code ?? null,
+                    reason: err.reason ?? null,
+                    stop: err.stop ?? null,
+                    step: err.step ?? null,
+                    report: err.report ?? null,
+                    observation: err.observation ?? null,
+                    toolCallId: err.toolCallId ?? null,
+                    reports: err.reports ?? null,
+                    auditIds: err.auditIds ?? null,
+                };
+            }
+        };
+        const action = { action: 'type', text: 'hi' };
+        return {
+            batch: await capture(computer.batch([action, action, action, action])),
+            type: await capture(computer.type('third')),
+            click: await capture(computer.window('101').click(1, 2)),
+        };
+        "#,
+        Some(responder),
+    );
+    assert!(res["error"].is_null(), "v3 prelude error: {}", res["error"]);
+    assert_eq!(
+        res["out"],
+        json!({
+            "batch": {
+                "ok": false,
+                "name": "ComputerCellStopped",
+                "message": "Computer cell stopped",
+                "code": "COMPUTER_CELL_STOPPED",
+                "reason": null,
+                "stop": { "step": 2, "effect": "refused" },
+                "step": 2,
+                "report": { "effect": "refused", "observation": { "untrustedText": true } },
+                "observation": { "generation": 7 },
+                "toolCallId": "stop-call",
+                "reports": [{ "effect": "unverifiable" }, { "effect": "refused" }],
+                "auditIds": ["a", "b"],
+            },
+            "type": {
+                "ok": false,
+                "name": "Error",
+                "message": "observe first",
+                "code": "ControlRequired",
+                "reason": "needs_observe",
+                "stop": null,
+                "step": null,
+                "report": null,
+                "observation": null,
+                "toolCallId": null,
+                "reports": null,
+                "auditIds": null,
+            },
+            "click": {
+                "ok": false,
+                "name": "ComputerCellStopped",
+                "message": "Computer cell stopped",
+                "code": "COMPUTER_CELL_STOPPED",
+                "reason": null,
+                "stop": { "step": 1, "effect": "partial" },
+                "step": 1,
+                "report": null,
+                "observation": null,
+                "toolCallId": null,
+                "reports": null,
+                "auditIds": null,
+            },
+        })
+    );
+    let calls = res["calls"].as_array().expect("calls");
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[0]["tool"], "computer_actions");
+    assert_eq!(
+        calls[0]["args"]["actions"]
+            .as_array()
+            .expect("actions")
+            .len(),
+        4
+    );
+    assert_eq!(calls[1]["tool"], "computer");
+    assert_eq!(calls[1]["args"]["chain"][0]["method"], "type");
+    assert_eq!(calls[2]["tool"], "computer");
+    assert_eq!(calls[2]["args"]["chain"][1]["method"], "click");
+}
+
+#[test]
+fn js_stopped_bridge_exposes_only_a_safe_generation() {
+    let responder = r#"
+        return {
+            stop: { step: 1, effect: 'partial' },
+            observation: { generation: 7, selectedText: 'private selection' },
+        };
+    "#;
+    let res = run_js_driver(
+        V3_JS_DRIVER,
+        ComputerV3PreludeAssets::javascript(),
+        r#"
+        const observation = async promise => {
+            try {
+                await promise;
+                return null;
+            } catch (err) {
+                return err.observation;
+            }
+        };
+        return {
+            type: await observation(computer.type('text')),
+            batch: await observation(computer.batch([{ action: 'screenshot' }])),
+        };
+        "#,
+        Some(responder),
+    );
+    assert!(res["error"].is_null(), "v3 prelude error: {}", res["error"]);
+    assert_eq!(
+        res["out"],
+        json!({
+            "type": { "generation": 7 },
+            "batch": { "generation": 7 },
+        })
+    );
+}
+
+#[test]
+fn py_bridge_exposes_stop_and_forwards_the_next_call() {
+    let res = run_python_driver(
+        V3_PYTHON_DRIVER,
+        ComputerV3PreludeAssets::python(),
+        r#"
+stopped = {
+    "stop": {"step": 2, "effect": "refused"},
+    "report": {"effect": "refused", "observation": {"untrustedText": True}},
+    "observation": {"generation": 7},
+    "auditIds": ["a", "b"],
+}
+calls = []
+
+class ControlRequired(Exception):
+    reason = "needs_observe"
+
+class Bridge:
+    def computer_actions(self, data):
+        calls.append(len(data["actions"]))
+        return stopped
+
+    def computer(self, data):
+        method = data["chain"][-1]["method"]
+        calls.append(method)
+        if method == "type":
+            raise ControlRequired()
+        if method == "observe":
+            return {"stop": None, "value": stopped["observation"]}
+        return {"stop": {"step": 1, "effect": "partial"}}
+
+def fields(error):
+    return {
+        "code": error.code,
+        "stop": error.stop,
+        "step": error.step,
+        "report": error.report,
+        "observation": error.observation,
+        "toolCallId": error.toolCallId,
+        "reports": error.reports,
+        "auditIds": error.auditIds,
+    }
+
+bridge = Computer(Bridge())
+batch_error = None
+try:
+    bridge.batch([{"action": "type", "text": "hi"}] * 4)
+except ComputerCellStopped as error:
+    batch_error = fields(error)
+type_reason = None
+try:
+    bridge.type("third")
+except ControlRequired as error:
+    type_reason = error.reason
+observe_value = bridge.observe()["value"]
+click_error = None
+try:
+    bridge.window("101").click(1, 2)
+except ComputerCellStopped as error:
+    click_error = fields(error)
+calls_before_generations = list(calls)
+generations = []
+for generation, expected in [(7, {"generation": 7}), (True, None), (-1, None), (2**53, None)]:
+    stopped["observation"] = {"generation": generation, "selectedText": "private selection"}
+    try:
+        bridge.batch([{"action": "screenshot"}])
+    except ComputerCellStopped as error:
+        generations.append([str(generation), error.observation, expected])
+out = {
+    "batch": batch_error,
+    "type_reason": type_reason,
+    "observe_value": observe_value,
+    "click": click_error,
+    "calls": calls_before_generations,
+    "generations": generations,
+}
+"#,
+        None,
+    );
+    assert!(res["error"].is_null(), "v3 prelude error: {}", res["error"]);
+    assert_eq!(
+        res["out"],
+        json!({
+            "batch": {
+                "code": "COMPUTER_CELL_STOPPED",
+                "stop": { "step": 2, "effect": "refused" },
+                "step": 2,
+                "report": { "effect": "refused", "observation": { "untrustedText": true } },
+                "observation": { "generation": 7 },
+                "toolCallId": null,
+                "reports": null,
+                "auditIds": ["a", "b"],
+            },
+            "type_reason": "needs_observe",
+            "observe_value": { "generation": 7 },
+            "click": {
+                "code": "COMPUTER_CELL_STOPPED",
+                "stop": { "step": 1, "effect": "partial" },
+                "step": 1,
+                "report": null,
+                "observation": null,
+                "toolCallId": null,
+                "reports": null,
+                "auditIds": null,
+            },
+            "calls": [4, "type", "observe", "click"],
+            "generations": [
+                ["7", { "generation": 7 }, { "generation": 7 }],
+                ["True", null, null],
+                ["-1", null, null],
+                ["9007199254740992", null, null],
+            ],
+        })
+    );
+}
+
+#[test]
+fn py_bare_stopping_reports_stop_and_ordinary_reports_pass_through() {
+    let res = run_python_driver(
+        V3_PYTHON_DRIVER,
+        ComputerV3PreludeAssets::python(),
+        r#"
+class ReportBridge:
+    def __init__(self, receipt):
+        self.receipt = receipt
+
+    def computer_actions(self, data):
+        return self.receipt
+
+    def computer(self, data):
+        return self.receipt
+
+def capture(effect, delivery):
+    report = {
+        "effect": effect,
+        "disposition": {"delivery": delivery, "retry": "unsafe"},
+        "observation": {"untrustedText": True},
+    }
+    base = {
+        "report": report,
+        "observation": {"generation": 7, "selectedText": "private selection"},
+        "toolCallId": "report-only",
+        "auditIds": ["a", "b"],
+    }
+    cases = [
+        (base, 1),
+        ({**base, "stop": None, "reports": [{"effect": "unverifiable"}, report]}, 2),
+    ]
+    results = []
+    for receipt, expected_step in cases:
+        for method in ("call", "batch"):
+            bridge = Computer(ReportBridge(receipt))
+            try:
+                if method == "call":
+                    bridge.type("next")
+                else:
+                    bridge.batch([{"action": "type", "text": "next"}])
+            except ComputerCellStopped as error:
+                results.append({
+                    "effect": effect,
+                    "delivery": delivery,
+                    "method": method,
+                    "expected_step": expected_step,
+                    "step": error.step,
+                    "stop": error.stop,
+                    "report": error.report,
+                    "observation": error.observation,
+                    "toolCallId": error.toolCallId,
+                    "auditIds": error.auditIds,
+                })
+            else:
+                results.append({"effect": effect, "delivery": delivery, "method": method, "returned": True})
+    return results
+
+out = []
+for effect, delivery in [
+    ("partial", "delivered_unverified"),
+    ("suspected_noop", "delivered_unverified"),
+    ("refused", "not_delivered"),
+    ("unverifiable", "delivery_uncertain"),
+]:
+    out.extend(capture(effect, delivery))
+
+ordinary = {
+    "stop": None,
+    "report": {
+        "effect": "unverifiable",
+        "disposition": {"delivery": "delivered_unverified", "retry": "unsafe"},
+    },
+    "observation": {"generation": 7},
+}
+out = {
+    "results": out,
+    "ordinary_type": Computer(ReportBridge(ordinary)).type("ok"),
+    "ordinary_batch": Computer(ReportBridge(ordinary)).batch([{"action": "screenshot"}]),
+}
+"#,
+        None,
+    );
+    assert!(res["error"].is_null(), "v3 prelude error: {}", res["error"]);
+    let results = res["out"]["results"].as_array().expect("results");
+    assert_eq!(results.len(), 16);
+    let cases = [
+        ("partial", "delivered_unverified"),
+        ("suspected_noop", "delivered_unverified"),
+        ("refused", "not_delivered"),
+        ("unverifiable", "delivery_uncertain"),
+    ];
+    for (index, (effect, delivery)) in cases.iter().enumerate() {
+        for offset in 0..4 {
+            let entry = &results[index * 4 + offset];
+            let expected_step = if offset < 2 { 1 } else { 2 };
+            let method = if offset % 2 == 0 { "call" } else { "batch" };
+            assert_eq!(entry["effect"], *effect);
+            assert_eq!(entry["delivery"], *delivery);
+            assert_eq!(entry["method"], method);
+            assert_eq!(entry["expected_step"], json!(expected_step));
+            assert_eq!(entry["step"], json!(expected_step));
+            assert_eq!(
+                entry["stop"],
+                json!({ "step": expected_step, "effect": *effect })
+            );
+            assert_eq!(entry["report"]["effect"], *effect);
+            assert_eq!(entry["observation"], json!({ "generation": 7 }));
+            assert_eq!(entry["toolCallId"], "report-only");
+            assert_eq!(entry["auditIds"], json!(["a", "b"]));
+        }
+    }
+    let ordinary = json!({
+        "stop": null,
+        "report": {
+            "effect": "unverifiable",
+            "disposition": { "delivery": "delivered_unverified", "retry": "unsafe" },
+        },
+        "observation": { "generation": 7 },
+    });
+    assert_eq!(res["out"]["ordinary_type"], ordinary);
+    assert_eq!(res["out"]["ordinary_batch"], ordinary);
+}

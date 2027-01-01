@@ -547,7 +547,10 @@ mod tests {
         let (sender, receiver) = std::sync::mpsc::channel();
         let watcher = notify::recommended_watcher(|_event: notify::Result<notify::Event>| {})
             .expect("theme watcher");
-        registry.watcher = Some((watcher, receiver));
+        registry.watcher = Some((
+            maho_core::fs_watch_exit::LeavableWatcher::new(watcher),
+            receiver,
+        ));
         sender
             .send(Some(std::path::PathBuf::from("alpha.json")))
             .expect("report theme change");
