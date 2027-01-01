@@ -1389,7 +1389,10 @@ async fn drive(
         let suppress_reasoning = removed_thinking
             && !supports_adaptive_thinking(model)
             && active_tool_turn_needs_thinking_suppressed(&replay.messages);
-        let reasoning_requested = option_str(options, "reasoning").is_some();
+        let reasoning_requested = model.reasoning
+            && option_str(options, "reasoning")
+                .and_then(|level| thinking_level_from_str(&level))
+                .is_some();
         let messages = convert_messages(
             &replay,
             model,

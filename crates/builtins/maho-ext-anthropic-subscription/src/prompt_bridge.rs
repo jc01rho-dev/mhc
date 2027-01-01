@@ -509,4 +509,43 @@ mod tests {
         assert!(text.contains("Own plan."));
         assert!(text.contains("The screenshot shows a login form."));
     }
+
+    #[test]
+    fn keeps_thinking_only_when_the_model_and_route_match() {
+        let model: maho_ai::types::Model = serde_json::from_value(json!({
+            "id": "claude-sonnet-4-5",
+            "name": "Claude Sonnet 4.5",
+            "api": "anthropic-messages",
+            "provider": "anthropic",
+            "baseUrl": "",
+            "reasoning": true,
+            "input": ["text"],
+            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+            "contextWindow": 200000,
+            "maxTokens": 8192
+        }))
+        .expect("model");
+        let history = |provider: &str, api: &str| {
+            [
+                json!({"role":"user","content":"go"}),
+                json!({"role":"assistant","provider":provider,"api":api,"model":"claude-sonnet-4-5",
+                    "content":[{"type":"thinking","thinking":"Own plan."},{"type":"text","text":"answer"}]}),
+                json!({"role":"user","content":"next"}),
+            ]
+        };
+        let flat_text = |messages: &[Value], model: Option<&maho_ai::types::Model>| -> String {
+            build_prompt_blocks_with(messages, &BTreeMap::new(), None, None, model)
+                .iter()
+                .filter_map(|block| block["text"].as_str())
+                .collect()
+        };
+        let matching = history("anthropic", "anthropic-messages");
+        assert!(flat_text(&matching, Some(&model)).contains("Own plan."));
+        assert!(!flat_text(&matching, None).contains("Own plan."));
+        assert!(flat_text(&matching, None).contains("answer"));
+        let other_provider = history("other", "anthropic-messages");
+        assert!(!flat_text(&other_provider, Some(&model)).contains("Own plan."));
+        let other_api = history("anthropic", "anthropic-other");
+        assert!(!flat_text(&other_api, Some(&model)).contains("Own plan."));
+    }
 }

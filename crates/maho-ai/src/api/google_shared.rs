@@ -525,7 +525,7 @@ pub fn convert_messages(
                 let has_text = !text_result.is_empty();
                 let has_images = !image_content.is_empty();
 
-                if let Some(text_tool_call) = text_tool_calls.remove(&result.tool_call_id) {
+                if let Some(text_tool_call) = text_tool_calls.get(&result.tool_call_id) {
                     let has_any_images = result
                         .content
                         .iter()
@@ -1745,6 +1745,79 @@ mod tests {
         let signed = convert_messages(&model, &signed_context, ConvertMessagesOptions::default());
         assert!(signed[1].parts[0].contains_key("functionCall"));
         assert!(signed[2].parts[0].contains_key("functionResponse"));
+    }
+
+    #[test]
+    fn duplicate_unsigned_tool_results_and_reused_ids_stay_text() {
+        let mut model = crate::models_generated::get_builtin_provider_models("anthropic")
+            .expect("models")[0]
+            .clone();
+        model.id = "gemini-3-pro".into();
+        model.api = "google-vertex".into();
+        let mut assistant = crate::utils::lazy::setup_error_message(&model, "");
+        assistant.stop_reason = crate::types::StopReason::ToolUse;
+        assistant.content.push(crate::types::ContentBlock::ToolCall(
+            crate::types::ToolCall {
+                id: "call1".into(),
+                name: "lookup".into(),
+                ..Default::default()
+            },
+        ));
+        let result = |text: &str| {
+            Message::ToolResult(crate::types::ToolResultMessage {
+                nested_calls: None,
+                tool_call_id: "call1".into(),
+                tool_name: "lookup".into(),
+                content: vec![crate::types::ContentBlock::text(text)],
+                details: None,
+                usage: None,
+                added_tool_names: None,
+                is_error: false,
+                timestamp: 0,
+            })
+        };
+        let mut signed = assistant.clone();
+        let crate::types::ContentBlock::ToolCall(call) = &mut signed.content[0] else {
+            panic!("call")
+        };
+        call.thought_signature = Some("AAAA".into());
+        let context = Context {
+            messages: vec![
+                Message::User(crate::types::UserMessage {
+                    content: UserContent::Text("go".into()),
+                    timestamp: 0,
+                    client_message_id: None,
+                    client_turn_id: None,
+                    details: None,
+                    prompt_cache_breakpoint: None,
+                }),
+                Message::Assistant(std::sync::Arc::new(assistant)),
+                result("first"),
+                result("second"),
+                Message::Assistant(std::sync::Arc::new(signed)),
+                result("third"),
+            ],
+            ..Default::default()
+        };
+        let text = convert_messages(&model, &context, ConvertMessagesOptions::default());
+        assert_eq!(text.len(), 3);
+        let parts = &text[0].parts;
+        assert!(
+            parts
+                .iter()
+                .all(|part| !part.contains_key("functionResponse")),
+            "duplicate unsigned results must stay text: {parts:?}"
+        );
+        assert_eq!(
+            parts[1]["text"],
+            serde_json::json!("[Tool Result: lookup (id: call1)]\nInput: {}\nOutput:\nfirst")
+        );
+        assert_eq!(
+            parts[2]["text"],
+            serde_json::json!("[Tool Result: lookup (id: call1)]\nInput: {}\nOutput:\nsecond")
+        );
+        assert!(text[1].parts[0].contains_key("functionCall"));
+        assert!(text[2].parts[0].contains_key("functionResponse"));
     }
 
     #[test]
