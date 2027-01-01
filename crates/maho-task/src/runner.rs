@@ -2,6 +2,7 @@
 //! non-interactive `mhc -p` process of the current executable, with its own session (so a later run
 //! of the same task resumes it), its final answer on stdout redirected to the task's output file
 //! and stderr to its log. Behavior spec: `docs/cleanroom/specs/task.md` §3.
+use crate::manager::terminate;
 use crate::settings::{DEPTH_ENV, PARENT_SESSION_ENV, ROOT_SESSION_ENV, TASK_ID_ENV};
 use maho_config::allowed_providers::ALLOWED_PROVIDERS_SETTING;
 use std::ffi::{OsStr, OsString};
@@ -9,7 +10,8 @@ use std::future::Future;
 use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
+use std::time::Duration;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -22,6 +24,10 @@ const MAX_COMMAND_LINE: usize = if cfg!(windows) {
 } else {
     128 * 1024 - 1
 };
+
+/// How long a cancelled child has to stop its commands and servers before it is killed. A print-mode
+/// mhc limits its own shutdown to about four seconds.
+const STOP_GRACE: Duration = Duration::from_secs(5);
 
 /// Cancellation shared between a run and whoever may stop it.
 #[derive(Clone, Debug)]
@@ -297,6 +303,19 @@ fn open(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     std::fs::File::create(path)
 }
 
+/// Stops a cancelled `child`: it is told to end, and killed when it has not after [`STOP_GRACE`].
+async fn stop(child: &mut tokio::process::Child) -> Option<ExitStatus> {
+    if let Some(pid) = child.id() {
+        // Off the runtime threads: on Windows this waits until the tree is ended.
+        let _ = tokio::task::spawn_blocking(move || terminate(pid)).await;
+    }
+    if let Ok(status) = tokio::time::timeout(STOP_GRACE, child.wait()).await {
+        return status.ok();
+    }
+    let _ = child.start_kill();
+    child.wait().await.ok()
+}
+
 /// `prompt` in an unnamed temporary file, ready to be read. Unlike a pipe it is complete before the
 /// child starts, so a parent that exits cannot cut it short.
 fn prompt_file(prompt: &str) -> std::io::Result<std::fs::File> {
@@ -370,14 +389,10 @@ impl TaskRunner for ProcessRunner {
                     Ok(status) => RunOutcome { exit_code: status.code(), ..RunOutcome::default() },
                     Err(error) => failed(format!("waiting for the child failed: {error}")),
                 },
-                () = cancel.cancelled() => {
-                    let _ = child.start_kill();
-                    let status = child.wait().await.ok();
-                    RunOutcome {
-                        exit_code: status.and_then(|status| status.code()),
-                        cancelled: true,
-                        error: None,
-                    }
+                () = cancel.cancelled() => RunOutcome {
+                    exit_code: stop(&mut child).await.and_then(|status| status.code()),
+                    cancelled: true,
+                    error: None,
                 }
             }
         })
@@ -663,6 +678,76 @@ mod tests {
         let outcome = runner.run(&run, cancel, Box::new(|_| {})).await;
         assert!(outcome.cancelled);
         assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    #[cfg(unix)]
+    fn script(dir: &std::path::Path, text: &str) -> ProcessRunner {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("child.sh");
+        std::fs::write(&script, text).expect("script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        ProcessRunner::new(script)
+    }
+
+    /// Runs `text` as the child, cancels it once it has written to its `ready` pipe, and returns
+    /// how the run ended.
+    #[cfg(unix)]
+    async fn cancel_when_ready(dir: &std::path::Path, text: &str) -> RunOutcome {
+        let ready = dir.join("ready");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&ready)
+            .status()
+            .expect("mkfifo");
+        assert!(made.success());
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        // A plain thread: the runtime would wait for a blocking task when the child never opens
+        // the pipe.
+        std::thread::spawn(move || {
+            let _ = ready_tx.send(std::fs::read_to_string(ready));
+        });
+        let runner = script(dir, text);
+        let run = spec(dir);
+        let cancel = CancelToken::default();
+        let outcome = runner.run(&run, cancel.clone(), Box::new(|_| {}));
+        tokio::pin!(outcome);
+        tokio::select! {
+            ended = &mut outcome => panic!("the child ended by itself: {ended:?}"),
+            line = ready_rx => {
+                assert_eq!(line.expect("reader").expect("read"), "ready\n");
+            }
+        }
+        cancel.cancel();
+        outcome.await
+    }
+
+    /// A cancelled child gets the chance to stop what it started.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cancelled_child_cleans_up_before_it_ends() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let outcome = cancel_when_ready(
+            dir.path(),
+            "#!/bin/sh\ntrap 'kill \"$job\"; echo stopped > stopped; exit 143' TERM\nsleep 600 &\njob=$!\necho ready > ready\nwait\n",
+        )
+        .await;
+        assert!(outcome.cancelled);
+        assert_eq!(outcome.exit_code, Some(143));
+        let marker = std::fs::read_to_string(dir.path().join("stopped")).expect("marker");
+        assert_eq!(marker, "stopped\n");
+    }
+
+    /// A child that does not react is ended after [`STOP_GRACE`]; the paused clock skips the wait.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_child_that_does_not_react_still_ends() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let outcome = cancel_when_ready(
+            dir.path(),
+            "#!/bin/sh\ntrap '' TERM\necho ready > ready\nexec sleep 600\n",
+        )
+        .await;
+        assert!(outcome.cancelled);
+        assert_eq!(outcome.exit_code, None, "ended by a signal");
     }
 
     #[tokio::test]

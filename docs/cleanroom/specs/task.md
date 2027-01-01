@@ -39,14 +39,16 @@ to a normal mhc run, and lets a background child outlive the parent process.
   (CLI, launch profile or a later `set_permission_preset`), read when each run starts, so a
   child never runs with more access than its parent. The child has no UI, so a call its preset
   would ask about is denied.
-- cwd = the task cwd (or the isolated workspace's cwd); stdin = null; stdout → `<id>.md`;
+- cwd = the task cwd (or the isolated workspace's cwd); stdin = null, or the prompt when the command
+  line cannot hold it; stdout → `<id>.md`;
   stderr → `<id>.log`; environment inherited plus `MHC_TASK_DEPTH=<parent depth + 1>` and
   `MHC_TASK_ID=<id>`. The child is not killed when the parent process exits.
 - First run prompt: `# Context\n<context>\n\n# Task\n<task>` when a shared context is given, else
   the task text. A resume reuses the same session id with the follow-up text (default: "Continue
   the task where you stopped and finish it. Reply with the final result.").
 - Exit 0 → `completed`; other exit or spawn failure → `failed` (with the error); cancellation →
-  `cancelled` (the child is killed).
+  `cancelled`: on Unix the child gets a terminate signal, on Windows its whole process tree is ended;
+  a child still running after 5 s is killed.
 
 ## 4. Depth
 
