@@ -1767,9 +1767,9 @@ fn pending_exploration_group_holds_the_frame_cadence_until_it_settles() {
                 .map(|line| maho_tui::utils::strip_terminal_sequences(&line))
                 .find(|line| line.contains("Exploring"))
                 .expect("exploring header");
-            (0..10)
+            (0i64..10)
                 .map(tool_spinner_glyph)
-                .find(|glyph| line.contains(glyph))
+                .find(|glyph| line.contains(*glyph))
                 .expect("spinner glyph")
                 .to_string()
         };
