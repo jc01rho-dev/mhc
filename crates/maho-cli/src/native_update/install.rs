@@ -192,15 +192,24 @@ fn exe(root: &Path, name: &str) -> PathBuf {
     root.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
 }
 
+/// The staged package and what keeps it private. `staging` is declared before `update`, so a value the
+/// uninterruptible step returns to a cancelled caller is dropped with its staging directory removed while
+/// the update lease still keeps other updaters out.
+struct StagedPackage {
+    staging: tempfile::TempDir,
+    update: lease::UpdateLease,
+    candidate: PathBuf,
+}
+
 /// Downloads the release into the staging directory, then verifies, extracts and validates it there. The
 /// update lease and the staging directory move into the uninterruptible step: a cancelled caller neither
 /// removes the staging directory under an extraction still running nor releases the lease first.
-pub async fn stage(
+async fn stage_locked(
     release: &Release,
     update: lease::UpdateLease,
     staging: tempfile::TempDir,
     allow_unsigned: bool,
-) -> Result<(lease::UpdateLease, tempfile::TempDir, PathBuf), String> {
+) -> Result<StagedPackage, String> {
     stage_with_key(
         release,
         update,
@@ -217,7 +226,7 @@ async fn stage_with_key(
     staging: tempfile::TempDir,
     allow_unsigned: bool,
     pubkey: Option<&str>,
-) -> Result<(lease::UpdateLease, tempfile::TempDir, PathBuf), String> {
+) -> Result<StagedPackage, String> {
     if pubkey.is_none() {
         return Err(signature::SignatureError::NoTrustRoot.to_string());
     }
@@ -244,7 +253,11 @@ async fn stage_with_key(
         }
         .await;
         match staged {
-            Ok(candidate) => Ok((update, staging, candidate)),
+            Ok(candidate) => Ok(StagedPackage {
+                staging,
+                update,
+                candidate,
+            }),
             Err(error) => {
                 // Clean the staging directory here, while the lease still keeps other updaters out.
                 let _ = staging.close();
@@ -699,12 +712,12 @@ async fn install_locked(
         let (root, version) = (root.to_path_buf(), version.clone());
         blocking(move || prepare(&root, &version)).await?
     };
-    let (update, staging, candidate) = stage(release, update, staging, allow_unsigned).await?;
+    let staged = stage_locked(release, update, staging, allow_unsigned).await?;
     activate(
         root.to_path_buf(),
-        update,
-        staging,
-        candidate,
+        staged.update,
+        staged.staging,
+        staged.candidate,
         old,
         version,
         pointer::publish,

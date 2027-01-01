@@ -71,6 +71,9 @@ fn remove_leftovers(root: &Path, now: SystemTime, warnings: &mut Vec<String>) {
             && error.kind() != std::io::ErrorKind::NotFound
         {
             // Windows refuses to delete a program that a session still runs; a later update removes it.
+            // `is_sharing_violation` covers ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32) and
+            // ERROR_LOCK_VIOLATION (33) (crates/maho-support/src/atomic.rs), so a running image's
+            // error 5 is silenced here too.
             let may_run = name.starts_with(".mhc.old-") || name.starts_with(".damaged-");
             if !(may_run && maho_support::is_sharing_violation(&error)) {
                 warnings.push(format!(
