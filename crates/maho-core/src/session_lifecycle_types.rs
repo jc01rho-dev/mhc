@@ -194,6 +194,7 @@ pub enum LifecycleActivity {
     },
     Model {
         since: String,
+        release_date: None,
     },
 }
 

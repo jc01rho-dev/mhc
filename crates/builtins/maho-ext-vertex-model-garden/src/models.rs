@@ -67,6 +67,7 @@ fn garden(
         headers: None,
         extra_body: None,
         compat: Some(compat),
+        release_date: None,
     }
 }
 

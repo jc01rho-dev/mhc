@@ -35,6 +35,7 @@ fn devin_model(id: &str, name: &str, context_window: u64) -> Model {
         compat: Some(ModelCompat(compat)),
         input_limits: None,
         deprecated: None,
+        release_date: None,
     }
 }
 

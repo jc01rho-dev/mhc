@@ -54,6 +54,7 @@ pub enum HostSessionCommand {
         reference: String,
         model: HostSessionModel,
         thinking: Option<ModelThinkingLevel>,
+        release_date: None,
     },
     Prompt {
         reference: String,

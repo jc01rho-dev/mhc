@@ -33,6 +33,7 @@ fn model(text: &str) -> Model {
     Model {
         fields,
         body: parsed.body,
+        release_date: None,
     }
 }
 pub fn render_for_disk(doc: &LoroDoc, disk_text: &str) -> Result<Option<String>, ItemError> {

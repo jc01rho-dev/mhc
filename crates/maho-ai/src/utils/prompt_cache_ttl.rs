@@ -583,6 +583,7 @@ mod tests {
             compat: None,
             input_limits: None,
             deprecated: None,
+            release_date: None,
         }
     }
 

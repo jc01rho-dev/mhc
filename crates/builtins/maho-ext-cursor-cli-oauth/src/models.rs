@@ -148,6 +148,7 @@ fn normalize(raw: &[CursorCatalogRawEntry]) -> Vec<ProviderModelConfig> {
                 recover_text_tool_calls: None,
                 headers: None,
                 extra_body: None,
+                release_date: None,
             }
         })
         .collect()

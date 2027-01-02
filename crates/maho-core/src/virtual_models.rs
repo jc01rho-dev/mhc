@@ -167,6 +167,7 @@ pub fn create_virtual_model(definition: &VirtualModelDefinition) -> Model {
         recover_text_tool_calls: None,
         compat: None,
         input_limits: None,
+        release_date: None,
     }
 }
 

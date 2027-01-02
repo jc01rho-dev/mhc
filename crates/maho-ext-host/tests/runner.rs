@@ -4001,6 +4001,7 @@ async fn model_select_merges_partial_results_and_preserves_null_reset() {
         default_thinking_level: None,
         input_limits: None,
         deprecated: None,
+        release_date: None,
     };
     let first: ExtensionHandler = Arc::new(|_, _| {
         Box::pin(async {

@@ -130,6 +130,7 @@ fn model(api: &str, provider: &str, id: &str) -> Model {
         compat: None,
         default_thinking_level: None,
         input_limits: None,
+        release_date: None,
     }
 }
 

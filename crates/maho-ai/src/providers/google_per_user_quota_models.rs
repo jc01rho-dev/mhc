@@ -47,6 +47,7 @@ fn model(id: &str, name: &str, levels: ThinkingLevelMap, user_agent: &str) -> Mo
         recover_text_tool_calls: None,
         compat: None,
         input_limits: None,
+        release_date: None,
     }
 }
 

@@ -45,6 +45,7 @@ pub(crate) fn request_model(model: &ClassifierModel) -> Model {
         recover_text_tool_calls: None,
         compat: None,
         input_limits: model.input_limits.clone(),
+        release_date: None,
     }
 }
 

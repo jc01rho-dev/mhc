@@ -147,6 +147,7 @@ pub(crate) fn default_model() -> Model {
         recover_text_tool_calls: None,
         compat: None,
         input_limits: None,
+        release_date: None,
     }
 }
 
