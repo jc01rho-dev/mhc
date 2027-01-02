@@ -73,7 +73,6 @@ pub enum HostSessionAction {
     Model {
         reference: SessionRef,
         model: HostSessionModel,
-        release_date: None,
     },
     ModelWithThinking {
         reference: SessionRef,
