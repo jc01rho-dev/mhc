@@ -181,10 +181,10 @@ pub async fn run(mut parsed: Args, resume_token: Option<String>) -> Result<(), S
         .then(maho_core::startup_stall_notice::arm_process_notice);
     // senpi main.ts (#3521): print/json은 stdin을 모델·세션 생성 전에 읽고, stdin·positional·@file 어디에도
     // 프롬프트가 없으면 어떤 provider 설정보다 먼저 usage 오류로 끝낸다. TTY stdin은 read_piped_stdin이
-    // 곧바로 None을 돌려주므로 같은 판정을 탄다. --print-prompt-sizes도 stdin을 읽어 크기 계산에 넣지만,
-    // 턴을 열지 않아 빈 프롬프트 가드만 면제한다.
+    // 곧바로 None을 돌려주므로 같은 판정을 탄다. --print-prompt-sizes는 senpi main.ts:1621-1622처럼
+    // stdin을 읽기 전에 보고서를 내고 종료하므로, 턴을 열지 않는 면제에 더해 stdin 읽기에서도 제외한다.
     let prompt_run = matches!(mode, AppMode::Print | AppMode::Json);
-    let early_stdin = if prompt_run {
+    let early_stdin = if prompt_run && !parsed.print_prompt_sizes {
         // senpi main.ts `readPipedStdin`: skip a silent pipe after the grace window when a prompt
         // argument was given, unless `-` forces the read.
         let stdin_options = super::piped_stdin_options::piped_stdin_options(&parsed);
