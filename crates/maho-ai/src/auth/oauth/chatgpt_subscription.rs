@@ -1,6 +1,8 @@
 //! Port of senpi packages/ai/src/auth/oauth/chatgpt-subscription.ts.
 
-use crate::auth::oauth::chatgpt_authorization_input::parse_authorization_input;
+use crate::auth::oauth::chatgpt_authorization_input::{
+    AuthorizationInput, parse_authorization_input,
+};
 use crate::auth::oauth::device_code::{
     OAuthDeviceCodePollOptions, OAuthDeviceCodePollResult, poll_oauth_device_code_flow,
 };
@@ -541,24 +543,33 @@ impl ChatGptSubscriptionOAuth {
     }
 }
 
+/// The code of a paste that answers this sign-in: a bare code, or one that comes with this sign-in's
+/// own state. A redirect or query without a state may belong to an earlier attempt.
+fn own_code(input: &str, parsed: AuthorizationInput, state: &str) -> Option<String> {
+    let own_state = parsed.state.as_deref() == Some(state);
+    parsed
+        .code
+        .filter(|code| !code.is_empty() && (own_state || code == input.trim()))
+}
+
 /// Why a paste is no answer to this sign-in, so the prompt asks again (senpi#9574). A declined sign-in
 /// that carries this sign-in's own state is an answer: the login ends on its missing code.
 fn manual_input_refusal(input: &str, state: &str) -> Option<String> {
-    let filled = |value: Option<String>| value.filter(|value| !value.is_empty());
+    let filled = |value: &Option<String>| value.as_deref().is_some_and(|value| !value.is_empty());
     let parsed = parse_authorization_input(input);
-    let own_state = match filled(parsed.state) {
-        Some(parsed_state) if parsed_state != state => {
-            return Some(super::callback_server::FOREIGN_SIGN_IN_PASTE.to_owned());
-        }
-        parsed_state => parsed_state.is_some(),
-    };
-    if filled(parsed.code).is_some() || (own_state && filled(parsed.error).is_some()) {
+    let own_state = parsed.state.as_deref() == Some(state);
+    if filled(&parsed.state) && !own_state {
+        return Some(super::callback_server::FOREIGN_SIGN_IN_PASTE.to_owned());
+    }
+    let declined = own_state && filled(&parsed.error);
+    if declined || own_code(input, parsed, state).is_some() {
         None
     } else {
         Some("Paste the authorization code or the full redirect URL from the browser".into())
     }
 }
 
+/// Checks the paste again: the prompt hands over its last attempt even when that one was refused.
 fn apply_manual_input(input: &str, state: &str) -> anyhow::Result<Option<String>> {
     let parsed = parse_authorization_input(input);
     if let Some(parsed_state) = &parsed.state
@@ -566,7 +577,7 @@ fn apply_manual_input(input: &str, state: &str) -> anyhow::Result<Option<String>
     {
         anyhow::bail!("State mismatch");
     }
-    Ok(parsed.code.filter(|code| !code.is_empty()))
+    Ok(own_code(input, parsed, state))
 }
 
 pub fn chatgpt_subscription_oauth() -> Arc<dyn OAuthAuth> {
@@ -1166,6 +1177,7 @@ mod tests {
     async fn the_right_address_is_taken_after_a_wrong_paste() {
         for wrong in [
             "stale#earlier-attempt",
+            "code=stale",
             "http://localhost/auth/callback",
             "",
         ] {
@@ -1210,6 +1222,16 @@ mod tests {
         let signal = AbortController::new().signal();
         let (outcome, _) = login_pasting(signal, |_, _| Some(STALE_PASTE.to_owned())).await;
         assert_eq!(outcome.unwrap_err().to_string(), "State mismatch");
+    }
+
+    #[tokio::test]
+    async fn a_query_without_a_state_is_never_accepted_however_often_it_is_pasted() {
+        let signal = AbortController::new().signal();
+        let (outcome, _) = login_pasting(signal, |_, _| Some("code=stale".to_owned())).await;
+        assert_eq!(
+            outcome.unwrap_err().to_string(),
+            "Missing authorization code"
+        );
     }
 
     #[tokio::test]
@@ -1506,17 +1528,30 @@ mod tests {
             super::manual_input_refusal("", "own-state").as_deref(),
             Some("Paste the authorization code or the full redirect URL from the browser")
         );
-        assert_eq!(super::manual_input_refusal("the-code", "own-state"), None);
-        for missing_code in [
+        for own in [
+            "the-code",
+            "  the-code  ",
+            "the-code#own-state",
+            "code=the-code&state=own-state",
+            "?error=access_denied&state=own-state",
+        ] {
+            assert_eq!(super::manual_input_refusal(own, "own-state"), None, "{own}");
+        }
+        for incomplete in [
+            "code=stale",
+            "?code=stale",
+            "code=stale&state=",
+            "http://localhost:53692/auth/callback?code=stale",
+            "?error=access_denied",
             "https://auth.openai.com/oauth/authorize?response_type=code&client_id=app&state=own-state",
             "http://localhost:53692/auth/callback?state=own-state",
             "?state=own-state",
             "#own-state",
         ] {
             assert_eq!(
-                super::manual_input_refusal(missing_code, "own-state").as_deref(),
+                super::manual_input_refusal(incomplete, "own-state").as_deref(),
                 Some("Paste the authorization code or the full redirect URL from the browser"),
-                "{missing_code}"
+                "{incomplete}"
             );
         }
         assert_eq!(
