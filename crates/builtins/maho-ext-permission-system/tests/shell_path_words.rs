@@ -277,7 +277,7 @@ fn one_always_answer_for_a_folder_covers_every_way_to_write_it() {
         format!("date>\"{outside}\""),
     ] {
         let patterns = f.ask(&command).patterns;
-        assert_eq!(patterns, [outside.clone()], "{command}");
+        assert_eq!(patterns, std::slice::from_ref(&outside), "{command}");
         let decision = service.decide(
             "external_directory",
             &patterns[0],
