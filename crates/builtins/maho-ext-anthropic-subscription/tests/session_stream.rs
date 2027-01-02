@@ -46,6 +46,7 @@ async fn registry_reuses_process_for_delta_and_resumes_on_prompt_drift() {
                     context_window: 0,
                     seed_model: None,
                     cold_seed_replay: None,
+                    reseed: None,
                     verify_initialization: false,
                 },
                 |message| delivered.push(message),
@@ -111,6 +112,7 @@ async fn successful_tool_turn_records_the_host_denial_row_as_its_boundary_issue_
                 context_window: 0,
                 seed_model: None,
                 cold_seed_replay: None,
+                reseed: None,
                 verify_initialization: false,
             },
             |_| {},
@@ -215,6 +217,7 @@ async fn persisted_binding_reattaches_only_with_verified_transcript() {
                     context_window: 0,
                     seed_model: None,
                     cold_seed_replay: None,
+                    reseed: None,
                     verify_initialization: false,
                 },
                 |_| {},
@@ -284,6 +287,7 @@ async fn interrupt_receipt_controls_keep_or_close_without_taint() {
                     context_window: 0,
                     seed_model: None,
                     cold_seed_replay: None,
+                    reseed: None,
                     verify_initialization: false,
                 },
                 |message| {
@@ -376,6 +380,7 @@ async fn incomplete_interrupt_completion_expires_grace_and_closes_child() {
                     context_window: 0,
                     seed_model: None,
                     cold_seed_replay: None,
+                    reseed: None,
                     verify_initialization: false,
                 },
                 |message| {
@@ -440,6 +445,7 @@ async fn abort_from_stream_callback_wins_over_already_queued_result() {
                 context_window: 0,
                 seed_model: None,
                 cold_seed_replay: None,
+                reseed: None,
                 verify_initialization: false,
             },
             |message| {
@@ -541,6 +547,7 @@ async fn frames_rejection_turn(
                 context_window: 0,
                 seed_model: Some(&seed_model),
                 cold_seed_replay: None,
+                reseed: None,
             },
             |message| delivered.push(message),
         ),
@@ -576,6 +583,333 @@ async fn a_frames_seed_rejected_before_visible_output_reruns_flat_once() {
         files_under(&directory.path().join("claude-config")),
         0,
         "the rejected seed's transcript is deleted"
+    );
+    registry.close_all().await.expect("cleanup");
+}
+
+/// A Claude Code stand-in whose first process refuses the request's cache breakpoints (the 400 the API sends for a
+/// fifth marker or a 1-hour marker after a 5-minute one) before any visible output, and whose later processes answer.
+/// Every process start appends to `starts`. The first process answers with the cache-breakpoint 400, later ones
+/// with an answer.
+fn cache_breakpoint_rejection_script(directory: &std::path::Path) -> std::path::PathBuf {
+    let executable = directory.join("claude");
+    let starts = directory.join("starts");
+    std::fs::write(&executable, format!("#!/usr/bin/python3\nimport json,sys,os\nstarts={}\nfirst=not os.path.exists(starts)\nopen(starts,'a').write('x')\nfor line in sys.stdin:\n f=json.loads(line)\n if f['type']=='control_request':\n  print(json.dumps({{'type':'control_response','response':{{'subtype':'success','request_id':f['request_id'],'response':{{}}}}}}),flush=True)\n  continue\n print(json.dumps({{'type':'user','isReplay':True,'uuid':f['uuid']}}),flush=True)\n if first:\n  print(json.dumps({{'type':'stream_event','event':{{'type':'message_start'}}}}),flush=True)\n  print(json.dumps({{'type':'result','subtype':'success','is_error':True,'api_error_status':400,'result':'API Error: 400 invalid_request_error: A maximum of 4 blocks with cache_control may be provided. Found 5','user_message_uuid':f['uuid']}}),flush=True)\n else:\n  print(json.dumps({{'type':'stream_event','event':{{'type':'content_block_start','index':0,'content_block':{{'type':'text','text':''}}}}}}),flush=True)\n  print(json.dumps({{'type':'result','subtype':'success','user_message_uuid':f['uuid'],'result':'reseeded answer'}}),flush=True)\n", serde_json::to_string(starts.to_str().expect("path")).expect("literal"))).expect("script");
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))
+        .expect("permissions");
+    executable
+}
+
+#[tokio::test]
+async fn a_refused_cache_breakpoint_reseeds_the_turn_once() {
+    let directory = tempfile::tempdir().expect("dir");
+    let executable = cache_breakpoint_rejection_script(directory.path());
+    let config = directory.path().join("claude-config");
+    let environment = BTreeMap::from([(
+        "CLAUDE_CONFIG_DIR".to_owned(),
+        config.to_str().expect("path").to_owned(),
+    )]);
+    let custom = BTreeMap::new();
+    let mut registry = SessionRegistry::default();
+    let options = json!({"cwd":directory.path()});
+    let mut first_answer =
+        maho_ai::providers::faux::faux_assistant_message("first answer", Default::default());
+    first_answer.api = "anthropic-messages".into();
+    first_answer.provider = "anthropic".into();
+    first_answer.model = "claude-test".into();
+    let context = json!({"messages":[
+        {"role":"user","content":"first","timestamp":1},
+        serde_json::to_value(maho_ai::types::Message::Assistant(std::sync::Arc::new(first_answer)))
+            .expect("assistant"),
+        {"role":"user","content":"second","timestamp":2}
+    ]});
+    let seed_model = maho_ai::models_generated::MODELS["anthropic"]
+        .values()
+        .next()
+        .expect("model")
+        .clone();
+    let mut delivered = Vec::new();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        registry.turn(
+            ResidentInput {
+                session: "session",
+                account: "default",
+                model: "model",
+                context: &context,
+                options: &options,
+                executable: &executable,
+                environment: &environment,
+                auth_lane: "ambient",
+                verify_initialization: false,
+                custom: &custom,
+                tool_note: None,
+                now: 1,
+                transcript_available: true,
+                signal: None,
+                credential_digest: None,
+                context_window: 0,
+                seed_model: Some(&seed_model),
+                cold_seed_replay: None,
+                reseed: None,
+            },
+            |message| delivered.push(message),
+        ),
+    )
+    .await
+    .expect("bounded turn");
+    result.expect("the reseeded turn answers");
+    assert_eq!(
+        std::fs::read_to_string(directory.path().join("starts")).expect("starts"),
+        "xx",
+        "the refused process, then one reseeded process (no second fallback)"
+    );
+    assert_eq!(
+        delivered
+            .iter()
+            .filter(|message| message["type"] == "result")
+            .map(|message| message["result"].clone())
+            .collect::<Vec<_>>(),
+        vec![json!("reseeded answer")]
+    );
+    assert_eq!(
+        registry.last_decisions["session"].reason, "cache_breakpoint_rejected",
+        "the re-seed names why it re-sent the history"
+    );
+    assert_eq!(
+        registry.last_decisions["session"].replay_mode.as_deref(),
+        Some("flat"),
+        "a refused request that was itself a seed re-seeds flat"
+    );
+    registry.close_all().await.expect("cleanup");
+}
+
+/// A Claude Code stand-in whose prompts are counted across processes: the first attempt answers, the
+/// second (the delta turn on the reused process) refuses the request's cache breakpoints with the
+/// 1-hour-after-5-minute wording, and the reseeded process answers. Every process start appends to `starts`.
+fn delta_cache_breakpoint_script(directory: &std::path::Path) -> std::path::PathBuf {
+    let executable = directory.join("claude");
+    let starts = directory.join("starts");
+    let attempts = directory.join("attempts");
+    std::fs::write(&executable, format!("#!/usr/bin/python3\nimport json,sys,os\nstarts={}\nattempts={}\nopen(starts,'a').write('x')\nfor line in sys.stdin:\n f=json.loads(line)\n if f['type']=='control_request':\n  print(json.dumps({{'type':'control_response','response':{{'subtype':'success','request_id':f['request_id'],'response':{{}}}}}}),flush=True)\n  continue\n n=(len(open(attempts).read()) if os.path.exists(attempts) else 0)+1\n open(attempts,'a').write('x')\n print(json.dumps({{'type':'user','isReplay':True,'uuid':f['uuid']}}),flush=True)\n if n==1:\n  print(json.dumps({{'type':'result','subtype':'success','user_message_uuid':f['uuid'],'result':'first answer'}}),flush=True)\n elif n==2:\n  print(json.dumps({{'type':'result','subtype':'success','is_error':True,'api_error_status':400,'result':'API Error: 400 invalid_request_error: cache_control block must not come after a 5-minute block','user_message_uuid':f['uuid']}}),flush=True)\n else:\n  print(json.dumps({{'type':'stream_event','event':{{'type':'content_block_start','index':0,'content_block':{{'type':'text','text':''}}}}}}),flush=True)\n  print(json.dumps({{'type':'result','subtype':'success','user_message_uuid':f['uuid'],'result':'reseeded answer'}}),flush=True)\n",
+        serde_json::to_string(starts.to_str().expect("path")).expect("literal"),
+        serde_json::to_string(attempts.to_str().expect("path")).expect("literal"),
+    ))
+    .expect("script");
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))
+        .expect("permissions");
+    executable
+}
+
+/// senpi#8628: a refused cache breakpoint on an existing resident delta turn re-sends the whole
+/// history once as native frames (`flat: false`), not as a flat replay; the 1-hour-after-5-minute
+/// wording is the refusal it recognises.
+#[tokio::test]
+async fn a_refused_cache_breakpoint_on_a_delta_turn_reseeds_native_frames_once() {
+    let directory = tempfile::tempdir().expect("dir");
+    let executable = delta_cache_breakpoint_script(directory.path());
+    let config = directory.path().join("claude-config");
+    let environment = BTreeMap::from([(
+        "CLAUDE_CONFIG_DIR".to_owned(),
+        config.to_str().expect("path").to_owned(),
+    )]);
+    let custom = BTreeMap::new();
+    let mut registry = SessionRegistry::default();
+    let options = json!({"cwd":directory.path()});
+    let seed_model = maho_ai::models_generated::MODELS["anthropic"]
+        .values()
+        .next()
+        .expect("model")
+        .clone();
+    let first_context = json!({"messages":[{"role":"user","content":"first","timestamp":1}]});
+    let mut first_delivered = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        registry.turn(
+            ResidentInput {
+                session: "session",
+                account: "default",
+                model: "model",
+                context: &first_context,
+                options: &options,
+                executable: &executable,
+                environment: &environment,
+                auth_lane: "ambient",
+                verify_initialization: false,
+                custom: &custom,
+                tool_note: None,
+                now: 1,
+                transcript_available: true,
+                signal: None,
+                credential_digest: None,
+                context_window: 0,
+                seed_model: Some(&seed_model),
+                cold_seed_replay: None,
+                reseed: None,
+            },
+            |message| first_delivered.push(message),
+        ),
+    )
+    .await
+    .expect("bounded first turn")
+    .expect("first turn");
+    assert!(
+        first_delivered
+            .iter()
+            .any(|message| message["type"] == "result" && message["result"] == "first answer"),
+        "{first_delivered:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(directory.path().join("starts")).expect("starts"),
+        "x",
+        "the first turn reuses the first process"
+    );
+
+    let mut first_answer = maho_ai::providers::faux::faux_assistant_message(
+        "first answer",
+        maho_ai::providers::faux::FauxAssistantMessageOptions {
+            timestamp: Some(2),
+            ..Default::default()
+        },
+    );
+    first_answer.api = "anthropic-messages".into();
+    first_answer.provider = "anthropic".into();
+    first_answer.model = "claude-test".into();
+    let second_context = json!({"messages":[
+        {"role":"user","content":"first","timestamp":1},
+        serde_json::to_value(maho_ai::types::Message::Assistant(std::sync::Arc::new(first_answer)))
+            .expect("assistant"),
+        {"role":"user","content":"second","timestamp":3}
+    ]});
+    let mut delivered = Vec::new();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        registry.turn(
+            ResidentInput {
+                session: "session",
+                account: "default",
+                model: "model",
+                context: &second_context,
+                options: &options,
+                executable: &executable,
+                environment: &environment,
+                auth_lane: "ambient",
+                verify_initialization: false,
+                custom: &custom,
+                tool_note: None,
+                now: 2,
+                transcript_available: true,
+                signal: None,
+                credential_digest: None,
+                context_window: 0,
+                seed_model: Some(&seed_model),
+                cold_seed_replay: None,
+                reseed: None,
+            },
+            |message| delivered.push(message),
+        ),
+    )
+    .await
+    .expect("bounded delta turn");
+    result.expect("the reseeded delta turn answers");
+    assert_eq!(
+        std::fs::read_to_string(directory.path().join("starts")).expect("starts"),
+        "xx",
+        "the refused delta process, then one native-frame reseed process"
+    );
+    assert_eq!(
+        delivered
+            .iter()
+            .filter(|message| message["type"] == "result")
+            .map(|message| message["result"].clone())
+            .collect::<Vec<_>>(),
+        vec![json!("reseeded answer")]
+    );
+    assert_eq!(registry.last_decisions["session"].kind, "flatten");
+    assert_eq!(
+        registry.last_decisions["session"].reason,
+        "cache_breakpoint_rejected"
+    );
+    assert_eq!(
+        registry.last_decisions["session"].replay_mode.as_deref(),
+        Some("frames"),
+        "a refused delta turn re-seeds as native frames (flat: false)"
+    );
+    registry.close_all().await.expect("cleanup");
+}
+
+/// A Claude Code stand-in that refuses every request's cache breakpoints, emitting an error frame and
+/// then the failing result. Every process start appends to `starts`.
+fn always_cache_breakpoint_rejection_script(directory: &std::path::Path) -> std::path::PathBuf {
+    let executable = directory.join("claude");
+    let starts = directory.join("starts");
+    std::fs::write(&executable, format!("#!/usr/bin/python3\nimport json,sys\nstarts={}\nopen(starts,'a').write('x')\nfor line in sys.stdin:\n f=json.loads(line)\n if f['type']=='control_request':\n  print(json.dumps({{'type':'control_response','response':{{'subtype':'success','request_id':f['request_id'],'response':{{}}}}}}),flush=True)\n  continue\n print(json.dumps({{'type':'user','isReplay':True,'uuid':f['uuid']}}),flush=True)\n print(json.dumps({{'type':'assistant','error':'API Error: 400 invalid_request_error: cache_control block must not come after a 5-minute block','message':{{'content':[{{'type':'text','text':'rejected'}}]}}}}),flush=True)\n print(json.dumps({{'type':'result','subtype':'success','is_error':True,'api_error_status':400,'result':'API Error: 400 invalid_request_error: cache_control block must not come after a 5-minute block','user_message_uuid':f['uuid']}}),flush=True)\n",
+        serde_json::to_string(starts.to_str().expect("path")).expect("literal"),
+    ))
+    .expect("script");
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))
+        .expect("permissions");
+    executable
+}
+
+/// senpi#8628: when both the request and its single re-seed are refused, no third attempt starts and
+/// the re-seed's error frame reaches the turn instead of being withheld as the first attempt's was.
+#[tokio::test]
+async fn a_reseed_refused_again_starts_two_processes_and_delivers_its_error_frame() {
+    let directory = tempfile::tempdir().expect("dir");
+    let executable = always_cache_breakpoint_rejection_script(directory.path());
+    let environment = BTreeMap::new();
+    let custom = BTreeMap::new();
+    let mut registry = SessionRegistry::default();
+    let context = json!({"messages":[{"role":"user","content":"first","timestamp":1}]});
+    let options = json!({"cwd":directory.path()});
+    let mut delivered = Vec::new();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        registry.turn(
+            ResidentInput {
+                session: "session",
+                account: "default",
+                model: "model",
+                context: &context,
+                options: &options,
+                executable: &executable,
+                environment: &environment,
+                auth_lane: "ambient",
+                verify_initialization: false,
+                custom: &custom,
+                tool_note: None,
+                now: 1,
+                transcript_available: true,
+                signal: None,
+                credential_digest: None,
+                context_window: 0,
+                seed_model: None,
+                cold_seed_replay: None,
+                reseed: None,
+            },
+            |message| delivered.push(message),
+        ),
+    )
+    .await
+    .expect("bounded double rejection");
+    assert!(result.is_err(), "the second refusal ends the turn");
+    assert_eq!(
+        std::fs::read_to_string(directory.path().join("starts")).expect("starts"),
+        "xx",
+        "the refused request, then one re-seed (no third attempt)"
+    );
+    assert_eq!(
+        delivered.len(),
+        1,
+        "only the re-seed's error frame is delivered: {delivered:?}"
+    );
+    assert_eq!(delivered[0]["type"], "assistant");
+    assert!(
+        delivered[0]["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("cache_control block must not come after")),
+        "{delivered:?}"
     );
     registry.close_all().await.expect("cleanup");
 }
@@ -659,6 +993,7 @@ async fn a_cold_turn_resumes_the_native_frame_seed_it_wrote() {
                 context_window: 0,
                 seed_model: Some(&seed_model),
                 cold_seed_replay: None,
+                reseed: None,
             },
             |message| delivered.push(message),
         ),
@@ -757,6 +1092,7 @@ async fn a_refreshed_credential_reattaches_instead_of_reusing_the_old_process() 
                     context_window: 0,
                     seed_model: None,
                     cold_seed_replay: None,
+                    reseed: None,
                     verify_initialization: false,
                 },
                 |message| delivered.push(message),
@@ -817,6 +1153,7 @@ async fn a_cold_seed_over_the_window_is_refused_before_dispatch() {
                 context_window: 100,
                 seed_model: None,
                 cold_seed_replay: None,
+                reseed: None,
             },
             |_| {},
         ),
@@ -893,6 +1230,7 @@ async fn a_native_frame_seed_over_the_window_is_refused_before_dispatch() {
                 context_window: 100,
                 seed_model: Some(&seed_model),
                 cold_seed_replay: None,
+                reseed: None,
             },
             |_| {},
         ),
@@ -955,6 +1293,7 @@ async fn a_turn_that_fails_before_dispatch_drops_the_previous_dispatch_shape() {
                 context_window: 0,
                 seed_model: None,
                 cold_seed_replay: None,
+                reseed: None,
                 verify_initialization: false,
             },
             |_| {},
@@ -992,6 +1331,7 @@ async fn a_successful_turn_carries_its_cache_bill_on_the_continuity_observation(
                 auth_lane: "ambient",
                 seed_model: None,
                 cold_seed_replay: None,
+                reseed: None,
                 verify_initialization: false,
                 custom: &custom,
                 tool_note: None,
@@ -1052,6 +1392,7 @@ async fn each_completed_turn_emits_its_own_staged_decision_with_its_own_cache_bi
                     auth_lane: "ambient",
                     seed_model: None,
                     cold_seed_replay: None,
+                    reseed: None,
                     verify_initialization: false,
                     custom: &custom,
                     tool_note: None,
@@ -1147,6 +1488,7 @@ async fn a_restored_binding_for_another_model_is_observed_as_an_expected_rebuild
                 auth_lane: "ambient",
                 seed_model: None,
                 cold_seed_replay: None,
+                reseed: None,
                 verify_initialization: false,
                 custom: &custom,
                 tool_note: None,
@@ -1202,6 +1544,7 @@ async fn a_failed_attempt_is_observed_as_failed_not_flatten() {
                 context_window: 0,
                 seed_model: None,
                 cold_seed_replay: None,
+                reseed: None,
                 verify_initialization: false,
             },
             |_| {},
@@ -1293,6 +1636,7 @@ async fn a_rejected_fork_point_recovers_at_an_earlier_verified_boundary() {
                 context_window: 0,
                 seed_model: None,
                 cold_seed_replay: None,
+                reseed: None,
                 verify_initialization: false,
             },
             |_| {},
@@ -1342,6 +1686,7 @@ async fn a_settled_turn_trims_idle_residents_beyond_the_cap() {
                     auth_lane: "ambient",
                     seed_model: None,
                     cold_seed_replay: None,
+                    reseed: None,
                     verify_initialization: false,
                     custom: &custom,
                     tool_note: None,
@@ -1394,6 +1739,7 @@ async fn a_settled_childs_idle_resident_is_released_now() {
                 auth_lane: "ambient",
                 seed_model: None,
                 cold_seed_replay: None,
+                reseed: None,
                 verify_initialization: false,
                 custom: &custom,
                 tool_note: None,
@@ -1485,6 +1831,7 @@ async fn a_flat_cold_turn_replays_same_model_thinking_through_the_seed_model() {
                 context_window: 0,
                 seed_model: Some(&seed_model),
                 cold_seed_replay: Some("flat"),
+                reseed: None,
             },
             |_| {},
         ),

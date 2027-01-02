@@ -27,6 +27,14 @@ pub struct DispatchShape {
     pub cold_seed: bool,
     pub estimated_tokens: Option<u64>,
 }
+/// senpi `reseed`: a previous request was rejected before any output, so this attempt re-sends the whole history
+/// for `reason`, as native frames unless `flat` (senpi#8628).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reseed {
+    /// `frames_seed_rejected` or `cache_breakpoint_rejected`.
+    pub reason: &'static str,
+    pub flat: bool,
+}
 pub struct ResidentInput<'a> {
     pub session: &'a str,
     pub account: &'a str,
@@ -51,6 +59,10 @@ pub struct ResidentInput<'a> {
     pub seed_model: Option<&'a maho_ai::types::Model>,
     /// How a cold seed re-sends the history (`frames` or `flat`); `None` defaults to frames (senpi#1977).
     pub cold_seed_replay: Option<&'a str>,
+    /// senpi `reseed`: a previous request was rejected before any output (a refused frames seed, or refused cache
+    /// breakpoints, senpi#8628), so this attempt re-sends the whole history for `reason`, as native frames unless
+    /// `flat`.
+    pub reseed: Option<Reseed>,
     /// Whether the CLI's initialized account is leak-checked (senpi `verifyInitialization`): absent on a linked
     /// slot, whose token this engine chose from the owner's own login.
     pub verify_initialization: bool,
@@ -223,23 +235,31 @@ impl SessionRegistry {
             .map(|source| source.account_name.as_str());
         let seat_changed = lineage_seat.map(|previous| previous != input.account);
         let seat = crate::seat_digest::seat_digest(input.account, None);
-        let decision = crate::session_continuity::decide(&ContinuityInput {
-            entry: snapshot.as_ref(),
-            binding: binding.as_ref(),
-            current_hashes: &hashes,
-            account_name: input.account,
-            model_id: input.model,
-            system_prompt_hash: &fingerprint.system_prompt_hash,
-            toolset_hash: &fingerprint.toolset_hash,
-            transcript_available: input.transcript_available && admission.transcript_available,
-            cross_account_resume_supported: input.auth_lane != "config-dir",
-            idle_expired: self
-                .entries
-                .get(input.session)
-                .is_some_and(|entry| entry.idle_expired(input.now)),
-            invalidation_reason: self.bindings.invalidation_reason(input.session),
-            credential_digest: input.credential_digest,
-        });
+        let decision = if let Some(reseed) = input.reseed {
+            // senpi `input.reseed !== undefined`: the previous request was refused before any output, so the
+            // whole history is re-sent for that reason, whatever continuity would decide (senpi#8628).
+            Decision::Flatten {
+                reason: reseed.reason.to_owned(),
+            }
+        } else {
+            crate::session_continuity::decide(&ContinuityInput {
+                entry: snapshot.as_ref(),
+                binding: binding.as_ref(),
+                current_hashes: &hashes,
+                account_name: input.account,
+                model_id: input.model,
+                system_prompt_hash: &fingerprint.system_prompt_hash,
+                toolset_hash: &fingerprint.toolset_hash,
+                transcript_available: input.transcript_available && admission.transcript_available,
+                cross_account_resume_supported: input.auth_lane != "config-dir",
+                idle_expired: self
+                    .entries
+                    .get(input.session)
+                    .is_some_and(|entry| entry.idle_expired(input.now)),
+                invalidation_reason: self.bindings.invalidation_reason(input.session),
+                credential_digest: input.credential_digest,
+            })
+        };
         let lineage_source = snapshot.clone().or_else(|| binding.clone());
         let (mut from, resume, sdk_id) = match &decision {
             Decision::Delta { from } => (
@@ -276,6 +296,7 @@ impl SessionRegistry {
         let mut frames_transcript_path: Option<std::path::PathBuf> = None;
         let mut built_frames = None;
         if cold
+            && input.reseed.is_none_or(|reseed| !reseed.flat)
             && input.cold_seed_replay != Some("flat")
             && let Some(seed_model) = input.seed_model
             && let Some(cwd) = input.options["cwd"].as_str()
@@ -295,7 +316,9 @@ impl SessionRegistry {
                     model: seed_model,
                     custom_tool_name_to_sdk: input.custom,
                     tool_watch_note: input.tool_note,
-                    cache_ttl: crate::prompt_cache_ttl::pinned_prompt_cache_ttl(input.environment),
+                    // No senpi breakpoint in a resident seed: the transcript persists, and the marker would ride
+                    // every later request beside the ones Claude Code places itself (senpi#8628).
+                    cache_ttl: None,
                 },
             );
             built_frames = Some((frames, config_dir, cwd));
@@ -607,18 +630,20 @@ impl SessionRegistry {
             (input.now, input.signal),
             &mut self.bindings,
             |message: Value| {
-                // senpi#1977 `withFlatFallbackOnce`: before anything visible, the failure that rejects a frames seed
-                // ends the attempt without reaching the turn, and nothing after it does either.
+                // senpi#1977/#8628 `withRejectionFallbackOnce`: before anything visible, a failure that rejects
+                // the request's cache breakpoints or a frames seed ends the attempt without reaching the turn,
+                // and nothing after it does either.
                 if withheld_rejection.is_some() {
                     return;
                 }
-                if frames_attempt
+                if input.reseed.is_none()
                     && !visible
                     && let Some(failure) = crate::long_context_retry::sdk_failure(&message)
                         .as_ref()
                         .and_then(Value::as_str)
                         .filter(|failure| {
-                            crate::cold_seed_frames::is_frames_seed_rejection(failure)
+                            crate::cold_seed_frames::seed_rejection(failure, frames_attempt)
+                                .is_some()
                         })
                 {
                     withheld_rejection = Some(failure.to_owned());
@@ -629,29 +654,32 @@ impl SessionRegistry {
             },
         )
         .await;
-        // senpi#1977: a frames seed rejected before anything visible is re-run once flat: the resident process is
-        // closed, the binding forgotten, the transcript deleted, and the turn dispatched flat. The rejected attempt
-        // records no observation of its own; the flat re-run's is the turn's. No second fallback.
-        let frames_rejection = if frames_attempt && !visible {
-            withheld_rejection.or_else(|| {
-                result
-                    .as_ref()
-                    .err()
-                    .map(ToString::to_string)
-                    .filter(|error| crate::cold_seed_frames::is_frames_seed_rejection(error))
-            })
-        } else {
+        // senpi#1977/#8628: a request rejected before anything visible is re-run once: a refused frames seed
+        // goes flat, and a refused cache breakpoint re-seeds as native frames (flat when the refused request was
+        // itself a seed), after the resident process is closed, the binding forgotten, the transcript deleted.
+        // The rejected attempt records no observation of its own; the re-run's is the turn's. No second fallback.
+        let seed_rejection = if visible || input.reseed.is_some() {
+            // At most one re-send per turn: a re-seed the API refuses too ends the turn.
             None
+        } else {
+            withheld_rejection
+                .or_else(|| result.as_ref().err().map(ToString::to_string))
+                .and_then(|error| crate::cold_seed_frames::seed_rejection(&error, frames_attempt))
         };
-        if let Some(rejection) = frames_rejection {
-            maho_ext_api::diagnostic(&format!(
-                "claude_sdk_oauth_frames_seed_rejected {rejection}"
-            ));
+        if let Some(rejection) = seed_rejection {
+            let reason = rejection.kind.reason();
+            maho_ext_api::diagnostic(&format!("claude_sdk_oauth_{reason} {}", rejection.error));
+            let seed_path = frames_transcript_path.take();
+            let reseed = Reseed {
+                reason,
+                flat: rejection.kind == crate::cold_seed_frames::SeedRejectionKind::Frames
+                    || seed_path.is_some(),
+            };
             if let Some(mut entry) = self.entries.remove(input.session) {
                 let _ = entry.close().await;
             }
             self.bindings.forget(input.session);
-            if let Some(path) = frames_transcript_path.take() {
+            if let Some(path) = seed_path {
                 let _ = std::fs::remove_file(path);
             }
             // Boxed: an async fn that calls itself needs the recursive future behind a pointer.
@@ -673,7 +701,8 @@ impl SessionRegistry {
                     credential_digest: input.credential_digest,
                     context_window: input.context_window,
                     seed_model: input.seed_model,
-                    cold_seed_replay: Some("flat"),
+                    cold_seed_replay: input.cold_seed_replay,
+                    reseed: Some(reseed),
                     verify_initialization: input.verify_initialization,
                 },
                 deliver,

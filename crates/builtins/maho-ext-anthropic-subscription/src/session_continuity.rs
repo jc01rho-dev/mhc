@@ -326,6 +326,8 @@ pub fn sanitize_reason(reason: &str) -> String {
         | "extensions_removed"
         | "session_shutdown"
         | "timeout_retry"
+        | "frames_seed_rejected"
+        | "cache_breakpoint_rejected"
         | "other" => reason,
         _ => {
             let text = reason.to_lowercase();
@@ -522,6 +524,8 @@ mod tests {
                 "turn_attribution_failed",
             ),
             ("Claude Code query ended before init", "query_failed"),
+            ("frames_seed_rejected", "frames_seed_rejected"),
+            ("cache_breakpoint_rejected", "cache_breakpoint_rejected"),
         ] {
             assert_eq!(sanitize_reason(text), expected);
         }
