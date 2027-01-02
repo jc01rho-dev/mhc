@@ -36,5 +36,8 @@ tokio = { workspace = true, features = ["rt-multi-thread"] }
 name = "mhc-lsp"
 path = "src/bin/mhc-lsp.rs"
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
