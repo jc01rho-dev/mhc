@@ -198,6 +198,9 @@ pub struct ClientAdmissions {
     session: Arc<dyn EffectSession>,
     durable_session_id: String,
     state: Mutex<LedgerState>,
+    /// Serializes state claims with their receipt append and status publication so transcript
+    /// order always matches the ledger order.
+    transitions: Mutex<()>,
     /// The restore of persisted queued input; a failure is answered by every later `admit`.
     ready: OnceLock<tokio::sync::watch::Receiver<Option<Result<(), String>>>>,
     has_identities: std::sync::atomic::AtomicBool,
@@ -240,6 +243,7 @@ impl ClientAdmissions {
                 restoring: true,
                 ..Default::default()
             }),
+            transitions: Mutex::new(()),
             ready: OnceLock::new(),
             has_identities: has_identities.into(),
         };
@@ -357,19 +361,14 @@ impl ClientAdmissions {
     /// An edit of a still-queued input: its stored prepared content takes the new text, so a reopen restores
     /// what the client edited. The fingerprint stays the original send's, so a retry of that send replays.
     pub fn edit_queued_text(&self, client_message_id: &str, text: &str) {
-        let Some(record) = self.record(client_message_id) else {
-            return;
-        };
-        let AdmissionState::Queued { prepared } = &record.state else {
-            return;
-        };
-        let prepared = PreparedAdmissionInput {
-            text: text.to_owned(),
-            ..prepared.clone()
-        };
-        self.save(ClientAdmissionRecord {
-            state: AdmissionState::Queued { prepared },
-            ..record
+        self.transition_if(client_message_id, |record| match &record.state {
+            AdmissionState::Queued { prepared } => Some(AdmissionState::Queued {
+                prepared: PreparedAdmissionInput {
+                    text: text.to_owned(),
+                    ..prepared.clone()
+                },
+            }),
+            _ => None,
         });
     }
 
@@ -411,19 +410,19 @@ impl ClientAdmissions {
         if !self.current() {
             return;
         }
-        let queued: Vec<ClientAdmissionRecord> = self
+        let queued: Vec<String> = self
             .lock()
             .records
             .values()
             .filter(|record| matches!(record.state, AdmissionState::Queued { .. }))
-            .cloned()
+            .map(|record| record.client_message_id.clone())
             .collect();
-        for record in queued {
-            self.save(ClientAdmissionRecord {
-                state: AdmissionState::Completed {
+        for id in queued {
+            self.transition_if(&id, |record| match &record.state {
+                AdmissionState::Queued { .. } => Some(AdmissionState::Completed {
                     outcome: Some(outcome.clone()),
-                },
-                ..record
+                }),
+                _ => None,
             });
         }
     }
@@ -464,13 +463,10 @@ impl ClientAdmissions {
         if let EffectSessionEvent::UserMessageStart { client_message_id } = event {
             // Agent listeners run before the next provider call: a consumed queue record cannot turn back
             // into a replayable queued admission.
-            if let Some(id) = client_message_id
-                && let Some(record) = self.record(id)
-                && matches!(record.state, AdmissionState::Queued { .. })
-            {
-                self.save(ClientAdmissionRecord {
-                    state: AdmissionState::Running,
-                    ..record
+            if let Some(id) = client_message_id {
+                self.transition_if(id, |record| match &record.state {
+                    AdmissionState::Queued { .. } => Some(AdmissionState::Running),
+                    _ => None,
                 });
             }
             return;
@@ -494,26 +490,26 @@ impl ClientAdmissions {
                     let outcome = state.turn_outcome.take().unwrap_or_else(completed);
                     state.turn_aborted_by = None;
                     state.last_abort = None;
-                    let running: Vec<ClientAdmissionRecord> = state
+                    let running: Vec<String> = state
                         .records
                         .values()
                         .filter(|record| matches!(record.state, AdmissionState::Running))
-                        .cloned()
+                        .map(|record| record.client_message_id.clone())
                         .collect();
                     (outcome, running)
                 };
-                for record in running {
-                    self.save(ClientAdmissionRecord {
-                        state: AdmissionState::Completed {
+                for id in running {
+                    self.transition_if(&id, |record| match &record.state {
+                        AdmissionState::Running => Some(AdmissionState::Completed {
                             outcome: Some(outcome.clone()),
-                        },
-                        ..record
+                        }),
+                        _ => None,
                     });
                 }
             }
             EffectSessionEvent::QueueUpdate { queued_ids } => {
                 let consuming = self.session.streaming_client_message_id();
-                let gone: Vec<ClientAdmissionRecord> = self
+                let gone: Vec<String> = self
                     .lock()
                     .records
                     .values()
@@ -523,15 +519,18 @@ impl ClientAdmissions {
                                 .iter()
                                 .any(|id| id.as_deref() == Some(record.client_message_id.as_str()))
                     })
-                    .cloned()
+                    .map(|record| record.client_message_id.clone())
                     .collect();
-                for record in gone {
-                    let state = if consuming.as_deref() == Some(record.client_message_id.as_str()) {
-                        AdmissionState::Running
-                    } else {
-                        AdmissionState::Completed { outcome: None }
-                    };
-                    self.save(ClientAdmissionRecord { state, ..record });
+                for id in gone {
+                    let consuming = consuming.as_deref() == Some(id.as_str());
+                    self.transition_if(&id, |record| match &record.state {
+                        AdmissionState::Queued { .. } => Some(if consuming {
+                            AdmissionState::Running
+                        } else {
+                            AdmissionState::Completed { outcome: None }
+                        }),
+                        _ => None,
+                    });
                 }
             }
             _ => {}
@@ -564,14 +563,55 @@ impl ClientAdmissions {
         restored
     }
 
+    /// Applies `transition` only while the record still matches what the caller saw. The state is
+    /// claimed under the ledger lock before the receipt is appended, so a clear or a consumption
+    /// event cannot overwrite the other's newer receipt with a stale copy.
+    fn transition_if(
+        &self,
+        client_message_id: &str,
+        transition: impl FnOnce(&ClientAdmissionRecord) -> Option<AdmissionState>,
+    ) -> bool {
+        let _transition = self
+            .transitions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let record = {
+            let mut state = self.lock();
+            let Some(record) = state.records.get(client_message_id) else {
+                return false;
+            };
+            let Some(next) = transition(record) else {
+                return false;
+            };
+            let updated = ClientAdmissionRecord {
+                state: next,
+                ..record.clone()
+            };
+            state
+                .records
+                .insert(client_message_id.to_owned(), updated.clone());
+            updated
+        };
+        self.persist(&record);
+        true
+    }
+
     fn save(&self, record: ClientAdmissionRecord) {
-        let data = serde_json::to_value(&record).unwrap_or(Value::Null);
-        self.session
-            .append_custom_entry(CLIENT_ADMISSION_ENTRY, data);
-        let status = project_admission(&record, None);
+        let _transition = self
+            .transitions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.persist(&record);
         self.lock()
             .records
             .insert(record.client_message_id.clone(), record);
+    }
+
+    fn persist(&self, record: &ClientAdmissionRecord) {
+        let data = serde_json::to_value(record).unwrap_or(Value::Null);
+        self.session
+            .append_custom_entry(CLIENT_ADMISSION_ENTRY, data);
+        let status = project_admission(record, None);
         note_session_effect(&self.session.effect_route(), status);
     }
 
@@ -1587,6 +1627,160 @@ mod tests {
             AdmissionState::Completed { outcome: Some(ref outcome) } if outcome.kind == EffectOutcomeKind::Cleared
         ));
         ClientAdmissions::forget("ca-queue");
+    }
+
+    #[tokio::test]
+    async fn a_clear_receipt_never_races_a_consumption_into_a_stale_transcript_entry() {
+        let (fake, effect_session) = session("ca-queue-clear-race");
+        let ledger = ClientAdmissions::for_session(&effect_session).await;
+        ledger
+            .admit(
+                &json!({"type":"steer","message":"a","clientMessageId":"a"}),
+                |hooks| {
+                    hooks.queued(PreparedAdmissionInput {
+                        client_message_id: hooks.client_message_id.clone(),
+                        client_turn_id: None,
+                        text: "a".into(),
+                        content: None,
+                        images: None,
+                        mode: crate::client_admission_record::PreparedInputMode::Steer,
+                        enqueue_order: 1.0,
+                    });
+                    async { Ok(AdmissionDisposition::Queued) }.boxed()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *fake.append_gate.lock().unwrap() = Some((entered_tx, release_rx));
+        let clearing = {
+            let ledger = Arc::clone(&ledger);
+            std::thread::spawn(move || ledger.clear_queued())
+        };
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(6))
+            .expect("clear_queued reaches its receipt append");
+        assert!(
+            matches!(
+                ledger.record("a").unwrap().state,
+                AdmissionState::Completed { outcome: Some(ref outcome) }
+                    if outcome.kind == EffectOutcomeKind::Cleared
+            ),
+            "the clear claims the record before its receipt append"
+        );
+        assert!(
+            matches!(
+                ledger.transitions.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ),
+            "the transition lock stays held across the receipt append"
+        );
+        // The message starts while clear_queued is still persisting its receipt.
+        let observing = {
+            let ledger = Arc::clone(&ledger);
+            std::thread::spawn(move || {
+                ledger.observe(&EffectSessionEvent::UserMessageStart {
+                    client_message_id: Some("a".into()),
+                })
+            })
+        };
+        release_tx.send(()).unwrap();
+        clearing.join().unwrap();
+        observing.join().unwrap();
+        assert!(
+            matches!(
+                ledger.record("a").unwrap().state,
+                AdmissionState::Completed { outcome: Some(ref outcome) }
+                    if outcome.kind == EffectOutcomeKind::Cleared
+            ),
+            "the claim made before the append owns the final receipt"
+        );
+        assert_eq!(
+            fake.custom(CLIENT_ADMISSION_ENTRY).len(),
+            2,
+            "one queued receipt and one cleared receipt; a stale running receipt must not be written"
+        );
+        ClientAdmissions::forget("ca-queue-clear-race");
+    }
+
+    #[tokio::test]
+    async fn a_gated_edit_and_clear_append_receipts_in_claim_order() {
+        let (fake, effect_session) = session("ca-queue-edit-clear");
+        let ledger = ClientAdmissions::for_session(&effect_session).await;
+        ledger
+            .admit(
+                &json!({"type":"steer","message":"a","clientMessageId":"a"}),
+                |hooks| {
+                    hooks.queued(PreparedAdmissionInput {
+                        client_message_id: hooks.client_message_id.clone(),
+                        client_turn_id: None,
+                        text: "a".into(),
+                        content: None,
+                        images: None,
+                        mode: crate::client_admission_record::PreparedInputMode::Steer,
+                        enqueue_order: 1.0,
+                    });
+                    async { Ok(AdmissionDisposition::Queued) }.boxed()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *fake.append_gate.lock().unwrap() = Some((entered_tx, release_rx));
+        let editing = {
+            let ledger = Arc::clone(&ledger);
+            std::thread::spawn(move || ledger.edit_queued_text("a", "edited"))
+        };
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(6))
+            .expect("edit_queued_text reaches its receipt append");
+        let edited = ledger.record("a").unwrap();
+        match &edited.state {
+            AdmissionState::Queued { prepared } => {
+                assert_eq!(
+                    prepared.text, "edited",
+                    "the edit claims before its receipt append"
+                )
+            }
+            other => panic!("expected the edited queued state, got {other:?}"),
+        }
+        assert!(
+            matches!(
+                ledger.transitions.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ),
+            "the transition lock stays held across the receipt append"
+        );
+        let clearing = {
+            let ledger = Arc::clone(&ledger);
+            std::thread::spawn(move || ledger.clear_queued())
+        };
+        release_tx.send(()).unwrap();
+        editing.join().unwrap();
+        clearing.join().unwrap();
+        let record = ledger.record("a").unwrap();
+        assert!(
+            matches!(
+                record.state,
+                AdmissionState::Completed { outcome: Some(ref outcome) }
+                    if outcome.kind == EffectOutcomeKind::Cleared
+            ),
+            "the later clear owns the ledger state"
+        );
+        let receipts = fake.custom(CLIENT_ADMISSION_ENTRY);
+        let last = receipts
+            .last()
+            .and_then(parse_client_admission_record)
+            .expect("the final receipt parses");
+        assert_eq!(
+            last.state, record.state,
+            "the last transcript receipt must match the settled ledger state"
+        );
+        ClientAdmissions::forget("ca-queue-edit-clear");
     }
 
     #[tokio::test]
