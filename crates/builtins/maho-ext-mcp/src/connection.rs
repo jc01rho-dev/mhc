@@ -783,15 +783,23 @@ impl ServerConnection {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if inner.state == ServerConnectionState::Connecting {
+        if inner.state == ServerConnectionState::Connected {
+            return;
+        }
+        // A pending attempt that has not reached Connecting yet (its task is not polled, or project
+        // authority resolution is still awaiting) is cancelled by the same generation bump; the
+        // task stops at its pre-install generation check. A live pooled client is left untouched.
+        if inner.state == ServerConnectionState::Connecting || inner.pending.is_some() {
             // The aborted attempt is superseded: no caller may treat it as this generation's
             // failure or run stdio diagnostics for it.
             inner.generation += 1;
             inner.pending = None;
-            self.transition(&mut inner, ServerConnectionState::Idle, None);
-        }
-        if let Some(transport) = &inner.transport {
-            transport.abort_connect();
+            if inner.state == ServerConnectionState::Connecting {
+                self.transition(&mut inner, ServerConnectionState::Idle, None);
+            }
+            if let Some(transport) = &inner.transport {
+                transport.abort_connect();
+            }
         }
     }
     pub async fn renew(self: &Arc<Self>) -> Result<Arc<McpClient>, McpError> {
@@ -803,5 +811,59 @@ impl ServerConnection {
         }
         self.invalidate(false, false).await?;
         self.connect().await
+    }
+}
+#[cfg(test)]
+mod abort_in_flight_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::watch;
+
+    fn connection() -> Arc<ServerConnection> {
+        let root = tempfile::tempdir().unwrap();
+        ServerConnection::new(
+            "pending",
+            McpServerConfig {
+                enabled: Some(true),
+                ..Default::default()
+            },
+            None,
+            Arc::new(Mutex::new(
+                McpLogger::new("pending", root.path(), None).unwrap(),
+            )),
+        )
+    }
+
+    #[test]
+    fn aborting_a_pending_attempt_before_connecting_cancels_its_generation() {
+        let connection = connection();
+        let (_sender, receiver) = watch::channel::<Option<Result<Arc<McpClient>, McpError>>>(None);
+        {
+            let mut inner = connection.inner.lock().unwrap();
+            inner.generation = 7;
+            inner.pending = Some(receiver);
+        }
+        connection.abort_in_flight_connect();
+        let inner = connection.inner.lock().unwrap();
+        assert_eq!(inner.generation, 8);
+        assert!(inner.pending.is_none());
+        assert_eq!(inner.state, ServerConnectionState::Idle);
+    }
+
+    #[test]
+    fn aborting_leaves_a_connected_client_untouched() {
+        let connection = connection();
+        let (_sender, receiver) = watch::channel::<Option<Result<Arc<McpClient>, McpError>>>(None);
+        {
+            let mut inner = connection.inner.lock().unwrap();
+            inner.generation = 7;
+            inner.pending = Some(receiver);
+            inner.state = ServerConnectionState::Connected;
+        }
+        connection.abort_in_flight_connect();
+        let inner = connection.inner.lock().unwrap();
+        assert_eq!(inner.generation, 7);
+        assert!(inner.pending.is_some());
+        assert_eq!(inner.state, ServerConnectionState::Connected);
     }
 }
