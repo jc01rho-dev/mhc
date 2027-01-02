@@ -2,10 +2,25 @@
 
 use url::Url;
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct AuthorizationInput {
     pub code: Option<String>,
     pub state: Option<String>,
+    /// The RFC 6749 section 4.1.2.1 error of a redirect that carries no code.
+    pub error: Option<String>,
+}
+
+fn from_query(pairs: url::form_urlencoded::Parse<'_>) -> AuthorizationInput {
+    let mut input = AuthorizationInput::default();
+    for (key, val) in pairs {
+        match key.as_ref() {
+            "code" => input.code = Some(val.into_owned()),
+            "state" => input.state = Some(val.into_owned()),
+            "error" => input.error = Some(val.into_owned()),
+            _ => {}
+        }
+    }
+    input
 }
 
 pub(super) fn parse_authorization_input(input: &str) -> AuthorizationInput {
@@ -15,42 +30,29 @@ pub(super) fn parse_authorization_input(input: &str) -> AuthorizationInput {
     }
 
     if let Ok(url) = Url::parse(value) {
-        let mut code = None;
-        let mut state = None;
-        for (key, val) in url.query_pairs() {
-            match key.as_ref() {
-                "code" => code = Some(val.into_owned()),
-                "state" => state = Some(val.into_owned()),
-                _ => {}
-            }
-        }
-        return AuthorizationInput { code, state };
+        return from_query(url.query_pairs());
     }
 
     if value.contains('#') {
         let mut parts = value.split('#');
         let code = parts.next().map(str::to_string);
         let state = parts.next().map(str::to_string);
-        return AuthorizationInput { code, state };
+        return AuthorizationInput {
+            code,
+            state,
+            error: None,
+        };
     }
 
     if value.contains("code=") || value.contains("state=") || value.starts_with('?') {
         let query = value.strip_prefix('?').unwrap_or(value);
-        let mut code = None;
-        let mut state = None;
-        for (key, val) in url::form_urlencoded::parse(query.as_bytes()) {
-            match key.as_ref() {
-                "code" => code = Some(val.into_owned()),
-                "state" => state = Some(val.into_owned()),
-                _ => {}
-            }
-        }
-        return AuthorizationInput { code, state };
+        return from_query(url::form_urlencoded::parse(query.as_bytes()));
     }
 
     AuthorizationInput {
         code: Some(value.to_string()),
         state: None,
+        error: None,
     }
 }
 
@@ -62,6 +64,7 @@ mod tests {
         AuthorizationInput {
             code: code.map(str::to_string),
             state: state.map(str::to_string),
+            error: None,
         }
     }
 
@@ -79,6 +82,23 @@ mod tests {
         let parsed =
             parse_authorization_input("http://localhost:53692/callback?code=abc&state=xyz");
         assert_eq!(parsed, expected(Some("abc"), Some("xyz")));
+    }
+
+    #[test]
+    fn declined_redirect_parses_its_error_and_state() {
+        for input in [
+            "http://localhost:53692/callback?error=access_denied&state=xyz",
+            "?error=access_denied&state=xyz",
+        ] {
+            assert_eq!(
+                parse_authorization_input(input),
+                AuthorizationInput {
+                    error: Some("access_denied".to_string()),
+                    ..expected(None, Some("xyz"))
+                },
+                "{input}"
+            );
+        }
     }
 
     #[test]

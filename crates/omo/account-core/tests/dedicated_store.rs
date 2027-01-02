@@ -53,6 +53,37 @@ fn a_lookup_that_fails_otherwise_is_unreadable() {
     );
 }
 
+// The reported case (#17315): the store folder, or the folder above it, was changed to mode 000. Root
+// searches it anyway, so there the same store still reads as active.
+#[cfg(unix)]
+#[test]
+fn an_active_store_this_user_cannot_search_is_unreadable_until_access_returns() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::tempdir().expect("home");
+    let home_text = home.path().to_string_lossy().into_owned();
+    let root = dedicated_store_root(&home_text);
+    fs::create_dir_all(&root).expect("root");
+    let marker = root.join("active");
+    fs::write(&marker, "").expect("marker");
+    for locked in [root.as_path(), root.parent().expect("parent")] {
+        fs::set_permissions(locked, fs::Permissions::from_mode(0o000)).expect("lock");
+        let searchable = marker.symlink_metadata().is_ok();
+        let state = dedicated_store_state(&home_text);
+        fs::set_permissions(locked, fs::Permissions::from_mode(0o700)).expect("unlock");
+        let expected = if searchable {
+            DedicatedStoreState::Active
+        } else {
+            DedicatedStoreState::Unreadable
+        };
+        assert_eq!(state, expected, "{}", locked.display());
+        assert_eq!(
+            dedicated_store_state(&home_text),
+            DedicatedStoreState::Active
+        );
+    }
+}
+
 // A link is not the helper's folder: what it leads to never answers for the marker.
 #[cfg(unix)]
 #[test]
