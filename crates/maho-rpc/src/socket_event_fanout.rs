@@ -548,6 +548,7 @@ impl SocketEventQueue {
             && let Some(existing) = self
                 .queue
                 .iter_mut()
+                .rev()
                 .find(|existing| existing.key.as_ref() == Some(key))
         {
             if let Some(demoted) = existing.demoted_line.take() {
