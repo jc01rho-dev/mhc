@@ -553,6 +553,37 @@ async fn the_session_is_pending_in_this_process_until_its_endpoint_registration_
     live.close().await;
 }
 
+/// omo#17475: a standalone TUI session that registered its own control endpoint stays this process's
+/// foreground holder until it shuts down, so its carrier leaves the wake to the session's own drain.
+#[tokio::test]
+async fn a_standalone_tui_registration_makes_this_process_the_foreground_holder_until_shutdown() {
+    let host = Arc::new(DeviceHost::default());
+    let control = Arc::new(SessionControl {
+        socket: Some("/tmp/tui/t-0123456789abcdef.sock".to_owned()),
+        ..Default::default()
+    });
+    let live = boot(&host, &control).await;
+    tokio::time::timeout(BOUND, control.passes.notified())
+        .await
+        .expect("the first drain pass runs once the endpoint is recorded");
+    let durable_id = live.agent_session().session_id();
+    let waiting = durable_id.clone();
+    let registered = tokio::task::spawn_blocking(move || {
+        process_registrations().wait(&waiting, BOUND);
+        process_registrations().is_foreground_holder(&waiting)
+    })
+    .await
+    .expect("the wait returns");
+    assert!(
+        registered,
+        "the registered TUI endpoint keeps the foreground holder"
+    );
+    live.close().await;
+    assert!(
+        !process_registrations().is_foreground_holder(&durable_id),
+        "shutdown clears the foreground holder"
+    );
+}
 /// Upstream `component.test.ts` `#given %o #when an unused session closes during startup #then only reachable sessions
 /// persist a header and register`. `FauxSession` boots an in-memory session manager, so the fake `persist_header_now`
 /// writes the header file at the path configured on the `SessionControl`; an unreachable session never calls it.

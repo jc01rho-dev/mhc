@@ -443,8 +443,7 @@ fn wake_start(
             minimum_engine: Some(ENGINE.into()),
             chain_count_limit: None,
             memory_headroom: Some(no_memory_reading()),
-            registration_pending: None,
-            wait_for_registration: None,
+            foreground_holder: None,
             schedule: Some(schedule.schedule()),
             on_wake: None,
         },
@@ -949,14 +948,14 @@ fn given_a_local_session_the_startup_sweep_woke_when_its_carry_ends_then_the_dra
 }
 
 #[test]
-fn given_wake_options_with_a_pending_registration_when_the_running_wake_wakes_that_session_then_the_carrier_waits_and_opens_nothing()
+fn given_wake_options_with_a_foreground_holder_when_the_running_wake_wakes_that_session_then_the_carrier_leaves_the_wake_to_its_drain()
  {
     let h = WakeHarness::new();
-    h.path("s1");
+    let file = h.path("s1");
+    write_holder_record(&file, "s1");
     let fake = engine_host();
     let schedule = ManualSchedule::new();
     let latch: Arc<ThreadWakeLatch> = Arc::default();
-    let waited: Arc<Mutex<Vec<String>>> = Arc::default();
     let outcomes: Arc<Mutex<Vec<CarrierWakeOutcome>>> = Arc::default();
     let mut start = wake_start(
         &h,
@@ -967,11 +966,7 @@ fn given_wake_options_with_a_pending_registration_when_the_running_wake_wakes_th
         ENGINE,
         &latch,
     );
-    start.options.registration_pending = Some(Arc::new(|durable_id: &str| durable_id == "s1"));
-    let wait_log = waited.clone();
-    start.options.wait_for_registration = Some(Arc::new(move |durable_id: &str| {
-        wait_log.lock().expect("waited").push(durable_id.to_owned());
-    }));
+    start.options.foreground_holder = Some(Arc::new(|durable_id: &str| durable_id == "s1"));
     let outcome_log = outcomes.clone();
     start.options.on_wake = Some(Arc::new(
         move |_durable_id: &str, outcome: &CarrierWakeOutcome| {
@@ -981,15 +976,38 @@ fn given_wake_options_with_a_pending_registration_when_the_running_wake_wakes_th
     let running = start_thread_wake_at_session("tui", start).expect("the wake starts");
     running.wake("s1").expect("wake");
     assert_eq!(
-        waited.lock().expect("waited").clone(),
-        vec!["s1".to_owned()]
-    );
-    assert_eq!(
         outcomes.lock().expect("outcomes").clone(),
         vec![CarrierWakeOutcome::Busy {
-            code: "registration_pending".to_owned()
+            code: "foreground_holder".to_owned()
         }]
     );
     assert!(fake.frames("open_session").is_empty());
     running.stop();
+}
+
+/// senpi's published holder record of this process for the session file, as a standalone terminal.
+fn write_holder_record(session_file: &std::path::Path, durable_id: &str) -> std::path::PathBuf {
+    let directory = session_file
+        .parent()
+        .expect("session directory")
+        .join("session-holders")
+        .join(durable_id);
+    std::fs::create_dir_all(&directory).expect("holder directory");
+    let path = directory.join(format!("{}.json", std::process::id()));
+    let started_at = match maho_support::process_probe::probe(std::process::id()) {
+        maho_support::process_probe::ProcessProbe::Alive { started_ms, .. } => started_ms,
+        other => panic!("this process has no start time: {other:?}"),
+    };
+    std::fs::write(
+        &path,
+        serde_json::json!({
+            "pid": std::process::id(),
+            "bootAtMs": 0,
+            "processStartedAtMs": started_at,
+            "cwd": "/work/project",
+        })
+        .to_string(),
+    )
+    .expect("holder record");
+    path
 }
