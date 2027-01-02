@@ -63,7 +63,9 @@ impl Extension for NestedAgentsMd {
                     let ExtensionEvent::ToolResult(event) = event else {
                         return Ok(EventResult::None);
                     };
+                    // A session whose grants omit `context.files` reads no instruction file (senpi#7944).
                     if event.tool_name != "read"
+                        || !ctx.holds_grant(maho_ext_api::GRANT_CONTEXT_FILES)?
                         || event.is_error
                         || !event
                             .content

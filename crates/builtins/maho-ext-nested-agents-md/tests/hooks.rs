@@ -24,6 +24,144 @@ impl SessionManager for TestSession {
         None
     }
 }
+struct GrantSession(std::collections::BTreeSet<String>);
+impl ToolSessionManager for GrantSession {
+    fn session_id(&self) -> &str {
+        "session"
+    }
+    fn session_file(&self) -> Option<&Path> {
+        None
+    }
+}
+impl SessionManager for GrantSession {
+    fn get_entries(&self) -> Vec<SessionEntry> {
+        Vec::new()
+    }
+    fn get_branch(&self) -> Vec<SessionEntry> {
+        Vec::new()
+    }
+    fn get_leaf_id(&self) -> Option<String> {
+        None
+    }
+    fn get_session_name(&self) -> Option<String> {
+        None
+    }
+    fn extension_context_actions(&self) -> Option<&dyn ExtensionContextActions> {
+        Some(self)
+    }
+}
+/// Context actions that answer the session grants; the read hook reads nothing else.
+impl ExtensionContextActions for GrantSession {
+    fn get_session_grants(&self) -> Option<std::collections::BTreeSet<String>> {
+        Some(self.0.clone())
+    }
+    fn get_model(&self) -> Option<Model> {
+        None
+    }
+    fn get_service_tier(&self) -> Option<ServiceTier> {
+        None
+    }
+    fn get_scoped_models(&self) -> Vec<ScopedModel> {
+        Vec::new()
+    }
+    fn get_agent_dir(&self) -> std::path::PathBuf {
+        "/fixture/agent".into()
+    }
+    fn is_idle(&self) -> bool {
+        true
+    }
+    fn is_project_trusted(&self) -> bool {
+        true
+    }
+    fn get_signal(&self) -> Option<AbortSignal> {
+        None
+    }
+    fn abort(&self, _: Option<AbortSource>) {
+        panic!("unexpected abort")
+    }
+    fn has_pending_messages(&self) -> bool {
+        false
+    }
+    fn request_reload(&self) -> ExtensionFuture<'_, ()> {
+        Box::pin(async { Err("unexpected reload".into()) })
+    }
+    fn is_compacting(&self) -> bool {
+        false
+    }
+    fn check_reload_veto(&self) -> ExtensionFuture<'_, ReloadVetoDecision> {
+        Box::pin(async { Ok(Default::default()) })
+    }
+    fn shutdown(&self) {
+        panic!("unexpected shutdown")
+    }
+    fn get_context_usage(&self) -> Option<ContextUsage> {
+        None
+    }
+    fn get_compaction_settings(&self) -> CompactionSettings {
+        panic!("unexpected settings")
+    }
+    fn get_prompt_cache_safe_wait_seconds(&self) -> Option<f64> {
+        None
+    }
+    fn get_prompt_cache_goal_backstop_max_seconds(&self) -> Option<f64> {
+        None
+    }
+    fn get_prompt_cache_keep_alive_settings(&self) -> PromptCacheKeepAliveSettings {
+        panic!("unexpected settings")
+    }
+    fn get_look_at_settings(&self) -> LookAtSettings {
+        panic!("unexpected settings")
+    }
+    fn get_ask_user_settings(&self) -> AskUserSettings {
+        panic!("unexpected settings")
+    }
+    fn get_image_settings(&self) -> ImageSettings {
+        panic!("unexpected settings")
+    }
+    fn session_settings(&self) -> &dyn ExtensionSessionSettings {
+        panic!("unexpected settings")
+    }
+    fn compact(&self, _: CompactOptions) {
+        panic!("unexpected compaction")
+    }
+    fn prepare_provider_request(
+        &self,
+        _: Vec<AgentMessage>,
+    ) -> ExtensionFuture<'_, ProviderRequestPreparation> {
+        Box::pin(async { Err("unexpected provider request".into()) })
+    }
+    fn begin_compaction(&self, _: BeginCompactionOptions) -> Option<AbortSignal> {
+        panic!("unexpected compaction")
+    }
+    fn update_compaction(&self, _: UpdateCompactionOptions) {
+        panic!("unexpected compaction")
+    }
+    fn end_compaction(&self, _: EndCompactionOptions) {
+        panic!("unexpected compaction")
+    }
+    fn get_message_revision(&self) -> u64 {
+        0
+    }
+    fn apply_compaction(
+        &self,
+        _: CompactionResult,
+        _: ApplyCompactionOptions,
+    ) -> ExtensionFuture<'_, ApplyCompactionResult> {
+        Box::pin(async { Err("unexpected compaction".into()) })
+    }
+    fn get_system_prompt(&self) -> String {
+        String::new()
+    }
+    fn get_system_prompt_options(&self) -> BuildSystemPromptOptions {
+        Default::default()
+    }
+    fn get_loaded_hook_sources(&self) -> LoadedHookSources {
+        panic!("unexpected hooks")
+    }
+    fn kernel_tools(&self) -> Option<&dyn ExtensionKernelTools> {
+        None
+    }
+}
 struct TestRegistry;
 impl ModelRegistry for TestRegistry {
     fn get_all(&self) -> Vec<Model> {
@@ -205,6 +343,35 @@ async fn read_hook_appends_model_only_directory_context() {
             ]
         ),
         _ => panic!("missing tool result"),
+    }
+}
+/// senpi#7944: the nested AGENTS.md a read would inject stays out without the `context.files` grant.
+#[tokio::test]
+async fn a_session_without_the_context_files_grant_injects_no_directory_context() {
+    let root = tempfile::tempdir().unwrap();
+    let root_path = root.path().canonicalize().unwrap();
+    let child = root_path.join("nested");
+    std::fs::create_dir(&child).unwrap();
+    let target = child.join("file.rs");
+    std::fs::write(&target, "target").unwrap();
+    std::fs::write(child.join("AGENTS.md"), "NESTED-MARKER").unwrap();
+    for (grant, injects) in [("context.files", true), ("skills", false)] {
+        let mut ctx = context();
+        ctx.cwd = root_path.clone();
+        ctx.session_manager = Arc::new(GrantSession([grant.to_owned()].into()));
+        let mut api = api();
+        maho_ext_nested_agents_md::NestedAgentsMd.register(&mut api);
+        let result = api.registered.handlers[&EventKind::ToolResult][0](
+            &mut read_event(&target, false),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            result_value(result).to_string().contains("NESTED-MARKER"),
+            injects,
+            "{grant}"
+        );
     }
 }
 #[tokio::test]

@@ -40,7 +40,7 @@ impl Extension for BashTimeout {
             api.events.clone(),
             api.runtime.clone(),
         )));
-        api.on(
+        api.on_with_options(
             EventKind::BeforeAgentStart,
             Arc::new(move |event, ctx| {
                 let live = live.clone();
@@ -125,6 +125,10 @@ impl Extension for BashTimeout {
                     }))
                 })
             }),
+            maho_ext_api::ExtensionHandlerOptions {
+                policy_safe: true,
+                ..Default::default()
+            },
         );
     }
 }

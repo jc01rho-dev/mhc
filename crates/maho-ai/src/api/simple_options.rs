@@ -189,6 +189,7 @@ pub fn build_base_options(
         telemetry_context: stream.and_then(|stream| stream.request.telemetry_context.clone()),
         api_key: resolved_api_key,
         affinity_session_id: None,
+        session_grants: stream.and_then(|stream| stream.request.session_grants.clone()),
         stream_kind: stream.and_then(|stream| stream.request.stream_kind),
         fetch: stream.and_then(|stream| stream.request.fetch.clone()),
         env: stream.and_then(|stream| stream.request.env.clone()),

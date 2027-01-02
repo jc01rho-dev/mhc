@@ -51,7 +51,10 @@ impl SessionManager for TestSession {
     }
 }
 
-struct EnvSession(std::collections::BTreeMap<String, String>);
+struct EnvSession(
+    std::collections::BTreeMap<String, String>,
+    Option<std::collections::BTreeSet<String>>,
+);
 impl ToolSessionManager for EnvSession {
     fn session_id(&self) -> &str {
         "session"
@@ -77,8 +80,11 @@ impl SessionManager for EnvSession {
         Some(self)
     }
 }
-/// Context actions that answer the session environment; the rule hooks read nothing else.
+/// Context actions that answer the session environment and grants; the rule hooks read nothing else.
 impl ExtensionContextActions for EnvSession {
+    fn get_session_grants(&self) -> Option<std::collections::BTreeSet<String>> {
+        self.1.clone()
+    }
     fn get_session_env(&self) -> Option<std::collections::BTreeMap<String, String>> {
         Some(self.0.clone())
     }
@@ -333,10 +339,13 @@ async fn static_hook_uses_the_current_session_brand_home() {
         (&second, "RULE_SESSION_TWO", "RULE_SESSION_ONE"),
     ] {
         let mut ctx = with_cwd(context(), root.path());
-        ctx.session_manager = Arc::new(EnvSession(std::collections::BTreeMap::from([(
-            maho_core::config::env_home_var(),
-            brand.path().to_string_lossy().into_owned(),
-        )])));
+        ctx.session_manager = Arc::new(EnvSession(
+            std::collections::BTreeMap::from([(
+                maho_core::config::env_home_var(),
+                brand.path().to_string_lossy().into_owned(),
+            )]),
+            None,
+        ));
         for preview in [true, false] {
             let mut event = ExtensionEvent::BeforeAgentStart(BeforeAgentStartEvent {
                 prompt: String::new(),
@@ -357,6 +366,88 @@ async fn static_hook_uses_the_current_session_brand_home() {
     }
 }
 
+/// senpi#7944: a session whose grants omit `context.files` reads no rule file, statically or on a tool result.
+#[tokio::test]
+async fn a_session_without_the_context_files_grant_reads_no_rule_file() {
+    let root = tempfile::tempdir().expect("project");
+    let home = tempfile::tempdir().expect("home");
+    write_file(root.path(), "Cargo.toml", "");
+    write_file(
+        root.path(),
+        ".omo/rules/always.md",
+        "---\nalwaysApply: true\n---\nRULE_STATIC\n",
+    );
+    write_file(
+        root.path(),
+        ".omo/rules/rust.md",
+        "---\nglobs: '*.rs'\n---\nRULE_DYNAMIC\n",
+    );
+    let target = write_file(root.path(), "file.rs", "target");
+    for (grants, reads) in [
+        (None, true),
+        (Some(vec!["context.files"]), true),
+        (Some(vec!["skills"]), false),
+    ] {
+        let mut ctx = with_cwd(context(), root.path());
+        ctx.session_manager = Arc::new(EnvSession(
+            Default::default(),
+            grants
+                .as_ref()
+                .map(|names| names.iter().map(|name| (*name).to_owned()).collect()),
+        ));
+        let mut api = ExtensionApi::new(
+            LoadedExtension::new("rules", "/tmp".into(), SourceInfo::default()),
+            ExtensionSessionProfile::default(),
+            EventBus::default(),
+            ExtensionRuntime::default(),
+        );
+        api.runtime.bind(Arc::new(RecordingActions::default()));
+        maho_ext_rules::Rules::register_with_config(
+            &mut api,
+            maho_ext_rules::config::config_from_environment(|_| None),
+            home.path().into(),
+        );
+        let mut start = ExtensionEvent::BeforeAgentStart(BeforeAgentStartEvent {
+            prompt: String::new(),
+            trigger: "prompt".into(),
+            preview: false,
+            images: None,
+            system_prompt: "base".into(),
+            system_prompt_options: (ctx.get_system_prompt_options_fn)(),
+        });
+        let started = api.registered.handlers[&EventKind::BeforeAgentStart][0](&mut start, &ctx)
+            .await
+            .expect("before agent start");
+        let prompt = match started {
+            EventResult::BeforeAgentStart(result) => result.system_prompt.unwrap_or_default(),
+            _ => String::new(),
+        };
+        assert_eq!(prompt.contains("RULE_STATIC"), reads, "{grants:?}: static");
+        let mut read = ExtensionEvent::ToolResult(ToolResultEvent {
+            tool_name: "read".into(),
+            tool_call_id: "call".into(),
+            parent_tool_call_id: None,
+            input: serde_json::json!({"path": target}),
+            content: vec![ToolContent::text("target")],
+            details: None,
+            is_error: false,
+            usage: None,
+        });
+        let result = api.registered.handlers[&EventKind::ToolResult][0](&mut read, &ctx)
+            .await
+            .expect("tool result");
+        let content = match result {
+            EventResult::ToolResult(result) => format!("{:?}", result.content),
+            _ => String::new(),
+        };
+        assert_eq!(
+            content.contains("RULE_DYNAMIC"),
+            reads,
+            "{grants:?}: dynamic"
+        );
+    }
+}
+
 #[tokio::test]
 async fn preview_from_another_brand_home_preserves_committed_rule_marks() {
     let root = tempfile::tempdir().expect("project");
@@ -372,10 +463,13 @@ async fn preview_from_another_brand_home_preserves_committed_rule_marks() {
     let target = write_file(root.path(), "file.rs", "target");
     let make_context = |brand: &tempfile::TempDir| {
         let mut ctx = with_cwd(context(), root.path());
-        ctx.session_manager = Arc::new(EnvSession(std::collections::BTreeMap::from([(
-            maho_core::config::env_home_var(),
-            brand.path().to_string_lossy().into_owned(),
-        )])));
+        ctx.session_manager = Arc::new(EnvSession(
+            std::collections::BTreeMap::from([(
+                maho_core::config::env_home_var(),
+                brand.path().to_string_lossy().into_owned(),
+            )]),
+            None,
+        ));
         ctx
     };
     let first_ctx = make_context(&first);

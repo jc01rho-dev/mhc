@@ -109,6 +109,44 @@ fn deferred_records_name_a_crate_and_a_requirement() {
     }
 }
 
+/// senpi#7944: a session without the `extensions.prompt` grant keeps only the prompt text of handlers registered
+/// policy-safe, so the builtins whose text is the engine's own fixed copy declare it, and the one that reads rule
+/// files does not.
+#[test]
+fn builtins_with_fixed_prompt_text_declare_it_policy_safe() {
+    use maho_ext_api::EventKind;
+    let dir = tempfile::tempdir().expect("isolated cwd");
+    let result =
+        load_native_extensions(dir.path(), maho_ext_api::ExtensionSessionProfile::default());
+    let declared = |id: &str, kind: EventKind| -> Vec<bool> {
+        let path = format!("<builtin:{id}>");
+        result
+            .extensions
+            .iter()
+            .find(|extension| extension.identity.path == path)
+            .unwrap_or_else(|| panic!("{path} is linked"))
+            .handler_options[&kind]
+            .iter()
+            .map(|options| options.policy_safe)
+            .collect()
+    };
+    for id in [
+        "prompt-preset",
+        "anthropic-web-search",
+        "anthropic-bash",
+        "openai-web-search",
+        "bash-timeout",
+        "terminal",
+        "compaction",
+    ] {
+        let handlers = declared(id, EventKind::BeforeAgentStart);
+        assert!(!handlers.is_empty(), "{id}");
+        assert!(handlers.iter().all(|safe| *safe), "{id}: {handlers:?}");
+    }
+    assert_eq!(declared("prompt-preset", EventKind::ModelSelect), [true]);
+    assert!(!declared("rules", EventKind::BeforeAgentStart).contains(&true));
+}
+
 #[test]
 fn linked_factories_register_through_the_loader() {
     let dir = tempfile::tempdir().expect("isolated cwd");

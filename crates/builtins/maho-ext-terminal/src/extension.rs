@@ -1189,7 +1189,7 @@ impl TerminalExtension {
             );
         }
         let prompt_sender = sender.clone();
-        api.on(
+        api.on_with_options(
             EventKind::BeforeAgentStart,
             Arc::new(move |event, _| {
                 let sender = prompt_sender.clone();
@@ -1214,6 +1214,10 @@ impl TerminalExtension {
                     ))
                 })
             }),
+            maho_ext_api::ExtensionHandlerOptions {
+                policy_safe: true,
+                ..Default::default()
+            },
         );
         // Terminal persistence lifecycle: upstream `adoptPersistedTerminalState` on a non-reload
         // start (acquire the lease, restore the manifest, report ONE coalesced digest) and

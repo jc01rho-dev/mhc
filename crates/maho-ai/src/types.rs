@@ -426,6 +426,10 @@ pub struct ProviderRequestOptions {
     pub telemetry_context: Option<ProviderTelemetryContext>,
     pub api_key: Option<String>,
     pub affinity_session_id: Option<String>,
+    /// The originating session's policy (`open_session.persona.grants`, senpi#7944); `None` is unrestricted. A
+    /// subprocess-backed provider that loads instruction files, skills or prompt text of its own loads none the
+    /// grants omit (`context.files`, `skills`, `extensions.prompt`). Other providers ignore it.
+    pub session_grants: Option<Vec<String>>,
     pub stream_kind: Option<StreamKind>,
     pub fetch: Option<reqwest::Client>,
     pub env: Option<ProviderEnv>,

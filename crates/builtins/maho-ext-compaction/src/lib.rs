@@ -945,7 +945,7 @@ impl maho_ext_api::Extension for CompactionExtension {
                     }
                     Ok(result)
                 })
-            }), maho_ext_api::ExtensionHandlerOptions { preview_safe: true, ..Default::default() });
+            }), maho_ext_api::ExtensionHandlerOptions { preview_safe: true, policy_safe: true, ..Default::default() });
         }
         for kind in [
             maho_ext_api::EventKind::TurnEnd,

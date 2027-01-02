@@ -32,6 +32,12 @@ const MAX_TOOL_NAME_LENGTH: usize = 128;
 
 /// HOST capability: this host honors `open_session.persona`.
 pub const SESSION_PERSONA_CAPABILITY: &str = "session_persona";
+/// HOST capability: this host honors `open_session.persona.grants` (senpi#7944), a per-session policy: present, only
+/// the listed grants hold. The engine enforces `context.files`, `skills`, `prompt_templates` and `extensions.prompt`
+/// (without it only `policy_safe` handlers change the prompt) and hands every grant verbatim to the session's
+/// extensions. A host without it may ignore the field and give the session everything, so a caller that needs a policy
+/// fails closed without it.
+pub const SESSION_GRANTS_CAPABILITY: &str = "session_grants";
 /// HOST capability: a session opened with no tools has its RPC `bash` refused with `tools_disabled` (senpi#7580).
 pub const SESSION_TOOLS_NONE_ENFORCED_CAPABILITY: &str = "session_tools_none_enforced";
 /// The typed refusal of an RPC command that would run a process for a session opened with no tools.

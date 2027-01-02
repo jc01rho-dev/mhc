@@ -344,6 +344,7 @@ pub fn register_prompt_hook(api: &mut maho_ext_api::ExtensionApi) {
         }),
         maho_ext_api::ExtensionHandlerOptions {
             preview_safe: true,
+            policy_safe: true,
             ..Default::default()
         },
     );
@@ -445,6 +446,7 @@ pub fn register_first_turn_hooks(api: &mut maho_ext_api::ExtensionApi) {
             }),
             maho_ext_api::ExtensionHandlerOptions {
                 preview_safe: true,
+                policy_safe: true,
                 ..Default::default()
             },
         );

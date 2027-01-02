@@ -29100,6 +29100,120 @@ async fn extension_text_needs_the_extensions_prompt_grant_unless_the_handler_is_
     );
 }
 
+/// What one `model_select` handler's prompt becomes under `grants`, and how often the handler ran.
+async fn model_select_prompt(
+    grants: Option<Vec<String>>,
+    policy_safe: bool,
+) -> (Option<String>, usize) {
+    let session = test_session();
+    session.set_session_grants(grants);
+    let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = ran.clone();
+    let handler: maho_ext_api::ExtensionHandler = Arc::new(move |_, _| {
+        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async {
+            Ok(maho_ext_api::EventResult::ModelSelect(
+                maho_ext_api::ModelSelectEventResult {
+                    system_prompt: Some(Some("selected".into())),
+                    system_prompt_name: None,
+                },
+            ))
+        })
+    });
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:select>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handler_options.insert(
+        maho_ext_api::EventKind::ModelSelect,
+        vec![maho_ext_api::ExtensionHandlerOptions {
+            policy_safe,
+            ..Default::default()
+        }],
+    );
+    extension
+        .handlers
+        .insert(maho_ext_api::EventKind::ModelSelect, vec![handler]);
+    let mut runner = maho_ext_host::ExtensionRunner::new(
+        vec![extension],
+        maho_ext_api::ExtensionRuntime::default(),
+        maho_ext_api::EventBus::default(),
+        test_extension_context(&session),
+    );
+    runner
+        .bind_context_actions(Arc::new(SessionExtensionActions(Arc::downgrade(
+            &session.inner,
+        ))))
+        .expect("bound actions");
+    let merged = runner
+        .emit_model_select(maho_ext_api::ModelSelectEvent {
+            model: test_model(),
+            previous_model: None,
+            source: maho_ext_api::ModelSelectSource::Set,
+            system_prompt: "base".into(),
+            system_prompt_options: Default::default(),
+        })
+        .await
+        .expect("model_select");
+    session.dispose().await;
+    (
+        merged.and_then(|merged| merged.system_prompt).flatten(),
+        ran.load(std::sync::atomic::Ordering::SeqCst),
+    )
+}
+
+/// senpi#7944: a model switch composes the prompt again, so its handlers' text needs the same grant.
+#[tokio::test]
+async fn model_select_text_needs_the_extensions_prompt_grant_unless_the_handler_is_policy_safe() {
+    let kept = (Some("selected".to_owned()), 1);
+    let dropped = (None, 1);
+    let granted = session_grant_names(&["extensions.prompt"]);
+    let nothing = session_grant_names(&[]);
+    assert_eq!(model_select_prompt(None, false).await, kept, "no policy");
+    assert_eq!(
+        model_select_prompt(granted, false).await,
+        kept,
+        "grant held"
+    );
+    assert_eq!(
+        model_select_prompt(nothing.clone(), false).await,
+        dropped,
+        "nothing granted"
+    );
+    assert_eq!(
+        model_select_prompt(nothing, true).await,
+        kept,
+        "policy-safe"
+    );
+}
+
+/// senpi#7944 sdk.ts streamFn: the session's policy reaches the provider with every request; an unrestricted session
+/// sends none.
+#[test]
+fn every_request_carries_the_session_grants() {
+    let model = test_model();
+    let session = test_session();
+    let sent = |session: &AgentSession| {
+        let mut options = maho_ai::types::SimpleStreamOptions::default();
+        session
+            .apply_stream_request_settings(&model, &mut options)
+            .expect("valid settings");
+        options.stream.request.session_grants
+    };
+    assert_eq!(sent(&session), None);
+    session.set_session_grants(session_grant_names(&[
+        "chat.respond:room:9f",
+        "context.files",
+    ]));
+    assert_eq!(
+        sent(&session),
+        session_grant_names(&["chat.respond:room:9f", "context.files"])
+    );
+    session.set_session_grants(session_grant_names(&[]));
+    assert_eq!(sent(&session), Some(Vec::new()));
+}
+
 #[tokio::test]
 async fn security_notices_follow_resource_replacement_runtime_removal_and_disposal() {
     let session = test_session();
