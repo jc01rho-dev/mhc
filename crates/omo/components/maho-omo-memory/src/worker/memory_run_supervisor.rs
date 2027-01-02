@@ -636,12 +636,12 @@ pub async fn run_supervisor(
     // durable and the guard contained the group, so report the stuck witness and publish the
     // outcome instead of stalling the supervisor until the launcher's deadline.
     #[cfg(unix)]
-    if let Some(witness) = witness.as_mut() {
-        if let Err(error) = witness.wait_for_eof().await {
-            maho_ext_api::diagnostic(&format!(
-                "memory supervisor containment witness: {error}; publishing outcome anyway"
-            ));
-        }
+    if let Some(witness) = witness.as_mut()
+        && let Err(error) = witness.wait_for_eof().await
+    {
+        maho_ext_api::diagnostic(&format!(
+            "memory supervisor containment witness: {error}; publishing outcome anyway"
+        ));
     }
     let parsed = parse_supervisor_child_exit(&status_text);
     // Win32 lost-status path: await the hard kill BEFORE cancelling the grace timer, or the
