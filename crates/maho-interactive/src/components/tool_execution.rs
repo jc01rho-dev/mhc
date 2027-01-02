@@ -15,6 +15,7 @@ use super::render_signature::create_bounded_render_signature;
 use super::todo_strike::{
     TODO_STRIKE_FRAME_INTERVAL_MS, TODO_STRIKE_TOTAL_FRAMES, has_completed_todo_tasks,
 };
+use super::tool_execution_animation::streams_edit_like_args;
 use super::tool_execution_images::{ToolExecutionImageOptions, ToolExecutionImages};
 use super::tool_execution_renderer::ToolExecutionRenderer;
 use super::tool_execution_types::{ToolExecutionRenderState, ToolExecutionResult};
@@ -214,10 +215,10 @@ impl ToolExecutionComponent {
         !self.is_partial && !self.is_animating()
     }
 
-    /// Whether the next frame must repaint this card: a spinner or todo-strike animation is
-    /// running, or a custom renderer asked for a repaint.
+    /// Whether the next frame must repaint this card: a spinner it draws or a todo-strike animation
+    /// is running, or a custom renderer asked for a repaint.
     pub fn is_animating(&self) -> bool {
-        self.spinner_frame.is_some()
+        (self.spinner_frame.is_some() && self.draws_spinner_frame())
             || self.todo_strike_frames_left.is_some()
             || self.renderer_invalidated.get()
     }
@@ -375,9 +376,11 @@ impl ToolExecutionComponent {
             if due {
                 self.spinner_frame = Some((self.spinner_frame.unwrap_or(-1) + 1) % 10);
                 self.spinner_tick_ms = Some(now_ms);
-                self.invalidate_render_cache();
-                self.update_display();
-                changed = true;
+                if self.draws_spinner_frame() {
+                    self.invalidate_render_cache();
+                    self.update_display();
+                    changed = true;
+                }
             }
         }
         if let Some(frames_left) = self.todo_strike_frames_left {
@@ -411,6 +414,17 @@ impl ToolExecutionComponent {
         self.invalidate_render_cache();
         self.last_display_signature = None;
         self.update_display();
+    }
+
+    /// An edit-like card spins while its arguments stream, but its frame is a render input only
+    /// when its renderer draws it; task and progress cards keep stepping, since their renderers
+    /// may show elapsed time.
+    fn draws_spinner_frame(&self) -> bool {
+        !streams_edit_like_args(&self.identity.tool_name, self.args_complete)
+            || self
+                .renderer
+                .as_ref()
+                .is_none_or(ToolExecutionRenderer::draws_spinner_frame)
     }
 
     fn animation_running(&self) -> bool {
@@ -519,7 +533,7 @@ impl ToolExecutionComponent {
             "isPartial": state.is_partial,
             "expanded": state.expanded,
             "showImages": state.show_images,
-            "spinnerFrame": state.spinner_frame,
+            "spinnerFrame": state.spinner_frame.filter(|_| self.draws_spinner_frame()),
             "result": state.result.as_ref().map(|result| serde_json::json!({
                 "content": result.content,
                 "details": result.details,
@@ -533,11 +547,8 @@ impl ToolExecutionComponent {
     }
 
     fn update_spinner_animation(&mut self) {
-        let is_streaming_args = !self.args_complete
-            && matches!(
-                self.identity.tool_name.as_str(),
-                "edit" | "write" | "apply_patch"
-            );
+        let is_streaming_args =
+            streams_edit_like_args(&self.identity.tool_name, self.args_complete);
         let is_partial_task =
             self.is_partial && self.identity.tool_name == "task" && self.result.is_some();
         let is_partial_progress = self.is_partial

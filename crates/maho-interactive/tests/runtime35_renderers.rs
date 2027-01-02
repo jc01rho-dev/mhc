@@ -232,6 +232,7 @@ fn native_slots_preserve_each_half_and_isolate_interleaved_tool_calls() {
         spinner_frame: None,
         now_ms: 0.0,
         invalidate: Rc::new(|| {}),
+        last_component: None,
     };
     let first = renderers.render_call(&theme(), &context).expect("first");
     assert_eq!(first.borrow_mut().render(40), ["call:first:1:None:40"]);
@@ -319,6 +320,7 @@ fn ask_card_fallback_reuses_the_ask_user_renderers() {
         spinner_frame: None,
         now_ms: 0.0,
         invalidate: Rc::new(|| {}),
+        last_component: None,
     };
     let call = renderers
         .borrow_mut()

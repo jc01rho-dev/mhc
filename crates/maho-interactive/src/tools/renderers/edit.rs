@@ -11,7 +11,10 @@ use maho_tui::components::text::Text;
 use maho_tui::tui::{Component, Container};
 use serde_json::Value;
 
-use super::{RenderedComponent, ToolRenderContext, ToolRenderResultOptions, ToolRenderers};
+use super::{
+    RenderedComponent, ToolRenderContext, ToolRenderResultOptions, ToolRenderers, same_children,
+    update_or_create,
+};
 use crate::theme::{Theme, ThemeBg, ThemeColor};
 use crate::tools::diff_render::{count_diff_changes, render_tool_diff};
 use crate::tools::render_utils::{render_tool_path, str_value};
@@ -156,36 +159,117 @@ fn get_edit_header_bg(
     }
 }
 
-fn build_edit_call_component(
-    args: Option<&Value>,
-    preview: Option<&EditPreview>,
-    settled_error: bool,
-    theme: &Theme,
-    cwd: &str,
-) -> Rc<RefCell<dyn Component>> {
-    let mut component = TuiBox::with_padding(1, 1);
-    component.set_bg_fn(Some(get_edit_header_bg(preview, settled_error, theme)));
-    let mut title = format_edit_call(args, theme, cwd);
-    if let Some(EditPreview::Diff { diff, .. }) = preview {
-        let (added, removed) = count_diff_changes(diff);
-        title.push_str(&theme.fg(ThemeColor::Muted, &format!(" (+{added}/-{removed})")));
+/// What a diff body rendered from: the same diff, path and theme render to the same text.
+struct EditBodyInputs {
+    diff: String,
+    file_path: Option<String>,
+    theme: Theme,
+}
+
+/// The edit call card. Its diff body keeps its text and wrapped lines across a rebuild that leaves
+/// the text unchanged.
+struct EditCallComponent {
+    container: TuiBox,
+    header: Rc<RefCell<Text>>,
+    body_spacer: Rc<RefCell<Spacer>>,
+    body: Rc<RefCell<Text>>,
+    /// Set while `body` holds a rendered diff.
+    body_inputs: Option<EditBodyInputs>,
+}
+
+impl EditCallComponent {
+    fn new() -> Self {
+        Self {
+            container: TuiBox::with_padding(1, 1),
+            header: Rc::new(RefCell::new(Text::with_padding("", 0, 0))),
+            body_spacer: Rc::new(RefCell::new(Spacer::new(1))),
+            body: Rc::new(RefCell::new(Text::with_padding("", 0, 0))),
+            body_inputs: None,
+        }
     }
-    component.add_child(Rc::new(RefCell::new(Text::with_padding(title, 0, 0))));
-    if let Some(preview) = preview {
-        let body = match preview {
-            EditPreview::Error { error } => theme.fg(ThemeColor::Error, error),
-            EditPreview::Diff { diff, .. } => render_tool_diff(
-                diff,
-                args.and_then(|args| str_value(args.get("file_path").or_else(|| args.get("path"))))
-                    .flatten()
-                    .as_deref(),
-                theme,
-            ),
-        };
-        component.add_child(Rc::new(RefCell::new(Spacer::new(1))));
-        component.add_child(Rc::new(RefCell::new(Text::with_padding(body, 0, 0))));
+
+    fn show_children(&mut self, children: Vec<RenderedComponent>) {
+        if same_children(&self.container.children, &children) {
+            return;
+        }
+        self.container.detach_all();
+        for child in children {
+            self.container.add_child(child);
+        }
     }
-    Rc::new(RefCell::new(component))
+
+    fn show_diff(&mut self, diff: &str, file_path: Option<String>, theme: &Theme) {
+        if self.body_inputs.as_ref().is_some_and(|inputs| {
+            inputs.diff == diff
+                && inputs.file_path == file_path
+                && inputs.theme.identity() == theme.identity()
+        }) {
+            return;
+        }
+        note_diff_body_render();
+        self.body
+            .borrow_mut()
+            .set_text(render_tool_diff(diff, file_path.as_deref(), theme));
+        self.body_inputs = Some(EditBodyInputs {
+            diff: diff.to_owned(),
+            file_path,
+            theme: theme.clone(),
+        });
+    }
+
+    fn update(
+        &mut self,
+        args: Option<&Value>,
+        preview: Option<&EditPreview>,
+        settled_error: bool,
+        theme: &Theme,
+        cwd: &str,
+    ) {
+        self.container
+            .set_bg_fn(Some(get_edit_header_bg(preview, settled_error, theme)));
+        let mut title = format_edit_call(args, theme, cwd);
+        if let Some(EditPreview::Diff { diff, .. }) = preview {
+            let (added, removed) = count_diff_changes(diff);
+            title.push_str(&theme.fg(ThemeColor::Muted, &format!(" (+{added}/-{removed})")));
+        }
+        self.header.borrow_mut().set_text(title);
+        let header: RenderedComponent = self.header.clone();
+        match preview {
+            None => {
+                self.show_children(vec![header]);
+                return;
+            }
+            Some(EditPreview::Error { error }) => {
+                self.body_inputs = None;
+                self.body
+                    .borrow_mut()
+                    .set_text(theme.fg(ThemeColor::Error, error));
+            }
+            Some(EditPreview::Diff { diff, .. }) => {
+                let file_path = args
+                    .and_then(|args| str_value(args.get("file_path").or_else(|| args.get("path"))))
+                    .flatten();
+                self.show_diff(diff, file_path, theme);
+            }
+        }
+        let body_spacer: RenderedComponent = self.body_spacer.clone();
+        let body: RenderedComponent = self.body.clone();
+        self.show_children(vec![header, body_spacer, body]);
+    }
+}
+
+impl Component for EditCallComponent {
+    fn render(&mut self, width: usize) -> Vec<String> {
+        self.container.render(width)
+    }
+
+    fn invalidate(&mut self) {
+        self.container.invalidate();
+    }
+
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
 }
 
 fn format_edit_result(
@@ -250,6 +334,9 @@ impl ToolRenderers for EditRenderers {
     fn rebuild_call_after_result(&self) -> bool {
         true
     }
+    fn draws_spinner_frame(&self) -> bool {
+        false
+    }
     fn render_call(
         &mut self,
         theme: &Theme,
@@ -267,12 +354,18 @@ impl ToolRenderers for EditRenderers {
                 .as_ref()
                 .map(|input| compute_preview(input, context.cwd));
         }
-        Some(build_edit_call_component(
-            Some(context.args),
-            self.preview.as_ref(),
-            self.settled_error,
-            theme,
-            context.cwd,
+        Some(update_or_create(
+            context.last_component,
+            EditCallComponent::new,
+            |component: &mut EditCallComponent| {
+                component.update(
+                    Some(context.args),
+                    self.preview.as_ref(),
+                    self.settled_error,
+                    theme,
+                    context.cwd,
+                );
+            },
         ))
     }
 
@@ -321,8 +414,75 @@ impl ToolRenderers for EditRenderers {
 }
 
 #[cfg(test)]
+fn note_diff_body_render() {
+    body_meter::record();
+}
+
+#[cfg(not(test))]
+fn note_diff_body_render() {}
+
+#[cfg(test)]
+mod body_meter {
+    use std::cell::Cell;
+
+    thread_local! {
+        static DIFF_BODIES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn record() {
+        DIFF_BODIES.with(|cell| cell.set(cell.get() + 1));
+    }
+
+    pub(super) fn take() -> usize {
+        DIFF_BODIES.with(|cell| cell.take())
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::ColorMode;
+
+    #[test]
+    fn a_rebuild_renders_the_diff_body_again_only_when_its_inputs_change() {
+        let dark = Theme::builtin("dark", ColorMode::Color256).expect("dark theme");
+        let light = Theme::builtin("light", ColorMode::Color256).expect("light theme");
+        let args = serde_json::json!({ "path": "src/a.rs" });
+        let diff = |text: &str| EditPreview::Diff {
+            diff: text.to_owned(),
+            first_changed_line: None,
+        };
+        let first = diff("-1 let a = 1;\n+1 let a = 2;");
+        let second = diff("+1 let b = 1;");
+        let error = EditPreview::Error {
+            error: "no match".to_owned(),
+        };
+        let mut kept = EditCallComponent::new();
+        let _ = body_meter::take();
+        for (label, preview, settled_error, theme, renders) in [
+            ("no preview", None, false, &dark, 0),
+            ("diff", Some(&first), false, &dark, 1),
+            ("same diff", Some(&first), false, &dark, 0),
+            ("another diff", Some(&second), false, &dark, 1),
+            ("another theme", Some(&second), false, &light, 1),
+            ("error", Some(&error), true, &light, 0),
+            ("diff after an error", Some(&second), false, &light, 1),
+            ("preview gone", None, true, &light, 0),
+        ] {
+            kept.update(Some(&args), preview, settled_error, theme, "/tmp");
+            assert_eq!(body_meter::take(), renders, "{label}");
+            let mut fresh = EditCallComponent::new();
+            fresh.update(Some(&args), preview, settled_error, theme, "/tmp");
+            let _ = body_meter::take();
+            for width in [40, 80] {
+                assert_eq!(
+                    kept.render(width),
+                    fresh.render(width),
+                    "{label} at {width}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn preview_of_a_cp949_file_shows_its_text() {

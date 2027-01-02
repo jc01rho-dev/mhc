@@ -40,9 +40,41 @@ pub struct ToolRenderContext<'a> {
     pub spinner_frame: Option<i64>,
     pub now_ms: f64,
     pub invalidate: Rc<dyn Fn()>,
+    /// What this renderer returned for the same half of the card last time.
+    pub last_component: Option<&'a RenderedComponent>,
 }
 
 pub type RenderedComponent = Rc<RefCell<dyn Component>>;
+
+/// Updates the component the renderer returned last and returns it again, or builds one: a kept
+/// component keeps the wrapped and padded rows the rebuild leaves unchanged.
+fn update_or_create<C: Component + 'static>(
+    last: Option<&RenderedComponent>,
+    create: impl FnOnce() -> C,
+    update: impl FnOnce(&mut C),
+) -> RenderedComponent {
+    if let Some(last) = last {
+        let mut kept = last.borrow_mut();
+        if let Some(kept) = kept
+            .as_any_mut()
+            .and_then(|component| component.downcast_mut::<C>())
+        {
+            update(kept);
+            return Rc::clone(last);
+        }
+    }
+    let mut component = create();
+    update(&mut component);
+    Rc::new(RefCell::new(component))
+}
+
+pub(crate) fn same_children(current: &[RenderedComponent], next: &[RenderedComponent]) -> bool {
+    current.len() == next.len()
+        && current
+            .iter()
+            .zip(next)
+            .all(|(current, next)| Rc::ptr_eq(current, next))
+}
 
 pub trait ToolRenderers {
     fn render_shell(&self) -> RenderShell {
@@ -61,6 +93,11 @@ pub trait ToolRenderers {
     /// run, which is that same end state.
     fn rebuild_call_after_result(&self) -> bool {
         false
+    }
+    /// Whether the card shows `spinner_frame`. senpi records the read of `context.spinnerFrame`; a
+    /// field read leaves no trace here, so a renderer that never reads it reports `false`.
+    fn draws_spinner_frame(&self) -> bool {
+        true
     }
     /// senpi's `renderResult` is optional, so a definition can draw its call but leave the result to
     /// the plain fallback. A renderer that has no result half reports `false`, which is what makes
@@ -195,6 +232,7 @@ impl BuiltInExportRenderers {
             spinner_frame: None,
             now_ms: 0.,
             invalidate: Rc::new(|| {}),
+            last_component: None,
         };
         let mut renderers = self.renderers();
         let component = match result {
@@ -297,6 +335,11 @@ impl ToolRenderers for WithRenderShell {
         self.inner
             .as_ref()
             .is_some_and(|inner| inner.borrow().rebuild_call_after_result())
+    }
+    fn draws_spinner_frame(&self) -> bool {
+        self.inner
+            .as_ref()
+            .is_some_and(|inner| inner.borrow().draws_spinner_frame())
     }
     fn has_result_renderer(&self) -> bool {
         self.inner

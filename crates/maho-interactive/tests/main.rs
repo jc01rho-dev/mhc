@@ -95,6 +95,8 @@ mod session_control_win32;
 mod task33_search;
 #[path = "task33_selectors.rs"]
 mod task33_selectors;
+#[path = "tool_card_streaming.rs"]
+mod tool_card_streaming;
 #[path = "tui_render_root.rs"]
 mod tui_render_root;
 #[path = "upstream_regressions.rs"]

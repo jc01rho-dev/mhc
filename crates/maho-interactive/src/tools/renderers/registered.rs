@@ -81,6 +81,10 @@ pub(super) fn to_agent_result(result: &ToolResult) -> AgentToolResult {
 }
 
 impl ToolRenderers for RegisteredToolRenderers {
+    /// The erased factory passes its renderers no spinner frame.
+    fn draws_spinner_frame(&self) -> bool {
+        false
+    }
     fn has_result_renderer(&self) -> bool {
         self.renderers.has_result_renderer()
     }
@@ -172,6 +176,7 @@ mod tests {
             spinner_frame: None,
             now_ms: 0.,
             invalidate: Rc::new(|| {}),
+            last_component: None,
         };
         let call = renderers
             .render_call(&theme, &context)
@@ -251,6 +256,7 @@ mod tests {
             spinner_frame: None,
             now_ms: 0.,
             invalidate: Rc::new(|| {}),
+            last_component: None,
         };
         assert!(renderers.render_call(&theme, &context).is_none());
         let result = ToolResult {

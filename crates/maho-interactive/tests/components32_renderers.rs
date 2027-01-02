@@ -88,6 +88,7 @@ fn shell_duration_uses_the_recorded_result_for_finished_cards_only() {
             spinner_frame: None,
             now_ms: 1_000.,
             invalidate: Rc::new(|| {}),
+            last_component: None,
         };
         let _ = renderer.borrow_mut().render_call(&theme, &context);
         context.now_ms = 10_000.;
@@ -164,6 +165,7 @@ fn built_in_renderers_match_pinned_senpi_calls_and_results() {
             spinner_frame: None,
             now_ms: 0.,
             invalidate,
+            last_component: None,
         };
         let call = renderer.borrow_mut().render_call(&theme, &context);
         if case["kind"] == "call" {
