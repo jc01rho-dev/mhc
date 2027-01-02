@@ -100,7 +100,7 @@ fn keep_non_utf8_name(
     windows: bool,
 ) -> bool {
     let same = |left: &str, right: &str| maho_support::env::same_name_on(left, right, windows);
-    !SESSION_ENV.iter().any(|session| same(*session, name))
+    !SESSION_ENV.iter().any(|session| same(session, name))
         && !crate::host_identity_env::is_host_handoff_env_name(name, windows)
         && !engine_only
             .iter()
