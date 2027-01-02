@@ -44,7 +44,6 @@ struct SessionPolicy {
     service: service::PermissionService,
     registry: parsers::ParserRegistry,
     preset_bound: bool,
-    initial_approved: usize,
     /// The session's working directory: walked entries are also judged relative to it (senpi#7687).
     cwd: std::path::PathBuf,
     /// The session this policy belongs to: a reload of the same session carries its answers, another
@@ -101,7 +100,6 @@ fn record_setup_failure(
             parsers::ShellKind::Bash,
         ),
         preset_bound: false,
-        initial_approved: 0,
         cwd: ctx.cwd.clone(),
         session_id: ctx.session_manager.session_id().to_owned(),
         setup_failure: Some(failure.clone()),
@@ -341,7 +339,24 @@ async fn authorize_tool_call(
             if let Some(reply) = reply
                 && let Some(policy) = lock_state(state).as_mut()
             {
-                policy.service.reply(reply);
+                // An "Always" answer takes effect for other open sessions at once: it is appended to the
+                // approved store now, not at session shutdown (senpi#2465). Only the rules the service
+                // actually accepted are stored, so a late answer for a settled request writes nothing.
+                // The service then drops its own copies, so the shutdown append finds only answers the
+                // store did not take, and a rule a person removes from the store asks again here too
+                // (senpi#8870).
+                let rules = policy.service.reply(reply);
+                if !rules.is_empty() {
+                    match storage::append_approved(&ctx.agent_dir, &ctx.cwd, &rules) {
+                        Ok(stored) => policy.service.answers_stored(&stored),
+                        // A failed write (EACCES, ENOSPC, or another process is changing the store)
+                        // must not abort the tool call after the ask resolved; the service keeps the
+                        // rule, so the shutdown append retries it.
+                        Err(error) => maho_ext_api::diagnostic(&format!(
+                            "permission: failed to persist an Always answer; it will be retried at shutdown ({error})"
+                        )),
+                    }
+                }
             }
         }
         // The request's recorded decision, including one another call settled while this call waited
@@ -530,7 +545,7 @@ impl Extension for PermissionSystem {
                 // The store's version from before `approved` is read, so a rule removed while the session
                 // starts is seen on the first decision (senpi#8870).
                 let (loaded_at,approved)=storage::load_approved_at(&ctx.agent_dir,&ctx.cwd);
-                let initial_approved=approved.len();let actions=runtime.session_actions()?;let active=actions.get_active_tools()?;
+                let actions=runtime.session_actions()?;let active=actions.get_active_tools()?;
                 let disabled=config::disabled(&active,&rules);actions.set_active_tools(active.into_iter().filter(|name|!disabled.contains(name)).collect())?;
                 // The terminal tools take `shellPath` from a project only when it is trusted.
                 manager.set_project_trusted(project_trusted);
@@ -561,7 +576,6 @@ impl Extension for PermissionSystem {
                         service,
                         registry,
                         preset_bound,
-                        initial_approved,
                         cwd: ctx.cwd.clone(),
                         session_id: ctx.session_manager.session_id().to_owned(),
                         setup_failure: None,
@@ -656,15 +670,9 @@ impl Extension for PermissionSystem {
                     }
                     let mut guard = lock_state(&state);
                     if let Some(policy) = guard.as_mut() {
-                        let approved = policy.service.get_approved();
-                        // A reload can compact the store, moving this index past the end; the
-                        // storage layer dedupes, so re-offering known rules costs nothing.
-                        storage::append_approved(
-                            &ctx.agent_dir,
-                            &ctx.cwd,
-                            approved.get(policy.initial_approved..).unwrap_or_default(),
-                        )
-                        .map_err(|error| ExtensionFailure::new(error.to_string()))?;
+                        let approved = policy.service.session_approved();
+                        storage::append_approved(&ctx.agent_dir, &ctx.cwd, &approved)
+                            .map_err(|error| ExtensionFailure::new(error.to_string()))?;
                         for request in policy.service.list() {
                             policy.service.reply(types::ReplyInput {
                                 refusal: None,
@@ -1035,7 +1043,6 @@ mod tests {
             .with_store_paths(agent_dir, project_dir),
             registry,
             preset_bound: false,
-            initial_approved: 0,
             cwd: project_dir.to_path_buf(),
             session_id: "sess-267".into(),
             setup_failure: None,

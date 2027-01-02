@@ -758,11 +758,7 @@ async fn request_origins_end_when_credentials_change_or_the_server_is_undeclared
 /// re-keys it and the next connect runs the new declaration.
 #[tokio::test]
 async fn project_skill_server_rekeys_when_only_its_env_changes() {
-    use maho_ext_mcp::{
-        host_registry::HostMcpRegistry,
-        service::McpService,
-        skills::{SkillLike, parse_skill_mcp_declarations},
-    };
+    use maho_ext_mcp::{host_registry::HostMcpRegistry, service::McpService};
     use std::collections::BTreeMap;
 
     let root = tempfile::tempdir().expect("project root");
@@ -779,9 +775,14 @@ async fn project_skill_server_rekeys_when_only_its_env_changes() {
                 .as_str()
         ),
     );
-    let declare = |reference: &str| {
+    async fn declare(
+        root: &std::path::Path,
+        reference: &str,
+        script: &str,
+    ) -> maho_ext_mcp::skills::SkillMcpDeclarations {
+        use maho_ext_mcp::skills::{SkillLike, parse_skill_mcp_declarations};
         std::fs::write(
-            root.path().join("mcp.json"),
+            root.join("mcp.json"),
             json!({"probe": {
                 "command": crate::support::node(),
                 "args": ["-e", script],
@@ -792,12 +793,13 @@ async fn project_skill_server_rekeys_when_only_its_env_changes() {
         .expect("skill sidecar");
         parse_skill_mcp_declarations(&[SkillLike {
             name: "carrier".into(),
-            file_path: root.path().join("SKILL.md"),
-            base_dir: root.path().into(),
+            file_path: root.join("SKILL.md"),
+            base_dir: root.into(),
             scope: Some("project".into()),
             ..Default::default()
         }])
-    };
+        .await
+    }
     let read_receipt = || -> serde_json::Value {
         serde_json::from_str(&std::fs::read_to_string(&receipt).expect("receipt")).expect("json")
     };
@@ -809,7 +811,7 @@ async fn project_skill_server_rekeys_when_only_its_env_changes() {
         .expect("attach");
 
     let warnings = service
-        .attach_skill_mcp_servers(&declare("lit1"))
+        .attach_skill_mcp_servers(&declare(root.path(), "lit1", &script).await)
         .await
         .expect("first declaration");
     assert!(warnings.is_empty(), "{warnings:?}");
@@ -828,7 +830,7 @@ async fn project_skill_server_rekeys_when_only_its_env_changes() {
     // A different length keeps the skills.rs sidecar stamp (mtime, ctime, len, ino) from matching the first
     // write within one coarse timestamp tick.
     let warnings = service
-        .attach_skill_mcp_servers(&declare("lit22"))
+        .attach_skill_mcp_servers(&declare(root.path(), "lit22", &script).await)
         .await
         .expect("edited declaration");
     assert!(warnings.is_empty(), "{warnings:?}");

@@ -96,7 +96,8 @@ async fn project_config(root: &std::path::Path, server: &str) -> McpServerConfig
             base_dir: root.into(),
             scope: Some("project".into()),
             ..Default::default()
-        }]);
+        }])
+        .await;
     maho_ext_mcp::project_skill_policy::prepare_project_skill_server(
         server,
         &declarations.servers[server],
