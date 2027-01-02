@@ -164,7 +164,6 @@ fn matches_slash_separated_provider_model_queries_against_reordered_text() {
     let item = Model {
         id: "gpt-5.5",
         provider: "openai-codex",
-        release_date: None,
     };
     let result = fuzzy_filter(
         std::slice::from_ref(&item),
