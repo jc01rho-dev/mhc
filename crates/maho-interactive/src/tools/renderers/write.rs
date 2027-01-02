@@ -302,7 +302,6 @@ impl ToolRenderers for WriteRenderers {
 mod tests {
     use super::*;
     use crate::theme::{ColorMode, Theme};
-    use maho_tui::tui::Component;
 
     fn context<'a>(args: &'a Value, args_complete: bool) -> ToolRenderContext<'a> {
         ToolRenderContext {
