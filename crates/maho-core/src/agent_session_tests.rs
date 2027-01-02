@@ -38930,13 +38930,14 @@ mod gateway_upstream_hold {
             "no request reaches a held upstream or its sibling"
         );
         assert_eq!(session.model().id, OPUS);
-        let seen = lock(&refusals);
-        assert_eq!(seen.len(), 1, "{seen:?}");
-        assert!(
-            seen[0].contains("The gw account is out of credit."),
-            "the refusal carries the held upstream's error: {seen:?}"
-        );
-        drop(seen);
+        {
+            let seen = lock(&refusals);
+            assert_eq!(seen.len(), 1, "{seen:?}");
+            assert!(
+                seen[0].contains("The gw account is out of credit."),
+                "the refusal carries the held upstream's error: {seen:?}"
+            );
+        }
         let refusal = session.last_usage_limit_refusal().expect("typed refusal");
         assert_eq!(
             refusal.message,
