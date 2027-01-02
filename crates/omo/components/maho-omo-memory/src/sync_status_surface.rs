@@ -187,6 +187,13 @@ mod tests {
         }
     }
 
+    fn poll_once<F: Future + ?Sized>(future: Pin<&mut F>) -> std::task::Poll<F::Output> {
+        use std::task::{Context as TaskContext, Waker};
+        let waker = Waker::noop();
+        let mut cx = TaskContext::from_waker(waker);
+        future.poll(&mut cx)
+    }
+
     fn failing(kind: &str, reason: &str, action: &str) -> SyncSurfaceStatus {
         SyncSurfaceStatus::Failing(SyncSurfaceFailure {
             kind: kind.to_string(),
@@ -348,10 +355,8 @@ mod tests {
             .expect("first read started")
             .unwrap();
         let mut second = Box::pin(notifier.changed(Path::new("/repo"), Some(ui.as_ref())));
-        let blocked =
-            tokio::time::timeout(std::time::Duration::from_millis(100), &mut second).await;
         assert!(
-            blocked.is_err(),
+            poll_once(second.as_mut()).is_pending(),
             "second transition must wait for the first"
         );
         assert_eq!(*reads.lock().unwrap(), 1);
@@ -425,9 +430,10 @@ mod tests {
             .expect("older read started")
             .unwrap();
         let mut second = Box::pin(notifier.changed(Path::new("/repo"), Some(ui.as_ref())));
-        let blocked =
-            tokio::time::timeout(std::time::Duration::from_millis(100), &mut second).await;
-        assert!(blocked.is_err(), "the newer change waits for the older one");
+        assert!(
+            poll_once(second.as_mut()).is_pending(),
+            "the newer change waits for the older one"
+        );
         older_release_tx.send(()).unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(2), first)
             .await

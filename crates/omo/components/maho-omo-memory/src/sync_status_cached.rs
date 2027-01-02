@@ -308,6 +308,13 @@ mod tests {
         first_started_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("first read started");
+        let queue = notifier
+            .queues
+            .lock()
+            .unwrap()
+            .get("/repo")
+            .cloned()
+            .expect("the first transition registered its queue");
         let second = {
             let notifier = Arc::clone(&notifier);
             let ui = Arc::clone(&ui);
@@ -316,13 +323,21 @@ mod tests {
                 let _ = second_done_tx.send(());
             })
         };
+        let mut spins = 0usize;
+        while Arc::strong_count(&queue) < 5 {
+            spins += 1;
+            assert!(
+                spins < 1_000_000,
+                "the second transition never reached its queue"
+            );
+            std::thread::yield_now();
+        }
         assert!(
-            second_done_rx
-                .recv_timeout(Duration::from_millis(100))
-                .is_err(),
+            second_done_rx.try_recv().is_err(),
             "the second transition must wait for the first"
         );
         assert_eq!(reads.load(Ordering::SeqCst), 1);
+        drop(queue);
         release_tx.send(()).unwrap();
         first.join().unwrap();
         second.join().unwrap();
