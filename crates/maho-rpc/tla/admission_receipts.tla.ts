@@ -5,71 +5,110 @@
 // Run: npx tla crates/maho-rpc/tla/admission_receipts.tla.ts
 //
 // Sources modeled:
-//   crates/maho-rpc/src/client_admissions.rs  complete_queued / observe / transition_if
+//   crates/maho-rpc/src/client_admissions.rs  complete_queued / observe / edit_queued_text /
+//                                             transition_if / save
 //
 // Bounds and assumptions:
-//   - One admission record starts queued. A clear request may scan it (pending_clear) before
-//     claiming the receipt; a turn-start event may arrive at any interleaving.
-//   - A transition claims the record under the ledger lock before appending its receipt, and a
-//     scanned clear only clears a record still in the queued state.
+//   - One admission record starts queued. A clear request may scan it (pendingClear) before
+//     claiming the receipt; a queued edit or a turn-start event may arrive at any interleaving.
+//   - A transition mutex is held across claim, receipt append and status publication, so only
+//     one transition can be in flight; the model separates claim (phase change, pendingReceipt)
+//     from the append that publishes it (finish_append).
+//   - A scanned clear only claims a record still queued and not claimed by another transition;
+//     a losing claim appends nothing and counts no receipt.
 
 type Phase = "queued" | "running" | "completed" | "cleared";
-type Receipt = "none" | "queued" | "running" | "completed" | "cleared";
+type Receipt = "none" | "queued" | "queued_edited" | "running" | "completed" | "cleared";
 
 let phase: Phase = "queued";
 let lastReceipt: Receipt = "queued";
+let pendingReceipt: Receipt = "none";
+let transitionBusy = false;
 let pendingClear = false;
-let everRan = false;
+let claims = 0;
 let receiptCount = 1;
+let everRan = false;
+let edited = false;
+
+// edit_queued_text claims the edited queued record before appending its receipt.
+export const begin_edit = (): void => {
+  if (edited || transitionBusy || phase !== "queued") return;
+  edited = true;
+  transitionBusy = true;
+  pendingReceipt = "queued_edited";
+  claims = claims + 1;
+};
 
 // A turn starts consuming the queued input.
-export const start_turn = (): void => {
-  if (phase !== "queued") return;
+export const begin_start = (): void => {
+  if (transitionBusy || phase !== "queued") return;
+  transitionBusy = true;
   phase = "running";
-  lastReceipt = "running";
   everRan = true;
-  receiptCount = receiptCount + 1;
+  pendingReceipt = "running";
+  claims = claims + 1;
 };
 
 // The queue is cleared while the record is still queued.
-export const clear_now = (): void => {
-  if (phase !== "queued") return;
+export const begin_clear = (): void => {
+  if (transitionBusy || phase !== "queued") return;
+  transitionBusy = true;
   phase = "cleared";
-  lastReceipt = "cleared";
-  receiptCount = receiptCount + 1;
+  pendingReceipt = "cleared";
+  claims = claims + 1;
 };
 
-// clear_queued snapshots the queued record before claiming its receipt.
+// clear_queued snapshots a queued record before claiming its receipt.
 export const scan_for_clear = (): void => {
-  if (pendingClear || phase !== "queued") return;
+  if (pendingClear) return;
   pendingClear = true;
 };
 
-// The scanned clear reaches its claim: only a record still queued is cleared.
+// The scanned clear reaches its claim: only a queued record with no transition in flight claims it.
 export const claim_scanned_clear = (): void => {
   if (!pendingClear) return;
   pendingClear = false;
-  if (phase !== "queued") return;
+  if (transitionBusy || phase !== "queued") return;
+  transitionBusy = true;
   phase = "cleared";
-  lastReceipt = "cleared";
-  receiptCount = receiptCount + 1;
+  pendingReceipt = "cleared";
+  claims = claims + 1;
 };
 
 // The running turn ends.
-export const finish_turn = (): void => {
-  if (phase !== "running") return;
+export const begin_finish_turn = (): void => {
+  if (transitionBusy || phase !== "running") return;
+  transitionBusy = true;
   phase = "completed";
-  lastReceipt = "completed";
+  pendingReceipt = "completed";
+  claims = claims + 1;
+};
+
+// The in-flight transition appends its receipt and publishes status, then releases the mutex.
+export const finish_append = (): void => {
+  if (!transitionBusy || pendingReceipt === "none") return;
+  lastReceipt = pendingReceipt;
+  pendingReceipt = "none";
   receiptCount = receiptCount + 1;
+  transitionBusy = false;
 };
 
 // Invariants.
-export const receipt_agrees_with_state = () => lastReceipt === phase;
+export const receipt_agrees_with_state_when_settled = () =>
+  transitionBusy ||
+  (phase === "queued" && (lastReceipt === "queued" || lastReceipt === "queued_edited")) ||
+  (phase !== "queued" && lastReceipt === phase);
+
+export const receipt_count_matches_successful_claims = () =>
+  (transitionBusy && receiptCount === claims) ||
+  (!transitionBusy && receiptCount === 1 + claims);
 
 export const a_started_input_is_never_cleared_by_a_scanned_clear = () =>
   !(everRan && phase === "cleared");
 
-export const no_receipt_is_appended_for_a_losing_claim = () => receiptCount <= 3;
-
-export const pending_clear_leaves_a_running_turn_untouched = () =>
-  !(pendingClear && phase === "running" && lastReceipt !== "running");
+export const a_pending_append_belongs_to_the_claimed_state = () =>
+  !transitionBusy ||
+  (pendingReceipt === "queued_edited" && phase === "queued") ||
+  (pendingReceipt === "running" && phase === "running") ||
+  (pendingReceipt === "completed" && phase === "completed") ||
+  (pendingReceipt === "cleared" && phase === "cleared");

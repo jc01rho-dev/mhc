@@ -198,6 +198,9 @@ pub struct ClientAdmissions {
     session: Arc<dyn EffectSession>,
     durable_session_id: String,
     state: Mutex<LedgerState>,
+    /// Serializes state claims with their receipt append and status publication so transcript
+    /// order always matches the ledger order.
+    transitions: Mutex<()>,
     /// The restore of persisted queued input; a failure is answered by every later `admit`.
     ready: OnceLock<tokio::sync::watch::Receiver<Option<Result<(), String>>>>,
     has_identities: std::sync::atomic::AtomicBool,
@@ -240,6 +243,7 @@ impl ClientAdmissions {
                 restoring: true,
                 ..Default::default()
             }),
+            transitions: Mutex::new(()),
             ready: OnceLock::new(),
             has_identities: has_identities.into(),
         };
@@ -567,6 +571,10 @@ impl ClientAdmissions {
         client_message_id: &str,
         transition: impl FnOnce(&ClientAdmissionRecord) -> Option<AdmissionState>,
     ) -> bool {
+        let _transition = self
+            .transitions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let record = {
             let mut state = self.lock();
             let Some(record) = state.records.get(client_message_id) else {
@@ -589,6 +597,10 @@ impl ClientAdmissions {
     }
 
     fn save(&self, record: ClientAdmissionRecord) {
+        let _transition = self
+            .transitions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.persist(&record);
         self.lock()
             .records
@@ -1651,11 +1663,17 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(6))
             .expect("clear_queued reaches its receipt append");
         // The message starts while clear_queued is still persisting its receipt.
-        ledger.observe(&EffectSessionEvent::UserMessageStart {
-            client_message_id: Some("a".into()),
-        });
+        let observing = {
+            let ledger = Arc::clone(&ledger);
+            std::thread::spawn(move || {
+                ledger.observe(&EffectSessionEvent::UserMessageStart {
+                    client_message_id: Some("a".into()),
+                })
+            })
+        };
         release_tx.send(()).unwrap();
         clearing.join().unwrap();
+        observing.join().unwrap();
         assert!(
             matches!(
                 ledger.record("a").unwrap().state,
@@ -1670,6 +1688,67 @@ mod tests {
             "one queued receipt and one cleared receipt; a stale running receipt must not be written"
         );
         ClientAdmissions::forget("ca-queue-clear-race");
+    }
+
+    #[tokio::test]
+    async fn a_gated_edit_and_clear_append_receipts_in_claim_order() {
+        let (fake, effect_session) = session("ca-queue-edit-clear");
+        let ledger = ClientAdmissions::for_session(&effect_session).await;
+        ledger
+            .admit(
+                &json!({"type":"steer","message":"a","clientMessageId":"a"}),
+                |hooks| {
+                    hooks.queued(PreparedAdmissionInput {
+                        client_message_id: hooks.client_message_id.clone(),
+                        client_turn_id: None,
+                        text: "a".into(),
+                        content: None,
+                        images: None,
+                        mode: crate::client_admission_record::PreparedInputMode::Steer,
+                        enqueue_order: 1.0,
+                    });
+                    async { Ok(AdmissionDisposition::Queued) }.boxed()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *fake.append_gate.lock().unwrap() = Some((entered_tx, release_rx));
+        let editing = {
+            let ledger = Arc::clone(&ledger);
+            std::thread::spawn(move || ledger.edit_queued_text("a", "edited"))
+        };
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(6))
+            .expect("edit_queued_text reaches its receipt append");
+        let clearing = {
+            let ledger = Arc::clone(&ledger);
+            std::thread::spawn(move || ledger.clear_queued())
+        };
+        release_tx.send(()).unwrap();
+        editing.join().unwrap();
+        clearing.join().unwrap();
+        let record = ledger.record("a").unwrap();
+        assert!(
+            matches!(
+                record.state,
+                AdmissionState::Completed { outcome: Some(ref outcome) }
+                    if outcome.kind == EffectOutcomeKind::Cleared
+            ),
+            "the later clear owns the ledger state"
+        );
+        let receipts = fake.custom(CLIENT_ADMISSION_ENTRY);
+        let last = receipts
+            .last()
+            .and_then(parse_client_admission_record)
+            .expect("the final receipt parses");
+        assert_eq!(
+            last.state, record.state,
+            "the last transcript receipt must match the settled ledger state"
+        );
+        ClientAdmissions::forget("ca-queue-edit-clear");
     }
 
     #[tokio::test]
