@@ -128,13 +128,26 @@ pub fn redact_secret_like_material(value: &str) -> String {
     mask_spans(value, spans, mask_span)
 }
 
+enum ShadowIndex {
+    /// The shadow is the text itself: shadow unit i is original unit i.
+    Identity,
+    Mapped(Vec<usize>),
+}
+
 struct SecretShadow {
     units: Vec<u16>,
-    map: Vec<usize>,
+    index: ShadowIndex,
     seams: Vec<usize>,
 }
 
 impl SecretShadow {
+    fn original_index(&self, unit: usize) -> Option<usize> {
+        match &self.index {
+            ShadowIndex::Identity => (unit < self.units.len()).then_some(unit),
+            ShadowIndex::Mapped(map) => map.get(unit).copied(),
+        }
+    }
+
     fn original_match(
         &self,
         class: SecretPatternClass,
@@ -143,13 +156,37 @@ impl SecretShadow {
     ) -> Option<SecretMatch> {
         Some(SecretMatch {
             class,
-            start: *self.map.get(start)?,
-            end: self.map.get(end.checked_sub(1)?)? + 1,
+            start: self.original_index(start)?,
+            end: self.original_index(end.checked_sub(1)?)? + 1,
         })
     }
 }
 
+/// The characters a scan shadow does not copy as they are: C0 controls other than LF/TAB, NBSP, and
+/// Unicode format characters. The fast-path check reads this predicate; the walk below applies the
+/// same test to each character.
+fn is_normalized_character(character: char) -> bool {
+    let code = u32::from(character);
+    (code < 0x20 && character != '\n' && character != '\t')
+        || code == 0x00A0
+        || is_format_character(character)
+}
+
 fn normalize_secret_shadow(value: &str, drop_format: bool) -> SecretShadow {
+    // Most text holds no such character and is its own shadow, saving a walk over every character.
+    if !value.chars().any(is_normalized_character) {
+        return SecretShadow {
+            units: value.encode_utf16().collect(),
+            index: ShadowIndex::Identity,
+            seams: Vec::new(),
+        };
+    }
+    normalize_secret_shadow_mapped(value, drop_format)
+}
+
+/// The walk behind `normalize_secret_shadow`, always mapping every shadow unit to its original
+/// UTF-16 index. Kept separate so tests can compare it with the identity fast path.
+fn normalize_secret_shadow_mapped(value: &str, drop_format: bool) -> SecretShadow {
     let mut units = Vec::new();
     let mut map = Vec::new();
     let mut seams = Vec::new();
@@ -176,7 +213,11 @@ fn normalize_secret_shadow(value: &str, drop_format: bool) -> SecretShadow {
         }
         index += character.len_utf16();
     }
-    SecretShadow { units, map, seams }
+    SecretShadow {
+        units,
+        index: ShadowIndex::Mapped(map),
+        seams,
+    }
 }
 
 fn is_format_character(character: char) -> bool {
@@ -1070,6 +1111,63 @@ mod quoted_value_tests {
         assert_eq!(
             redact_secret_like_material("\"p a s s w o r d\" : \"hunter2Abrx9\""),
             "\"p a s s w o r d\" : \"***\""
+        );
+    }
+
+    #[test]
+    fn fast_identity_and_mapped_shadows_agree_on_text_with_non_bmp_characters() {
+        let corpus = [
+            "token=abcdef",
+            "😀 token=abcdef",
+            "😀😀😀 password=\"hunter2Abrx9\"",
+            "😀 sk-proj-abc123def456 😀",
+            "😀 ghp_abcdef123456 😀",
+            "😀 Authorization: Bearer abcdef123456 😀",
+            "😀\u{200B}token=abcdef",
+            "\u{200B}😀 token=abcdef",
+            "😀\u{FEFF}token=abcdef",
+            "😀\u{00A0}token=abcdef",
+            "😀\u{E0061}token=abcdef",
+            "-----BEGIN KEY-----😀x-----END KEY-----",
+            "no secrets 😀🚀",
+        ];
+        for value in corpus {
+            for drop_format in [true, false] {
+                let fast = normalize_secret_shadow(value, drop_format);
+                let mapped = normalize_secret_shadow_mapped(value, drop_format);
+                assert_eq!(fast.units, mapped.units, "{value}");
+                assert_eq!(fast.seams, mapped.seams, "{value}");
+                assert_eq!(
+                    secret_matches(&fast),
+                    secret_matches(&mapped),
+                    "{value} drop_format={drop_format}"
+                );
+                assert_eq!(
+                    seam_matches(&fast),
+                    seam_matches(&mapped),
+                    "{value} drop_format={drop_format}"
+                );
+                for unit in 0..fast.units.len() {
+                    assert_eq!(
+                        fast.original_index(unit),
+                        mapped.original_index(unit),
+                        "{value} unit {unit}"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            scan_secret_like_material("😀 token=abcdef"),
+            vec![SecretMatch {
+                class: SecretPatternClass::CredentialAssignment,
+                start: 3,
+                end: 15,
+            }]
+        );
+        let obfuscated = "😀\u{200B}token=abcdef";
+        assert_eq!(
+            secret_matches(&normalize_secret_shadow(obfuscated, true)),
+            secret_matches(&normalize_secret_shadow_mapped(obfuscated, true))
         );
     }
 

@@ -610,7 +610,7 @@ mod tests {
                 },
             ],
             &memory_core::agreements::AgreementsPolicy {
-                needs_human_threshold: 2,
+                needs_human_threshold: 1,
                 ..DEFAULT_AGREEMENTS_POLICY
             },
         );
@@ -633,7 +633,7 @@ mod tests {
         assert!(hit.text.contains("scope: project"), "{}", hit.text);
         assert!(hit.text.contains("recorded by: agent"), "{}", hit.text);
         assert!(hit.text.contains("status: needs-human"), "{}", hit.text);
-        assert!(hit.text.contains("recorded x2"), "{}", hit.text);
+        assert!(hit.text.contains("recorded x1"), "{}", hit.text);
         assert!(hit.text.contains("since: 2026-01-02"), "{}", hit.text);
         assert!(hit.text.contains("last: 2026-01-03"), "{}", hit.text);
         assert!(

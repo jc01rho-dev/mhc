@@ -190,7 +190,7 @@ fn porcelain_paths(stdout: &str) -> Vec<PorcelainPath> {
         if field.len() >= 4 {
             paths.push(PorcelainPath {
                 path: field[3..].to_owned(),
-                is_new: field.starts_with("??"),
+                is_new: field.starts_with("??") || field.starts_with('A'),
             });
             if field.starts_with('R') || field.starts_with('C') {
                 index += 1;

@@ -18,46 +18,38 @@ fn legacy_recovery_restores_original_before_publishing_migration() {
                 author_name: "Fixture".into(),
                 author_email: None,
             };
+            // Upstream facts/agreement-recovery.test.ts starts from a pre-event ledger.
+            let item = crate::agreements::AgreementItem {
+                id: crate::agreements::agreement_id("Use the fixture convention"),
+                scope: AgreementScope::Global,
+                by: crate::agreements::AgreementAuthor::Agent,
+                text: "Use the fixture convention".into(),
+                n: 1,
+                since: Some("2026-10-01".into()),
+                last: Some("2026-10-01".into()),
+                status: crate::agreements::AgreementStatus::Active,
+            };
+            let ledger = dir.path().join(AGREEMENTS_PATH);
+            std::fs::create_dir_all(ledger.parent().unwrap()).unwrap();
+            std::fs::write(
+                ledger,
+                crate::agreements::render_agreements_file(None, std::slice::from_ref(&item))
+                    .unwrap(),
+            )
+            .unwrap();
+            repo.commit_write(&[AGREEMENTS_PATH], "seed legacy ledger", &author)
+                .unwrap();
+            let id = item.id.clone();
             let mut batch = FactsBatch {
-                batch_id: "11111111-1111-4111-8111-111111111111".into(),
+                batch_id: "22222222-2222-4222-8222-222222222222".into(),
                 records: vec![],
-                agreements: Some(vec![AgreementExtractionRecord::New {
-                    applies: AgreementScope::Global,
-                    text: "Use the fixture convention".into(),
-                    date: "2026-10-01".into(),
+                agreements: Some(vec![AgreementExtractionRecord::Reaffirm {
+                    id,
+                    date: date.into(),
+                    text: None,
                     source: None,
                 }]),
             };
-            apply_facts_batch(
-                &repo,
-                batch.clone(),
-                &author,
-                ApplyFactsBatchOptions::default(),
-            )
-            .unwrap();
-            // Upstream facts/agreement-recovery.test.ts starts from a pre-event ledger.
-            let ledger = std::fs::read_to_string(dir.path().join(AGREEMENTS_PATH)).unwrap();
-            let legacy = ledger
-                .lines()
-                .filter(|line| !line.starts_with("<!-- agreement-event: "))
-                .collect::<Vec<_>>()
-                .join("\n")
-                + "\n";
-            std::fs::write(dir.path().join(AGREEMENTS_PATH), legacy).unwrap();
-            repo.commit_write(&[AGREEMENTS_PATH], "seed legacy ledger", &author)
-                .unwrap();
-            let id = agreement_items_of(Some(
-                &std::fs::read_to_string(dir.path().join(AGREEMENTS_PATH)).unwrap(),
-            ))[0]
-                .id
-                .clone();
-            batch.batch_id = "22222222-2222-4222-8222-222222222222".into();
-            batch.agreements = Some(vec![AgreementExtractionRecord::Reaffirm {
-                id,
-                date: date.into(),
-                text: None,
-                source: None,
-            }]);
             // Use the old count-incrementing post image even for the same-day duplicate.
             let mut future = batch.clone();
             future.agreements = Some(vec![AgreementExtractionRecord::Reaffirm {

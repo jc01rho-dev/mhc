@@ -10,6 +10,9 @@ use notify::{EventKind, RecursiveMode, Watcher};
 
 use crate::device_session::path_created_watch::{stop_on_drop, watch_path_created};
 
+// A HEAD that keeps vanishing and reappearing while its watch is armed must not recurse without bound.
+const MAX_REARMS_WITHOUT_EVENT: usize = 6;
+
 enum Signal {
     Direct(u64, notify::Result<notify::Event>),
     Created(u64),
@@ -24,6 +27,7 @@ struct HeadLogWatch {
     // Only one of the direct and creation watches is active at a time.
     close: Option<Box<dyn FnOnce() + Send>>,
     stopped: Arc<AtomicBool>,
+    rearms_without_event: usize,
     on_change: Arc<dyn Fn() + Send + Sync>,
     warn: Arc<dyn Fn(&str) + Send + Sync>,
 }
@@ -36,8 +40,25 @@ impl HeadLogWatch {
         }
     }
 
+    fn try_rearm(&mut self) -> bool {
+        self.rearms_without_event += 1;
+        if self.rearms_without_event <= MAX_REARMS_WITHOUT_EVENT {
+            return true;
+        }
+        self.reset();
+        (self.warn)(&format!(
+            "memory sync: cannot watch {} for local commits (the HEAD reflog kept changing while its watch was armed); local edits sync on the next stream event or restart",
+            self.log.display()
+        ));
+        self.stopped.store(true, Ordering::Release);
+        false
+    }
+
     fn arm_waiting_for_creation(&mut self, observed_missing: bool) -> bool {
         if !self.git_dir.exists() && !self.git_dir.parent().is_some_and(Path::exists) {
+            return false;
+        }
+        if !self.try_rearm() {
             return false;
         }
         self.reset();
@@ -55,6 +76,9 @@ impl HeadLogWatch {
     }
 
     fn arm_direct(&mut self) {
+        if !self.try_rearm() {
+            return;
+        }
         self.reset();
         let generation = self.generation;
         let events = self.events.clone();
@@ -107,6 +131,7 @@ impl HeadLogWatch {
             Signal::Direct(generation, event) if generation == self.generation => match event {
                 Ok(event) if matches!(event.kind, EventKind::Access(_)) => {}
                 Ok(event) => {
+                    self.rearms_without_event = 0;
                     // Some backends report atomic replacement as removal of the watched inode.
                     if matches!(
                         event.kind,
@@ -145,6 +170,7 @@ pub fn watch_head_log(
         events: events.clone(),
         close: None,
         stopped: stopped.clone(),
+        rearms_without_event: 0,
         on_change,
         warn,
     };
@@ -172,4 +198,101 @@ pub fn watch_head_log(
             let _ = worker.join();
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
+
+    fn watch_fixture(dir: &Path) -> (HeadLogWatch, Arc<Mutex<Vec<String>>>, Arc<AtomicUsize>) {
+        let git_dir = dir.join(".git");
+        fs::create_dir_all(git_dir.join("logs")).expect("logs dir");
+        let (events, _rx) = mpsc::channel();
+        let warnings: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let changes = Arc::new(AtomicUsize::new(0));
+        let warn_sink = Arc::clone(&warnings);
+        let change_sink = Arc::clone(&changes);
+        let watch = HeadLogWatch {
+            git_dir: git_dir.clone(),
+            log: git_dir.join("logs").join("HEAD"),
+            generation: 0,
+            events,
+            close: None,
+            stopped: Arc::new(AtomicBool::new(false)),
+            rearms_without_event: 0,
+            on_change: Arc::new(move || {
+                change_sink.fetch_add(1, Ordering::SeqCst);
+            }),
+            warn: Arc::new(move |message: &str| {
+                warn_sink
+                    .lock()
+                    .expect("warn sink")
+                    .push(message.to_string());
+            }),
+        };
+        (watch, warnings, changes)
+    }
+
+    #[test]
+    fn try_rearm_stops_and_warns_once_the_cap_is_reached() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut watch, warnings, _) = watch_fixture(dir.path());
+        let closed = Arc::new(AtomicBool::new(false));
+        let closed_in = Arc::clone(&closed);
+        watch.close = Some(Box::new(move || {
+            closed_in.store(true, Ordering::SeqCst);
+        }));
+        for _ in 0..MAX_REARMS_WITHOUT_EVENT {
+            assert!(watch.try_rearm());
+        }
+        assert_eq!(watch.rearms_without_event, MAX_REARMS_WITHOUT_EVENT);
+        let generation = watch.generation;
+
+        assert!(!watch.try_rearm());
+
+        assert!(watch.stopped.load(Ordering::Acquire));
+        assert!(closed.load(Ordering::SeqCst));
+        assert!(watch.close.is_none());
+        assert_eq!(watch.generation, generation + 1);
+        let warnings = warnings.lock().unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].contains("HEAD reflog kept changing while its watch was armed"),
+            "{}",
+            warnings[0]
+        );
+    }
+
+    #[test]
+    fn a_real_watch_event_resets_the_rearm_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut watch, _, changes) = watch_fixture(dir.path());
+        watch.rearms_without_event = MAX_REARMS_WITHOUT_EVENT;
+        let event = notify::Event::new(notify::EventKind::Modify(ModifyKind::Data(
+            notify::event::DataChange::Any,
+        )));
+
+        watch.handle(Signal::Direct(0, Ok(event)));
+
+        assert_eq!(watch.rearms_without_event, 0);
+        assert_eq!(changes.load(Ordering::SeqCst), 1);
+        assert!(!watch.stopped.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn an_access_event_neither_notifies_nor_resets_the_rearm_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut watch, _, changes) = watch_fixture(dir.path());
+        watch.rearms_without_event = 3;
+        let event = notify::Event::new(notify::EventKind::Access(notify::event::AccessKind::Open(
+            notify::event::AccessMode::Any,
+        )));
+
+        watch.handle(Signal::Direct(0, Ok(event)));
+
+        assert_eq!(watch.rearms_without_event, 3);
+        assert_eq!(changes.load(Ordering::SeqCst), 0);
+    }
 }

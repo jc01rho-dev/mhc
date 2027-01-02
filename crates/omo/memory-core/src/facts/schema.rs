@@ -14,6 +14,13 @@ use crate::support::sha256::sha256_hex;
 /// Current schema version for facts queue files.
 pub const FACTS_QUEUE_VERSION: u32 = 1;
 
+const LEDGER_FILES: [&str; 3] = ["consumed.json", "failures.json", "claims.json"];
+
+/// Whether a queue directory entry is a retained batch file rather than bookkeeping state.
+pub fn is_facts_queue_batch_file(name: &str) -> bool {
+    name.ends_with(".json") && !LEDGER_FILES.contains(&name)
+}
+
 /// Message id range and snapshot boundaries for a queued batch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FactsQueueRange {

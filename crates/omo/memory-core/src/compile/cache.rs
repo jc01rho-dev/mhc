@@ -46,7 +46,7 @@ struct MemoryBlockCacheEntry {
 
 /// Bump with ANY change to the bytes a compile produces for the same inputs: persisted blocks are
 /// keyed by it and by the caller's `build`, and a block compiled by older code must never be served.
-pub const MEMORY_BLOCK_COMPILER_VERSION: u32 = 2;
+pub const MEMORY_BLOCK_COMPILER_VERSION: u32 = 3;
 pub type NowMs = Arc<dyn Fn() -> i64 + Send + Sync>;
 pub type StoreLoader = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 pub type DegradedHandler = Arc<dyn Fn(&Path, &str, &[String]) + Send + Sync>;

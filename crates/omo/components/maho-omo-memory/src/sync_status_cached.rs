@@ -53,6 +53,33 @@ pub trait SyncNoticeUi {
 pub struct SyncStatusNotifier {
     read: SyncStatusReader,
     announced: Mutex<BTreeMap<String, String>>,
+    // One transition at a time per repo: two transitions in flight could pass the announced check
+    // together or finish out of order and keep an older state (#17970). The entry carries the count
+    // of transitions holding or waiting on it and is removed when the last one releases its slot,
+    // including while unwinding a panic, so the map stays bounded by the repos in flight.
+    queues: Mutex<BTreeMap<String, QueueEntry>>,
+}
+
+struct QueueEntry {
+    queue: Arc<Mutex<()>>,
+    waiters: usize,
+}
+
+struct QueueSlot<'a> {
+    queues: &'a Mutex<BTreeMap<String, QueueEntry>>,
+    key: String,
+}
+
+impl Drop for QueueSlot<'_> {
+    fn drop(&mut self) {
+        let mut queues = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = queues.get_mut(&self.key) {
+            entry.waiters = entry.waiters.saturating_sub(1);
+            if entry.waiters == 0 {
+                queues.remove(&self.key);
+            }
+        }
+    }
 }
 
 impl SyncStatusNotifier {
@@ -60,20 +87,41 @@ impl SyncStatusNotifier {
         Self {
             read,
             announced: Mutex::new(BTreeMap::new()),
+            queues: Mutex::new(BTreeMap::new()),
         }
     }
 
     pub fn changed(&self, repo: &Path, ui: Option<&dyn SyncNoticeUi>) {
-        let status = (self.read)(repo);
         let key_repo = repo.to_string_lossy().into_owned();
+        let queue = {
+            let mut queues = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
+            let entry = queues
+                .entry(key_repo.clone())
+                .or_insert_with(|| QueueEntry {
+                    queue: Arc::new(Mutex::new(())),
+                    waiters: 0,
+                });
+            entry.waiters += 1;
+            Arc::clone(&entry.queue)
+        };
+        let _slot = QueueSlot {
+            queues: &self.queues,
+            key: key_repo.clone(),
+        };
+        let _serialized = queue.lock().unwrap_or_else(PoisonError::into_inner);
+        self.announce(&key_repo, repo, ui);
+    }
+
+    fn announce(&self, key_repo: &str, repo: &Path, ui: Option<&dyn SyncNoticeUi>) {
+        let status = (self.read)(repo);
         let mut announced = self
             .announced
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let failure = status.as_ref().and_then(|s| s.failure());
-        let previous = announced.get(&key_repo).cloned();
+        let previous = announced.get(key_repo).cloned();
         let Some(failure) = failure else {
-            announced.remove(&key_repo);
+            announced.remove(key_repo);
             if previous.is_some()
                 && let Some(ui) = ui
             {
@@ -85,7 +133,7 @@ impl SyncStatusNotifier {
         if previous.as_deref() == Some(key.as_str()) {
             return;
         }
-        announced.insert(key_repo, key);
+        announced.insert(key_repo.to_string(), key);
         if let Some(ui) = ui {
             ui.notify(
                 &format!(
@@ -238,6 +286,105 @@ mod tests {
         .unwrap();
         assert!(active.borrow().0.is_empty());
         assert_eq!(footer.get(), 1);
+    }
+
+    struct SharedUi(Mutex<Vec<(String, String)>>);
+
+    impl SyncNoticeUi for SharedUi {
+        fn notify(&self, message: &str, level: &str) {
+            self.0.lock().unwrap().push((message.into(), level.into()));
+        }
+    }
+
+    #[test]
+    fn concurrent_changes_for_one_repo_are_serialized_and_announce_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let (first_started_tx, first_started_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (second_done_tx, second_done_rx) = mpsc::channel::<()>();
+        let first_started = Mutex::new(first_started_tx);
+        let release = Mutex::new(release_rx);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let reads_ref = Arc::clone(&reads);
+        let notifier = Arc::new(SyncStatusNotifier::new(Arc::new(move |_: &Path| {
+            let call = reads_ref.fetch_add(1, Ordering::SeqCst) + 1;
+            if call == 1 {
+                let _ = first_started.lock().unwrap().send(());
+                let _ = release.lock().unwrap().recv();
+            }
+            failing(
+                "offline",
+                "Cannot reach the service.",
+                "Check your connection.",
+            )
+        })));
+        let ui = Arc::new(SharedUi(Mutex::new(Vec::new())));
+        let first = {
+            let notifier = Arc::clone(&notifier);
+            let ui = Arc::clone(&ui);
+            std::thread::spawn(move || notifier.changed(Path::new("/repo"), Some(ui.as_ref())))
+        };
+        first_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first read started");
+        let second = {
+            let notifier = Arc::clone(&notifier);
+            let ui = Arc::clone(&ui);
+            std::thread::spawn(move || {
+                notifier.changed(Path::new("/repo"), Some(ui.as_ref()));
+                let _ = second_done_tx.send(());
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let queued = notifier
+                .queues
+                .lock()
+                .unwrap()
+                .get("/repo")
+                .is_some_and(|entry| entry.waiters == 2);
+            if queued {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the second transition never queued behind the first"
+            );
+            std::thread::yield_now();
+        }
+        assert!(
+            second_done_rx.try_recv().is_err(),
+            "the second transition must wait for the first"
+        );
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        release_tx.send(()).unwrap();
+        first.join().unwrap();
+        second.join().unwrap();
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+        let notices = ui.0.lock().unwrap().clone();
+        assert_eq!(
+            notices,
+            vec![(
+                "Memory sync is blocked. Cannot reach the service. Check your connection."
+                    .to_string(),
+                "warning".to_string()
+            )]
+        );
+        assert!(notifier.queues.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_per_repo_queue_entry_is_dropped_once_the_transition_finishes() {
+        let notifier =
+            SyncStatusNotifier::new(reader(failing("auth", "Token expired.", "Run /login.")));
+        let ui = RefCell::new(Ui::default());
+
+        notifier.changed(Path::new("/repo"), Some(&ui));
+
+        assert!(notifier.queues.lock().unwrap().is_empty());
     }
 }
 

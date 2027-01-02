@@ -121,7 +121,8 @@ impl Roots {
             return Some(format!("{path} may not be deleted or moved."));
         }
         if std::fs::symlink_metadata(target).is_ok_and(|metadata| metadata.is_file())
-            && std::fs::read_to_string(target).is_ok_and(|content| is_read_only_note(&content))
+            && std::fs::read(target)
+                .is_ok_and(|bytes| is_read_only_note(&String::from_utf8_lossy(&bytes)))
         {
             return Some(format!(
                 "{path} is marked read_only: true and stays as it is."
@@ -824,6 +825,26 @@ mod tests {
             .await
             .expect("only the facts writer and dreams change facts");
         assert!(reason.contains("facts writer"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn a_read_only_note_with_invalid_utf8_bytes_stays_protected() {
+        let root = tempfile::tempdir().unwrap();
+        let worktree = root.path().join("worktree");
+        let session = root.path().join("session");
+        std::fs::create_dir_all(worktree.join("notes")).unwrap();
+        std::fs::create_dir_all(&session).unwrap();
+        std::fs::write(
+            worktree.join("notes/binary-locked.md"),
+            b"---\ndescription: Locked\nread_only: true\n---\n\n\xffbody\n",
+        )
+        .unwrap();
+        let policy = policy_for(&worktree, &session.join("commit-message.txt"));
+
+        let reason = refused_by(&policy, &worktree.join("notes/binary-locked.md"), "edit")
+            .await
+            .expect("a read_only note stays protected even with a non-UTF-8 body");
+        assert!(reason.contains("read_only"), "{reason}");
     }
 
     #[tokio::test]

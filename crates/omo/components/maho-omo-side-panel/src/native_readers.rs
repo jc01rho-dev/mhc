@@ -265,10 +265,7 @@ fn read_memory(
                     None
                 }
             })
-            .filter(|name| {
-                name.ends_with(".json")
-                    && !["claims.json", "consumed.json", "failures.json"].contains(&name.as_str())
-            })
+            .filter(|name| memory_core::facts::is_facts_queue_batch_file(name))
             .count(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
         Err(error) => {

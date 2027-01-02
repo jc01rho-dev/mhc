@@ -14,6 +14,20 @@ fn record(message: &str) -> AgreementExtractionRecord {
     )
     .unwrap()
 }
+fn correction(message: &str) -> AgreementExtractionRecord {
+    correction_on(message, DATE)
+}
+fn correction_on(message: &str, date: &str) -> AgreementExtractionRecord {
+    AgreementExtractionRecord::Reaffirm {
+        id: agreement_id(TEXT),
+        date: date.to_string(),
+        text: None,
+        source: Some(AgreementSourceEvent {
+            session_id: "session-a".to_string(),
+            message_id: message.to_string(),
+        }),
+    }
+}
 fn changed(
     mut record: AgreementExtractionRecord,
     text: Option<&str>,
@@ -70,66 +84,85 @@ fn one_source_counts_once_within_and_across_persisted_extractions() {
     let root = fixture();
     let root = root.path();
     assert_eq!(
-        apply(root, &[record("turn-1"), record("turn-1")], 64)[0].n,
+        apply(root, &[record("initial"), record("initial")], 64)[0].n,
+        0
+    );
+    assert_eq!(
+        apply(root, &[correction("turn-1"), correction("turn-1")], 64)[0].n,
         1
     );
     let before = content(root);
-    assert_eq!(apply(root, &[record("turn-1")], 64)[0].n, 1);
+    assert_eq!(apply(root, &[correction("turn-1")], 64)[0].n, 1);
     assert_eq!(
-        apply(
-            root,
-            &[changed(record("turn-1"), None, Some("2026-10-02"))],
-            64
-        )[0]
-        .n,
+        apply(root, &[correction_on("turn-1", "2026-10-02")], 64)[0].n,
         1
     );
     assert_eq!(content(root), before);
 }
 
 #[test]
-fn distinct_turns_and_sessions_count_independently() {
+fn distinct_complaints_on_one_date_and_equal_message_ids_in_separate_sessions_each_count() {
     let root = fixture();
     let root = root.path();
     assert_eq!(
-        apply(root, &[record("turn-1"), record("turn-2")], 64)[0].n,
-        2
+        apply(root, &[record("initial"), record("reminder")], 64)[0].n,
+        0
     );
-    let mut next = record("turn-1");
-    if let AgreementExtractionRecord::New {
+    let counted = apply(root, &[correction("turn-1"), correction("turn-2")], 64);
+    assert_eq!(counted[0].n, 2);
+    assert_eq!(counted[0].status, AgreementStatus::Active);
+    let mut next = correction("turn-1");
+    if let AgreementExtractionRecord::Reaffirm {
         source: Some(source),
         ..
     } = &mut next
     {
         source.session_id = "session-b".to_string();
     }
-    assert_eq!(apply(root, &[next], 64)[0].n, 3);
+    let flagged = apply(root, &[next], 64);
+    assert_eq!(flagged[0].n, 3);
+    assert_eq!(flagged[0].status, AgreementStatus::NeedsHuman);
 }
 
 #[test]
-fn legacy_dates_are_seeded_once_and_modern_dates_do_not_alias_them() {
+fn legacy_identityless_corrections_count_at_most_once_per_agreement_and_date() {
     let root = fixture();
     let root = root.path();
     let mut legacy = record("unused");
     if let AgreementExtractionRecord::New { source, .. } = &mut legacy {
         *source = None;
     }
-    assert_eq!(apply(root, &[legacy.clone()], 64)[0].n, 1);
-    assert_eq!(apply(root, &[legacy.clone(), legacy.clone()], 64)[0].n, 1);
-    assert_eq!(
-        apply(
-            root,
-            &[changed(legacy.clone(), None, Some("2026-10-02"))],
-            64
-        )[0]
-        .n,
-        2
-    );
-    let root2 = fixture();
-    let root2 = root2.path();
-    assert_eq!(apply(root2, &[record("modern")], 64)[0].n, 1);
-    assert_eq!(apply(root2, &[legacy.clone()], 64)[0].n, 2);
-    assert_eq!(apply(root2, &[legacy], 64)[0].n, 2);
+    assert_eq!(apply(root, &[legacy], 64)[0].n, 0);
+    let breach = AgreementExtractionRecord::Reaffirm {
+        id: agreement_id(TEXT),
+        date: "2026-10-02".to_string(),
+        text: None,
+        source: None,
+    };
+    assert_eq!(apply(root, &[breach.clone(), breach.clone()], 64)[0].n, 1);
+    assert_eq!(apply(root, &[breach], 64)[0].n, 1);
+    let next = AgreementExtractionRecord::Reaffirm {
+        id: agreement_id(TEXT),
+        date: "2026-10-03".to_string(),
+        text: None,
+        source: None,
+    };
+    assert_eq!(apply(root, &[next], 64)[0].n, 2);
+}
+
+#[test]
+fn an_unsourced_date_does_not_alias_a_modern_event_after_migration() {
+    let root = fixture();
+    let root = root.path();
+    assert_eq!(apply(root, &[record("initial")], 64)[0].n, 0);
+    let modern = correction("turn-1");
+    assert_eq!(apply(root, std::slice::from_ref(&modern), 64)[0].n, 1);
+    let mut legacy = modern;
+    if let AgreementExtractionRecord::Reaffirm { source, .. } = &mut legacy {
+        *source = None;
+    }
+    assert_eq!(apply(root, &[legacy.clone()], 64)[0].n, 2);
+    assert_eq!(apply(root, &[legacy], 64)[0].n, 2);
 }
 
 #[test]
@@ -151,13 +184,9 @@ fn legacy_recovery_migrates_original_last_before_modern_correction() {
         render_agreements_file(None, std::slice::from_ref(&item)).unwrap(),
     )
     .unwrap();
+    assert_eq!(apply(root, &[record("reminder")], 64)[0].n, 1);
     assert_eq!(
-        apply(
-            root,
-            &[changed(record("modern"), None, Some("2026-10-02"))],
-            64
-        )[0]
-        .n,
+        apply(root, &[correction_on("modern", "2026-10-02")], 64)[0].n,
         2
     );
     let reaffirm = AgreementExtractionRecord::Reaffirm {
@@ -174,14 +203,8 @@ fn legacy_recovery_migrates_original_last_before_modern_correction() {
 fn ack_and_drop_keep_receipts_and_allow_a_future_turn() {
     let root = fixture();
     let root = root.path();
-    let items = apply(
-        root,
-        &[
-            record("turn-1"),
-            changed(record("turn-2"), None, Some("2026-10-02")),
-        ],
-        64,
-    );
+    let items = apply(root, &[record("turn-1"), correction("complaint")], 64);
+    assert_eq!(items[0].n, 1);
     assert_eq!(receipts(&content(root)).len(), 2);
     let acked = ack_agreement(&items, &items[0].id).unwrap();
     std::fs::write(
@@ -190,14 +213,18 @@ fn ack_and_drop_keep_receipts_and_allow_a_future_turn() {
     )
     .unwrap();
     assert_eq!(receipts(&content(root)).len(), 2);
-    assert_eq!(apply(root, &[record("turn-1")], 64)[0].n, 0);
+    assert_eq!(
+        apply(root, &[record("turn-1"), correction("complaint")], 64)[0].n,
+        0
+    );
     std::fs::write(
         root.join(AGREEMENTS_PATH),
         render_agreements_file(Some(&content(root)), &[]).unwrap(),
     )
     .unwrap();
     assert!(apply(root, &[record("turn-1")], 64).is_empty());
-    assert_eq!(apply(root, &[record("turn-3")], 64)[0].n, 1);
+    assert_eq!(apply(root, &[record("turn-2")], 64)[0].n, 0);
+    assert_eq!(apply(root, &[correction("next")], 64)[0].n, 1);
 }
 
 #[test]
@@ -261,7 +288,7 @@ fn reworded_new_record_adds_alias_and_survives_drop() {
     };
     apply(root, &[reaffirm], 64);
     let replay = changed(record("turn-3"), Some(text), Some("2026-10-03"));
-    assert_eq!(apply(root, std::slice::from_ref(&replay), 64)[0].n, 3);
+    assert_eq!(apply(root, std::slice::from_ref(&replay), 64)[0].n, 1);
     assert_eq!(receipts(&content(root)).len(), 4);
     std::fs::write(
         root.join(AGREEMENTS_PATH),
@@ -419,20 +446,20 @@ fn independent_committed_batches_replay_without_another_commit() {
         author_name: "Fixture".to_string(),
         author_email: None,
     };
+    let initial = FactsBatch {
+        batch_id: "00000000-0000-4000-8000-000000000001".to_string(),
+        records: vec![],
+        agreements: Some(vec![record("initial")]),
+    };
+    let first =
+        apply_facts_batch(&repo, initial, &author, ApplyFactsBatchOptions::default()).unwrap();
+    assert!(matches!(first, ApplyFactsBatchResult::Committed { .. }));
+    assert_eq!(agreement_items_of(Some(&content(root.path())))[0].n, 0);
     let batch = |id: &str| FactsBatch {
         batch_id: id.to_string(),
         records: vec![],
-        agreements: Some(vec![record("turn-1")]),
+        agreements: Some(vec![correction("turn-1")]),
     };
-    let first = apply_facts_batch(
-        &repo,
-        batch("00000000-0000-4000-8000-000000000001"),
-        &author,
-        ApplyFactsBatchOptions::default(),
-    )
-    .unwrap();
-    assert!(matches!(first, ApplyFactsBatchResult::Committed { .. }));
-    let head = repo.head().unwrap();
     let second = apply_facts_batch(
         &repo,
         batch("00000000-0000-4000-8000-000000000002"),
@@ -440,7 +467,16 @@ fn independent_committed_batches_replay_without_another_commit() {
         ApplyFactsBatchOptions::default(),
     )
     .unwrap();
-    assert!(matches!(second, ApplyFactsBatchResult::NoFacts { .. }));
+    assert!(matches!(second, ApplyFactsBatchResult::Committed { .. }));
+    let head = repo.head().unwrap();
+    let third = apply_facts_batch(
+        &repo,
+        batch("00000000-0000-4000-8000-000000000003"),
+        &author,
+        ApplyFactsBatchOptions::default(),
+    )
+    .unwrap();
+    assert!(matches!(third, ApplyFactsBatchResult::NoFacts { .. }));
     assert_eq!(repo.head().unwrap(), head);
     assert_eq!(agreement_items_of(Some(&content(root.path())))[0].n, 1);
     assert!(repo.status(&[] as &[&str]).unwrap().trim().is_empty());

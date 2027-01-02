@@ -1,5 +1,7 @@
 //! Scan hot or parked queue files, filtering names before reading payloads.
-use super::schema::{FactsQueueEntry, parse_queue_entry, queue_conversation_hash};
+use super::schema::{
+    FactsQueueEntry, is_facts_queue_batch_file, parse_queue_entry, queue_conversation_hash,
+};
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -25,8 +27,7 @@ pub fn scan_queue_entries(
     let mut entries = Vec::new();
     for name in names {
         let name = name.to_string_lossy();
-        if !name.ends_with(".json")
-            || ["consumed.json", "failures.json", "claims.json"].contains(&name.as_ref())
+        if !is_facts_queue_batch_file(name.as_ref())
             || part.as_ref().is_some_and(|part| !name.contains(part))
         {
             continue;

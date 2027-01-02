@@ -8,7 +8,8 @@ use std::thread;
 use super::*;
 use crate::journal::entries::{ProjectedToolCall, TranscriptProjection};
 use crate::journal::lock::{
-    JournalLockTimeoutError, try_reclaim_stale_lock, with_local_journal_lock,
+    JournalLockTimeoutError, get_process_start_identity, try_reclaim_stale_lock,
+    with_local_journal_lock,
 };
 
 fn create_journal(dir: &Path) -> TranscriptJournal {
@@ -340,9 +341,8 @@ fn acquired_journal_lock_contains_the_complete_owner_payload() {
         || {
             let raw = std::fs::read_to_string(&path).unwrap();
             let lines: Vec<_> = raw.lines().collect();
-            assert_eq!(lines.len(), 3);
+            assert_eq!(lines.len(), 2);
             assert_eq!(lines[0], std::process::id().to_string());
-            assert!(!lines[2].is_empty());
             Ok(())
         },
         None,
@@ -351,16 +351,23 @@ fn acquired_journal_lock_contains_the_complete_owner_payload() {
     assert!(!path.exists());
 }
 
+#[cfg(unix)]
 #[test]
-fn stale_snapshot_does_not_remove_a_replacement_owner() {
+fn release_keeps_a_replacement_owner_that_took_the_lock_path() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state.lock");
-    let fresh = format!("{}\nfresh-start\nfresh-nonce\n", std::process::id());
-    std::fs::write(&path, &fresh).unwrap();
-    assert!(
-        !crate::journal::lock_file::remove_journal_lock_if_matches(&path, "999999\nstale-start\n")
-            .unwrap()
-    );
+    let fresh = format!("{}\nfresh-start\n", std::process::id());
+    let replacement = fresh.clone();
+    with_local_journal_lock(
+        &path,
+        || {
+            std::fs::remove_file(&path).unwrap();
+            std::fs::write(&path, &replacement).unwrap();
+            Ok(())
+        },
+        None,
+    )
+    .unwrap();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), fresh);
 }
 
@@ -374,7 +381,7 @@ fn reclaiming_an_old_empty_lock_publishes_a_new_owner_before_running_the_task() 
         &path,
         || {
             let owner = std::fs::read_to_string(&path).unwrap();
-            assert_eq!(owner.lines().count(), 3);
+            assert_eq!(owner.lines().count(), 2);
             Ok(1)
         },
         None,
@@ -385,20 +392,24 @@ fn reclaiming_an_old_empty_lock_publishes_a_new_owner_before_running_the_task() 
 }
 
 #[test]
-fn journal_lock_release_preserves_a_replacement_owner() {
+fn a_panicking_task_releases_the_journal_lock_file() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state.lock");
-    const OTHER: &str = "999998\nother-start\nother-nonce\n";
-    with_local_journal_lock(
-        &path,
-        || {
-            std::fs::write(&path, OTHER).unwrap();
-            Ok(())
-        },
-        None,
-    )
-    .unwrap();
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), OTHER);
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = with_local_journal_lock(
+            &path,
+            || -> Result<(), JournalError> { panic!("boom") },
+            None,
+        );
+    }));
+    assert!(panicked.is_err());
+    assert!(
+        !path.exists(),
+        "the lock file must not outlive a panicking holder"
+    );
+    let ran = with_local_journal_lock(&path, || Ok(7), None).unwrap();
+    assert_eq!(ran, 7);
+    assert!(!path.exists());
 }
 
 #[test]
@@ -616,15 +627,30 @@ fn test_every_contender_still_runs_serialized_when_holder_outlasts_acquisition_w
 #[cfg(unix)]
 #[test]
 fn test_reused_pid_lock_is_reclaimed_when_stale_lock_whose_live_pid_belongs_to_different_process() {
-    // given
+    // given: the payload claims this live pid with a start identity that is not ours
     let temp_dir = tempfile::tempdir().unwrap();
     let lock_path = temp_dir.path().join("state.lock");
     let current_pid = std::process::id();
-    std::fs::write(
-        &lock_path,
-        format!("{current_pid}\nps-lstart: Jan  1 00:00:00 2000\n"),
-    )
-    .unwrap();
+    let own_identity = get_process_start_identity(current_pid);
+    let recorded_identity = match &own_identity {
+        Some(identity) => {
+            let prefix_end = identity.find(':').map_or(0, |index| index + 1);
+            format!("{}0", &identity[..prefix_end])
+        }
+        None => "ps-lstart: Jan  1 00:00:00 2000".to_string(),
+    };
+    std::fs::write(&lock_path, format!("{current_pid}\n{recorded_identity}\n")).unwrap();
+
+    let unverifiable = own_identity
+        .as_deref()
+        .is_none_or(|identity| identity.is_empty() || identity == "unavailable");
+    if unverifiable {
+        // when: the platform offers no usable start identity, so the owner stays unverifiable
+        let err =
+            with_local_journal_lock(&lock_path, || Ok::<(), JournalError>(()), None).unwrap_err();
+        assert!(matches!(err, JournalError::LockTimeout(_)));
+        return;
+    }
 
     // when
     let mut task_runs = 0;

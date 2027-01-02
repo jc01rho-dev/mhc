@@ -347,7 +347,7 @@ if [ -n "$staged_names$changed_names" ]; then
 
     # A note marked read_only: true stays as it is wherever it lives.
     printf '%s\n' "$changed_names" |
-      grep '\.md$' | grep -vE '^(memory/)?((system|reference|people)/|skills/.+/SKILL\.md$)' |
+      grep -i '\.md$' | grep -vE '^(memory/)?((system|reference|people)/|skills/.+/SKILL\.md$)' |
       while IFS= read -r file; do
         check_read_only "$file"
       done

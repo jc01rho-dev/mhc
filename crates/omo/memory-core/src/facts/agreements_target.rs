@@ -71,7 +71,7 @@ mod tests {
                 .content
                 .is_none()
         );
-        assert_eq!(agreement_items_of(Some(&first))[0].n, 1);
+        assert_eq!(agreement_items_of(Some(&first))[0].n, 0);
     }
 }
 

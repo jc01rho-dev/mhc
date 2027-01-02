@@ -219,10 +219,7 @@ fn count_pending(queue_dir: &Path) -> usize {
     entries
         .filter_map(Result::ok)
         .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|name| {
-            name.ends_with(".json")
-                && !["claims.json", "consumed.json", "failures.json"].contains(&name.as_str())
-        })
+        .filter(|name| memory_core::facts::is_facts_queue_batch_file(name))
         .count()
 }
 

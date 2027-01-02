@@ -114,28 +114,22 @@ pub fn apply_agreement_records_with_receipts(
                 ..
             } => {
                 if let Some(at) = find_agreement(&items, text) {
-                    if claim(&items[at].id, record, &mut known, &mut receipts) {
-                        bump(&mut items, &mut flagged, at, date, None);
-                    }
+                    // Keep the receipt so replay after a drop cannot recreate the rule.
+                    let _ = claim(&items[at].id, record, &mut known, &mut receipts);
                     continue;
                 }
                 if known.contains(&agreement_event_key(&agreement_id(text), record)) {
                     continue;
                 }
-                let status = if 1 >= policy.needs_human_threshold {
-                    AgreementStatus::NeedsHuman
-                } else {
-                    AgreementStatus::Active
-                };
                 let created = AgreementItem {
                     id: agreement_id(text),
                     scope: *applies,
                     by: AgreementAuthor::Agent,
                     text: text.clone(),
-                    n: 1,
+                    n: 0,
                     since: Some(date.clone()),
                     last: Some(date.clone()),
-                    status,
+                    status: AgreementStatus::Active,
                 };
                 if items.len() >= policy.max_items {
                     let pool: Vec<AgreementItem> = items
@@ -156,9 +150,6 @@ pub fn apply_agreement_records_with_receipts(
                         item: victim,
                         for_text: text.clone(),
                     });
-                }
-                if status == AgreementStatus::NeedsHuman && !flagged.contains(&created.id) {
-                    flagged.push(created.id.clone());
                 }
                 claim(&created.id, record, &mut known, &mut receipts);
                 items.push(created);

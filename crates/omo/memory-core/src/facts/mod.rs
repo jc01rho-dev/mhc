@@ -59,6 +59,6 @@ pub use recovery::{
 pub use schema::{
     FACTS_QUEUE_VERSION, FactsConsumedRecord, FactsConsumedWatermark, FactsCursor, FactsQueueEntry,
     FactsQueueLayout, FactsQueueRange, canonical_position, facts_queue_paths, initial_cursor,
-    parse_consumed, parse_cursor, parse_queue_entry, queue_conversation_hash, queue_entry_suffix,
-    queue_timestamp,
+    is_facts_queue_batch_file, parse_consumed, parse_cursor, parse_queue_entry,
+    queue_conversation_hash, queue_entry_suffix, queue_timestamp,
 };

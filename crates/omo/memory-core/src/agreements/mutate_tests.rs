@@ -6,8 +6,8 @@ use super::{
 };
 use crate::agreements::format::agreement_id;
 use crate::agreements::types::{
-    AgreementAuthor, AgreementExtractionRecord, AgreementItem, AgreementScope, AgreementStatus,
-    AgreementsPolicy, DEFAULT_AGREEMENTS_POLICY,
+    AgreementAuthor, AgreementExtractionRecord, AgreementItem, AgreementScope,
+    AgreementSourceEvent, AgreementStatus, AgreementsPolicy, DEFAULT_AGREEMENTS_POLICY,
 };
 
 fn new_record(text: &str, date: &str) -> AgreementExtractionRecord {
@@ -33,33 +33,89 @@ fn agent(text: &str, n: u64, date: &str) -> AgreementItem {
 }
 
 #[test]
-fn new_record_creates_an_agent_item_with_count_one() {
+fn new_record_creates_an_agent_item_with_zero_breaches() {
     let out = apply_agreement_records(
         &[],
         &[new_record("Run tests", "2026-01-01")],
         &DEFAULT_AGREEMENTS_POLICY,
     );
     assert_eq!(out.items.len(), 1);
-    assert_eq!(out.items[0].n, 1);
+    assert_eq!(out.items[0].n, 0);
+    assert_eq!(out.items[0].status, AgreementStatus::Active);
     assert_eq!(out.items[0].by, AgreementAuthor::Agent);
     assert!(out.newly_flagged.is_empty());
 }
 
 #[test]
-fn repeat_bumps_count_and_flags_at_threshold_once() {
-    let existing = [agent("Run tests", 2, "2026-01-01")];
-    let out = apply_agreement_records(
-        &existing,
+fn given_a_threshold_of_one_when_a_new_rule_is_repeated_then_only_the_first_reported_breach_flags_it()
+ {
+    let policy = AgreementsPolicy {
+        needs_human_threshold: 1,
+        max_items: DEFAULT_AGREEMENTS_POLICY.max_items,
+    };
+    let text = "Ask before merging";
+    let id = agreement_id(text);
+    let date = "2026-10-21";
+    let source = |message_id: &str| {
+        Some(AgreementSourceEvent {
+            session_id: "s".to_string(),
+            message_id: message_id.to_string(),
+        })
+    };
+    let declared = apply_agreement_records(
+        &[],
         &[
-            new_record("run tests.", "2026-02-01"),
-            new_record("Run tests", "2026-03-01"),
+            AgreementExtractionRecord::New {
+                applies: AgreementScope::Global,
+                text: text.to_string(),
+                date: date.to_string(),
+                source: source("first"),
+            },
+            AgreementExtractionRecord::New {
+                applies: AgreementScope::Global,
+                text: text.to_string(),
+                date: date.to_string(),
+                source: source("repeat"),
+            },
         ],
+        &policy,
+    );
+    assert_eq!(declared.items, vec![agent(text, 0, date)]);
+    assert!(declared.newly_flagged.is_empty());
+    assert_eq!(declared.receipts.len(), 2);
+    let complaint = AgreementExtractionRecord::Reaffirm {
+        id: id.clone(),
+        date: date.to_string(),
+        text: None,
+        source: source("complaint"),
+    };
+    let corrected = crate::agreements::mutate::apply_agreement_records_with_receipts(
+        &declared.items,
+        &[complaint.clone(), complaint],
+        &policy,
+        &declared.receipts,
+    );
+    let mut expected = agent(text, 1, date);
+    expected.status = AgreementStatus::NeedsHuman;
+    assert_eq!(corrected.items, vec![expected]);
+    assert_eq!(corrected.newly_flagged, vec![id]);
+    assert_eq!(corrected.receipts.len(), 3);
+}
+
+#[test]
+fn given_an_existing_count_when_a_normalized_match_arrives_as_new_then_only_its_receipt_changes() {
+    let monitor = agent("Never filter the message monitor output", 2, "2026-01-01");
+    let result = apply_agreement_records(
+        std::slice::from_ref(&monitor),
+        &[new_record(
+            "never filter the message monitor output!",
+            "2026-10-21",
+        )],
         &DEFAULT_AGREEMENTS_POLICY,
     );
-    assert_eq!(out.items[0].n, 4);
-    assert_eq!(out.items[0].status, AgreementStatus::NeedsHuman);
-    assert_eq!(out.items[0].last.as_deref(), Some("2026-03-01"));
-    assert_eq!(out.newly_flagged, vec![existing[0].id.clone()]);
+    assert_eq!(result.items, vec![monitor]);
+    assert!(result.newly_flagged.is_empty());
+    assert_eq!(result.receipts.len(), 2);
 }
 
 #[test]

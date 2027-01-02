@@ -32,12 +32,16 @@ fn structure(
     projection_paths: &[&str],
     memory_open_tags: &[&str],
     agent_id: &str,
+    memory_dir: &std::path::Path,
 ) -> CompiledBlockStructure {
     CompiledBlockStructure {
         sections: strings(sections),
         projection_paths: strings(projection_paths),
         memory_open_tags: strings(memory_open_tags),
-        metadata: BTreeMap::from([("agentId".to_string(), agent_id.to_string())]),
+        metadata: BTreeMap::from([
+            ("agentId".to_string(), agent_id.to_string()),
+            ("memoryDir".to_string(), memory_dir.display().to_string()),
+        ]),
     }
 }
 
@@ -86,6 +90,7 @@ fn given_nested_committed_memory_when_compiled_then_block_sections_projection_or
             ],
             &["facts", "human", "prefs", "coding", "external_projection"],
             "agent-golden",
+            &repo.dir,
         )
     );
     assert!(block.contains("PERSONA_BODY"));
@@ -127,6 +132,7 @@ fn given_a_committed_persona_and_identity_when_compiled_then_both_projection_pat
             &["system/persona.md", "system/identity.md", "system/facts.md"],
             &["facts"],
             "persona-identity-agent",
+            &repo.dir,
         )
     );
 }
@@ -160,7 +166,7 @@ fn given_an_empty_committed_repository_when_compiled_then_only_structured_metada
     // then
     assert_eq!(
         parse_compiled_block(&block).expect("parse"),
-        structure(&["memory_metadata"], &[], &[], "empty-agent")
+        structure(&["memory_metadata"], &[], &[], "empty-agent", &repo.dir)
     );
 }
 
@@ -199,7 +205,10 @@ fn given_a_stable_identity_and_head_when_compiled_repeatedly_then_metadata_is_id
     assert_eq!(second, first);
     assert_eq!(
         parse_compiled_block(&first).expect("parse").metadata,
-        BTreeMap::from([("agentId".to_string(), "stable-agent".to_string())])
+        BTreeMap::from([
+            ("agentId".to_string(), "stable-agent".to_string()),
+            ("memoryDir".to_string(), repo.dir.display().to_string()),
+        ])
     );
     for volatile in [
         "CONVERSATION_ID",

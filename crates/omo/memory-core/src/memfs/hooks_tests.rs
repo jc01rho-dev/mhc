@@ -646,6 +646,31 @@ mod hook_behaviour {
     }
 
     #[test]
+    fn given_a_committed_read_only_note_with_an_uppercase_extension_when_edited_then_hook_rejects_it()
+     {
+        let (_tmp, dir) = create_repo();
+        seed_server_file(&dir, "notes/Locked.MD", LOCKED);
+
+        let refused = commit(
+            &dir,
+            &[(
+                "notes/Locked.MD",
+                "---\ndescription: Locked\nread_only: true\n---\n\ntampered\n",
+            )],
+            "tamper",
+            &[],
+        );
+        assert_ne!(refused.code, 0);
+        assert!(
+            refused
+                .output()
+                .contains("notes/Locked.MD: file is read_only and cannot be modified"),
+            "{}",
+            refused.output()
+        );
+    }
+
+    #[test]
     fn given_secret_reference_values_when_committed_then_allowed_and_credentials_rejected() {
         let (_tmp, dir) = create_repo();
         let references = [

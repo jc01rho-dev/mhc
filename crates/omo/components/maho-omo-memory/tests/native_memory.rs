@@ -569,6 +569,7 @@ async fn native_faux_memory_projection_equals_pinned_ts() {
     }))
     .unwrap();
     let captured = Arc::new(Mutex::new(Vec::new()));
+    let repo_dir = paths.repo.clone();
     let identity = MemoryIdentityContext::new(
         "prompt-agent".into(),
         paths,
@@ -603,10 +604,14 @@ async fn native_faux_memory_projection_equals_pinned_ts() {
         .unwrap();
     let prompts = captured.lock().unwrap();
     assert_eq!(prompts.len(), 1);
-    let block = memory_core::compile::render::mark_memory_block(
-        "prompt-agent",
-        include_str!("golden/projection.txt"),
+    let golden = include_str!("golden/projection.txt").replace(
+        "- AGENT_ID: prompt-agent\n</memory_metadata>",
+        &format!(
+            "- AGENT_ID: prompt-agent\n- MEMORY_DIR: {} (not set in the shell; use this path)\n</memory_metadata>",
+            repo_dir.display()
+        ),
     );
+    let block = memory_core::compile::render::mark_memory_block("prompt-agent", &golden);
     assert!(prompts[0].contains(&block));
     assert!(
         result["messages"]
