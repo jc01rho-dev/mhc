@@ -261,14 +261,13 @@ pub fn migrate_auth_to_auth_json(agent: &Path) -> std::io::Result<Vec<String>> {
         // mirroring move_credentials, so they are not silently deleted.
         let mut displaced = Vec::new();
         for l in &legacy.all {
-            if let Some(winner) = legacy.migrated.get(&l.provider) {
-                if *winner != l.credential
-                    && !displaced
-                        .iter()
-                        .any(|d: &Legacy| d.provider == l.provider && d.credential == l.credential)
-                {
-                    displaced.push(l.clone());
-                }
+            if let Some(winner) = legacy.migrated.get(&l.provider)
+                && *winner != l.credential
+                && !displaced
+                    .iter()
+                    .any(|d: &Legacy| d.provider == l.provider && d.credential == l.credential)
+            {
+                displaced.push(l.clone());
             }
         }
         if !displaced.is_empty() {
