@@ -40,6 +40,8 @@ enum Command {
         Option<String>,
         // senpi#8614: the requesting model's environment, applied when the cell starts.
         Option<SessionEnvironment>,
+        // senpi#9093: the run's eval binding secret.
+        Option<String>,
     ),
     Cancel(String, String, oneshot::Sender<bool>),
     Reply(Value),
@@ -404,6 +406,7 @@ impl JavaScriptKernel {
         let host = input.host_executor.take();
         let loaded_path = input.loaded_path.take();
         let model_env = input.model_env.take();
+        let bridge_cell_token = input.bridge_cell_token.take();
         let loader = self.loader.clone();
         let watches = self.watches.clone();
         let prepare = Box::new(move || {
@@ -440,6 +443,7 @@ impl JavaScriptKernel {
                 sender,
                 loaded_path,
                 model_env,
+                bridge_cell_token,
             ))
             .map_err(|_| ProcessError::Closed)?;
         receiver
@@ -864,7 +868,7 @@ async fn run_actor(
                     if let Some(model_env) = &run.model_env {
                         message["modelEnv"] = json!(model_env);
                     }
-                    if let Some(token) = &run.input.bridge_cell_token {
+                    if let Some(token) = &run.bridge_cell_token {
                         message["bridgeCellToken"] = json!(token);
                     }
                     message
@@ -907,11 +911,12 @@ async fn run_actor(
                 continue;
             },
             command=commands.recv()=>match command {
-                Some(Command::Run(input,message,started,prepare,host,response,loaded_path,model_env))=>{
+                Some(Command::Run(input,message,started,prepare,host,response,loaded_path,model_env,bridge_cell_token))=>{
                     let mut result=runs.enqueue_prepared(input,started,message,Some(prepare));
                     runs.set_last_host(host);
                     runs.set_last_loaded_path(loaded_path);
                     runs.set_last_model_env(model_env);
+                    runs.set_last_bridge_cell_token(bridge_cell_token);
                     tokio::spawn(async move {let outcome=result.wait_for(Option::is_some).await.map(|value|value.as_ref().expect("run outcome").clone()).unwrap_or_else(|_|Err("JavaScript kernel is closed".into()));let _=response.send(outcome);});
                 }
                 Some(Command::Cancel(id,reason,response))=>{let _=response.send(runs.remove(&id,&reason));}
