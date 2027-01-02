@@ -4491,26 +4491,26 @@ mod tests {
             .await
             .expect("the newer pass reaches its auth check");
         // The newer pass holds; the older one is free to publish first.
-        let mut published = None;
+        let mut first_published = false;
         for _ in 0..5_000 {
-            let state = runtime.availability_state();
-            if state.published_seq == 1 {
-                published = Some(state);
+            if runtime.availability_state().published_seq == 1 {
+                first_published = true;
                 break;
             }
-            drop(state);
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
-        let state = published.expect("the older pass published first");
-        assert_eq!(
-            state
-                .snapshot
-                .auth
-                .get("filtering")
-                .and_then(|auth| auth.source.as_deref()),
-            Some("pass-1")
-        );
-        drop(state);
+        assert!(first_published, "the older pass published first");
+        {
+            let state = runtime.availability_state();
+            assert_eq!(
+                state
+                    .snapshot
+                    .auth
+                    .get("filtering")
+                    .and_then(|auth| auth.source.as_deref()),
+                Some("pass-1")
+            );
+        }
         release.notify_one();
         tokio::time::timeout(std::time::Duration::from_secs(5), newer)
             .await
