@@ -1084,6 +1084,7 @@ impl TaskManager {
             tools: record.tools.clone(),
             exclude_tools: record.exclude_tools.clone(),
             depth: self.options.depth + 1,
+            input_path: state.input_path(&record.id),
             output_path: state.output_path(&record.id),
             log_path: state.log_path(&record.id),
             sessions_dir: state.sessions_dir(),

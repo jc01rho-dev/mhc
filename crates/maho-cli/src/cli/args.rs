@@ -7,7 +7,7 @@ pub enum FlagValue {
     Boolean(bool),
     String(String),
 }
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mode {
     Text,
     Json,
@@ -18,7 +18,7 @@ pub enum SessionRuntime {
     InProcess,
     Worker,
 }
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diagnostic {
     pub error: bool,
     pub message: String,

@@ -54,7 +54,7 @@
     "AGENTS.md": {
       "path": "skills/AGENTS.md",
       "source": "packages/omo-senpi/skills/AGENTS.md",
-      "sha256": "0c093e690989d5a0ccbd7e5c6c4b9dfcb54ca8d951027835773c47fffec9d781",
+      "sha256": "ca266ad0dd12c71f8cdb50f5c46d63b6d9ccd7b0e4787b58bffdd90e17755454",
       "note": "Pool-root developer doc; mirrored in the overlay, not a staged skill."
     }
   },
@@ -470,8 +470,8 @@
       },
       {
         "path": "SKILL.md",
-        "bytes": 8644,
-        "sha256": "85b3499606327244bad55127ec2a0d8b654852c7237600d149e51447eafd3ecc",
+        "bytes": 9280,
+        "sha256": "bcf51d14fa89547c42c769af280756c12b5c41eee351a9c0eb2d70c1cf691dd0",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/dag-library/SKILL.md"
       },
       {
