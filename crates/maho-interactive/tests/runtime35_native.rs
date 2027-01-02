@@ -1798,6 +1798,13 @@ fn pending_exploration_group_holds_the_frame_cadence_until_it_settles() {
         // The spinner follows the mode's wall clock, one frame per 80 ms: yield until it crosses.
         std::thread::yield_now();
     };
+    assert_ne!(moved, first, "the tick moved the spinner glyph");
+    assert!(
+        (0i64..10)
+            .map(tool_spinner_glyph)
+            .any(|glyph| glyph == moved.as_str()),
+        "the advanced frame is a spinner glyph: {moved:?}"
+    );
     assert!(
         mode.frame_is_animating(),
         "the pending group still animates one spinner frame later"
