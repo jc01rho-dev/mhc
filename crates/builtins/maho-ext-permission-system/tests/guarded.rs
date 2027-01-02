@@ -228,13 +228,20 @@ fn read_of_auth_json_with_cwd_equal_to_agent_dir_is_refused_headlessly_through_t
     );
 }
 
+#[cfg(unix)]
 #[test]
-fn shell_detection_limits_are_documented_best_effort() {
-    // IS-1 best-effort statement: only literal path-like tokens are inspected. Indirection is NOT detected.
+fn a_path_in_a_variable_or_a_script_text_is_detected_and_a_computed_one_is_not() {
+    // IS-1 best-effort statement: what a command names is inspected, not what a program computes while it runs.
     let cwd = Path::new("/workspace/project");
     let home = Path::new("/home/u");
-    assert!(extract_external_paths("FOO=/etc/x cat $FOO", cwd, home).is_empty());
-    assert!(extract_external_paths("python -c 'open(\"/etc/x\")'", cwd, home).is_empty());
+    for command in ["FOO=/etc/x cat $FOO", "python -c 'open(\"/etc/x\")'"] {
+        assert_eq!(
+            extract_external_paths(command, cwd, home),
+            vec!["/etc/x"],
+            "{command}"
+        );
+    }
+    assert!(extract_external_paths("python -c 'open(chr(47) + \"etc\")'", cwd, home).is_empty());
     assert_eq!(
         extract_external_paths("cat /etc/passwd", cwd, home),
         vec!["/etc/passwd"]

@@ -69,6 +69,8 @@ mod service;
 mod service_source;
 #[path = "settings.rs"]
 mod settings;
+#[path = "shell_path_words.rs"]
+mod shell_path_words;
 #[path = "storage.rs"]
 mod storage;
 #[path = "unresolvable_external_path.rs"]

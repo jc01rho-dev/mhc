@@ -69,6 +69,7 @@ fn shell_paths() {
             Path::new("/workspace/project"),
             Path::new("/home/user")
         ),
-        vec!["/etc/file name", "../outside"]
+        // The quoted text may be prose that names `/etc/file`, and an option or a variable may hold a path.
+        vec!["/etc/file name", "../outside", "/etc/no", "/etc/file"]
     );
 }

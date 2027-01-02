@@ -542,7 +542,14 @@ async fn a_deep_wrapper_chain_over_many_words_fails_closed_instead_of_copying_ev
     assert_eq!(segments[0].len(), 32_001);
     assert_eq!(parse(&flat)[0].patterns, vec!["false".to_owned()]);
     assert_eq!(
-        decide(PermissionPresetName::Ask, &flat, vec![], always(&["false"])).await,
+        decide(
+            PermissionPresetName::Ask,
+            &flat,
+            // More words than the path reader looks at: the command may name any path (senpi#9638).
+            config(&[("external_directory", "*", "allow")]),
+            always(&["false"])
+        )
+        .await,
         Outcome::Allow
     );
 }
@@ -556,7 +563,8 @@ async fn unparsed_wide_command_keeps_distinct_deny_candidates_in_order() {
     let command = format!("{}false {words}", "env ".repeat(30));
     assert!(command.len() <= MAX_COMMAND_LENGTH);
 
-    let requests = parse(&command);
+    let mut requests = parse(&command);
+    requests.retain(|request| request.permission == "bash");
     assert_eq!(requests.len(), 2);
     assert!(requests[0].auto_approve_ask);
     assert_eq!(requests[0].patterns.len(), 10_002);

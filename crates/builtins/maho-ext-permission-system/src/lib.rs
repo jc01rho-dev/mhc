@@ -27,6 +27,7 @@ pub mod prompt;
 pub mod read_permission;
 pub mod service;
 pub mod settings;
+pub mod shell_path_words;
 pub mod storage;
 pub mod types;
 pub mod walk_entry_policy;
