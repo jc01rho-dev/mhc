@@ -80,7 +80,7 @@ mod native_output {
         stdout: Option<StdoutFdRedirect<StdoutSlot>>,
         stderr: Option<StderrFdRedirect<StderrSlot>>,
         /// Dropping it stops and joins the size checks.
-        cap: Option<RepeatingCheck>,
+        _cap: Option<RepeatingCheck>,
     }
 
     static CAPTURE: Mutex<Option<Capture>> = Mutex::new(None);
@@ -117,7 +117,7 @@ mod native_output {
         *capture = Some(Capture {
             stdout,
             stderr,
-            cap: repeat_until_dropped(HIDDEN_OUTPUT_CAP_CHECK, move || {
+            _cap: repeat_until_dropped(HIDDEN_OUTPUT_CAP_CHECK, move || {
                 // Best effort: a failed check is tried again at the next one.
                 let _ = cap_hidden_output_log(&capped, HIDDEN_OUTPUT_LOG_MAX_BYTES);
             }),
