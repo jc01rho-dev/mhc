@@ -37,7 +37,7 @@ pub struct ThemeRegistry {
     /// senpi `themeWatcher`: the OS watch on the custom themes directory and the file names it
     /// reported, drained by [`ThemeRegistry::poll_theme_watcher`].
     watcher: Option<(
-        notify::RecommendedWatcher,
+        maho_core::fs_watch_exit::LeavableWatcher<notify::RecommendedWatcher>,
         std::sync::mpsc::Receiver<Option<PathBuf>>,
     )>,
     /// Directory listing plus parsed custom theme names. Reused while the directory mtime,
@@ -310,7 +310,10 @@ impl ThemeRegistry {
                 )
                 .is_ok()
             {
-                self.watcher = Some((watcher, receiver));
+                self.watcher = Some((
+                    maho_core::fs_watch_exit::LeavableWatcher::new(watcher),
+                    receiver,
+                ));
             }
         }
     }
@@ -544,7 +547,10 @@ mod tests {
         let (sender, receiver) = std::sync::mpsc::channel();
         let watcher = notify::recommended_watcher(|_event: notify::Result<notify::Event>| {})
             .expect("theme watcher");
-        registry.watcher = Some((watcher, receiver));
+        registry.watcher = Some((
+            maho_core::fs_watch_exit::LeavableWatcher::new(watcher),
+            receiver,
+        ));
         sender
             .send(Some(std::path::PathBuf::from("alpha.json")))
             .expect("report theme change");

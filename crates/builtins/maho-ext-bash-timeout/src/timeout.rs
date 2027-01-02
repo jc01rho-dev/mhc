@@ -87,6 +87,15 @@ pub fn bash_timeout_policy(
     }
 }
 
+/// The one line the summary (diet) view carries for core bash, whose commands run to the applied
+/// deadline: the full policy belongs to the full shared sections (senpi#5345).
+pub fn bash_timeout_diet_note(defaults: BashTimeoutDefaults) -> String {
+    format!(
+        "Bash commands without an explicit timeout are killed after {}s.",
+        defaults.default_seconds
+    )
+}
+
 pub fn build_bash_timeout_prompt(
     defaults: BashTimeoutDefaults,
     foreground_window_seconds: Option<f64>,

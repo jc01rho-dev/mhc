@@ -69,6 +69,9 @@ struct ChildTree {
     /// `None` when Windows refused it.
     #[cfg(windows)]
     job: Option<Arc<ChildJob>>,
+    /// What refused a kill so far, for the next one: its parents may have ended since (mhc 184efaadc).
+    #[cfg(windows)]
+    refused: Arc<Mutex<Vec<(u32, u64)>>>,
 }
 
 /// Closing it ends nothing: what a command started on purpose outlives a normal end.
@@ -143,7 +146,11 @@ fn stop_child_tree(
             missing
         }
     };
-    let reason = match maho_pty::terminate_process_tree(tree.pid) {
+    let mut refused = tree
+        .refused
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let reason = match maho_pty::terminate_process_tree(tree.pid, &mut refused) {
         Some(reason) => format!("{missing}; {reason}"),
         None => missing.clone(),
     };
@@ -278,6 +285,8 @@ impl PipeFallbackSession {
             pid,
             #[cfg(windows)]
             job: ChildJob::holding(pid),
+            #[cfg(windows)]
+            refused: Arc::default(),
         };
         #[cfg(windows)]
         if let Err(error) = resume_process(pid) {
@@ -582,7 +591,7 @@ mod windows_tests {
             output.recv_timeout(LIMIT).expect("ping prints on");
         }
         for pid in left {
-            maho_pty::terminate_process_tree(u32::try_from(pid).expect("a pid"));
+            maho_pty::terminate_process_tree(u32::try_from(pid).expect("a pid"), &mut Vec::new());
         }
         Ok(())
     }

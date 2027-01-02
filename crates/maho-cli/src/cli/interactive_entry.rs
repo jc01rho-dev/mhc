@@ -1131,6 +1131,10 @@ pub async fn run(
         signalled.end_tracked_children().await;
         *quit = Some(signalled);
     }
+    // senpi `shutdown` (senpi deb548609): the process exits right after this cleanup, so the exit ends
+    // every file watch at once instead of closing each one first. Set before `mode` is dropped, whose
+    // theme watcher is one of those watches.
+    maho_core::fs_watch_exit::leave_watches_to_process_exit();
     // senpi `shutdown`: `sessionControlHost.disposeActive()` before the runtime is disposed, so the
     // endpoint's header-only rule and unregistration run while the session is still live.
     // Clear the terminal resume command only on an explicit user exit, where the turn ended and the user chose to

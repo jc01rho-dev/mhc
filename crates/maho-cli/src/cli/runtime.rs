@@ -1404,6 +1404,9 @@ pub async fn run(mut parsed: Args, resume_token: Option<String>) -> Result<(), S
     let quit_cleanup_cap =
         std::time::Duration::from_millis(quit_budget_ms).saturating_add(QUIT_TEARDOWN_GRACE);
     let quit_cleanup_cap = quit.map_or(quit_cleanup_cap, |quit| quit.at_most(quit_cleanup_cap));
+    // senpi `leaveWatchesToProcessExit` (senpi deb548609): the process exits right after this cleanup,
+    // so the exit ends every file watch at once instead of closing each one first.
+    maho_core::fs_watch_exit::leave_watches_to_process_exit();
     let quit_cleanup = async {
         // senpi `dispose({ processExit: true, endActiveRun: true })` (interactive-mode.ts): a person's quit ends the
         // active run within the same quit budget the handlers share, and a quit that outlives it persists the message

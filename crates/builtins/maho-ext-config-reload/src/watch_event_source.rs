@@ -312,6 +312,11 @@ impl WatchSubscription {
         if self.direct.take().is_some() {
             return Ok(None);
         }
+        // senpi deb548609: a watch closed right before the process exits makes the exit wait for the
+        // OS watcher to answer, so the exit itself ends the watch: the worker is left alone.
+        if maho_core::fs_watch_exit::watches_end_with_process() {
+            return Ok(None);
+        }
         let worker = {
             let mut registry = self.registry.lock().map_err(|error| error.to_string())?;
             if let Some(worker) = &registry.worker {
@@ -618,7 +623,7 @@ fn subscribe_in(
                 return Err(failure.message);
             }
         };
-        let mut watcher = Some(watcher);
+        let mut watcher = Some(maho_core::fs_watch_exit::LeavableWatcher::new(watcher));
         let notify = {
             let mut state = direct_state
                 .lock()
@@ -904,7 +909,7 @@ fn spawn_directory_poller(
     Ok((stop, join))
 }
 struct DirectWatchState {
-    watcher: Option<Box<dyn Send>>,
+    watcher: Option<maho_core::fs_watch_exit::LeavableWatcher<Box<dyn Send>>>,
     poller: Option<EntryPoller>,
     closed: bool,
     fallback: bool,
@@ -1047,7 +1052,13 @@ fn run_worker_with_factory(
     sender: mpsc::Sender<Command>,
     factory: WatcherFactory,
 ) {
-    let mut subscriptions: BTreeMap<u64, (Subscription, Box<dyn Send>)> = BTreeMap::new();
+    let mut subscriptions: BTreeMap<
+        u64,
+        (
+            Subscription,
+            maho_core::fs_watch_exit::LeavableWatcher<Box<dyn Send>>,
+        ),
+    > = BTreeMap::new();
     let mut polled: BTreeMap<u64, (mpsc::Sender<()>, thread::JoinHandle<()>)> = BTreeMap::new();
     while let Ok(command) = receiver.recv() {
         let shutdown = matches!(command, Command::Shutdown);
@@ -1080,7 +1091,13 @@ fn run_worker_with_factory(
                         if subscription.active.load(Ordering::SeqCst) {
                             let catch_up = subscription.catch_up;
                             let listener = Arc::clone(&subscription.listener);
-                            subscriptions.insert(id, (subscription, watcher));
+                            subscriptions.insert(
+                                id,
+                                (
+                                    subscription,
+                                    maho_core::fs_watch_exit::LeavableWatcher::new(watcher),
+                                ),
+                            );
                             if catch_up {
                                 listener("change", None);
                             }
@@ -1229,7 +1246,13 @@ fn run_worker_with_factory(
                     }),
                 ) {
                     Ok(watcher) => {
-                        subscriptions.insert(id, (subscription, watcher));
+                        subscriptions.insert(
+                            id,
+                            (
+                                subscription,
+                                maho_core::fs_watch_exit::LeavableWatcher::new(watcher),
+                            ),
+                        );
                     }
                     Err(error) => {
                         (subscription.on_error)(WatchError::from_notify(&error, subscription.path))

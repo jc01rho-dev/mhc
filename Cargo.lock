@@ -4069,10 +4069,14 @@ dependencies = [
 name = "maho-ext-bash-timeout"
 version = "0.0.0"
 dependencies = [
+ "maho-core",
  "maho-ext-anthropic-bash",
  "maho-ext-api",
+ "maho-ext-prompt-preset",
  "maho-tools",
  "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

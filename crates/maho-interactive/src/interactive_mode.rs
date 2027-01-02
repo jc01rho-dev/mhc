@@ -5132,6 +5132,8 @@ impl InteractiveMode {
     /// the TUI with the transcript exit output; the host loop then exits the process with status 1.
     fn handle_fatal_runtime_error(&mut self, prefix: &str, error: &str) {
         self.show_error(&format!("{prefix}: {error}"));
+        // senpi `leaveWatchesToProcessExit` before the theme watcher stops (senpi deb548609).
+        maho_core::fs_watch_exit::leave_watches_to_process_exit();
         if let Some(registry) = self.theme_registry.as_mut() {
             registry.stop_theme_watcher();
         }
