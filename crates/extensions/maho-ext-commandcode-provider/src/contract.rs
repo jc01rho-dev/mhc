@@ -80,6 +80,7 @@ pub fn provider_model_config(
         headers: None,
         extra_body: None,
         compat: Some(model_compat(&model.id, model.reasoning)),
+        release_date: None,
     }
 }
 

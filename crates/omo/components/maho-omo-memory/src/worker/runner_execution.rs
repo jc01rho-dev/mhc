@@ -422,7 +422,7 @@ mod tests {
             command: "/bin/sh".into(),
             prefix_args: vec!["-c".into(), "printf 'p/m\\n'".into()],
         };
-        let supervisor_args=vec!["-c".into(),"printf '%s' '{\"version\":1,\"runId\":\"run\",\"attempt\":1,\"finishedAt\":\"now\",\"childExit\":{\"code\":0,\"signal\":null},\"timedOut\":false}' > \"$0/outcome.json\"; rm \"$0/launch.json\"".into()];
+        let supervisor_args=vec!["-c".into(),"printf '%s' '{\"version\":1,\"runId\":\"run\",\"attempt\":1,\"finishedAt\":\"now\",\"childExit\":{\"code\":0,\"signal\":null},\"timedOut\":false}' > \"$0/outcome.json\"; : > \"$0/confinement-loaded\"; rm \"$0/launch.json\"".into()];
         let receipts = crate::receipts_port::DefaultReceiptsPort;
         let warn = |_: &str, _: &std::collections::BTreeMap<String, String>| {};
         let context = RunFinalizationContext {
@@ -544,7 +544,7 @@ mod tests {
             command: "/bin/sh".into(),
             prefix_args: vec!["-c".into(), "printf 'p/m\\n'".into()],
         };
-        let supervisor_args=vec!["-c".into(),"printf '%s' '{\"version\":1,\"runId\":\"run\",\"attempt\":1,\"finishedAt\":\"now\",\"childExit\":{\"code\":0,\"signal\":null},\"timedOut\":false}' > \"$0/outcome.json\"; rm \"$0/launch.json\"".into()];
+        let supervisor_args=vec!["-c".into(),"printf '%s' '{\"version\":1,\"runId\":\"run\",\"attempt\":1,\"finishedAt\":\"now\",\"childExit\":{\"code\":0,\"signal\":null},\"timedOut\":false}' > \"$0/outcome.json\"; : > \"$0/confinement-loaded\"; rm \"$0/launch.json\"".into()];
         let receipts = crate::receipts_port::DefaultReceiptsPort;
         let warn = |_: &str, _: &std::collections::BTreeMap<String, String>| {};
         let context = RunFinalizationContext {

@@ -1815,6 +1815,7 @@ impl InteractiveMode {
                 .tool_cards
                 .iter()
                 .any(|card| card.borrow().is_animating())
+            || self.chat.has_pending_exploration()
     }
     pub(crate) fn tick_now(&mut self) {
         self.tick(self.clock.elapsed().as_secs_f64() * 1000.0);
@@ -5132,6 +5133,8 @@ impl InteractiveMode {
     /// the TUI with the transcript exit output; the host loop then exits the process with status 1.
     fn handle_fatal_runtime_error(&mut self, prefix: &str, error: &str) {
         self.show_error(&format!("{prefix}: {error}"));
+        // senpi `leaveWatchesToProcessExit` before the theme watcher stops (senpi deb548609).
+        maho_core::fs_watch_exit::leave_watches_to_process_exit();
         if let Some(registry) = self.theme_registry.as_mut() {
             registry.stop_theme_watcher();
         }
@@ -16638,6 +16641,8 @@ impl InteractiveMode {
             component.set_now_ms(now_ms);
             component.tick(now_ms.max(0.0) as u64);
         }
+        // A projected exploration group draws its own spinner, so it reads the same clock.
+        self.chat.tick_exploration_groups(now_ms);
         if let Some(value) = self.reveal.tick(now_ms)
             && let Some(component) = &self.streaming
         {
@@ -16684,24 +16689,34 @@ impl InteractiveMode {
         if !self.working_visible || self.active_status_indicator.is_some() {
             return None;
         }
-        let elapsed = (now_ms - self.working_started_ms?).max(0.0);
+        let animation_elapsed = (now_ms - self.working_started_ms?).max(0.0);
         if let Some(options) = &self.working_indicator
             && let Some(frames) = &options.frames
             && !frames.is_empty()
         {
-            let index =
-                (elapsed / options.interval_ms.unwrap_or(80).max(1) as f64) as usize % frames.len();
+            let index = (animation_elapsed / options.interval_ms.unwrap_or(80).max(1) as f64)
+                as usize
+                % frames.len();
             return Some(frames[index].clone());
         }
-        // senpi `getWorkingIndicatorOptions().messageIntervalMs`: the message frame only advances
-        // once per interval, which large sessions slow down to bound redraw cost.
+        // senpi `getWorkingIndicatorOptions().messageIntervalMs`: the working row's content (its
+        // elapsed text) advances once per interval, which large sessions slow down to bound
+        // redraw cost, while its presentation (the color shimmer) keeps its own faster cadence
+        // (`workingStatusAnimation`: `presentationIntervalMs` = 80 ms, or the content interval when
+        // that is shorter). Bounding both by the content interval made a long session's row update
+        // about once a second.
         let message_interval_ms = crate::working_status::large_session_working_status_interval(
             self.session
                 .with_session_manager(maho_core::session_manager::SessionManager::get_entry_count),
             DEFAULT_WORKING_STATUS_MESSAGE_ANIMATION_INTERVAL_MS,
             LARGE_SESSION_WORKING_STATUS_MESSAGE_INTERVAL_MS,
-        ) as f64;
-        let elapsed = (elapsed / message_interval_ms).floor() * message_interval_ms;
+        );
+        let presentation_interval_ms =
+            crate::working_status::working_status_presentation_interval(message_interval_ms) as f64;
+        let elapsed =
+            (animation_elapsed / message_interval_ms as f64).floor() * message_interval_ms as f64;
+        let animation_ms =
+            (animation_elapsed / presentation_interval_ms).floor() * presentation_interval_ms;
         let base = |text: &str| self.theme.fg(crate::theme::ThemeColor::Dim, text);
         let glow = |text: &str| self.theme.fg(crate::theme::ThemeColor::Text, text);
         let highlight = |text: &str| self.theme.bold(&glow(text));
@@ -16710,7 +16725,7 @@ impl InteractiveMode {
             self.working_message.as_deref().unwrap_or("Working"),
             elapsed / 1000.0,
             &crate::components::keybinding_hints::key_display_text("app.interrupt"),
-            elapsed,
+            animation_ms,
             &crate::working_status::WorkingStatusTextFrameStyle {
                 base: &base,
                 glow: &glow,

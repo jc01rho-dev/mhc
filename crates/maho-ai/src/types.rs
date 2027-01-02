@@ -956,6 +956,11 @@ pub struct Usage {
     pub cache_write_1h: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<u64>,
+    /// The billed `output` includes reasoning the provider delivered only as a summary
+    /// (senpi#3399): the summary streamed, but the reasoning itself ran before the first
+    /// summary chunk. Stamped only by adapters that know the request's reasoning-display mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_summarized: Option<bool>,
     pub total_tokens: u64,
     pub cost: UsageCost,
 }

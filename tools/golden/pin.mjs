@@ -9,8 +9,8 @@ import { resolve } from "node:path";
  * A case that follows a later commit names it in its own "pin" field.
  */
 export const SENPI_PIN = "f01af134919f0bbf24b2887000e2142dfd290567";
-/** senpi v2026.12.20: the commit crates/maho-ai/data/models.json is generated from (docs/divergences.md CAT-1). */
-export const SENPI_CATALOG_PIN = "7c2bffbac4e2d4906386fbcf3dfae1dee6954f98";
+/** senpi v2026.12.28: the commit crates/maho-ai/data/models.json is generated from (docs/divergences.md CAT-1). */
+export const SENPI_CATALOG_PIN = "8019d5a58d9cfdc5b33f6935eb4cdc0e3ec370aa";
 
 /** Returns the absolute SENPI_SRC path, or exits 3 when it is not a checkout at `pin`. */
 export function pinnedSenpiRoot(pin = SENPI_PIN) {

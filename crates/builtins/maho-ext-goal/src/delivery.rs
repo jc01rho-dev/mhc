@@ -3,7 +3,9 @@ use crate::{
     runtime::GoalRuntime,
     types::{Goal, GoalStatus},
 };
-use maho_ext_api::{ExtensionApi, ExtensionContext, ExtensionEvent, ExtensionFailure};
+use maho_ext_api::{
+    ExtensionApi, ExtensionContext, ExtensionEvent, ExtensionFailure, ExtensionFuture,
+};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -135,7 +137,7 @@ impl GoalDelivery {
         goal: &Goal,
         path: GoalContinuationPath,
     ) -> Result<(), ExtensionFailure> {
-        self.queue_limit_wait(ctx, goal, path, false).await
+        self.queue_limit_wait(ctx, goal, path, false, None).await
     }
     /// senpi `resumeProviderRetryAfterRestart` (senpi#7449): a restart reopened a goal whose newest run ended on a
     /// provider error, so the goal waits out that run's retry backoff instead of asking the provider again during
@@ -185,7 +187,9 @@ impl GoalDelivery {
         goal: &Goal,
         path: GoalContinuationPath,
         limit_wait: bool,
+        wait_look_ms: Option<f64>,
     ) -> Result<(), ExtensionFailure> {
+        let wait_look = wait_look_ms.is_some();
         let _admission = self.admission.lock().await;
         let current = crate::store::read_goal(&(self.reference)(ctx)).map_err(failure)?;
         let Some(goal) = current
@@ -254,6 +258,7 @@ impl GoalDelivery {
                     assistant.as_ref(),
                 ),
             limit_wait,
+            wait_look,
         };
         let (recorded, verdict) = crate::lifecycle_helpers::admit_and_report_goal_continuation(
             &self.api,
@@ -276,13 +281,21 @@ impl GoalDelivery {
                         .entry(goal.id.clone())
                         .or_default() += 1;
                 }
-                monitor.build_continuation_content(&self.api, ctx, recorded, verdict)
+                monitor.build_continuation_content(&self.api, ctx, recorded, verdict, wait_look)
             };
             if let Err(error) =
                 crate::lifecycle_helpers::queue_hidden_goal_prompt(&self.api, content)
             {
                 self.pending.store(false, Ordering::Release);
                 return Err(error);
+            }
+            // Only a timed look whose prompt was actually queued is answered by the next turn.
+            if let Some(delay_ms) = wait_look_ms {
+                self.runtime
+                    .monitor
+                    .lock()
+                    .map_err(failure)?
+                    .answering_wait_check_ms = Some(delay_ms);
             }
         }
         self.runtime
@@ -304,6 +317,7 @@ impl GoalDelivery {
             goal,
             GoalContinuationPath::SessionStart,
             trailing.waiting_out_limit,
+            None,
         )
         .await
     }
@@ -349,7 +363,14 @@ impl GoalDelivery {
             .monitor
             .lock()
             .map_err(failure)?
-            .rearm_monitor_backstop(goal, parked, (self.now)(), seconds, question, cache);
+            .rearm_monitor_backstop(
+                goal,
+                parked.and_then(|wait| wait.timer.as_ref()),
+                (self.now)(),
+                seconds,
+                question,
+                cache,
+            );
         if let Some(schedule) = schedule {
             crate::monitor_continuation::publish_monitor_schedule(
                 &self.api,
@@ -359,12 +380,125 @@ impl GoalDelivery {
         }
         Ok(())
     }
+    /// `/goal-wake`: store the mode for this session, park or release the monitor wait, and re-arm
+    /// the wait a release left to schedule (senpi d5c7a6d8b).
+    pub async fn set_goal_wake_mode(
+        self: &Arc<Self>,
+        ctx: &ExtensionContext,
+        mode: crate::goal_wake::GoalWakeMode,
+    ) -> Result<(), ExtensionFailure> {
+        self.api.append_entry(
+            crate::goal_wake::GOAL_WAKE_MODE_ENTRY_TYPE,
+            Some(crate::goal_wake::goal_wake_mode_entry_data(
+                mode,
+                ctx.session_manager.session_id(),
+            )),
+        )?;
+        let goal = crate::store::read_goal(&(self.reference)(ctx)).map_err(failure)?;
+        let release = {
+            let mut monitor = self.runtime.monitor.lock().map_err(failure)?;
+            monitor.sync_goal(goal.as_ref());
+            let stop_held = crate::stop_pause::stop_hold_live(ctx);
+            monitor.set_goal_wake_mode(mode, stop_held)
+        };
+        self.runtime.render_goal_wake_ui(ctx);
+        if release
+            && let Some(goal) = goal
+                .as_ref()
+                .filter(|goal| goal.status == GoalStatus::Active)
+        {
+            self.backstop(ctx, goal, None).await?;
+        }
+        self.reconcile(ctx).await
+    }
+    /// Goes on with the wait the branch records as parked, after a reload or in a new host (senpi dbe3480ea).
+    async fn restore_parked_wait(
+        &self,
+        ctx: &ExtensionContext,
+        goal: &Goal,
+    ) -> Result<bool, ExtensionFailure> {
+        if goal.status != GoalStatus::Active || goal.continuation_stopped_at.is_some() {
+            return Ok(false);
+        }
+        let Some(parked) =
+            crate::parked_wait::find_parked_goal_wait(&ctx.session_manager.get_branch(), &goal.id)
+        else {
+            return Ok(false);
+        };
+        let seconds = ctx.get_prompt_cache_goal_backstop_max_seconds()?;
+        let minutes = ctx.get_ask_user_settings()?.timeout_minutes;
+        let question = if minutes.is_finite() && minutes > 0.0 {
+            minutes * 60000.0
+        } else {
+            1800000.0
+        };
+        let (restored, schedule) = {
+            let mut monitor = self.runtime.monitor.lock().map_err(failure)?;
+            monitor.sync_goal(Some(goal));
+            monitor.restore_parked_wait(goal, &parked, (self.now)(), seconds, question)
+        };
+        if !restored {
+            return Ok(false);
+        }
+        if let Some(schedule) = schedule {
+            crate::monitor_continuation::publish_monitor_schedule(&self.api, &schedule, false)?;
+        }
+        Ok(true)
+    }
+    /// Records the wait a turn's messages now stand in front of, so a restart still finds it past them
+    /// (senpi dbe3480ea).
+    fn record_parked_wait(&self, goal: &Goal) -> Result<(), ExtensionFailure> {
+        let data = {
+            let monitor = self.runtime.monitor.lock().map_err(failure)?;
+            let state = monitor.goal_wake_state();
+            if !state.parked
+                && monitor.scheduled_continuation()
+                    != Some(crate::wait_progress::GoalWaitKind::Monitor)
+            {
+                return Ok(());
+            }
+            let mut data = serde_json::json!({
+                "goalId": goal.id,
+                "wakeSources": monitor.wake_source_snapshot(),
+                "toldNotices": monitor.told_notices(),
+            });
+            if let Some(schedule) = &monitor.scheduled_cache {
+                data["iteration"] = serde_json::json!(schedule.iteration);
+                data["delayMs"] = serde_json::json!(schedule.delay_ms);
+                data["dueAtMs"] = serde_json::json!(schedule.due_at_ms);
+                if let Some(cache) = &schedule.cache {
+                    data["cache"] = serde_json::to_value(cache).map_err(failure)?;
+                }
+                if monitor.quiet_wait_ms.is_some() && !state.question_pending {
+                    data["quiet"] = serde_json::json!(true);
+                }
+            }
+            data
+        };
+        self.api
+            .append_entry(crate::parked_wait::GOAL_WAIT_PARKED_ENTRY_TYPE, Some(data))
+    }
     pub async fn reconcile(
         self: &Arc<Self>,
         ctx: &ExtensionContext,
     ) -> Result<(), ExtensionFailure> {
+        let pending = self
+            .runtime
+            .monitor
+            .lock()
+            .map_err(failure)?
+            .take_pending_schedule();
+        if let Some((schedule, append_card)) = pending {
+            crate::monitor_continuation::publish_monitor_schedule(
+                &self.api,
+                &schedule,
+                append_card,
+            )?;
+        }
         let weak = Arc::downgrade(self);
         let context = ctx.clone();
+        let reports_weak = Arc::downgrade(self);
+        let reports_context = ctx.clone();
         self.timer
             .lock()
             .await
@@ -382,8 +516,7 @@ impl GoalDelivery {
                                 .monitor
                                 .lock()
                                 .map_err(failure)?
-                                .wake_sources
-                                .clone();
+                                .wake_source_snapshot();
                             crate::monitor_continuation::publish_monitor_resume(
                                 &owner.api, &due, &sources,
                             )?;
@@ -398,18 +531,35 @@ impl GoalDelivery {
                             }
                             let limit_wait = Self::is_provider_recovery_limit_wait(&ctx, due.path);
                             owner
-                                .queue_limit_wait(&ctx, &due.goal, due.path, limit_wait)
+                                .queue_limit_wait(
+                                    &ctx,
+                                    &due.goal,
+                                    due.path,
+                                    limit_wait,
+                                    due.wait_look.then_some(due.delay_ms),
+                                )
                                 .await?;
                             owner.wait.lock().await.stop().await?;
                         }
                         Ok(())
                     })
                 }),
+                Arc::new(move || {
+                    let owner = reports_weak.upgrade();
+                    let ctx = reports_context.clone();
+                    Box::pin(async move {
+                        match owner {
+                            Some(owner) => reconcile_after_report_grace(owner, ctx).await,
+                            None => Ok(()),
+                        }
+                    })
+                }),
             )
             .await?;
+        self.runtime.render_goal_wake_ui(ctx);
         let (timer, counts) = {
             let monitor = self.runtime.monitor.lock().map_err(failure)?;
-            (monitor.armed_timer, monitor.wake_sources.clone())
+            (monitor.armed_timer, monitor.wake_source_snapshot())
         };
         let mut wait = self.wait.lock().await;
         if let Some(timer) = timer.filter(|_| ctx.has_ui) {
@@ -724,7 +874,10 @@ impl GoalDelivery {
                             .lock()
                             .map_err(failure)?
                             .has_active_wake_sources();
-                        if start.reason == maho_ext_api::SessionReason::Reload && active {
+                        let restored = self.restore_parked_wait(ctx, goal).await?;
+                        if restored {
+                            // senpi dbe3480ea: the host went on with the wait the branch records as parked.
+                        } else if start.reason == maho_ext_api::SessionReason::Reload && active {
                             let parked = crate::parked_wait::find_parked_goal_wait(
                                 &ctx.session_manager.get_branch(),
                                 &goal.id,
@@ -753,6 +906,7 @@ impl GoalDelivery {
                                     goal,
                                     GoalContinuationPath::SessionStart,
                                     trailing.waiting_out_limit,
+                                    None,
                                 )
                                 .await?;
                             }
@@ -790,13 +944,27 @@ impl GoalDelivery {
                 {
                     crate::stop_pause::mark_stop_paused(&self.api, &goal.id)?;
                 }
-                if crate::agent_end_continuation::goal_agent_end_route(goal, &ended)
+                let agent_end_route =
+                    crate::agent_end_continuation::goal_agent_end_route(goal, &ended);
+                let eligible = agent_end_route
                     == crate::agent_end_continuation::GoalAgentEndRoute::AgentEnd
                     && should_queue_goal_continuation_after_agent_end(
                         goal,
                         ctx.has_pending_messages()?,
                         messages,
-                    )
+                    );
+                // senpi d5c7a6d8b: a parked lanes monitor wait belongs to the idle state it was parked
+                // in; a turn that ends in retry or without an eligible continuation must not leave it.
+                if (!eligible || ended.will_retry)
+                    && goal.is_some_and(|goal| goal.status == GoalStatus::Active)
+                {
+                    self.runtime
+                        .monitor
+                        .lock()
+                        .map_err(failure)?
+                        .cancel_suppressed_monitor_wait();
+                }
+                if eligible
                     && let Some(goal) = goal.filter(|goal| goal.status == GoalStatus::Active)
                 {
                     let (sources, user, (tool_effect, human_input)) = {
@@ -854,6 +1022,8 @@ impl GoalDelivery {
                     let goal = refreshed.as_ref().unwrap_or(goal);
                     if user {
                         let mut monitor = self.runtime.monitor.lock().map_err(failure)?;
+                        // A person's turn cancels the parked lanes monitor wait like any other wait.
+                        monitor.cancel_suppressed_monitor_wait();
                         monitor.ended_turn_was_user_initiated = false;
                         // A turn the person started keeps the user grace even with a live wake source; the grace
                         // parks on the source only when it fires (`take_due_continuation`) (senpi#5160, keeps #4050).
@@ -866,6 +1036,9 @@ impl GoalDelivery {
                         );
                     } else if sources {
                         self.backstop(ctx, goal, None).await?;
+                        // The turn's messages follow the wait's own entry, so a restart would no longer find it
+                        // (senpi dbe3480ea).
+                        self.record_parked_wait(goal)?;
                     } else {
                         self.queue(ctx, goal, GoalContinuationPath::Immediate)
                             .await?;
@@ -909,6 +1082,13 @@ impl GoalDelivery {
                         ctx.todo_turn_end_backstop_enabled()?,
                     )?;
                 let deadline_stop = crate::turn_end_liveness_report::deadline_stop_pending(&branch);
+                if deadline_stop {
+                    self.runtime
+                        .monitor
+                        .lock()
+                        .map_err(failure)?
+                        .cancel_suppressed_monitor_wait();
+                }
                 let continuation_pending = self.pending.load(Ordering::Acquire);
                 // An agent_end prediction can still be cancelled or refused. The host decides whether a queued
                 // input or retry actually continues the run after these handlers return (senpi#3900).
@@ -1060,8 +1240,7 @@ impl GoalDelivery {
                 .monitor
                 .lock()
                 .map_err(failure)?
-                .wake_sources
-                .clone();
+                .wake_source_snapshot();
             crate::monitor_continuation::publish_monitor_resume(&self.api, &due, &sources)?;
             if due.path == crate::continuation::GoalContinuationPath::MonitorDelayed {
                 self.runtime
@@ -1072,14 +1251,31 @@ impl GoalDelivery {
             }
             let limit_wait = Self::is_provider_recovery_limit_wait(ctx, due.path);
             let goal = due.goal.clone();
-            self.queue_limit_wait(ctx, &goal, due.path, limit_wait)
-                .await?;
+            self.queue_limit_wait(
+                ctx,
+                &goal,
+                due.path,
+                limit_wait,
+                due.wait_look.then_some(due.delay_ms),
+            )
+            .await?;
         }
         self.reconcile(ctx).await
     }
 }
 fn failure(error: impl std::fmt::Display) -> ExtensionFailure {
     ExtensionFailure::new(error.to_string())
+}
+/// Runs the reconcile after a restored wait's report grace expired. Boxed so the reconcile future's
+/// `Send` check does not depend on the callback's own future (senpi dbe3480ea).
+fn reconcile_after_report_grace(
+    owner: Arc<GoalDelivery>,
+    ctx: ExtensionContext,
+) -> ExtensionFuture<'static, ()> {
+    Box::pin(async move {
+        owner.reconcile(&ctx).await?;
+        Ok(())
+    })
 }
 /// The newest part of the branch the `agent_end` checks read: back to the newest user message,
 /// where the deadline-stop and repeated-stall scans stop, and, with `todo_state`, back to the
@@ -2889,8 +3085,8 @@ mod tests {
             fn get_prompt_cache_safe_wait_seconds(&self) -> Option<f64> {
                 None
             }
-            fn get_prompt_cache_goal_backstop_max_seconds(&self) -> f64 {
-                0.0
+            fn get_prompt_cache_goal_backstop_max_seconds(&self) -> Option<f64> {
+                None
             }
             fn get_prompt_cache_keep_alive_settings(
                 &self,
@@ -4327,6 +4523,7 @@ mod tests {
                 continuation_pending: false,
                 last_turn_stuck_on_context_overflow: false,
                 limit_wait: false,
+                wait_look: false,
             };
             let recorded = crate::lifecycle_helpers::admit_and_queue_goal_continuation(
                 &harness.owner.api,
@@ -4346,9 +4543,15 @@ mod tests {
                     &stale_active,
                     crate::continuation::GoalContinuationPath::MonitorDelayed,
                     false,
+                    Some(270_000.0),
                 )
                 .await
                 .unwrap();
+            assert_eq!(
+                harness.monitor().answering_wait_check_ms,
+                None,
+                "a denied timed look leaves no answer for the next turn"
+            );
             assert_eq!(harness.sent(), ASK_USER_WAIT_WAKE_LIMIT);
             assert_eq!(harness.goal(), paused);
             harness.finish().await;
@@ -4434,6 +4637,183 @@ mod tests {
             assert_eq!(goal.status, GoalStatus::Active);
             assert_eq!(goal.continuation_stopped_at, None);
             assert!(harness.tripped.lock().unwrap().is_empty());
+            harness.finish().await;
+        }
+        #[tokio::test]
+        async fn a_lanes_parked_wait_restores_its_report_grace() {
+            let harness = Harness::start().await;
+            let goal = harness.goal();
+            harness.owner.api.events.emit(
+                "wake_source_state",
+                &serde_json::json!({"source":"ask-user","activeCount":0,"items":[]}),
+            );
+            harness.owner.api.events.emit(
+                "wake_source_state",
+                &serde_json::json!({"source":"senpi-task","activeCount":1,"kind":"children"}),
+            );
+            {
+                let mut monitor = harness.monitor();
+                monitor.sync_goal(Some(&goal));
+                monitor.set_goal_wake_mode(crate::goal_wake::GoalWakeMode::Lanes, false);
+                assert!(
+                    monitor
+                        .rearm_monitor_backstop(
+                            &goal,
+                            None,
+                            harness.clock.now(),
+                            Some(270.0),
+                            30_000.0,
+                            None,
+                        )
+                        .is_none()
+                );
+                assert!(monitor.goal_wake_state().parked);
+            }
+            harness.owner.record_parked_wait(&goal).unwrap();
+            let entries = harness.entries();
+            let (custom_type, data) = entries
+                .iter()
+                .rev()
+                .find(|(custom_type, _)| {
+                    custom_type == crate::parked_wait::GOAL_WAIT_PARKED_ENTRY_TYPE
+                })
+                .cloned()
+                .expect("the lanes wait is recorded");
+            harness.branch.entries.lock().unwrap().push(SessionEntry {
+                id: "parked".into(),
+                parent_id: None,
+                timestamp: String::new(),
+                kind: "custom".into(),
+                data: serde_json::json!({"customType": custom_type, "data": data}),
+            });
+            // A new host: the monitor state starts empty while the session stays in lanes mode.
+            *harness.monitor() =
+                crate::monitor_continuation::MonitorAwareGoalContinuation::default();
+            {
+                let mut monitor = harness.monitor();
+                monitor.set_goal_wake_mode(crate::goal_wake::GoalWakeMode::Lanes, false);
+            }
+            let restored = harness
+                .owner
+                .restore_parked_wait(&harness.context, &goal)
+                .await
+                .unwrap();
+            assert!(restored, "the lanes wait is restored");
+            {
+                let monitor = harness.monitor();
+                assert!(monitor.armed_timer.is_none());
+                assert!(monitor.suppressed_monitor_wait);
+                let report = monitor
+                    .report_timer
+                    .expect("a restored lanes wait still gives its sources the report grace");
+                assert_eq!(
+                    report.due_at_ms,
+                    harness.clock.now() + crate::cache_warm::GOAL_REPORT_GRACE_MS
+                );
+            }
+            harness.finish().await;
+        }
+        #[tokio::test]
+        async fn a_parked_wait_whose_sources_drained_before_restore_keeps_the_loss_notice() {
+            let harness = Harness::start().await;
+            let goal = harness.goal();
+            harness.owner.api.events.emit(
+                "wake_source_state",
+                &serde_json::json!({"source":"ask-user","activeCount":0,"items":[]}),
+            );
+            harness.owner.api.events.emit(
+                "wake_source_state",
+                &serde_json::json!({"source":"terminal-monitors","activeCount":1}),
+            );
+            {
+                let mut monitor = harness.monitor();
+                monitor.sync_goal(Some(&goal));
+                monitor
+                    .rearm_monitor_backstop(&goal, None, harness.clock.now(), None, 30_000.0, None)
+                    .unwrap();
+            }
+            harness.owner.record_parked_wait(&goal).unwrap();
+            let entries = harness.entries();
+            let (custom_type, data) = entries
+                .iter()
+                .rev()
+                .find(|(custom_type, _)| {
+                    custom_type == crate::parked_wait::GOAL_WAIT_PARKED_ENTRY_TYPE
+                })
+                .cloned()
+                .expect("the wait is recorded");
+            harness.branch.entries.lock().unwrap().push(SessionEntry {
+                id: "parked".into(),
+                parent_id: None,
+                timestamp: String::new(),
+                kind: "custom".into(),
+                data: serde_json::json!({"customType": custom_type, "data": data}),
+            });
+            *harness.monitor() =
+                crate::monitor_continuation::MonitorAwareGoalContinuation::default();
+            // The awaited source and an unrelated one both report `0` before restore runs.
+            harness.owner.api.events.emit(
+                "wake_source_state",
+                &serde_json::json!({"source":"terminal-monitors","activeCount":0}),
+            );
+            harness.owner.api.events.emit(
+                "wake_source_state",
+                &serde_json::json!({"source":"custom","activeCount":0}),
+            );
+            let restored = harness
+                .owner
+                .restore_parked_wait(&harness.context, &goal)
+                .await
+                .unwrap();
+            assert!(!restored, "no live channel is left to wait on");
+            let verdict = crate::monitor_continuation_types::ContinuingGoalContinuationVerdict {
+                prompt: crate::continuation::ContinuationPrompt::Full,
+                stall_notice: false,
+            };
+            let content = {
+                let mut monitor = harness.monitor();
+                assert!(
+                    monitor.armed_timer.is_none()
+                        && monitor.report_timer.is_none()
+                        && monitor.channel_timer.is_none()
+                );
+                monitor.build_continuation_content(
+                    &harness.owner.api,
+                    &harness.context,
+                    &goal,
+                    verdict,
+                    false,
+                )
+            };
+            assert!(
+                content.contains(
+                    "terminal-monitors went from 1 to 0 live channels and delivered nothing."
+                ),
+                "{content}"
+            );
+            harness.finish().await;
+        }
+        #[tokio::test]
+        async fn a_queued_timed_look_records_the_wait_for_the_next_turn() {
+            let harness = Harness::start().await;
+            let goal = harness.goal();
+            harness.owner.api.events.emit(
+                "wake_source_state",
+                &serde_json::json!({"source":"ask-user","activeCount":0,"items":[]}),
+            );
+            harness
+                .owner
+                .queue_limit_wait(
+                    &harness.context,
+                    &goal,
+                    crate::continuation::GoalContinuationPath::MonitorDelayed,
+                    false,
+                    Some(270_000.0),
+                )
+                .await
+                .unwrap();
+            assert_eq!(harness.sent(), 1);
+            assert_eq!(harness.monitor().answering_wait_check_ms, Some(270_000.0));
             harness.finish().await;
         }
     }
@@ -4576,6 +4956,227 @@ mod tests {
             )
             .await
             .expect("shutdown delivery");
+        session.dispose().await;
+    }
+
+    /// senpi d5c7a6d8b: the /goal-wake command stores the mode for this session and reports its state.
+    struct WakeSession {
+        id: String,
+        entries: Arc<Mutex<Vec<maho_ext_api::SessionEntry>>>,
+        actions: Option<Arc<dyn maho_ext_api::ExtensionContextActions>>,
+    }
+    impl maho_ext_api::ToolSessionManager for WakeSession {
+        fn session_id(&self) -> &str {
+            &self.id
+        }
+        fn session_file(&self) -> Option<&std::path::Path> {
+            None
+        }
+    }
+    impl maho_ext_api::SessionManager for WakeSession {
+        fn get_entries(&self) -> Vec<maho_ext_api::SessionEntry> {
+            self.entries.lock().unwrap().clone()
+        }
+        fn get_branch(&self) -> Vec<maho_ext_api::SessionEntry> {
+            self.get_entries()
+        }
+        fn get_leaf_id(&self) -> Option<String> {
+            None
+        }
+        fn get_session_name(&self) -> Option<String> {
+            None
+        }
+        fn extension_context_actions(&self) -> Option<&dyn maho_ext_api::ExtensionContextActions> {
+            self.actions.as_deref()
+        }
+    }
+    #[tokio::test]
+    async fn goal_wake_command_stores_the_mode_and_reports_the_lanes_state() {
+        use maho_ext_api::*;
+        let dir = tempfile::tempdir().unwrap();
+        let reference = crate::types::GoalStoreRef {
+            base_dir: dir.path().into(),
+            thread_id: "s".into(),
+        };
+        let stored = reference.clone();
+        let resolver: crate::accounting_hooks::GoalStoreReference =
+            Arc::new(move |_| stored.clone());
+        let goal = crate::store::create_goal(&reference, "work", None, 0)
+            .await
+            .unwrap();
+        let capture = Arc::new(Capture::new());
+        let transport = ExtensionRuntime::default();
+        transport.bind(capture.clone());
+        let mut api = ExtensionApi::new(
+            LoadedExtension::new("goal", "/tmp".into(), Default::default()),
+            Default::default(),
+            Default::default(),
+            transport,
+        );
+        crate::extension::GoalExtension {
+            reference: resolver.clone(),
+            now: Arc::new(|| 0.0),
+        }
+        .register(&mut api);
+        let handler = api
+            .registered
+            .commands
+            .iter()
+            .find(|command| command.name == "goal-wake")
+            .expect("goal-wake command is registered")
+            .handler
+            .clone();
+        let entries = Arc::new(Mutex::new(Vec::new()));
+        let mut context = crate::test_context::context();
+        let session = crate::test_context::bind_session(&mut context);
+        context.session_manager = Arc::new(WakeSession {
+            id: "goal-wake-session".into(),
+            entries: entries.clone(),
+            actions: Some(session.extension_context_actions()),
+        });
+        let ui = Arc::new(crate::test_context::Ui::default());
+        context.ui = ui.clone();
+        context.has_ui = true;
+
+        handler("lanes", &context).await.unwrap();
+        let appended = capture
+            .entries
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("mode entry");
+        assert_eq!(appended.0, crate::goal_wake::GOAL_WAKE_MODE_ENTRY_TYPE);
+        let data = appended.1.expect("mode data");
+        assert_eq!(data["version"], 1);
+        assert_eq!(data["mode"], "lanes");
+        assert_eq!(data["sessionId"], "goal-wake-session");
+        assert!(
+            ui.notices
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|notice| notice.starts_with("Goal wake mode: lanes"))
+        );
+        // The host persists the entry: the next status read sees this session's mode.
+        entries.lock().unwrap().push(SessionEntry {
+            id: "mode".into(),
+            parent_id: None,
+            timestamp: "0".into(),
+            kind: "custom".into(),
+            data: serde_json::json!({"customType": appended.0, "data": data}),
+        });
+        ui.notices.lock().unwrap().clear();
+        handler("status", &context).await.unwrap();
+        let status = ui.notices.lock().unwrap().join("\n");
+        assert!(status.contains("Goal wake mode: lanes"), "{status}");
+        assert!(
+            status.contains("Effective: default scheduling; no live child lanes."),
+            "{status}"
+        );
+        assert!(status.contains("Monitor timer: not armed."), "{status}");
+        // Unknown arguments show usage and never touch the goal.
+        ui.notices.lock().unwrap().clear();
+        handler("not-a-mode", &context).await.unwrap();
+        assert!(
+            ui.notices
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|notice| notice.contains("Usage: /goal-wake"))
+        );
+        assert_eq!(crate::store::read_goal(&reference).unwrap(), Some(goal));
+        // /goal-wake default stores the default again.
+        handler("default", &context).await.unwrap();
+        let last = capture
+            .entries
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("mode entry");
+        assert_eq!(last.1.expect("mode data")["mode"], "default");
+    }
+    #[tokio::test]
+    async fn a_released_lanes_park_publishes_its_monitor_schedule() {
+        use maho_ext_api::*;
+        let dir = tempfile::tempdir().unwrap();
+        let reference = crate::types::GoalStoreRef {
+            base_dir: dir.path().into(),
+            thread_id: "s".into(),
+        };
+        let stored = reference.clone();
+        let resolver: crate::accounting_hooks::GoalStoreReference =
+            Arc::new(move |_| stored.clone());
+        let goal = crate::store::create_goal(&reference, "work", None, 0)
+            .await
+            .unwrap();
+        let capture = Arc::new(Capture::new());
+        let transport = ExtensionRuntime::default();
+        transport.bind(capture.clone());
+        let api = ExtensionApi::new(
+            LoadedExtension::new("goal", "/tmp".into(), Default::default()),
+            Default::default(),
+            EventBus::default(),
+            transport,
+        );
+        let owner = Arc::new(GoalDelivery::new(
+            Arc::new(GoalRuntime::new(resolver.clone(), Arc::new(|| 0.0))),
+            resolver,
+            Arc::new(|| 0.0),
+            &api,
+        ));
+        let mut context = crate::test_context::context();
+        let session = crate::test_context::bind_session(&mut context);
+        context.has_ui = false;
+        let scheduled = Arc::new(Mutex::new(Vec::new()));
+        let captured = scheduled.clone();
+        let _subscription = api.events.on(
+            crate::monitor_continuation::GOAL_CONTINUATION_SCHEDULED_EVENT,
+            Arc::new(move |data| captured.lock().unwrap().push(data.clone())),
+        );
+        {
+            let mut monitor = owner.runtime.monitor.lock().unwrap();
+            monitor.sync_goal(Some(&goal));
+            monitor.set_goal_wake_mode(crate::goal_wake::GoalWakeMode::Lanes, false);
+            monitor.set_wake_source_report(
+                "senpi-task",
+                1.0,
+                Some(&serde_json::json!({"source":"senpi-task","activeCount":1,"kind":"children"})),
+                0.0,
+                1_800_000.0,
+            );
+            assert!(
+                monitor
+                    .rearm_monitor_backstop(&goal, None, 0.0, Some(270.0), 1_800_000.0, None)
+                    .is_none()
+            );
+            // A pending question ends the policy pause: its deadline owns the wait again.
+            monitor.set_wake_source_report(
+                "ask-user",
+                1.0,
+                Some(&serde_json::json!({"source":"ask-user","activeCount":1,"items":[{"id":"q","deadlineAtMs":1_800_000}]})),
+                0.0,
+                1_800_000.0,
+            );
+        }
+        owner.reconcile(&context).await.unwrap();
+        let published = scheduled.lock().unwrap().clone();
+        assert_eq!(
+            published.len(),
+            1,
+            "the released wait publishes its schedule once"
+        );
+        assert_eq!(published[0]["delayMs"], 1_800_000.0);
+        assert!(
+            !owner
+                .runtime
+                .monitor
+                .lock()
+                .unwrap()
+                .goal_wake_state()
+                .parked
+        );
         session.dispose().await;
     }
 }

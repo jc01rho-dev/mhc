@@ -113,6 +113,9 @@ impl CodemodeSessionManager {
                 cwd: options.cwd.clone(),
                 runtime: "bun".into(),
                 env: environment,
+                non_utf8_env: maho_process_env::env_scrub::non_utf8_env(
+                    options.settings.env_passthrough.as_deref(),
+                ),
                 settings: options.settings.environments.clone(),
             },
         ));
@@ -307,12 +310,7 @@ impl CodemodeSessionManager {
             kernel.close().await.map_err(|error| error.to_string())?;
             return Err("codemode session manager is disposed".into());
         }
-        let idle_park_minutes = self
-            .options
-            .settings
-            .memory()
-            .idle_park_minutes
-            .unwrap_or(0.0);
+        let idle_park_minutes = self.options.settings.memory().idle_park_minutes;
         let restart: super::idle_parking_kernel::RestartParkedKernel = {
             let registrations = self.registrations.clone();
             let disposed = self.disposed.clone();

@@ -30,6 +30,23 @@ pub struct ReflectionCandidateSpawnInput<'a> {
     pub now_ms: f64,
 }
 
+/// The last failure's detail when the memory checks refused that run; a success since then has cleared it.
+fn previous_refusal(reflection_dir: &Path) -> Result<Option<String>, std::io::Error> {
+    match memory_core::reflection::read_reflection_park_file(reflection_dir) {
+        Ok(state) => Ok(state
+            .last_failure
+            .filter(|failure| failure.reason.as_deref() == Some("completion_validation"))
+            .and_then(|failure| failure.detail)
+            .filter(|detail| !detail.trim().is_empty())),
+        // An unreadable park file never blocks a run; the doctor reports it.
+        Err(error) if memory_core::reflection::is_unreadable_reflection_park_state(&error) => {
+            Ok(None)
+        }
+        Err(memory_core::reflection::ReflectionParkFileError::Io(error)) => Err(error),
+        Err(error) => Err(std::io::Error::other(error)),
+    }
+}
+
 pub fn prepare_reflection_candidate_spawn(
     input: ReflectionCandidateSpawnInput<'_>,
 ) -> Result<ReflectionSpawnArgs, std::io::Error> {
@@ -84,6 +101,7 @@ pub fn prepare_reflection_candidate_spawn(
         .as_u64()
         .and_then(|value| usize::try_from(value).ok())
         .unwrap_or(1);
+    let refusal = previous_refusal(&input.identity.paths.reflection)?;
     let prepared = PrepareReflectionSpawnInput {
         parent_session_file: input.parent_session_file,
         parent_cwd: input.parent_cwd,
@@ -105,6 +123,7 @@ pub fn prepare_reflection_candidate_spawn(
         memory_usage_source: &memory,
         dream_state_source: &state,
         people_policy: &policy,
+        previous_refusal: refusal,
         system_token_budget: Some(budget),
         system_token_target: Some(budget * 4 / 5),
         launch: input.launch,
@@ -208,5 +227,119 @@ mod tests {
             policy["people"],
             serde_json::json!({"enabled":false,"max_entries":3,"max_entry_chars":300})
         );
+    }
+
+    #[test]
+    fn a_previous_completion_refusal_is_named_in_the_next_task() {
+        let root = tempfile::tempdir().unwrap();
+        let identity = MemoryIdentity {
+            id: "agent".into(),
+            safe_slug: "agent".into(),
+            paths: memory_core::identity::layout::build_identity_paths(root.path(), "agent"),
+        };
+        let engine = crate::engine_session::prepare_memory_engine_session(
+            "agent",
+            &identity.paths,
+            Default::default(),
+        )
+        .unwrap();
+        let exec = memory_core::git::exec::create_git_exec(Default::default());
+        let worktree = memory_core::reflection::create_reflection_worktree(
+            &engine.repo,
+            "run",
+            &identity.paths.worktrees,
+            exec.as_ref(),
+            None,
+        )
+        .unwrap();
+        let run = ReservedRun {
+            run_id: "run".into(),
+            request: memory_core::reflection::ReflectionRequest {
+                trigger: memory_core::reflection::ReflectionTrigger::Manual,
+                origin: None,
+                conversation_ids: vec![],
+                snapshots: vec![],
+                focus: None,
+                recent_n: None,
+                target_doc: None,
+            },
+            reserved_at: None,
+            launcher_pid: None,
+            launcher_machine_id: None,
+            launcher_hostname: None,
+            launcher_process_start: None,
+        };
+        let candidate = ReflectionModelCandidate {
+            model: "provider/model".into(),
+            thinking: None,
+            load_extensions: None,
+        };
+        let config = serde_json::json!({"memory":{}});
+        let spawn = |park: Option<&str>| {
+            let reflection_dir = identity.paths.reflection.clone();
+            let _ = std::fs::remove_file(reflection_dir.join("park.json"));
+            if let Some(park) = park {
+                std::fs::create_dir_all(&reflection_dir).unwrap();
+                std::fs::write(reflection_dir.join("park.json"), park).unwrap();
+            }
+            let result = prepare_reflection_candidate_spawn(ReflectionCandidateSpawnInput {
+                parent_session_file: None,
+                parent_cwd: None,
+                run: &run,
+                worktree: &worktree,
+                merge_policy: "auto",
+                category: "quick",
+                candidate: &candidate,
+                attempt: 1,
+                hard_deadline_at: 5000.0,
+                memory_root: None,
+                next_attempt: None,
+                config: &config,
+                identity: &identity,
+                env: Default::default(),
+                launch: Launcher {
+                    command: "mhc".into(),
+                    prefix_args: vec![],
+                },
+                now_ms: 0.0,
+            })
+            .unwrap();
+            std::fs::read_to_string(result.paths.prompt).unwrap()
+        };
+        let refusal =
+            "Frontmatter validation failed: reference/brief.md: bad ghp_AAAABBBBCCCCDDDD1111";
+        let park = serde_json::json!({
+            "version": 1,
+            "streak": 1,
+            "lastFailure": {
+                "runId": "run-1",
+                "at": "2026-12-25T10:00:00.000Z",
+                "fingerprint": "f",
+                "retryable": false,
+                "reason": "completion_validation",
+                "detail": refusal,
+            }
+        })
+        .to_string();
+        let prompt = spawn(Some(&park));
+        assert!(
+            prompt.contains("The memory checks refused the previous run's edits"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("***"), "{prompt}");
+        assert!(!prompt.contains("DDDD1111"), "{prompt}");
+        for park in [
+            Some(
+                "{\"version\":1,\"streak\":1,\"lastFailure\":{\"runId\":\"run-1\",\"at\":\"2026-12-25T10:00:00.000Z\",\"fingerprint\":\"f\",\"retryable\":false,\"reason\":\"supervisor_failed\"}}",
+            ),
+            Some(
+                "{\"version\":1,\"streak\":1,\"lastFailure\":{\"runId\":\"run-1\",\"at\":\"2026-12-25T10:00:00.000Z\",\"fingerprint\":\"f\",\"retryable\":false,\"reason\":\"completion_validation\",\"detail\":\"   \"}}",
+            ),
+            None,
+            Some("{"),
+        ] {
+            let prompt = spawn(park);
+            assert!(!prompt.contains("refused the previous run"), "{prompt}");
+        }
     }
 }

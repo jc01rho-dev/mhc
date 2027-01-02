@@ -149,6 +149,7 @@ fn entry_to_model(
         compat: Some(compat_value(&compat)),
         input_limits: None,
         deprecated: None,
+        release_date: None,
     }
 }
 
@@ -436,6 +437,7 @@ mod tests {
             compat: None,
             input_limits: None,
             deprecated: None,
+            release_date: None,
         }
     }
 

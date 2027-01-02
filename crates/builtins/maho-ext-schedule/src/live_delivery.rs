@@ -136,7 +136,7 @@ pub(crate) struct LiveSession {
     probes: Arc<NativeProbes>,
     release: Mutex<Option<Release>>,
     notify: Arc<dyn Fn(&str) + Send + Sync>,
-    watcher: Mutex<Option<notify::RecommendedWatcher>>,
+    watcher: Mutex<Option<maho_core::fs_watch_exit::LeavableWatcher<notify::RecommendedWatcher>>>,
     /// Jobs whose failure the user was told about: a job that keeps failing is reported once, until it stops (senpi#4130).
     warned: Mutex<std::collections::HashSet<String>>,
     /// The schedule directory could not be checked and the user was told; cleared by the next pass that can (senpi#4130).
@@ -418,7 +418,8 @@ pub fn register_live_delivery(
                         *session
                             .watcher
                             .lock()
-                            .unwrap_or_else(PoisonError::into_inner) = Some(watcher);
+                            .unwrap_or_else(PoisonError::into_inner) =
+                            Some(maho_core::fs_watch_exit::LeavableWatcher::new(watcher));
                     }
                 }
                 *inner.live.lock().unwrap_or_else(PoisonError::into_inner) = Some(session.clone());

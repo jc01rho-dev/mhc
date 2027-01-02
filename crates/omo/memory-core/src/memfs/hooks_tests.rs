@@ -586,6 +586,66 @@ mod hook_behaviour {
     }
 
     #[test]
+    fn given_a_committed_read_only_note_outside_the_contract_paths_when_tampered_then_hook_rejects_commit()
+     {
+        let (_tmp, dir) = create_repo();
+        seed_server_file(&dir, "notes/locked.md", LOCKED);
+
+        let result = commit(
+            &dir,
+            &[(
+                "notes/locked.md",
+                "---\ndescription: Locked\nread_only: true\n---\n\ntampered\n",
+            )],
+            "tamper",
+            &[],
+        );
+
+        assert_ne!(result.code, 0);
+        assert!(
+            result
+                .output()
+                .contains("file is read_only and cannot be modified"),
+            "{}",
+            result.output()
+        );
+        assert_eq!(
+            run(&["git", "show", "HEAD:notes/locked.md"], &dir, &[]).stdout,
+            LOCKED
+        );
+    }
+
+    #[test]
+    fn given_a_committed_read_only_note_outside_the_contract_paths_when_deleted_or_moved_then_hook_rejects_commit()
+     {
+        for argv in [
+            &["git", "rm", "--quiet", "notes/locked.md"][..],
+            &["git", "mv", "notes/locked.md", "notes/moved.md"],
+        ] {
+            let (_tmp, dir) = create_repo();
+            seed_server_file(&dir, "notes/locked.md", LOCKED);
+            let staged = run(argv, &dir, &[]);
+            assert_eq!(staged.code, 0, "{argv:?}: {}", staged.output());
+
+            let result = run(&["git", "commit", "-m", "tamper"], &dir, &[]);
+
+            assert_ne!(result.code, 0, "{argv:?}");
+            assert!(
+                result
+                    .output()
+                    .contains("notes/locked.md: file is read_only and cannot be modified"),
+                "{argv:?}: {}",
+                result.output()
+            );
+            assert_eq!(
+                run(&["git", "show", "HEAD:notes/locked.md"], &dir, &[]).stdout,
+                LOCKED,
+                "{argv:?}"
+            );
+        }
+    }
+
+    #[test]
     fn given_secret_reference_values_when_committed_then_allowed_and_credentials_rejected() {
         let (_tmp, dir) = create_repo();
         let references = [

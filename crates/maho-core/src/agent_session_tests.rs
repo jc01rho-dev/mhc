@@ -6507,7 +6507,7 @@ fn extension_settings_read_live_configured_values() {
     let session = test_session();
     session.agent.set_model(test_model());
     let actions = SessionExtensionActions(Arc::downgrade(&session.inner));
-    assert_eq!(actions.get_prompt_cache_goal_backstop_max_seconds(), 270.0);
+    assert_eq!(actions.get_prompt_cache_goal_backstop_max_seconds(), None);
     session.with_settings_manager_mut(|manager| manager.set(crate::settings_manager::SettingsScope::Global,
         &serde_json::json!({
             "lookAt":{"enabled":false,"models":["faux/faux-1"]},
@@ -6546,7 +6546,10 @@ fn extension_settings_read_live_configured_values() {
             keep_recent_tokens: 400
         }
     );
-    assert_eq!(actions.get_prompt_cache_goal_backstop_max_seconds(), 99.0);
+    assert_eq!(
+        actions.get_prompt_cache_goal_backstop_max_seconds(),
+        Some(99.0)
+    );
     assert_eq!(
         actions.get_prompt_cache_keep_alive_settings(),
         maho_ext_api::PromptCacheKeepAliveSettings {
@@ -13885,6 +13888,7 @@ fn extension_provider_model(id: &str) -> maho_ext_api::ProviderModelConfig {
         headers: None,
         extra_body: None,
         compat: None,
+        release_date: None,
     }
 }
 
@@ -14478,6 +14482,7 @@ async fn reload_replaces_the_live_model_with_the_refreshed_catalog_window() {
                         headers: None,
                         extra_body: None,
                         compat: None,
+                        release_date: None,
                     }]),
                     ..Default::default()
                 }),
@@ -16684,7 +16689,10 @@ fn extension_context_reads_configured_settings_and_timeout_bounds() {
     )).expect("settings");
     let actions = SessionExtensionActions(Arc::downgrade(&session.inner));
     assert_eq!(actions.get_prompt_cache_safe_wait_seconds(), None);
-    assert_eq!(actions.get_prompt_cache_goal_backstop_max_seconds(), 99.0);
+    assert_eq!(
+        actions.get_prompt_cache_goal_backstop_max_seconds(),
+        Some(99.0)
+    );
     let keep_alive = actions.get_prompt_cache_keep_alive_settings();
     assert!(keep_alive.enabled);
     assert_eq!(
@@ -24412,6 +24420,7 @@ fn a_typed_assistant_stream_keeps_one_recovery_carrier() {
                 reason: maho_ai::types::DoneReason::Stop,
                 message: partial,
             },
+            response_id: None,
         })
         .expect("update carries the start carrier");
     let end = session
@@ -24866,16 +24875,25 @@ mod model_config_fallback_hop {
     };
 
     const ERROR_TEXT: &str = r#"400 {"error":{"message":"unknown provider for model faux-1","type":"invalid_request_error"}}"#;
+    const MODEL_MISSING_TEXT: &str =
+        r#"404 {"error":{"message":"The model `faux-1` does not exist","code":"model_not_found"}}"#;
 
-    fn unknown_provider() -> maho_ai::types::AssistantMessage {
-        maho_ai::providers::faux::faux_assistant_message(
+    fn failed(error_message: &str) -> FauxResponseStep {
+        FauxResponseStep::from(maho_ai::providers::faux::faux_assistant_message(
             "",
             maho_ai::providers::faux::FauxAssistantMessageOptions {
                 stop_reason: Some(StopReason::Error),
-                error_message: Some(ERROR_TEXT.to_owned()),
+                error_message: Some(error_message.to_owned()),
                 ..Default::default()
             },
-        )
+        ))
+    }
+
+    fn answer(text: &str) -> FauxResponseStep {
+        FauxResponseStep::from(maho_ai::providers::faux::faux_assistant_message(
+            text,
+            Default::default(),
+        ))
     }
 
     /// `createHarness({ models: [faux-1, faux-2], settings: { retry } })`: a session over a faux provider carrying
@@ -24965,11 +24983,12 @@ mod model_config_fallback_hop {
         retry
     }
 
-    /// A session for one case of the chain and setting, the counting tool registered, and the harness's three
-    /// responses queued: a tool call, the model configuration error, and the rung's answer.
+    /// A session for one case of the chain and setting, the counting tool registered, and the harness's
+    /// responses queued: a tool call, then `after_tool`.
     fn tool_then_unknown_provider(
         chain: &[&str],
         model_config_fallback: Option<bool>,
+        after_tool: Vec<FauxResponseStep>,
     ) -> (
         AgentSession,
         Arc<FauxCore>,
@@ -24999,15 +25018,18 @@ mod model_config_fallback_hop {
             },
         )];
         tool_message.stop_reason = StopReason::ToolUse;
-        core.set_responses(vec![
-            FauxResponseStep::from(tool_message),
-            FauxResponseStep::from(unknown_provider()),
-            FauxResponseStep::from(maho_ai::providers::faux::faux_assistant_message(
-                "rung answer",
-                Default::default(),
-            )),
-        ]);
+        let mut responses = vec![FauxResponseStep::from(tool_message)];
+        responses.extend(after_tool);
+        core.set_responses(responses);
         (session, core, runs)
+    }
+
+    fn hop_failures() -> Vec<FauxResponseStep> {
+        vec![
+            failed(ERROR_TEXT),
+            failed(ERROR_TEXT),
+            answer("rung answer"),
+        ]
     }
 
     /// The model configuration reports and the fallback switches the session emitted while the test drove it.
@@ -25064,13 +25086,54 @@ mod model_config_fallback_hop {
             .expect("an assistant message")
     }
 
+    /// omo#17080: a proxy's momentary empty pool gets one same-model retry before the chain hops.
     #[tokio::test]
-    async fn on_continues_the_turn_on_the_next_rung_without_rerunning_the_tool() {
-        let (session, core, runs) = tool_then_unknown_provider(&["faux/faux-2"], Some(true));
+    async fn on_retries_the_same_model_once_when_the_pool_answers_again() {
+        let (session, core, runs) = tool_then_unknown_provider(
+            &["faux/faux-2"],
+            Some(true),
+            vec![failed(ERROR_TEXT), answer("pool refilled")],
+        );
+        let (observed, _subscription) = watch(&session);
+        prompt(&session).await;
+
+        assert_eq!(models_called(&core), vec!["faux-1", "faux-1", "faux-1"]);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert!(lock(&observed).applied.is_empty());
+        let last = last_assistant(&session);
+        assert_eq!(last.stop_reason, StopReason::Stop);
+        assert_eq!(
+            session.get_last_assistant_text().as_deref(),
+            Some("pool refilled")
+        );
+    }
+
+    /// omo#17080: only "unknown provider for model" marks an empty pool; other wordings hop at once.
+    #[tokio::test]
+    async fn on_any_other_model_config_wording_hops_at_once() {
+        let (session, core, _runs) = tool_then_unknown_provider(
+            &["faux/faux-2"],
+            Some(true),
+            vec![failed(MODEL_MISSING_TEXT), answer("rung answer")],
+        );
         let (observed, _subscription) = watch(&session);
         prompt(&session).await;
 
         assert_eq!(models_called(&core), vec!["faux-1", "faux-1", "faux-2"]);
+        assert_eq!(lock(&observed).applied, vec!["faux/faux-2"]);
+    }
+
+    #[tokio::test]
+    async fn on_continues_the_turn_on_the_next_rung_without_rerunning_the_tool() {
+        let (session, core, runs) =
+            tool_then_unknown_provider(&["faux/faux-2"], Some(true), hop_failures());
+        let (observed, _subscription) = watch(&session);
+        prompt(&session).await;
+
+        assert_eq!(
+            models_called(&core),
+            vec!["faux-1", "faux-1", "faux-1", "faux-2"]
+        );
         assert_eq!(runs.load(Ordering::SeqCst), 1);
         assert_eq!(lock(&observed).applied, vec!["faux/faux-2"]);
         assert_eq!(last_assistant(&session).stop_reason, StopReason::Stop);
@@ -25082,7 +25145,8 @@ mod model_config_fallback_hop {
 
     #[tokio::test]
     async fn on_still_reports_the_configuration_error_when_the_hop_handles_the_turn() {
-        let (session, _core, _runs) = tool_then_unknown_provider(&["faux/faux-2"], Some(true));
+        let (session, _core, _runs) =
+            tool_then_unknown_provider(&["faux/faux-2"], Some(true), hop_failures());
         let (observed, _subscription) = watch(&session);
         prompt(&session).await;
 
@@ -25098,7 +25162,12 @@ mod model_config_fallback_hop {
 
     #[tokio::test]
     async fn on_ends_the_turn_when_the_next_rung_is_the_same_model() {
-        let (session, core, runs) = tool_then_unknown_provider(&["faux/faux-1:high"], Some(true));
+        // No other model to continue to, so the empty-pool retry (which precedes a hop) never starts either.
+        let (session, core, runs) = tool_then_unknown_provider(
+            &["faux/faux-1:high"],
+            Some(true),
+            vec![failed(ERROR_TEXT), answer("same model again")],
+        );
         let (observed, _subscription) = watch(&session);
         prompt(&session).await;
 
@@ -25117,7 +25186,8 @@ mod model_config_fallback_hop {
     #[tokio::test]
     async fn off_and_unset_end_the_turn_with_no_fallback() {
         for setting in [Some(false), None] {
-            let (session, core, runs) = tool_then_unknown_provider(&["faux/faux-2"], setting);
+            let (session, core, runs) =
+                tool_then_unknown_provider(&["faux/faux-2"], setting, hop_failures());
             let (observed, _subscription) = watch(&session);
             prompt(&session).await;
 
@@ -38574,6 +38644,322 @@ mod fallback_recovery_on_wakes {
     }
 }
 
+/// senpi#4577: an account-scoped failure on a gateway holds only the upstream that failed; a served
+/// response releases the hold it disproves, and an idle wake judges and routes by the model's upstream.
+mod gateway_upstream_hold {
+    use super::*;
+    use maho_ai::providers::faux::{
+        FauxModelDefinition, FauxProviderHandle, FauxResponseStep, RegisterFauxProviderOptions,
+        faux_provider, faux_streams,
+    };
+
+    const OPUS: &str = "anthropic/claude-opus-5-5";
+    const SONNET: &str = "anthropic/claude-sonnet-5";
+    const SOL: &str = "gpt-6.1-sol";
+    const ANTHROPIC_BILLING: &str = "400 Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits.";
+    const OPENAI_BILLING: &str = "400 Your credit balance is too low to access the OpenAI API. Please go to Plans & Billing to upgrade or purchase credits.";
+
+    type RecordedCalls = Arc<Mutex<Vec<String>>>;
+
+    fn answered(text: &str) -> FauxResponseStep {
+        FauxResponseStep::from(maho_ai::providers::faux::faux_assistant_message(
+            text,
+            Default::default(),
+        ))
+    }
+
+    fn wake() -> maho_ext_api::CustomMessage {
+        maho_ext_api::CustomMessage {
+            custom_type: "monitor".into(),
+            content: vec![maho_ext_api::ToolContent::text("continue")],
+            display: false,
+            details: None,
+        }
+    }
+
+    /// One gateway provider gw serving an Anthropic upstream and an OpenAI one, with a chain from
+    /// gw/anthropic/claude-opus-5-5 through rungs. The fallback clock is pinned so holds stay live.
+    fn gateway_session(rungs: &[&str]) -> (AgentSession, RecordedCalls, FauxProviderHandle) {
+        let provider = faux_provider(RegisterFauxProviderOptions {
+            provider: Some("gw".into()),
+            tokens_per_second: Some(0.0),
+            models: Some(vec![
+                FauxModelDefinition {
+                    id: OPUS.into(),
+                    context_window: Some(128_000),
+                    max_tokens: Some(8_192),
+                    ..Default::default()
+                },
+                FauxModelDefinition {
+                    id: SONNET.into(),
+                    context_window: Some(128_000),
+                    max_tokens: Some(8_192),
+                    ..Default::default()
+                },
+                FauxModelDefinition {
+                    id: SOL.into(),
+                    context_window: Some(128_000),
+                    max_tokens: Some(8_192),
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        })
+        .expect("valid faux provider");
+        let calls: RecordedCalls = Arc::default();
+        let recorded = calls.clone();
+        let streams = faux_streams(provider.core.clone());
+        let runtime = ModelRuntime::create_sync(crate::model_runtime::CreateModelRuntimeOptions {
+            providers: Some(vec![provider.provider.clone()]),
+            ..Default::default()
+        })
+        .expect("valid model runtime");
+        runtime
+            .credentials
+            .set("gw", Some(json!({"type":"api_key","key":"faux-test"})))
+            .expect("stored auth");
+        let mut settings_manager = SettingsManager::from_storage(
+            Box::new(crate::settings_manager::InMemorySettingsStorage::default()),
+            false,
+        );
+        let chain = serde_json::Map::from_iter([(
+            format!("gw/{OPUS}"),
+            serde_json::Value::Array(
+                rungs
+                    .iter()
+                    .map(|rung| serde_json::Value::String(format!("gw/{rung}")))
+                    .collect(),
+            ),
+        )]);
+        let mut retry = json!({
+            "enabled": true,
+            "maxRetries": 0,
+            "baseDelayMs": 1,
+            "modelFallback": true,
+            "fallbackRevertPolicy": "turn",
+        })
+        .as_object()
+        .cloned()
+        .expect("retry object");
+        retry.insert(
+            "fallbackChains".to_owned(),
+            serde_json::Value::Object(chain),
+        );
+        let settings = serde_json::Value::Object(serde_json::Map::from_iter([(
+            "retry".to_owned(),
+            serde_json::Value::Object(retry),
+        )]));
+        settings_manager
+            .set(
+                crate::settings_manager::SettingsScope::Global,
+                &serde_json::from_value(settings).expect("settings"),
+            )
+            .expect("save settings");
+        let agent = stub_agent();
+        agent.set_convert_to_llm(Arc::new(|messages: Vec<AgentMessage>| {
+            Box::pin(async move { maho_agent::harness::messages::convert_to_llm(messages) })
+        }));
+        let session = AgentSession::new(AgentSessionConfig {
+            agent,
+            session_manager: SessionManager::in_memory("/tmp", None, None),
+            settings_manager,
+            cwd: "/tmp".to_owned(),
+            agent_dir: Some("/tmp/maho-agent".to_owned()),
+            fallback_now: Some(Arc::new(|| 1_700_000_000_000.0)),
+            retry_random: None,
+            scoped_models: Vec::new(),
+            favorite_models: Vec::new(),
+            flag_values: BTreeMap::new(),
+            custom_tools: Vec::new(),
+            model_runtime: Some(runtime),
+            model_registry: None,
+            uses_default_stream_function: Some(false),
+            initial_active_tool_names: None,
+            default_tool_names: None,
+            eval_only_tool_names: None,
+            allowed_tool_names: None,
+            excluded_tool_names: None,
+            base_tools_override: None,
+            session_start_event: None,
+            auto_title_sessions: None,
+        })
+        .expect("session");
+        session
+            .agent
+            .set_model(provider.get_model(Some(OPUS)).expect("primary model"));
+        session
+            .agent
+            .set_stream_function(Arc::new(move |model, context, options| {
+                lock(&recorded).push(model.id.clone());
+                streams.stream_simple(model, context, options.map(|options| options.simple))
+            }));
+        (session, calls, provider)
+    }
+
+    async fn note_hold(session: &AgentSession, model: &Model, error: &str) {
+        let mut guard = session.retry_fallback.lock().await;
+        let controller = guard.as_mut().expect("controller");
+        controller.note_unusable(
+            model,
+            crate::retry_fallback::cooldown::SelectorFailure {
+                retry_after_ms: None,
+                error_message: Some(error),
+            },
+        );
+        session.state().spent_accounts = controller.spent_accounts();
+    }
+
+    async fn send_wake(session: &AgentSession) {
+        session
+            .send_custom_message(
+                wake(),
+                maho_ext_api::SendMessageOptions {
+                    trigger_turn: true,
+                    deliver_as: None,
+                },
+            )
+            .await
+            .expect("wake accepted");
+        tokio::time::timeout(std::time::Duration::from_secs(5), session.wait_for_idle())
+            .await
+            .expect("wake turn settles");
+    }
+
+    /// MessageEnd's note_served releases the served upstream's hold and republishes spent_accounts,
+    /// while another upstream's hold on the same gateway provider stays.
+    #[tokio::test]
+    async fn a_served_message_end_releases_its_upstream_hold_and_syncs_spent_accounts() {
+        let (session, _calls, provider) = gateway_session(&[SOL]);
+        let opus = provider.get_model(Some(OPUS)).expect("opus");
+        let sol = provider.get_model(Some(SOL)).expect("sol");
+        note_hold(&session, &opus, ANTHROPIC_BILLING).await;
+        note_hold(&session, &sol, OPENAI_BILLING).await;
+        let now = session.fallback_now();
+        assert!(session.state().spent_accounts.is_model_spent(&opus, now));
+        assert!(session.state().spent_accounts.is_model_spent(&sol, now));
+
+        let mut answer =
+            maho_ai::providers::faux::faux_assistant_message("served", Default::default());
+        answer.provider = "gw".into();
+        answer.model = OPUS.into();
+        session
+            .process_agent_event(
+                maho_agent::types::AgentEvent::MessageEnd {
+                    message: AgentMessage::Llm(maho_ai::types::Message::Assistant(Arc::new(
+                        answer,
+                    ))),
+                },
+                maho_ai::utils::abort::AbortController::new().signal(),
+            )
+            .await;
+
+        {
+            let mut guard = session.retry_fallback.lock().await;
+            let controller = guard.as_mut().expect("controller");
+            assert!(
+                !controller.is_spent(&opus),
+                "the served upstream's hold is released"
+            );
+            assert!(controller.is_spent(&sol), "the other upstream's hold stays");
+        }
+        assert!(!session.state().spent_accounts.is_model_spent(&opus, now));
+        assert!(session.state().spent_accounts.is_model_spent(&sol, now));
+        assert_eq!(
+            session
+                .state()
+                .spent_accounts
+                .spent_error(&sol, now)
+                .as_deref(),
+            Some(OPENAI_BILLING)
+        );
+        session.dispose().await;
+    }
+
+    /// An idle wake on a model whose gateway upstream is held routes through the chain, skipping the
+    /// sibling rung on the same held upstream and carrying the upstream's error as the switch's limit.
+    #[tokio::test]
+    async fn an_idle_wake_routes_off_a_held_gateway_upstream_through_the_chain() {
+        let (session, calls, provider) = gateway_session(&[SONNET, SOL]);
+        let opus = provider.get_model(Some(OPUS)).expect("opus");
+        let sol = provider.get_model(Some(SOL)).expect("sol");
+        note_hold(&session, &opus, ANTHROPIC_BILLING).await;
+        provider.set_responses(vec![answered("wake answer")]);
+        let applied = Arc::new(Mutex::new(Vec::new()));
+        let captured = applied.clone();
+        let _subscription = session.subscribe(Arc::new(move |event| {
+            if let AgentSessionEvent::RetryFallbackApplied {
+                from, to, limit, ..
+            } = event
+            {
+                lock(&captured).push((from.clone(), to.clone(), *limit));
+            }
+        }));
+        send_wake(&session).await;
+
+        assert_eq!(*lock(&calls), [SOL.to_owned()]);
+        assert_eq!(session.model().id, SOL);
+        assert_eq!(
+            *lock(&applied),
+            [(
+                format!("gw/{OPUS}"),
+                format!("gw/{SOL}"),
+                Some(maho_ai::types::UsageLimitScope::Model)
+            )]
+        );
+        let mut guard = session.retry_fallback.lock().await;
+        let controller = guard.as_mut().expect("controller");
+        assert!(controller.is_spent(&opus), "the held upstream stays held");
+        assert!(
+            !controller.is_spent(&sol),
+            "the serving upstream is not held"
+        );
+        drop(guard);
+        session.dispose().await;
+    }
+
+    /// With no other upstream left to serve, an idle wake is refused with the held upstream's own
+    /// error (not the provider-wide account advice) and the wake is retained for a later turn.
+    #[tokio::test]
+    async fn an_idle_wake_refuses_with_the_held_upstreams_error_when_no_upstream_serves() {
+        let (session, calls, provider) = gateway_session(&[SONNET]);
+        let opus = provider.get_model(Some(OPUS)).expect("opus");
+        note_hold(&session, &opus, ANTHROPIC_BILLING).await;
+        let refusals = Arc::new(Mutex::new(Vec::new()));
+        let captured = refusals.clone();
+        let _subscription = session.subscribe(Arc::new(move |event| {
+            if let AgentSessionEvent::ContinuationError { error_message } = event {
+                lock(&captured).push(error_message.clone());
+            }
+        }));
+        send_wake(&session).await;
+
+        assert!(
+            lock(&calls).is_empty(),
+            "no request reaches a held upstream or its sibling"
+        );
+        assert_eq!(session.model().id, OPUS);
+        {
+            let seen = lock(&refusals);
+            assert_eq!(seen.len(), 1, "{seen:?}");
+            assert!(
+                seen[0].contains("The gw account is out of credit."),
+                "the refusal carries the held upstream's error: {seen:?}"
+            );
+        }
+        let refusal = session.last_usage_limit_refusal().expect("typed refusal");
+        assert_eq!(
+            refusal.message,
+            "The gw account is out of credit. Add credit to it, or choose another configured provider."
+        );
+        assert_eq!(refusal.resets_at, None);
+        assert!(
+            session.agent.has_queued_messages(),
+            "the wake is retained for a later turn"
+        );
+        session.dispose().await;
+    }
+}
+
 // senpi#8783: the synchronous boundary continuation check reads only the roles of the session's context.
 mod boundary_context_roles {
     use super::*;
@@ -42125,4 +42511,280 @@ async fn another_sessions_prompt_preparation_does_not_bypass_this_sessions_admis
             .iter()
             .all(|entry| entry["type"] != "compaction")
     );
+}
+
+/// senpi#10148: `ctx.end_response()` ends the streamed reply from its `message_update` handler;
+/// other events, a spawned task and a nested non-`AgentEvent` hook answer `false`.
+#[tokio::test]
+async fn extension_end_response_ends_the_streamed_reply_from_message_update() {
+    use maho_ai::types::{AssistantMessageEvent, ContentBlock, StopReason};
+    use maho_ext_api::{EventKind, EventResult};
+    let session = retry_session(Vec::new(), 0);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let call_count = calls.clone();
+    session.agent.set_stream_function(Arc::new(move |_, _, _| {
+        let stream = maho_ai::utils::event_stream::create_assistant_message_event_stream();
+        if call_count.fetch_add(1, Ordering::SeqCst) > 0 {
+            stream.push(AssistantMessageEvent::Done {
+                reason: maho_ai::types::DoneReason::Stop,
+                message: maho_ai::providers::faux::faux_assistant_message(
+                    "second answer",
+                    Default::default(),
+                ),
+            });
+            return stream;
+        }
+        let mut partial = maho_ai::providers::faux::faux_assistant_message("", Default::default());
+        partial.stop_reason = StopReason::Pending;
+        stream.push(AssistantMessageEvent::Start {
+            partial: partial.clone(),
+        });
+        if let Some(ContentBlock::Text(text)) = partial.content.first_mut() {
+            text.text = "answer".into();
+        }
+        stream.push(AssistantMessageEvent::TextDelta {
+            content_index: 0,
+            delta: "answer".into(),
+            partial: partial.clone(),
+        });
+        if let Some(ContentBlock::Text(text)) = partial.content.first_mut() {
+            text.text = "answer leak".into();
+        }
+        stream.push(AssistantMessageEvent::TextDelta {
+            content_index: 0,
+            delta: " leak".into(),
+            partial: partial.clone(),
+        });
+        stream.push(AssistantMessageEvent::Done {
+            reason: maho_ai::types::DoneReason::Stop,
+            message: maho_ai::providers::faux::faux_assistant_message(
+                "answer leak",
+                Default::default(),
+            ),
+        });
+        stream
+    }));
+    let agent = session.agent.clone();
+    type SeenResponseEnd = (&'static str, bool);
+    let results: Arc<Mutex<Vec<SeenResponseEnd>>> = Arc::new(Mutex::new(Vec::new()));
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:end-response>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    let seen = results.clone();
+    extension.handlers.insert(
+        EventKind::MessageStart,
+        vec![Arc::new(move |_, ctx| {
+            let seen = seen.clone();
+            let ctx = ctx.clone();
+            Box::pin(async move {
+                let ended = ctx.end_response().expect("end_response");
+                seen.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(("message_start", ended));
+                Ok(EventResult::None)
+            })
+        })],
+    );
+    let seen = results.clone();
+    let update_agent = agent.clone();
+    extension.handlers.insert(
+        EventKind::MessageUpdate,
+        vec![Arc::new(move |_, ctx| {
+            let seen = seen.clone();
+            let ctx = ctx.clone();
+            let update_agent = update_agent.clone();
+            Box::pin(async move {
+                let spawned_ctx = ctx.clone();
+                let spawned = tokio::spawn(async move { spawned_ctx.end_response() })
+                    .await
+                    .expect("spawned end_response")
+                    .expect("end_response");
+                seen.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(("spawned", spawned));
+                ctx.check_reload_veto().await.expect("reload veto");
+                let ended = ctx.end_response().expect("end_response");
+                if ended {
+                    update_agent.follow_up(AgentMessage::Llm(maho_ai::types::Message::User(
+                        maho_ai::types::UserMessage {
+                            client_message_id: None,
+                            client_turn_id: None,
+                            content: maho_ai::types::UserContent::Text("next".into()),
+                            timestamp: 1,
+                            details: None,
+                            prompt_cache_breakpoint: None,
+                        },
+                    )));
+                }
+                seen.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(("message_update", ended));
+                Ok(EventResult::None)
+            })
+        })],
+    );
+    let seen = results.clone();
+    extension.handlers.insert(
+        EventKind::SessionBeforeReload,
+        vec![Arc::new(move |_, ctx| {
+            let seen = seen.clone();
+            let ctx = ctx.clone();
+            Box::pin(async move {
+                let ended = ctx.end_response().expect("end_response");
+                seen.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(("nested_reload_veto", ended));
+                Ok(EventResult::None)
+            })
+        })],
+    );
+    let seen = results.clone();
+    extension.handlers.insert(
+        EventKind::AgentEnd,
+        vec![Arc::new(move |_, ctx| {
+            let seen = seen.clone();
+            let ctx = ctx.clone();
+            Box::pin(async move {
+                let ended = ctx.end_response().expect("end_response");
+                seen.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(("agent_end", ended));
+                Ok(EventResult::None)
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    session
+        .prompt(
+            "hello",
+            PromptOptions {
+                session_title_prompt: Some(SessionTitlePrompt::Disabled),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("prompt");
+    let results = results
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let ended = |label: &str| {
+        results
+            .iter()
+            .find(|(name, _)| *name == label)
+            .map(|(_, ended)| *ended)
+    };
+    assert_eq!(ended("message_start"), Some(false), "{results:?}");
+    assert_eq!(ended("spawned"), Some(false), "{results:?}");
+    assert_eq!(ended("nested_reload_veto"), Some(false), "{results:?}");
+    assert_eq!(ended("message_update"), Some(true), "{results:?}");
+    assert_eq!(ended("agent_end"), Some(false), "{results:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "the follow-up runs");
+    let replies: Vec<(StopReason, String)> = session
+        .messages()
+        .iter()
+        .filter_map(AgentMessage::as_assistant)
+        .map(|message| {
+            (
+                message.stop_reason,
+                maho_ai::utils::text::content_text(&message.content, ""),
+            )
+        })
+        .collect();
+    assert_eq!(
+        replies,
+        vec![
+            (StopReason::Stop, "answer".to_owned()),
+            (StopReason::Stop, "second answer".to_owned()),
+        ],
+        "the buffered leak delta is cut and the run continues with the follow-up"
+    );
+    session.dispose().await;
+}
+
+/// senpi#6511: a person's prompt acts on a sign-in another process saved; an engine turn keeps
+/// its admission order and does not refresh the credential store.
+#[tokio::test]
+async fn a_person_prompt_takes_another_processs_sign_in_while_an_engine_turn_does_not() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let auth_path = temp.path().join("auth.json");
+    std::fs::write(&auth_path, "{}").expect("auth.json");
+    let runtime = ModelRuntime::create_sync(crate::model_runtime::CreateModelRuntimeOptions {
+        auth_path: Some(auth_path.clone()),
+        providers: Some(Vec::new()),
+        refresh_on_create: Some(false),
+        ..Default::default()
+    })
+    .expect("runtime");
+    let session = AgentSession::new(AgentSessionConfig {
+        agent: stub_agent(),
+        session_manager: SessionManager::in_memory("/tmp", None, None),
+        settings_manager: SettingsManager::from_storage(
+            Box::new(crate::settings_manager::InMemorySettingsStorage::default()),
+            false,
+        ),
+        cwd: "/tmp".to_owned(),
+        agent_dir: Some("/tmp/maho-agent".to_owned()),
+        fallback_now: None,
+        retry_random: None,
+        scoped_models: Vec::new(),
+        favorite_models: Vec::new(),
+        flag_values: BTreeMap::new(),
+        custom_tools: Vec::new(),
+        model_runtime: Some(runtime),
+        model_registry: None,
+        uses_default_stream_function: Some(true),
+        initial_active_tool_names: None,
+        default_tool_names: None,
+        eval_only_tool_names: None,
+        allowed_tool_names: None,
+        excluded_tool_names: None,
+        base_tools_override: None,
+        session_start_event: None,
+        auto_title_sessions: None,
+    })
+    .expect("session");
+
+    // Another process saves a sign-in while the session is open.
+    std::fs::write(
+        &auth_path,
+        json!({"openai": {"type":"api_key","key":"late-key"}}).to_string(),
+    )
+    .expect("save");
+
+    // An engine turn skips the refresh, so the store still answers its stale snapshot.
+    let _ = session
+        .prompt(
+            "engine",
+            PromptOptions {
+                input_origin: Some(InputOrigin::Engine),
+                expand_prompt_templates: Some(false),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(session.model_runtime().credentials.get("openai").is_none());
+
+    // A person's turn refreshes first, so the saved sign-in is what the store answers.
+    let _ = session
+        .prompt(
+            "person",
+            PromptOptions {
+                input_origin: Some(InputOrigin::Person),
+                expand_prompt_templates: Some(false),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(session.model_runtime().credentials.get("openai").is_some());
+    session.dispose().await;
 }

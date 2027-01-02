@@ -2279,10 +2279,14 @@ async fn handle_session_command_with_sink(
                 let answer=crate::effect_commands::run_set_model(&ctx,&value).await;
                 return Some(effect_response(command,answer));
             }
+            let mut runtime=session.model_runtime().clone();runtime.refresh_if_credentials_changed().await;
             let model=session.model_registry().get_available().into_iter().find(|model|&model.provider==provider&&&model.id==model_id);
             let result=if let Some(model)=model{session.set_session_model(model.clone()).await.map(|change|{let mut value=serde_json::json!(model);if let Some(name)=change.and_then(|change|change.system_prompt_name){value["systemPromptName"]=name.into();}Some(value)})}else{Err(format!("Model not found: {provider}/{model_id}"))};("set_model",result)
         },
-        RpcCommandBody::CycleModel{direction}=>("cycle_model",session.cycle_model(!matches!(direction,Some(crate::rpc_types::ModelDirection::Backward))).await.map(|result|Some(result.map_or(serde_json::Value::Null,|result|{
+        RpcCommandBody::CycleModel{direction}=>{
+            // senpi#6511: a model cycle acts on the sign-ins as another process saved them.
+            let mut runtime=session.model_runtime().clone();runtime.refresh_if_credentials_changed().await;
+            ("cycle_model",session.cycle_model(!matches!(direction,Some(crate::rpc_types::ModelDirection::Backward))).await.map(|result|Some(result.map_or(serde_json::Value::Null,|result|{
             let mut value=serde_json::json!({"model":result.model,"thinkingLevel":result.thinking_level,"isScoped":result.is_scoped,"skippedModels":result.skipped_models});
             if let Some(change)=result.system_prompt_change{
                 let mut event=serde_json::json!({"type":"system_prompt_change","systemPrompt":change.system_prompt,"previousSystemPrompt":change.previous_system_prompt,"model":change.model,"source":"model_select"});
@@ -2291,7 +2295,8 @@ async fn handle_session_command_with_sink(
                 value["systemPromptChange"]=event;
             }
             value
-        })))),
+        }))))
+        },
         RpcCommandBody::GetForkMessages=>{let messages=session.get_user_messages_for_forking().into_iter().map(|(entry_id,text)|serde_json::json!({"entryId":entry_id,"text":text})).collect::<Vec<_>>();("get_fork_messages",Ok(Some(serde_json::json!({"messages":messages}))))},
         RpcCommandBody::Wake{..}=>("wake",Ok(Some(serde_json::json!({"admitted":[]})))),
         RpcCommandBody::ContinueFromLeaf=>{
@@ -2428,6 +2433,8 @@ async fn handle_session_command_with_sink(
             ("get_commands",Ok(Some(serde_json::json!({"commands":commands}))))
         },
         RpcCommandBody::GetAuthProviders=>{
+            // senpi#6511: the sign-in list follows the file another process saved.
+            let mut runtime=session.model_runtime().clone();runtime.refresh_if_credentials_changed().await;
             let registry=session.model_registry();
             let infos=maho_core::auth_providers::build_login_provider_infos(registry,Some(maho_core::auth_storage::CredentialKind::Oauth)).and_then(|oauth| {
                 let api_keys=maho_core::auth_providers::build_login_provider_infos(registry,Some(maho_core::auth_storage::CredentialKind::ApiKey))?;
@@ -2515,7 +2522,7 @@ async fn handle_session_command_with_sink(
                 None=>storage.logout(provider),
             };
             match signed_out {
-                Ok(())=>{let registry=session.model_registry();let mut runtime=registry.model_runtime.clone();tokio::spawn(async move{let _=runtime.refresh(Default::default()).await;});("logout",Ok(None))}
+                Ok(())=>{maho_core::emit_provider_accounts_changed(provider);let registry=session.model_registry();let mut runtime=registry.model_runtime.clone();tokio::spawn(async move{let _=runtime.refresh(Default::default()).await;});("logout",Ok(None))}
                 Err(error) if maho_core::linked_sign_in::is_linked_sign_in_refusal(&error)=>return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:"logout".into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error,error_code:Some(maho_core::linked_sign_in::LINKED_SIGN_IN_CODE.into()),error_data:default_error_data(session,"logout")}}),
                 Err(error)=>("logout",Err(error)),
             }

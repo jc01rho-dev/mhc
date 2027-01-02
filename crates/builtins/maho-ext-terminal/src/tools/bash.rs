@@ -1,9 +1,11 @@
 use super::context::{
     TerminalToolResult, empty_output_placeholder, error_result, noticed_result, text_result,
 };
+use super::kill_bash::{pid_text, programs_may_remain_text};
 use super::spawn::describe_exit;
-use crate::manager::TerminalManager;
+use crate::manager::{ProgramsMayRemain, TerminalManager};
 use crate::output_format::format_terminal_tool_output;
+use crate::runtime_session::TerminalRuntimeSession;
 use crate::settings::ShellPolicy;
 use crate::shared::FOREGROUND_ENV_OVERRIDES;
 use maho_pty::PtyExit;
@@ -218,6 +220,7 @@ pub async fn execute_configured_bash_with_launch(
             Some(&launch.cwd),
             policy,
             launch.env.clone(),
+            launch.non_utf8_env.clone(),
         ),
         None => super::spawn::command_options(
             command,
@@ -590,15 +593,40 @@ pub async fn execute_configured_bash_with_launch(
     let runtime = manager.get(&id).ok_or("terminal session missing")?;
     let formatted =
         format_terminal_tool_output(&runtime.full_output().map_err(|error| error.to_string())?);
+    // senpi#9454: a command stopped by an abort or a timeout says when its programs may still be running.
+    let programs_warning = runtime.programs_may_remain().map(|reason| {
+        crate::tools::kill_bash::programs_may_remain_text(
+            &crate::manager::ProgramsMayRemain {
+                id: id.clone(),
+                pid: runtime.pid(),
+                command: runtime.command.clone(),
+                reason,
+            },
+            "was ended",
+        )
+    });
     if call.signal.is_aborted() {
-        return Ok(error_result(format!(
+        let aborted = format!(
             "{}Command aborted",
             if formatted.text.is_empty() {
                 String::new()
             } else {
                 format!("{}\n\n", formatted.text)
             }
-        )));
+        );
+        return Ok(match programs_warning {
+            Some(warning) => {
+                let mut result = error_result(format!("{aborted}\n\n{warning}"));
+                result.details = json!({
+                    "bash_id": id,
+                    "aborted_programs_may_remain": warning
+                })
+                .as_object()
+                .cloned();
+                result
+            }
+            None => error_result(aborted),
+        });
     }
     // `${output ? `${output}\n\n` : ""}`: an empty output adds no leading blank lines.
     let output_prefix = if formatted.text.is_empty() {
@@ -607,10 +635,20 @@ pub async fn execute_configured_bash_with_launch(
         format!("{}\n\n", formatted.text)
     };
     let timed_out_after = || {
-        error_result(format!(
+        let mut timed_out = format!(
             "{output_prefix}Command timed out after {} seconds",
             call.params.get("timeout").unwrap_or(&Value::Null)
-        ))
+        );
+        // senpi#9454: a stop doubt is reported on a timeout too; the Windows pipe fallback adds the
+        // shell it was still stopping (senpi#9691) instead of repeating that same doubt.
+        if let Some(programs) = timed_out_programs(runtime) {
+            timed_out.push_str("\n\n");
+            timed_out.push_str(&programs);
+        } else if let Some(warning) = &programs_warning {
+            timed_out.push_str("\n\n");
+            timed_out.push_str(warning);
+        }
+        error_result(timed_out)
     };
     if timed_out_grace {
         return Ok(timed_out_after());
@@ -689,6 +727,41 @@ pub async fn execute_configured_bash_with_launch(
     }
     result.details = details.as_object().cloned();
     Ok(result)
+}
+/// What a timed-out command may have left running (senpi#9691): only a Windows pipe session looks
+/// its programs up at a stop; a PTY's console ends them with the terminal itself.
+fn timed_out_programs(runtime: &TerminalRuntimeSession) -> Option<String> {
+    if !cfg!(windows) || runtime.backend() != "pipe-fallback" {
+        return None;
+    }
+    timed_out_programs_text(
+        runtime.exited().unwrap_or(true),
+        runtime.pid(),
+        &runtime.command,
+        runtime.programs_may_remain(),
+    )
+}
+/// The answer a timeout adds beside `Command timed out after N seconds`: a shell still being stopped
+/// with the programs it started, or the reason the stop could not account for them.
+fn timed_out_programs_text(
+    exited: bool,
+    pid: Option<u32>,
+    command: &str,
+    may_remain: Option<String>,
+) -> Option<String> {
+    if !exited {
+        return Some(format!(
+            "Its shell (process id {}) and the programs it started may still be running: senpi was still stopping them when this answer was due. The command was: {command}",
+            pid_text(pid)
+        ));
+    }
+    let doubt = ProgramsMayRemain {
+        id: String::new(),
+        pid,
+        command: command.to_owned(),
+        reason: may_remain?,
+    };
+    Some(programs_may_remain_text(&doubt, "was ended"))
 }
 #[cfg(test)]
 mod tests {
@@ -861,6 +934,7 @@ mod tests {
         let launch = super::super::context::TerminalChildLaunch {
             barrier: Arc::new(RefusingBarrier(admitted.clone())),
             env: maho_support::env_vars().collect(),
+            non_utf8_env: Vec::new(),
             cwd: dir.path().to_path_buf(),
         };
         let outcome = execute_configured_bash_with_launch(
@@ -904,6 +978,7 @@ mod tests {
         super::super::context::TerminalChildLaunch {
             barrier: Arc::new(AdmittingBarrier),
             env,
+            non_utf8_env: Vec::new(),
             cwd: dir.to_path_buf(),
         }
     }
@@ -1304,6 +1379,123 @@ mod tests {
         }).await.unwrap();
         manager.lock().unwrap().teardown().unwrap();
     }
+    /// senpi#9454: an abort whose stop lost track of the shell's programs says so in the result
+    /// and names it in the details for a reader that only sees the structured content.
+    #[tokio::test]
+    async fn an_aborted_command_reports_programs_that_may_remain() {
+        let manager = Arc::new(Mutex::new(TerminalManager::default()));
+        let running = manager.clone();
+        let signal = maho_tools::definition::AbortSignal::default();
+        let cancel = signal.clone();
+        let (sender, mut ready) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            execute_bash(
+                running,
+                ToolCall {
+                    id: "doubt",
+                    params: json!({"command":"stty -echo; read start","timeout":10}),
+                    signal,
+                    on_update: Some(Arc::new(move |update| {
+                        sender.send(update).unwrap();
+                        Ok(())
+                    })),
+                    context: None,
+                },
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            // The first update is emitted only after the output subscription is installed, so
+            // receiving it proves the session is registered and the observer is attached.
+            assert!(
+                ready.recv().await.unwrap().content.is_empty(),
+                "first update is the subscription marker"
+            );
+            let (pid, command) = {
+                let mut manager = manager.lock().unwrap();
+                let runtime = manager.get("bash_1").unwrap();
+                runtime.doubt_stop_for_test("listing the running programs failed");
+                (runtime.pid(), runtime.command.clone())
+            };
+            cancel.abort();
+            let result = task.await.unwrap().unwrap();
+            assert_eq!(result.is_error, Some(true));
+            assert!(
+                result
+                    .content
+                    .iter()
+                    .any(|part| part.text.contains("Command aborted"))
+            );
+            let warning = format!(
+                "Programs it started may still be running: its shell (process id {}) was ended, but senpi could not look for the programs that shell started, or could not end them (listing the running programs failed). The command was: {command}",
+                pid.unwrap()
+            );
+            assert!(
+                result.content.iter().any(|part| part.text.contains(&warning)),
+                "{warning}"
+            );
+            assert_eq!(
+                result
+                    .details
+                    .as_ref()
+                    .and_then(|details| details.get("aborted_programs_may_remain"))
+                    .and_then(|value| value.as_str()),
+                Some(warning.as_str())
+            );
+        })
+        .await
+        .unwrap();
+        manager.lock().unwrap().teardown().unwrap();
+    }
+    /// senpi#9454: a timeout whose stop lost track of the shell's programs says so.
+    #[tokio::test]
+    async fn a_timed_out_command_reports_programs_that_may_remain() {
+        let manager = Arc::new(Mutex::new(TerminalManager::default()));
+        let running = manager.clone();
+        let (sender, mut ready) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            execute_bash(
+                running,
+                ToolCall {
+                    id: "timeout-doubt",
+                    params: json!({"command":"stty -echo; sleep 30","timeout":1}),
+                    signal: Default::default(),
+                    on_update: Some(Arc::new(move |update| {
+                        sender.send(update).unwrap();
+                        Ok(())
+                    })),
+                    context: None,
+                },
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(15), async {
+            assert!(
+                ready.recv().await.unwrap().content.is_empty(),
+                "first update is the subscription marker"
+            );
+            let (pid, command) = {
+                let mut manager = manager.lock().unwrap();
+                let runtime = manager.get("bash_1").unwrap();
+                runtime.doubt_stop_for_test("listing the running programs failed");
+                (runtime.pid(), runtime.command.clone())
+            };
+            let result = task.await.unwrap().unwrap();
+            assert_eq!(result.is_error, Some(true));
+            let warning = format!(
+                "Programs it started may still be running: its shell (process id {}) was ended, but senpi could not look for the programs that shell started, or could not end them (listing the running programs failed). The command was: {command}",
+                pid.unwrap()
+            );
+            assert!(
+                result.content.iter().any(|part| part.text.contains(&warning)),
+                "missing programs-may-remain warning: {:?}",
+                result.content.iter().map(|part| part.text.clone()).collect::<Vec<_>>()
+            );
+        })
+        .await
+        .unwrap();
+        manager.lock().unwrap().teardown().unwrap();
+    }
     /// terminal-bash-abort.test.ts: a descendant that escaped the group kill (its own session)
     /// keeps the PTY slave open and chattering; abort and timeout must still release the tool.
     /// Linux only: `setsid` is a util-linux binary absent on macOS.
@@ -1534,5 +1726,33 @@ mod tests {
                 .unwrap()
         );
         manager.lock().unwrap().teardown().unwrap();
+    }
+    /// senpi#9691: a timed-out command on the Windows pipe fallback says what the stop may have left
+    /// running; a shell that already ended with every program accounted for adds nothing.
+    #[test]
+    fn a_timeout_names_the_programs_a_stop_could_not_account_for() {
+        assert_eq!(
+            timed_out_programs_text(true, Some(42), "npm run dev", None),
+            None
+        );
+        assert_eq!(
+            timed_out_programs_text(false, Some(42), "npm run dev", None),
+            Some(
+                "Its shell (process id 42) and the programs it started may still be running: senpi was still stopping them when this answer was due. The command was: npm run dev"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            timed_out_programs_text(
+                true,
+                Some(42),
+                "npm run dev",
+                Some("listing the running programs failed".to_owned())
+            ),
+            Some(
+                "Programs it started may still be running: its shell (process id 42) was ended, but senpi could not look for the programs that shell started, or could not end them (listing the running programs failed). The command was: npm run dev"
+                    .to_owned()
+            )
+        );
     }
 }

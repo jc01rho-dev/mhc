@@ -86,6 +86,13 @@ impl ModelRegistry for TestModels {
     }
 }
 
+/// The hook `TestUi::select_hook` awaits in place of `answer`.
+type SelectHook = Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send>>
+        + Send
+        + Sync,
+>;
+
 #[derive(Default)]
 struct TestUi {
     /// Every notification, in order.
@@ -94,6 +101,8 @@ struct TestUi {
     on_select: Mutex<Option<Box<dyn Fn() + Send>>>,
     /// The choice a prompt gets when `on_select` is unset.
     answer: Mutex<Option<String>>,
+    /// When set, answers each prompt by awaiting this hook instead of using `answer`.
+    select_hook: Mutex<Option<SelectHook>>,
     /// How many prompts reached `select`.
     prompts: AtomicUsize,
 }
@@ -113,6 +122,10 @@ impl ExtensionUi for TestUi {
         _: ExtensionUiDialogOptions,
     ) -> UiFuture<'a, Option<String>> {
         self.prompts.fetch_add(1, Ordering::SeqCst);
+        let hook = self.select_hook.lock().expect("select hook").clone();
+        if let Some(hook) = hook {
+            return Box::pin(async move { hook().await });
+        }
         let answer = match self.on_select.lock().expect("on select").as_ref() {
             Some(run) => {
                 run();
@@ -997,7 +1010,8 @@ async fn a_warning_only_file_does_not_block_tool_calls() {
 }
 
 /// senpi#8870: an "Always" answer the store does not hold carries over a reload of the same
-/// session, and another session starting on the same extension does not inherit it.
+/// session, and another session starting on the same extension does not inherit it. An answer the store
+/// takes is persisted at reply time (senpi#2465), so the store is made unable to hold it here.
 #[tokio::test]
 async fn a_session_answer_carries_over_a_reload_of_the_same_session_only() {
     let project = tempfile::tempdir().expect("project");
@@ -1005,6 +1019,8 @@ async fn a_session_answer_carries_over_a_reload_of_the_same_session_only() {
     *ui.answer.lock().expect("answer") = Some("Allow always".into());
     let session = Arc::new(TestSession("reload-session".into()));
     let ctx = context_with_ui(ui.clone(), session, project.path());
+    let store = maho_core::permission_storage::approved_store_path(&ctx.agent_dir, &ctx.cwd);
+    std::fs::create_dir_all(&store).expect("a directory where the approved store file would be");
     let (api, ui, ctx) = start_in(ctx, ui, &[("permission-preset", "ask")]).await;
     let allowed = tool_call(&api, &ctx, "bash", json!({"command": "git commit"})).await;
     assert_eq!(block_reason(allowed), None);
@@ -1037,6 +1053,108 @@ async fn a_session_answer_carries_over_a_reload_of_the_same_session_only() {
     .await;
     assert_eq!(block_reason(asked), None);
     assert_eq!(ui.prompts(), 2, "another session asks for its own answer");
+}
+
+/// An "Always" answer is stored at reply time, a removed rule asks again in the same session, and
+/// shutdown does not revive the removed rule.
+#[tokio::test]
+async fn an_always_answer_is_stored_at_once_and_a_removed_rule_asks_again_without_shutdown_revival()
+{
+    let project = tempfile::tempdir().expect("project");
+    let ui = Arc::new(TestUi::default());
+    *ui.answer.lock().expect("answer") = Some("Allow always".into());
+    let session = Arc::new(TestSession("persist-session".into()));
+    let ctx = context_with_ui(ui.clone(), session, project.path());
+    let (api, ui, ctx) = start_in(ctx, ui, &[("permission-preset", "ask")]).await;
+    let input = json!({"command": "git status"});
+    let first = tool_call(&api, &ctx, "bash", input.clone()).await;
+    assert_eq!(block_reason(first), None);
+    assert_eq!(ui.prompts(), 1);
+    let approved = maho_core::permission_storage::load_approved(&ctx.agent_dir, &ctx.cwd);
+    assert!(
+        approved.iter().any(|rule| {
+            rule.permission == "bash" && rule.action == maho_core::permission_rules::Action::Allow
+        }),
+        "{approved:?}"
+    );
+    let removed = maho_core::permission_storage::remove_remembered_permissions(
+        &ctx.agent_dir,
+        &ctx.cwd,
+        &maho_core::permission_storage::RememberedPermissionRemoval::All,
+    )
+    .expect("remove remembered");
+    assert!(removed >= 1);
+    assert!(maho_core::permission_storage::load_approved(&ctx.agent_dir, &ctx.cwd).is_empty());
+    *ui.answer.lock().expect("answer") = Some("Allow once".into());
+    let second = tool_call(&api, &ctx, "bash", input).await;
+    assert_eq!(block_reason(second), None);
+    assert_eq!(
+        ui.prompts(),
+        2,
+        "the removed rule is asked again in the same session"
+    );
+    let mut shutdown = ExtensionEvent::SessionShutdown(maho_ext_api::SessionShutdownEvent {
+        closed: false,
+        reason: maho_ext_api::SessionReason::Quit,
+        target_session_file: None,
+        signal: None,
+    });
+    api.registered.handlers[&EventKind::SessionShutdown][0](&mut shutdown, &ctx)
+        .await
+        .expect("shutdown");
+    assert!(
+        maho_core::permission_storage::load_approved(&ctx.agent_dir, &ctx.cwd).is_empty(),
+        "shutdown does not revive a removed rule"
+    );
+}
+
+/// A late "Always" answer for a request another prompt already settled writes no rule to the store.
+#[tokio::test]
+async fn an_always_answer_for_a_settled_request_is_not_stored() {
+    let project = tempfile::tempdir().expect("project");
+    let ui = Arc::new(TestUi::default());
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let prompts = Arc::new(AtomicUsize::new(0));
+    {
+        let notify = Arc::clone(&notify);
+        let prompts = Arc::clone(&prompts);
+        *ui.select_hook.lock().expect("select hook") = Some(Arc::new(move || {
+            let index = prompts.fetch_add(1, Ordering::SeqCst);
+            let notify = Arc::clone(&notify);
+            Box::pin(async move {
+                if index == 0 {
+                    notify.notified().await;
+                    Some("Allow always".to_owned())
+                } else {
+                    Some("Deny".to_owned())
+                }
+            })
+        }));
+    }
+    let session = Arc::new(TestSession("settled-session".into()));
+    let ctx = context_with_ui(ui.clone(), session, project.path());
+    let (api, ui, ctx) = start_in(ctx, ui, &[("permission-preset", "ask")]).await;
+    let first = tool_call(&api, &ctx, "bash", json!({"command": "git status"}));
+    let second = async {
+        let result = tool_call(&api, &ctx, "bash", json!({"command": "git diff"})).await;
+        notify.notify_one();
+        result
+    };
+    let (late, denying) = tokio::join!(first, second);
+    assert!(
+        block_reason(denying).is_some(),
+        "the denying call is refused"
+    );
+    assert!(block_reason(late).is_some(), "the settled call is refused");
+    assert_eq!(ui.prompts(), 2);
+    assert!(
+        maho_core::permission_storage::load_approved(&ctx.agent_dir, &ctx.cwd).is_empty(),
+        "a late Always answer for a settled request is not stored"
+    );
+    assert!(
+        !maho_core::permission_storage::approved_store_path(&ctx.agent_dir, &ctx.cwd).exists(),
+        "the rejected answer never writes the store"
+    );
 }
 
 /// Registers the permission extension with `flags` and runs its `session_start` in a TUI

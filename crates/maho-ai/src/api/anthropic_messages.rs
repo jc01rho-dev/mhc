@@ -2989,6 +2989,9 @@ struct StreamState {
     abort_controller: AbortController,
     abort_server_side_fallback: bool,
     sent_preferred_strict_tools: bool,
+    /// The sent request asked for summarized thinking, whose streamed block is a summary of
+    /// reasoning that ran before the first chunk (senpi#3399).
+    sent_summarized_thinking: bool,
 }
 
 impl StreamState {
@@ -4060,6 +4063,12 @@ async fn drive(
     tracking.sent_forced_tool_choice =
         is_forced_anthropic_tool_choice(prepared.params.get("tool_choice"));
     state.sent_preferred_strict_tools = prepared.sent_preferred_strict_tools;
+    state.sent_summarized_thinking = prepared
+        .params
+        .get("thinking")
+        .and_then(|thinking| thinking.get("display"))
+        .and_then(Value::as_str)
+        == Some("summarized");
 
     options
         .request
@@ -4218,6 +4227,16 @@ fn finish_stream(
     let _ = options;
     // A message can end without a content_block_stop for every tool.
     strip_streaming_scratch(state);
+    // senpi#3399: with `thinking.display: "summarized"` a streamed thinking block is the summary,
+    // not the billed reasoning itself, which ran before the first summary chunk. A sanitized or
+    // omitted display never earns the marker, and redacted thinking never streams a summary.
+    if state.sent_summarized_thinking
+        && state.output.content.iter().any(|block| {
+            matches!(block, ContentBlock::Thinking(thinking) if thinking.redacted != Some(true))
+        })
+    {
+        state.output.usage.reasoning_summarized = Some(true);
+    }
     sink.push(AssistantMessageEvent::Done {
         reason: done_reason(state.output.stop_reason),
         message: state.output.clone(),
@@ -4259,6 +4278,7 @@ async fn run_stream(
         abort_controller,
         abort_server_side_fallback: options.request.abort_server_side_fallback == Some(true),
         sent_preferred_strict_tools: false,
+        sent_summarized_thinking: false,
     };
 
     let mut tracking = ForcedToolChoiceStreamTracking::default();
@@ -5215,6 +5235,7 @@ mod streaming_json_tests {
             abort_controller: AbortController::new(),
             abort_server_side_fallback: false,
             sent_preferred_strict_tools: false,
+            sent_summarized_thinking: false,
         }
     }
 

@@ -347,6 +347,7 @@ fn replay_model(api: &str, provider: &str, id: &str) -> Model {
         recover_text_tool_calls: None,
         compat: None,
         input_limits: None,
+        release_date: None,
     }
 }
 

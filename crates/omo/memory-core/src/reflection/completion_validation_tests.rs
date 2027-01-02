@@ -975,7 +975,9 @@ fn given_a_tip_equal_to_the_base_when_validated_then_it_reports_no_changes() {
     }
 }
 
-const SHRINK_LEDGER: &str = "notes/facts/2026-12.md";
+// A reflection may not edit `notes/facts/` (#16207), so the shrink tests use a ledger a reflection
+// is allowed to change; otherwise the protected-note rule would drop it before the shrink check.
+const SHRINK_LEDGER: &str = "reference/journal/2026-12.md";
 const SHRINK_OTHER: &str = "notes/topic.md";
 
 /// One cleanup case: its name, the ledger lines before the run, and the notes it wrote.
@@ -1351,4 +1353,223 @@ fn given_git_cannot_read_the_old_ledger_when_the_run_rewrote_it_then_the_run_fai
         }
         other => panic!("expected Failed completion, got {other:?}"),
     }
+}
+
+const PROTECTED_FACTS: &str = "notes/facts/2026-12.md";
+const PROTECTED_LOCKED: &str = "notes/locked.md";
+const PROTECTED_TOPIC: &str = "notes/topic.md";
+const PROTECTED_QUOTED: &str = "reference/quoted.md";
+
+fn protected_note(body: &str, header: &str) -> String {
+    format!("---\ndescription: Test note\n{header}---\n{body}\n")
+}
+
+fn commit_changes(
+    exec: &dyn GitExec,
+    dir: &Path,
+    files: &[(&str, &str)],
+    removed: &[&str],
+    message: &str,
+) {
+    write_files(dir, files);
+    for path in removed {
+        std::fs::remove_file(dir.join(path)).expect("remove file");
+    }
+    git_out(exec, dir, &["add", "-A"]);
+    git_out(
+        exec,
+        dir,
+        &[
+            "-c",
+            "user.email=fixture@example.com",
+            "-c",
+            "user.name=fixture",
+            "commit",
+            "-qm",
+            message,
+        ],
+    );
+}
+
+#[test]
+fn given_a_reflection_that_touched_protected_notes_when_validated_then_they_are_restored_and_its_other_note_lands()
+ {
+    let seed_facts = protected_note("- fact", "");
+    let seed_locked = protected_note("locked", "read_only: true\n");
+    let seed_topic = protected_note("topic", "");
+    let seed_quoted = protected_note("read_only: true", "");
+    let fixture = fixture(
+        &[
+            (PROTECTED_FACTS, seed_facts.as_str()),
+            (PROTECTED_LOCKED, seed_locked.as_str()),
+            (PROTECTED_TOPIC, seed_topic.as_str()),
+            (PROTECTED_QUOTED, seed_quoted.as_str()),
+        ],
+        "run-protected-reflection",
+    );
+    let changed_facts = protected_note("- fact\n- another", "");
+    let new_facts = protected_note("- new", "");
+    let changed_quoted = protected_note("edited", "");
+    commit_changes(
+        fixture.exec.as_ref(),
+        &fixture.worktree.dir,
+        &[
+            (PROTECTED_FACTS, changed_facts.as_str()),
+            ("notes/facts/2027-01.md", new_facts.as_str()),
+            (PROTECTED_TOPIC, ""),
+            (PROTECTED_QUOTED, changed_quoted.as_str()),
+        ],
+        &[PROTECTED_LOCKED],
+        "reflect",
+    );
+
+    let validation = validate(&fixture);
+
+    match &validation {
+        CompletionValidation::Valid {
+            changed_paths,
+            dropped,
+            ..
+        } => {
+            assert_eq!(changed_paths, &vec![PROTECTED_QUOTED.to_string()]);
+            let reasons: BTreeMap<&str, &str> = dropped
+                .iter()
+                .map(|entry| (entry.path.as_str(), entry.reason.as_str()))
+                .collect();
+            assert_eq!(reasons.len(), 4, "{reasons:?}");
+            assert!(
+                reasons[PROTECTED_FACTS].contains("facts writer"),
+                "{reasons:?}"
+            );
+            assert!(
+                reasons["notes/facts/2027-01.md"].contains("facts writer"),
+                "{reasons:?}"
+            );
+            assert!(
+                reasons[PROTECTED_LOCKED].contains("read_only"),
+                "{reasons:?}"
+            );
+            assert!(reasons[PROTECTED_TOPIC].contains("empty"), "{reasons:?}");
+        }
+        other => panic!("expected Valid completion, got {other:?}"),
+    }
+    assert_eq!(
+        std::fs::read_to_string(fixture.worktree.dir.join(PROTECTED_FACTS)).expect("facts"),
+        seed_facts
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.worktree.dir.join(PROTECTED_LOCKED)).expect("locked"),
+        seed_locked
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.worktree.dir.join(PROTECTED_TOPIC)).expect("topic"),
+        seed_topic
+    );
+    assert!(!fixture.worktree.dir.join("notes/facts/2027-01.md").exists());
+    assert_eq!(
+        std::fs::read_to_string(fixture.worktree.dir.join(PROTECTED_QUOTED)).expect("quoted"),
+        changed_quoted
+    );
+}
+
+#[test]
+fn given_a_dream_when_it_archives_facts_and_touches_a_read_only_note_then_only_the_read_only_note_is_restored()
+ {
+    let seed_facts = protected_note("- fact", "");
+    let seed_locked = protected_note("locked", "read_only: true\n");
+    let fixture = fixture(
+        &[
+            (PROTECTED_FACTS, seed_facts.as_str()),
+            (PROTECTED_LOCKED, seed_locked.as_str()),
+        ],
+        "run-protected-dream",
+    );
+    let archive = "# Archive\n\n- 2026-12 (notes/facts/2026-12.md): one fact, kept in short.\n";
+    let changed_locked = protected_note("changed", "read_only: true\n");
+    commit_changes(
+        fixture.exec.as_ref(),
+        &fixture.worktree.dir,
+        &[
+            ("ARCHIVE.md", archive),
+            (PROTECTED_LOCKED, changed_locked.as_str()),
+        ],
+        &[PROTECTED_FACTS],
+        "dream",
+    );
+
+    let validation = validate_shrink(&fixture, true);
+
+    match &validation {
+        CompletionValidation::Valid {
+            changed_paths,
+            dropped,
+            ..
+        } => {
+            assert_eq!(
+                changed_paths,
+                &vec!["ARCHIVE.md".to_string(), PROTECTED_FACTS.to_string()]
+            );
+            assert_eq!(dropped.len(), 1, "{dropped:?}");
+            assert_eq!(dropped[0].path, PROTECTED_LOCKED);
+        }
+        other => panic!("expected Valid completion, got {other:?}"),
+    }
+    assert_eq!(
+        std::fs::read_to_string(fixture.worktree.dir.join(PROTECTED_LOCKED)).expect("locked"),
+        seed_locked
+    );
+}
+
+#[test]
+fn given_a_dream_that_moved_the_boundaries_and_changed_an_upper_case_locked_note_when_validated_then_both_are_restored()
+ {
+    const BOUNDARIES: &str = "system/boundaries.md";
+    const UPPER_LOCKED: &str = "notes/LOCKED.MD";
+    let seed_boundaries = protected_note("boundary", "");
+    let seed_locked = protected_note("locked", "read_only: true\n");
+    let fixture = fixture(
+        &[
+            (BOUNDARIES, seed_boundaries.as_str()),
+            (UPPER_LOCKED, seed_locked.as_str()),
+        ],
+        "run-protected-boundaries",
+    );
+    let changed_locked = protected_note("changed", "read_only: true\n");
+    commit_changes(
+        fixture.exec.as_ref(),
+        &fixture.worktree.dir,
+        &[
+            ("notes/moved.md", seed_boundaries.as_str()),
+            (UPPER_LOCKED, changed_locked.as_str()),
+        ],
+        &[BOUNDARIES],
+        "dream",
+    );
+
+    let validation = validate_shrink(&fixture, true);
+
+    match &validation {
+        CompletionValidation::Valid {
+            changed_paths,
+            dropped,
+            ..
+        } => {
+            assert_eq!(changed_paths, &vec!["notes/moved.md".to_string()]);
+            let reasons: BTreeMap<&str, &str> = dropped
+                .iter()
+                .map(|entry| (entry.path.as_str(), entry.reason.as_str()))
+                .collect();
+            assert_eq!(reasons.len(), 2, "{reasons:?}");
+            assert!(
+                reasons[BOUNDARIES].contains("may not be deleted or moved"),
+                "{reasons:?}"
+            );
+            assert!(reasons[UPPER_LOCKED].contains("read_only"), "{reasons:?}");
+        }
+        other => panic!("expected Valid completion, got {other:?}"),
+    }
+    assert_eq!(
+        std::fs::read_to_string(fixture.worktree.dir.join(BOUNDARIES)).expect("boundaries"),
+        seed_boundaries
+    );
 }

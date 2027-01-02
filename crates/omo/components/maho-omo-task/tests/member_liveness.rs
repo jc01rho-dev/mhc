@@ -94,6 +94,30 @@ fn session_marker_parser_ignores_invalid_json_and_other_entries() {
     );
 }
 #[test]
+fn wake_envelope_wrapped_producer_details_extracts_key() {
+    let line = json!({
+        "type": "custom_message",
+        "customType": "omo-senpi:wake",
+        "content": "Team member liveness: alpha exited abnormally; last known state: lost.",
+        "display": false,
+        "details": {
+            "ticketId": "ticket-1",
+            "producerDetails": [{
+                "customType": "senpi-task.team-member-liveness",
+                "details": {
+                    "memberName": "alpha",
+                    "lastKnownState": "lost",
+                    "deliveryKey": "team-member-liveness:st_00000001:1"
+                }
+            }]
+        }
+    });
+    assert_eq!(
+        liveness_delivery_keys_from_session_text(&format!("{line}\n")),
+        ["team-member-liveness:st_00000001:1"]
+    );
+}
+#[test]
 fn foreign_key_prefix_is_not_acknowledged() {
     assert!(liveness_delivery_keys(&json!({"message":{"customType":"senpi-task.team-member-liveness","details":{"deliveryKey":"other:st_1"}}})).is_empty());
 }
@@ -354,6 +378,48 @@ fn durable_marker_binding_acknowledges_only_matching_status_and_epoch() {
             .liveness_notified_epoch,
         Some(1)
     );
+}
+
+#[test]
+fn flushed_delivery_acknowledges_the_liveness_epoch() {
+    let callbacks = Arc::new(Mutex::new(
+        Vec::<senpi_task::completion::DeliveryCallbacks>::new(),
+    ));
+    let captured = callbacks.clone();
+    let delivered_epochs = Arc::new(Mutex::new(Vec::<i64>::new()));
+    let epochs = delivered_epochs.clone();
+    let was_delivered_epochs = delivered_epochs.clone();
+    let notifier = create_team_member_liveness_notifier(TeamMemberLivenessDeps {
+        deliver: Arc::new(move |_, _, callback| {
+            captured.lock().expect("callbacks").push(callback);
+            Ok(())
+        }),
+        was_delivered: Arc::new(move |record| {
+            was_delivered_epochs
+                .lock()
+                .expect("epochs")
+                .contains(&record.notification.run_epoch)
+        }),
+        mark_delivered: Arc::new(move |record| {
+            epochs
+                .lock()
+                .expect("epochs")
+                .push(record.notification.run_epoch);
+        }),
+        on_error: Arc::new(|error| panic!("{error}")),
+        timers: Arc::new(Timers::default()),
+        max_delivery_retries: None,
+        max_persistence_retries: None,
+    });
+    let mut record = record();
+    record.notification.run_epoch = 2;
+    notifier.notify_terminal(&record);
+    let first = callbacks.lock().expect("callbacks")[0].clone();
+    first.delivered();
+    assert_eq!(*delivered_epochs.lock().expect("epochs"), [2]);
+    // Acknowledged: the same notice is not queued again.
+    notifier.notify_terminal(&record);
+    assert_eq!(callbacks.lock().expect("callbacks").len(), 1);
 }
 
 #[test]

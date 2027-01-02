@@ -37,7 +37,10 @@ fn parse(value: &Value) -> Map<String, Value> {
             "systemPromptFile" | "pinnedAccount" => value.as_str().is_some_and(|s| !s.is_empty()),
             // senpi row 161: `contextFiles.agentDirOnly` gates the user setting source and the home
             // AGENTS.md in this extension's turns, so the parsed provider settings must carry it.
-            "contextFiles" => value.get("agentDirOnly").is_some_and(|v| v.is_boolean()),
+            "contextFiles" => value.as_object().is_some_and(|object| {
+                object.get("agentDirOnly").is_some_and(Value::is_boolean)
+                    || object.get("stopAt").is_some_and(Value::is_string)
+            }),
             "settingSources" => value.as_array().is_some_and(|items| {
                 items.iter().all(|v| {
                     v.as_str()
@@ -85,7 +88,10 @@ pub fn load(
     let top_context_files = |settings: &Value| {
         settings
             .get("contextFiles")
-            .filter(|v| v.get("agentDirOnly").is_some_and(|a| a.is_boolean()))
+            .filter(|v| {
+                v.get("agentDirOnly").is_some_and(|a| a.is_boolean())
+                    || v.get("stopAt").is_some_and(Value::is_string)
+            })
             .cloned()
     };
     // senpi `parseProviderSettings` rejects an invalid strategy in either layer, so a valid project value never hides
@@ -105,6 +111,39 @@ pub fn load(
     }
     if let Some(cf) = top_context_files(project) {
         values.insert("contextFiles".into(), cf);
+    }
+    // senpi `resolveInstructionScope`: the brand's CONTEXT_FILES_AGENT_DIR_ONLY / CONTEXT_FILES_STOP_AT
+    // value wins over the setting (an unrecognised flag or an empty stopAt falls back to it).
+    let env_map: std::collections::HashMap<String, String> = environment
+        .iter()
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    let env_flag =
+        maho_core::brand::env_value("CONTEXT_FILES_AGENT_DIR_ONLY", &env_map).and_then(|value| {
+            match value.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => Some(true),
+                "0" | "false" | "no" | "off" => Some(false),
+                _ => None,
+            }
+        });
+    let env_stop_at = maho_core::brand::env_value("CONTEXT_FILES_STOP_AT", &env_map)
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    if env_flag.is_some() || env_stop_at.is_some() {
+        if !values.contains_key("contextFiles") {
+            values.insert("contextFiles".into(), Value::Object(Map::new()));
+        }
+        if let Some(object) = values
+            .get_mut("contextFiles")
+            .and_then(Value::as_object_mut)
+        {
+            if let Some(flag) = env_flag {
+                object.insert("agentDirOnly".into(), Value::Bool(flag));
+            }
+            if let Some(stop_at) = env_stop_at {
+                object.insert("stopAt".into(), Value::String(stop_at));
+            }
+        }
     }
     if let Some(invalid) = &invalid_strategy {
         values.insert("accountStrategy".into(), invalid.clone());
@@ -211,6 +250,53 @@ pub fn resolve_prompt_mode(settings: &ProviderSettings) -> ResolvedPromptMode {
         conflict: false,
     }
 }
+/// `contextFiles.agentDirOnly` (senpi `InstructionScope`): no instruction from the user's home
+/// reaches the turn.
+pub fn agent_dir_only(settings: &ProviderSettings) -> bool {
+    settings
+        .values
+        .get("contextFiles")
+        .and_then(|value| value.get("agentDirOnly"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// senpi `resolveInstructionScope` / `loadInstructionScopeFromDisk`: the upward-walk boundary for a
+/// session in `agent_dir`, resolved against the user's home directory.
+pub fn instruction_scope(
+    settings: &ProviderSettings,
+    agent_dir: &std::path::Path,
+) -> crate::prompt_append::InstructionScope {
+    instruction_scope_with_home(settings, agent_dir, &maho_core::config::home_dir())
+}
+
+/// The same scope against an injected home, so a fixture can name a temporary home.
+pub fn instruction_scope_with_home(
+    settings: &ProviderSettings,
+    agent_dir: &std::path::Path,
+    home: &str,
+) -> crate::prompt_append::InstructionScope {
+    let context_files = settings.values.get("contextFiles");
+    let agent_dir_only = context_files
+        .and_then(|value| value.get("agentDirOnly"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let stop_at = context_files
+        .and_then(|value| value.get("stopAt"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let limits = maho_core::context_files::ContextFileLimits {
+        agent_dir_only,
+        stop_at,
+        ..Default::default()
+    };
+    crate::prompt_append::InstructionScope {
+        agent_dir_only,
+        stop_at_key: limits.stop_at_key(&agent_dir.to_string_lossy(), home),
+        home: home.to_owned(),
+    }
+}
+
 /// `resumeModeSource`: which layer set `resumeMode` (environment, project, else global), so a
 /// `disabled`/`resume_mode_off` notice can name it.
 pub fn resume_mode_source(project: &Value, environment: &BTreeMap<String, String>) -> &'static str {
@@ -638,5 +724,44 @@ mod tests {
         .into();
         let settings = load(&global, &project, &environment);
         assert_eq!(settings.values["compactionOwner"], "senpi");
+    }
+
+    /// senpi `resolveInstructionScope` / `loadInstructionScopeFromDisk` (omo#15455): the scope comes
+    /// from the user's `contextFiles` settings and the brand env vars, which win.
+    #[test]
+    fn instruction_scope_reads_context_files_and_env_overrides() {
+        let settings = load(
+            &json!({"contextFiles":{"agentDirOnly":true,"stopAt":"/boundary"}}),
+            &Value::Null,
+            &BTreeMap::new(),
+        );
+        assert!(agent_dir_only(&settings));
+        let scope =
+            instruction_scope_with_home(&settings, std::path::Path::new("/agent"), "/home/u");
+        assert!(scope.agent_dir_only);
+        assert_eq!(
+            scope.stop_at_key,
+            Some(maho_core::context_files::instruction_path_key("/boundary"))
+        );
+        assert_eq!(scope.home, "/home/u");
+
+        let environment: BTreeMap<String, String> = [
+            ("SENPI_CONTEXT_FILES_AGENT_DIR_ONLY".into(), "off".into()),
+            ("SENPI_CONTEXT_FILES_STOP_AT".into(), " /env/stop ".into()),
+        ]
+        .into();
+        let settings = load(
+            &json!({"contextFiles":{"agentDirOnly":true}}),
+            &Value::Null,
+            &environment,
+        );
+        assert!(!agent_dir_only(&settings));
+        let scope =
+            instruction_scope_with_home(&settings, std::path::Path::new("/agent"), "/home/u");
+        assert!(!scope.agent_dir_only);
+        assert_eq!(
+            scope.stop_at_key,
+            Some(maho_core::context_files::instruction_path_key("/env/stop"))
+        );
     }
 }

@@ -9,6 +9,7 @@ import { createHeapProbe } from "./worker-heap.js";
 import { readProcessFootprint } from "./process-footprint.js";
 import { installKernelWebView } from "./worker-webview.js";
 import { installSecretResolverHook } from "./worker-secret-fill.js";
+import { createRetireOffer } from "./retire-offer.js";
 import { captureGlobalBaseline, REPORTED_GLOBAL_NAMES, userGlobalNames } from "./worker-global-sizes.js";
 
 // Mirrors INTERRUPT_ACK_OP and CHILD_LIFECYCLE_OP in src/bridge/reserved.ts (this worker file cannot import TypeScript).
@@ -66,6 +67,7 @@ export function createWorkerCore(transport, options) {
 			emit({ type: "result", cellId: message.cellId, ...result, durationMs: durationMs(startedAtMs), ...runtime.memoryReport, ...globalsReport() });
 		};
 		activeCell = cell;
+		retire.end();
 		try {
 			if (message.modelEnv) applyModelEnvironment(message.modelEnv);
 			const run = () => runtime.run(message.code, message.cellId, {
@@ -104,6 +106,8 @@ export function createWorkerCore(transport, options) {
 		const bag = nested?.pendingTools ?? pendingTools;
 		const callId = `js-${crypto.randomUUID()}`;
 		const promise = new Promise((resolve, reject) => bag.set(callId, { resolve, reject }));
+		// A tool call waits on the host: the worker must stay alive even if a retire offer is open.
+		retire.end();
 		emit({ type: "tool-call", callId, toolName, args, ...(scoped ? { scoped: true } : {}) });
 		return await promise;
 	}
@@ -111,6 +115,7 @@ export function createWorkerCore(transport, options) {
 	function requestWebViewPort() {
 		const requestId = crypto.randomUUID();
 		const promise = new Promise((resolve, reject) => pendingWebViewPorts.set(requestId, { resolve, reject }));
+		retire.end();
 		emit({ type: "webview-connect", requestId });
 		return promise;
 	}
@@ -131,7 +136,27 @@ export function createWorkerCore(transport, options) {
 		}
 	}
 
+	// A tool a cell defined stays callable between cells, so its kernel is never retired.
+	const retire = createRetireOffer({
+		transport,
+		emit,
+		occupied: () =>
+			activeCell !== null ||
+			pendingTools.size > 0 ||
+			pendingWebViewPorts.size > 0 ||
+			nestedInvokes.size > 0 ||
+			(runtime?.kernelTools.defined().length ?? 0) > 0,
+	});
+
 	function onMessage(message) {
+		// The host holds every message back while an offer is open; one arriving anyway ends the offer first.
+		retire.end();
+		if (message.type === "retire-offer") {
+			retire.offer();
+			return;
+		}
+		// The host gave up waiting for an answer: the offer is already over on its side.
+		if (message.type === "retire-cancel") return;
 		if (kernelTools.handle(message)) return;
 		if (message.type === "kernel-tools-names") {
 			runtime?.kernelTools.setCollisionNames(message.hostToolNames ?? [], message.foreignLanguageNames ?? []);
@@ -159,6 +184,7 @@ export function createWorkerCore(transport, options) {
 				foreignLanguageNames: message.foreignLanguageNames ?? [],
 				scopeHelper: releasesCells,
 				scopeRoot: message.scopeRoot,
+				onKernelToolDefined: () => retire.end(),
 				onChildEvent: (event) => emit({ type: "status", event: { op: CHILD_LIFECYCLE_OP, ...event } }),
 				onShellWaitChange: () => {
 					if (activeCell?.interruption) emit({ type: "status", event: { op: INTERRUPT_ACK_OP, cellId: activeCell.cellId, shellWaitActive: runtime.shellWaitActive } });

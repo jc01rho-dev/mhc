@@ -208,6 +208,9 @@ impl Extension for NativeThreadComponent {
                 let active = start_active.clone();
                 let questions = start_questions.clone();
                 let reachable = control_endpoint_reachable(ctx.mode, host_socket.as_deref());
+                // A standalone terminal (no host socket) is its own foreground holder once its endpoint registers.
+                let standalone =
+                    ctx.mode == maho_ext_api::ExtensionMode::Tui && host_socket.is_none();
                 Box::pin(async move {
                     let caller = ctx.session_manager.session_id().to_owned();
                     let control = host
@@ -375,7 +378,7 @@ impl Extension for NativeThreadComponent {
                         // Off the session_start path, as upstream registers: the engine may run a pass while it
                         // registers, and that pass must not wait on this handler.
                         let registering = async move {
-                            let _registration = registration;
+                            let mut registration = registration;
                             let Some(endpoint) = register_control_endpoint_with_turn(
                                 control,
                                 component.clone(),
@@ -387,6 +390,15 @@ impl Extension for NativeThreadComponent {
                             else {
                                 return;
                             };
+                            // A terminal's own control endpoint makes this process the session's foreground
+                            // holder (omo#17475): its carrier leaves the wake to this session's drain.
+                            if standalone
+                                && endpoint.is_tui_control_endpoint()
+                                && let Some(guard) = registration.as_mut()
+                            {
+                                guard.mark_registered();
+                            }
+                            drop(registration);
                             let stale = {
                                 let mut slot =
                                     active.lock().unwrap_or_else(PoisonError::into_inner);
@@ -567,6 +579,10 @@ impl Extension for NativeThreadComponent {
                         && !durable_id.is_empty()
                     {
                         component.alerts.ended(&durable_id);
+                    }
+                    // Upstream clears the session's foreground holder on session_shutdown (omo#17475).
+                    if !durable_id.is_empty() {
+                        process_registrations().end_foreground_holder(&durable_id);
                     }
                     release(ended).await;
                     Ok(EventResult::None)

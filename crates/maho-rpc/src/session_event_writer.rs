@@ -174,7 +174,7 @@ impl RecordQueue {
                 && let Some(index) = self
                     .records
                     .iter()
-                    .position(|record| record.key.as_ref() == Some(key))
+                    .rposition(|record| record.key.as_ref() == Some(key))
             {
                 if key == "message" {
                     self.records[index].value["message"] = Value::Null;
@@ -201,11 +201,7 @@ impl RecordQueue {
                     }
                     if !merged_away {
                         self.resize(index);
-                    }
-                    for record in &mut self.records {
-                        if record.key.as_ref() == Some(key) {
-                            record.key = None;
-                        }
+                        self.records[index].key = None;
                     }
                 } else {
                     self.remove_at(index);
@@ -213,9 +209,11 @@ impl RecordQueue {
             }
             self.latest.insert(key.clone());
         } else {
-            self.latest.clear();
-            for record in &mut self.records {
-                record.key = None;
+            if !self.latest.is_empty() {
+                self.latest.clear();
+                for record in &mut self.records {
+                    record.key = None;
+                }
             }
         }
         self.accounting

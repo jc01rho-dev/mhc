@@ -195,6 +195,7 @@ pub fn models_for(long_context: bool) -> Vec<ProviderModelConfig> {
                 default_thinking_level: model.default_thinking_level,
                 id: model.id.clone(),
                 name: model.name.clone(),
+                release_date: model.release_date.clone(),
                 reasoning: model.reasoning,
                 input: model.input.clone(),
                 cost: model.cost.clone(),

@@ -300,6 +300,7 @@ mod tests {
             command: command.into(),
             cwd: "/work/proj".into(),
             env: BTreeMap::new(),
+            non_utf8_env: Vec::new(),
         }
     }
     #[cfg(unix)]

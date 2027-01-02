@@ -7,22 +7,22 @@
       "off": null,
       "minimal": null,
       "low": "low",
-      "medium": null,
+      "medium": "medium",
       "high": "high",
-      "xhigh": null,
-      "max": "max"
+      "xhigh": "xhigh",
+      "max": null
     },
     "input": [
       "text",
       "image"
     ],
     "contextWindow": 1048576,
-    "maxTokens": 262144,
-    "lab": "Moonshot AI",
+    "maxTokens": 65536,
+    "lab": "Google",
     "cost": {
       "input": 3,
       "output": 15,
-      "cacheRead": 0.3,
+      "cacheRead": 0.15,
       "cacheWrite": 0
     },
     "enabled": true,
@@ -124,8 +124,8 @@
     "enabled": true,
     "providers": [
       {
-        "id": "anthropic",
-        "name": "Anthropic",
+        "id": "vercel-ai-gateway",
+        "name": "Vercel AI Gateway",
         "credential": "radius",
         "source": "radius"
       }
@@ -174,8 +174,8 @@
     "enabled": true,
     "providers": [
       {
-        "id": "anthropic",
-        "name": "Anthropic",
+        "id": "vercel-ai-gateway",
+        "name": "Vercel AI Gateway",
         "credential": "radius",
         "source": "radius"
       }
@@ -224,8 +224,8 @@
     "enabled": true,
     "providers": [
       {
-        "id": "anthropic",
-        "name": "Anthropic",
+        "id": "vercel-ai-gateway",
+        "name": "Vercel AI Gateway",
         "credential": "radius",
         "source": "radius"
       }
@@ -269,8 +269,8 @@
     "enabled": true,
     "providers": [
       {
-        "id": "anthropic",
-        "name": "Anthropic",
+        "id": "vercel-ai-gateway",
+        "name": "Vercel AI Gateway",
         "credential": "radius",
         "source": "radius"
       }
@@ -328,8 +328,8 @@
     "enabled": true,
     "providers": [
       {
-        "id": "anthropic",
-        "name": "Anthropic",
+        "id": "vercel-ai-gateway",
+        "name": "Vercel AI Gateway",
         "credential": "radius",
         "source": "radius"
       }
@@ -373,8 +373,8 @@
     "enabled": true,
     "providers": [
       {
-        "id": "anthropic",
-        "name": "Anthropic",
+        "id": "vercel-ai-gateway",
+        "name": "Vercel AI Gateway",
         "credential": "radius",
         "source": "radius"
       }
@@ -418,8 +418,8 @@
     "enabled": true,
     "providers": [
       {
-        "id": "anthropic",
-        "name": "Anthropic",
+        "id": "vercel-ai-gateway",
+        "name": "Vercel AI Gateway",
         "credential": "radius",
         "source": "radius"
       }
@@ -467,8 +467,8 @@
     "enabled": true,
     "providers": [
       {
-        "id": "anthropic",
-        "name": "Anthropic",
+        "id": "vercel-ai-gateway",
+        "name": "Vercel AI Gateway",
         "credential": "radius",
         "source": "radius"
       }
@@ -521,8 +521,8 @@
     "enabled": true,
     "providers": [
       {
-        "id": "anthropic",
-        "name": "Anthropic",
+        "id": "vercel-ai-gateway",
+        "name": "Vercel AI Gateway",
         "credential": "radius",
         "source": "radius"
       }
@@ -566,8 +566,8 @@
     "enabled": true,
     "providers": [
       {
-        "id": "anthropic",
-        "name": "Anthropic",
+        "id": "vercel-ai-gateway",
+        "name": "Vercel AI Gateway",
         "credential": "radius",
         "source": "radius"
       }
@@ -611,8 +611,8 @@
     "enabled": true,
     "providers": [
       {
-        "id": "anthropic",
-        "name": "Anthropic",
+        "id": "vercel-ai-gateway",
+        "name": "Vercel AI Gateway",
         "credential": "radius",
         "source": "radius"
       }
@@ -665,8 +665,8 @@
     "enabled": true,
     "providers": [
       {
-        "id": "anthropic",
-        "name": "Anthropic",
+        "id": "vercel-ai-gateway",
+        "name": "Vercel AI Gateway",
         "credential": "radius",
         "source": "radius"
       }
@@ -1874,7 +1874,7 @@
     "name": "Mistral Large 4",
     "reasoning": true,
     "thinkingLevelMap": {
-      "off": "none",
+      "off": null,
       "minimal": null,
       "low": null,
       "medium": null,

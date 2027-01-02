@@ -2746,3 +2746,46 @@ fn drain_input_keeps_idle_wait_when_modify_other_keys_active() {
         terminal.stop().expect("stop");
     });
 }
+
+/// The handle of an ended thread stands in for a console whose input nobody reads.
+#[cfg(windows)]
+#[test]
+fn a_console_watch_reports_unread_input_once_per_arm() {
+    let console = std::thread::spawn(|| {});
+    let (reported, reports) = std::sync::mpsc::channel();
+    let watch = ConsoleInputWatch::start(console.into(), move || {
+        let _ = reported.send(());
+    })
+    .expect("watch");
+    for _ in 0..2 {
+        watch.arm().expect("arm");
+        reports
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("report");
+    }
+    assert!(watch.has_input());
+    // Ends the thread, so nothing can be reported any more.
+    drop(watch);
+    assert_eq!(reports.iter().count(), 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_console_watch_ends_while_it_waits_for_input() {
+    let (key, pressed) = std::sync::mpsc::channel::<()>();
+    let console = std::thread::spawn(move || {
+        // Ends when `key` is dropped.
+        let _ = pressed.recv();
+    });
+    let watch = ConsoleInputWatch::start(console.into(), || {}).expect("watch");
+    assert!(!watch.has_input());
+    watch.arm().expect("arm");
+    let (ended, end) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        drop(watch);
+        let _ = ended.send(());
+    });
+    end.recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the watch ended without input");
+    drop(key);
+}

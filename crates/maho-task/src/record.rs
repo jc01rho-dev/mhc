@@ -195,6 +195,10 @@ impl StateDir {
     pub fn prompt_path(&self, id: &str) -> PathBuf {
         self.root.join(format!("{id}.prompt.md"))
     }
+    /// The user message of the last run, which the child reads as its stdin.
+    pub fn input_path(&self, id: &str) -> PathBuf {
+        self.root.join(format!("{id}.input.md"))
+    }
     pub fn sessions_dir(&self) -> PathBuf {
         self.root.join("sessions")
     }

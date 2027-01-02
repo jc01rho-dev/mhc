@@ -14,7 +14,7 @@ use maho_ext_api::ExtensionMode;
 
 use super::wake::carrier_connection::{carrier_connect, carrier_socket};
 use super::wake::host_ensure::native_ensure_host;
-use super::wake::registration::{REGISTRATION_WAIT, process_registrations};
+use super::wake::registration::process_registrations;
 use super::wake::runtime::{RunningThreadWake, ThreadWakeOptions};
 use super::wake::wake_runtime::{WakeAtSessionInput, start_wake_at_session};
 
@@ -44,11 +44,8 @@ pub fn wired_wake_options(agent_dir: &Path, env: BTreeMap<String, String>) -> Th
         minimum_engine: None,
         chain_count_limit: None,
         memory_headroom: None,
-        registration_pending: Some(Arc::new(|durable_id: &str| {
-            process_registrations().is_pending(durable_id)
-        })),
-        wait_for_registration: Some(Arc::new(|durable_id: &str| {
-            process_registrations().wait(durable_id, REGISTRATION_WAIT);
+        foreground_holder: Some(Arc::new(|durable_id: &str| {
+            process_registrations().is_foreground_holder(durable_id)
         })),
         schedule: None,
         on_wake: None,
@@ -190,15 +187,17 @@ mod tests {
     }
 
     #[test]
-    fn the_wired_options_read_this_processes_registrations() {
+    fn the_wired_options_read_this_processes_foreground_registrations() {
         let dir = std::env::temp_dir().join("wake-wiring-registration");
         let options = wired_wake_options(&dir, Default::default());
-        let pending = options.registration_pending.expect("the pending seam");
-        assert!(options.wait_for_registration.is_some());
+        let holder = options
+            .foreground_holder
+            .expect("the foreground holder seam");
+        assert!(!holder("wake-wiring-registering"));
         let guard = process_registrations().begin("wake-wiring-registering");
-        assert!(pending("wake-wiring-registering"));
+        assert!(holder("wake-wiring-registering"));
         drop(guard);
-        assert!(!pending("wake-wiring-registering"));
+        assert!(!holder("wake-wiring-registering"));
     }
 
     #[test]

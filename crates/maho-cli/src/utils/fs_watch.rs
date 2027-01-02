@@ -13,7 +13,7 @@ pub async fn probe_directory_openable(directory: &Path) -> std::io::Result<()> {
     Ok(())
 }
 pub struct FsWatcher {
-    inner: notify::RecommendedWatcher,
+    inner: maho_core::fs_watch_exit::LeavableWatcher<notify::RecommendedWatcher>,
 }
 pub fn close_watcher(watcher: Option<FsWatcher>) {
     drop(watcher);
@@ -76,7 +76,9 @@ pub fn watch_with_error_handler(
         on_error();
         return None;
     }
-    Some(FsWatcher { inner: watcher })
+    Some(FsWatcher {
+        inner: maho_core::fs_watch_exit::LeavableWatcher::new(watcher),
+    })
 }
 impl FsWatcher {
     pub fn unwatch(&mut self, path: &Path) -> notify::Result<()> {

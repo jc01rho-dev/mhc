@@ -239,7 +239,8 @@ async fn project_skill_server_refuses_references_before_grant_io() {
         base_dir: skill.path().into(),
         scope: Some("project".into()),
         ..Default::default()
-    }]);
+    }])
+    .await;
     let error = maho_ext_mcp::project_skill_policy::prepare_project_skill_server(
         "probe",
         &declarations.servers["probe"],

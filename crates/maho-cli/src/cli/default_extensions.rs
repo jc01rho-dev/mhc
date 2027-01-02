@@ -1680,17 +1680,19 @@ impl Extension for ToolSearch {
     fn register(&self, api: &mut maho_ext_api::ExtensionApi) {
         // Create the ONE shared tool-search service and publish it for the MCP factory, so the
         // tool_search tool, the MCP catalog feed, the native gate and the adapter all read it.
-        let service = Arc::new(tokio::sync::Mutex::new(
-            maho_ext_tool_search::service::ToolSearchService::new(
-                api.runtime.clone(),
-                Arc::new(RuntimeActions(api.runtime.clone())),
-            ),
-        ));
-        maho_ext_tool_search::index::ToolSearchExtension {
+        let service = maho_ext_tool_search::service::ToolSearchService::new(
+            api.runtime.clone(),
+            Arc::new(RuntimeActions(api.runtime.clone())),
+        );
+        let handles = service.registration_handles();
+        let service = Arc::new(tokio::sync::Mutex::new(service));
+        let extension = maho_ext_tool_search::index::ToolSearchExtension {
             actions: Arc::new(RuntimeActions(api.runtime.clone())),
             mcp_native_enabled: self.mcp_native_enabled.clone(),
+        };
+        if let Err(error) = extension.register_with_service(api, service.clone(), handles) {
+            std::panic::panic_any(error);
         }
-        .register_with_service(api, service.clone());
         *self
             .service
             .lock()

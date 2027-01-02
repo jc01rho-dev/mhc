@@ -72,7 +72,9 @@ pub struct CodemodeMemorySettings {
     pub retained_results_mb: f64,
     /// Disk budget (MiB) for settled-cell images spilled under the session artifacts dir; 0 keeps only the count cap.
     pub retained_images_mb: f64,
-    /// Minutes with no cell running or queued before a kernel is closed and restarted on the next cell.
+    /// Minutes with no cell running or queued before a kernel gives its memory back and restarts on the next cell.
+    /// Absent: 30 for a kernel that can tell whether anything is alive in it (JavaScript), never for the others.
+    /// 0: never.
     pub idle_park_minutes: Option<f64>,
 }
 

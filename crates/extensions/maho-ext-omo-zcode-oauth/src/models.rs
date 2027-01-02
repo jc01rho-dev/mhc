@@ -116,6 +116,7 @@ pub fn model_config(id: String, name: String) -> ProviderModelConfig {
         recover_text_tool_calls: None,
         headers: None,
         extra_body: None,
+        release_date: None,
     }
 }
 pub fn parse_catalog(payload: &Value) -> Vec<ProviderModelConfig> {
@@ -208,6 +209,7 @@ pub fn persisted(models: &[ProviderModelConfig]) -> Vec<Model> {
             input_limits: model.input_limits.clone(),
             prompt_cache: model.prompt_cache.clone(),
             supports_assistant_prefill: model.supports_assistant_prefill,
+            release_date: None,
         })
         .collect()
 }

@@ -21,9 +21,9 @@ use omo_config_core::ResolvedSessionWakeSettings;
 
 use super::carrier::{
     AdmitIntake, CancelScheduled, Carrier, CarrierError, CarrierErrorListener, CarrierEvent,
-    CarrierEventListener, CarrierOptions, CarrierWakeOutcome, CwdSwitch, EnsureHost, MemoryFloor,
-    MemoryProbe, RegistrationPending, Schedule, ScheduledRun, Switch, WaitForRegistration,
-    WakeLimit, create_carrier,
+    CarrierEventListener, CarrierOptions, CarrierWakeOutcome, CwdSwitch, EnsureHost,
+    ForegroundHolder, MemoryFloor, MemoryProbe, Schedule, ScheduledRun, Switch, WakeLimit,
+    create_carrier,
 };
 use super::carrier_connection::CarrierConnect;
 use super::consumer_start::{
@@ -64,10 +64,11 @@ pub struct ThreadWakeOptions {
     pub minimum_engine: Option<String>,
     pub chain_count_limit: Option<ChainCountLimit>,
     pub memory_headroom: Option<MemoryProbe>,
-    /// True while this process's foreground session is still publishing its control endpoint.
-    pub registration_pending: Option<RegistrationPending>,
-    /// Returns when a pending foreground registration either succeeds or fails.
-    pub wait_for_registration: Option<WaitForRegistration>,
+    /// True while this process is a standalone terminal whose control endpoint for the durable id is
+    /// registering or registered. The carrier verifies the session's holder records before it leaves such a
+    /// session's wake to its own control-endpoint drain (never opening a host for it). Process-local; only
+    /// this startup race is closed.
+    pub foreground_holder: Option<ForegroundHolder>,
     pub schedule: Option<Schedule>,
     pub on_wake: Option<OnWake>,
 }
@@ -413,8 +414,7 @@ fn start_running(input: ThreadWakeStart) -> Option<Arc<RunningThreadWake>> {
                 .unwrap_or_else(default_memory_headroom),
         ),
         memory_floor: Some(default_memory_floor()),
-        registration_pending: options.registration_pending.clone(),
-        wait_for_registration: options.wait_for_registration.clone(),
+        foreground_holder: options.foreground_holder.clone(),
         schedule: schedule.clone(),
         on_event: Some(on_event),
         on_error: Some(on_error),

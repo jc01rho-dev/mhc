@@ -747,13 +747,15 @@ impl PermissionService {
             maho_ext_api::diagnostic("Permission requester dropped before rejection");
         }
     }
-    pub fn reply(&mut self, input: ReplyInput) {
+    /// Applies a reply to the matching pending request and returns the rules an accepted "Always"
+    /// added to the session; a reply for a request that was already settled adds nothing.
+    pub fn reply(&mut self, input: ReplyInput) -> Ruleset {
         let Some(index) = self
             .pending
             .iter()
             .position(|entry| entry.info.id == input.request_id)
         else {
-            return;
+            return Vec::new();
         };
         let entry = self.pending.remove(index);
         let decision = match input.reply {
@@ -789,21 +791,26 @@ impl PermissionService {
                         index += 1;
                     }
                 }
+                Vec::new()
             }
             Reply::Once => {
                 if entry.sender.send(Ok(())).is_err() {
                     maho_ext_api::diagnostic("Permission requester dropped before approval");
                 }
+                Vec::new()
             }
             Reply::Always => {
+                let mut accepted = Vec::new();
                 for pattern in input.always.as_ref().unwrap_or(&entry.info.always) {
-                    self.approved.borrow_mut().push(Rule {
+                    let rule = Rule {
                         preset: false,
                         narrow_only: false,
                         permission: entry.info.permission.clone(),
                         pattern: pattern.clone(),
                         action: Action::Allow,
-                    });
+                    };
+                    self.approved.borrow_mut().push(rule.clone());
+                    accepted.push(rule);
                 }
                 if entry.sender.send(Ok(())).is_err() {
                     maho_ext_api::diagnostic("Permission requester dropped before approval");
@@ -829,6 +836,7 @@ impl PermissionService {
                         index += 1;
                     }
                 }
+                accepted
             }
         }
     }
@@ -883,6 +891,33 @@ impl PermissionService {
     }
     pub fn get_approved(&self) -> Ruleset {
         self.approved.borrow().clone()
+    }
+    /// This run's answers the store has not taken yet (senpi `getSessionApproved`): a reload carries
+    /// them over and the shutdown append retries them.
+    pub fn session_approved(&self) -> Ruleset {
+        let current = self.approved.borrow();
+        current
+            .get(self.persisted_approved_count.get()..)
+            .unwrap_or_default()
+            .to_vec()
+    }
+    /// These answers are in the project's store now, which every decision re-reads. Their copies here
+    /// go, so that a rule a person removes from the store asks again in the session that gave the
+    /// answer, too (senpi#8870).
+    pub fn answers_stored(&mut self, rules: &[Rule]) {
+        if rules.is_empty() {
+            return;
+        }
+        let persisted = self.persisted_approved_count.get();
+        let mut current = self.approved.borrow_mut();
+        let mut local = current.get(persisted..).unwrap_or_default().to_vec();
+        local.retain(|rule| {
+            !rules.iter().any(|stored| {
+                stored.permission == rule.permission && stored.pattern == rule.pattern
+            })
+        });
+        current.truncate(persisted);
+        current.extend(local);
     }
     /// Takes over the answers the service before this one still holds for the same store; a
     /// re-read of the store leaves them alone and a rule the store already holds is not copied

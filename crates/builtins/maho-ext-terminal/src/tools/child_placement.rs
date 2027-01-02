@@ -72,6 +72,7 @@ pub enum TerminalBackgroundWake {
         id: String,
         exit: Option<PtyExit>,
         output: String,
+        programs_warning: Option<String>,
     },
 }
 
@@ -120,14 +121,24 @@ pub(crate) fn parse_background_wake(value: &Value) -> Option<TerminalBackgroundW
                 id: id.to_owned(),
                 exit,
                 output: output.to_owned(),
+                programs_warning: object
+                    .get("programsWarning")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
             })
         }
         _ => None,
     }
 }
 
-fn exit_view(exit: Option<PtyExit>, output: &str) -> TerminalExitView {
-    TerminalExitView::new(exit, output.to_owned())
+fn exit_view(
+    exit: Option<PtyExit>,
+    output: &str,
+    programs_warning: Option<String>,
+) -> TerminalExitView {
+    let mut view = TerminalExitView::new(exit, output.to_owned());
+    view.programs_warning = programs_warning;
+    view
 }
 
 fn bash_id_of(value: &Value) -> Option<&str> {
@@ -224,6 +235,17 @@ pub fn terminal_child_job(ctx: &TerminalToolContext, kind: &'static str) -> Tool
                         TimeoutAction::Kill => "kill",
                     },
                 });
+                // JSON holds text only. The child inherited the values, so their names are enough.
+                let non_utf8: Vec<Value> = policy
+                    .non_utf8_env()
+                    .into_iter()
+                    .map(|(name, _)| name.into())
+                    .collect();
+                if !non_utf8.is_empty()
+                    && let Some(fields) = args.as_object_mut()
+                {
+                    fields.insert("nonUtf8Env".to_owned(), Value::Array(non_utf8));
+                }
                 if let Some(fields) = args.as_object_mut() {
                     let agent_dir = policy
                         .agent_dir
@@ -283,13 +305,18 @@ fn background_relay(ctx: &TerminalToolContext) -> (Wake, ChildExited) {
                     on_start(&id, &description, started_at_ms, auto_detached);
                 }
             }
-            TerminalBackgroundWake::BackgroundExit { id, exit, output } => {
+            TerminalBackgroundWake::BackgroundExit {
+                id,
+                exit,
+                output,
+                programs_warning,
+            } => {
                 wake_running
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .shift_remove(&id);
                 if let Some(on_exit) = &wake_ctx.on_background_exit {
-                    on_exit(&id, exit_view(exit, &output));
+                    on_exit(&id, exit_view(exit, &output, programs_warning));
                 }
             }
         }
@@ -322,6 +349,7 @@ fn background_relay(ctx: &TerminalToolContext) -> (Wake, ChildExited) {
                         &format!(
                             "The session's tool child (generation {generation}) exited, which ended this session and every process it started."
                         ),
+                        None,
                     ),
                 );
             }
@@ -543,5 +571,24 @@ mod tests {
         assert!(after[1].1.contains("tool child (generation 1) exited"));
         child_exited(1);
         assert_eq!(snapshot(&exits).len(), 2);
+    }
+
+    /// JSON cannot hold the value, so the tool child is told which of its own variables to hand on.
+    #[cfg(unix)]
+    #[test]
+    fn the_child_is_told_the_names_of_the_values_that_are_not_utf8() {
+        if !maho_support::test_env::has_not_utf8_variables(concat!(
+            module_path!(),
+            "::the_child_is_told_the_names_of_the_values_that_are_not_utf8"
+        )) {
+            return;
+        }
+        let job = terminal_child_job(&context(), TERMINAL_CHILD_JOB_KINDS.bash);
+        let args = (job.args)(&json!({ "command": "x" }), "call", None);
+        let names = args["nonUtf8Env"].as_array().expect("names");
+        assert!(names.contains(&json!("DATA")), "{names:?}");
+        assert!(!names.contains(&json!("DB_PASSWORD")), "{names:?}");
+        let parsed = crate::terminal_jobs::parse_args(&args).expect("the child reads them");
+        assert!(parsed.non_utf8_env.iter().any(|name| name == "DATA"));
     }
 }

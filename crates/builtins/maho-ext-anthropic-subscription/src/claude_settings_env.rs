@@ -73,7 +73,7 @@ pub fn resolve_query_settings_env(
     settings: &ProviderSettings,
     host: &BTreeMap<String, String>,
 ) -> Option<BTreeMap<String, String>> {
-    let sources: Vec<String> = match settings
+    let mut sources: Vec<String> = match settings
         .values
         .get("settingSources")
         .and_then(Value::as_array)
@@ -88,6 +88,11 @@ pub fn resolve_query_settings_env(
         }
         None => Vec::new(),
     };
+    // senpi `claude-setting-sources.ts` (`claudeSettingSources`): under `contextFiles.agentDirOnly` the
+    // `user` source (the owner's own Claude config directory) never loads, whoever asked for it.
+    if crate::settings::agent_dir_only(settings) {
+        sources.retain(|source| source != "user");
+    }
     if sources.is_empty() {
         return None;
     }
@@ -243,6 +248,64 @@ mod tests {
         assert_eq!(
             resolve_query_settings_env(project.path(), &explicit_user, &host),
             expected
+        );
+    }
+
+    /// senpi#7774: under `agentDirOnly` the user's Claude settings env never loads, also when the
+    /// explicit list names `user`.
+    #[test]
+    fn agent_dir_only_drops_the_user_claude_settings_env() {
+        let home = tempfile::tempdir().expect("home");
+        let project = tempfile::tempdir().expect("project");
+        write(
+            &home.path().join("settings.json"),
+            &json!({"env":{"USER_ONLY_ENV":"from-user"}}),
+        );
+        write(
+            &project.path().join(".claude/settings.json"),
+            &json!({"env":{"PROJECT_ENV":"from-project"}}),
+        );
+        let host = BTreeMap::from([(
+            "CLAUDE_CONFIG_DIR".to_owned(),
+            home.path().to_string_lossy().into_owned(),
+        )]);
+        let load = |provider: Value| {
+            crate::settings::load(
+                &json!({
+                    "contextFiles": {"agentDirOnly": true},
+                    "anthropicSubscriptionProvider": provider,
+                }),
+                &Value::Null,
+                &BTreeMap::new(),
+            )
+        };
+        let expected = Some(BTreeMap::from([(
+            "PROJECT_ENV".to_owned(),
+            "from-project".to_owned(),
+        )]));
+        assert_eq!(
+            resolve_query_settings_env(
+                project.path(),
+                &load(json!({"systemPromptMode":"preset-append"})),
+                &host
+            ),
+            expected
+        );
+        assert_eq!(
+            resolve_query_settings_env(
+                project.path(),
+                &load(json!({"settingSources":["user","project"]})),
+                &host
+            ),
+            expected
+        );
+        assert_eq!(
+            resolve_query_settings_env(
+                project.path(),
+                &load(json!({"settingSources":["user"]})),
+                &host
+            ),
+            None
         );
     }
 }

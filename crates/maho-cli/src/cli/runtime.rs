@@ -1,4 +1,8 @@
-use super::{args::Args, startup};
+use super::{
+    args::Args,
+    quit_signals::{Quit, QuitSignals},
+    startup,
+};
 use maho_core::{project_trust::AppMode, session_manager::SessionManager};
 use std::{io::IsTerminal, sync::Arc};
 
@@ -1190,6 +1194,7 @@ pub async fn run(mut parsed: Args, resume_token: Option<String>) -> Result<(), S
         };
         start_usage_polling(&agent_dir, report);
     }
+    let mut interactive_quit = None;
     let run = async {
         // `--print-prompt-sizes` is a report-and-exit flag: it composes the prompt with extensions
         // bound in sizes-only mode and prints a JSON measurement, never opening a turn. It is handled
@@ -1361,38 +1366,34 @@ pub async fn run(mut parsed: Args, resume_token: Option<String>) -> Result<(), S
                     model_fallback_message.clone(),
                     startup_benchmark,
                     resume_token,
+                    &mut interactive_quit,
                 )
                 .await
             }
         }
     };
     // senpi print-mode.ts:55-73 / rpc-mode.ts:150-162: SIGTERM/SIGHUP in print, json and RPC mode
-    // kill tracked detached children, run `session_shutdown` and dispose, then exit 143/129.
+    // kill tracked detached children, run `session_shutdown` and dispose, then exit 143/129. On
+    // Windows the console events do.
     // RPC mode owns its SIGTERM/SIGHUP handling inside `run_rpc_mode` (connection release first) and
     // returns 143/129 as its exit code.
-    #[cfg(unix)]
-    let (result, signal_code) = if matches!(mode, AppMode::Interactive | AppMode::Rpc) {
+    let (result, signal) = if matches!(mode, AppMode::Interactive | AppMode::Rpc) {
         (run.await, None)
     } else {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut terminate = signal(SignalKind::terminate()).map_err(|error| error.to_string())?;
-        let mut hangup = signal(SignalKind::hangup()).map_err(|error| error.to_string())?;
-        let mut interrupt = signal(SignalKind::interrupt()).map_err(|error| error.to_string())?;
+        let mut signals = QuitSignals::listen()?;
         tokio::select! {
             result = run => (result, None),
-            _ = terminate.recv() => (Ok(143), Some(143)),
-            _ = hangup.recv() => (Ok(129), Some(129)),
-            _ = interrupt.recv() => (Ok(130), Some(130)),
+            signal = signals.recv() => (Ok(signal.exit_code()), Some(signal)),
         }
     };
-    #[cfg(not(unix))]
-    let (result, signal_code): (Result<i32, String>, Option<i32>) = (run.await, None);
-    #[cfg(unix)]
-    {
-        if signal_code.is_some() {
-            crate::utils::shell::kill_tracked_detached_children();
+    let quit = match signal {
+        Some(signal) => {
+            let quit = Quit::new(signal);
+            quit.end_tracked_children().await;
+            Some(quit)
         }
-    }
+        None => interactive_quit,
+    };
     // senpi `runtime.dispose({ processExit: true })`: the process exits right after, so quit-time handlers
     // share the total quit budget. That budget bounds the handlers, not the teardown waits around
     // them, so the cleanup as a whole is bounded too: the terminal is already restored and the
@@ -1402,6 +1403,10 @@ pub async fn run(mut parsed: Args, resume_token: Option<String>) -> Result<(), S
         .unwrap_or(maho_core::settings_manager::DEFAULT_SESSION_SHUTDOWN_QUIT_BUDGET_MS);
     let quit_cleanup_cap =
         std::time::Duration::from_millis(quit_budget_ms).saturating_add(QUIT_TEARDOWN_GRACE);
+    let quit_cleanup_cap = quit.map_or(quit_cleanup_cap, |quit| quit.at_most(quit_cleanup_cap));
+    // senpi `leaveWatchesToProcessExit` (senpi deb548609): the process exits right after this cleanup,
+    // so the exit ends every file watch at once instead of closing each one first.
+    maho_core::fs_watch_exit::leave_watches_to_process_exit();
     let quit_cleanup = async {
         // senpi `dispose({ processExit: true, endActiveRun: true })` (interactive-mode.ts): a person's quit ends the
         // active run within the same quit budget the handlers share, and a quit that outlives it persists the message
@@ -1432,8 +1437,18 @@ pub async fn run(mut parsed: Args, resume_token: Option<String>) -> Result<(), S
     // omo `process.once("exit", killChild)`: a memory catalog probe never outlives the host.
     #[cfg(feature = "omo")]
     maho_omo_memory::worker::model_preflight::kill_catalog_probes_at_exit();
-    if let Some(code) = signal_code {
-        std::process::exit(code);
+    if let Some(signal) = signal {
+        std::process::exit(signal.exit_code());
+    }
+    if quit.is_some_and(|quit| quit.has_deadline()) {
+        // The console is closing: nobody reads an error there, and the runtime's shutdown would wait
+        // for blocking work longer than Windows does.
+        if let Err(error) = &result {
+            maho_core::hidden_stdout_log::append_debug_note(&format!(
+                "the session ended with an error while the console closed: {error}"
+            ));
+        }
+        std::process::exit(i32::from(result.is_err()));
     }
     let exit_code = result?;
     if exit_code != 0 {

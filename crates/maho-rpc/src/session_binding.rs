@@ -116,6 +116,7 @@ pub fn session_event_record(
         E::Agent(maho_ext_api::AgentEvent::MessageUpdate {
             message,
             assistant_message_event,
+            ..
         }) => {
             let mut assistant = serde_json::to_value(assistant_message_event)?;
             without_repeated_partial(&mut assistant);
@@ -1138,6 +1139,7 @@ mod tests {
                 maho_ext_api::AgentEvent::MessageUpdate {
                     message: message.clone(),
                     assistant_message_event: event,
+                    response_id: None,
                 },
             ))
             .expect("record");
@@ -1155,6 +1157,7 @@ mod tests {
                     delta: "{".into(),
                     partial: partial.clone(),
                 },
+                response_id: None,
             },
         ))
         .expect("record");

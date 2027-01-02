@@ -30,7 +30,7 @@ use crate::lockfile_policy::{
     CredentialStoreBusyError, FILE_STORAGE_LOCK_RETRY_BUDGET_MS, FILE_STORAGE_SYNC_LOCK_BUDGET_MS,
     acquire_lock_async, acquire_lock_sync,
 };
-use crate::paths::{get_file_content_revision, normalize_path};
+use crate::paths::{content_revision, get_file_content_revision, normalize_path};
 use crate::resolve_config_value::{is_command_config_value, resolve_config_value};
 use crate::text::strip_bom;
 
@@ -761,6 +761,14 @@ fn provider_key_spellings(provider_id: &str) -> Vec<String> {
     keys
 }
 
+/// The key a provider's credential is stored under: canonical first, then legacy spellings
+/// (senpi `storedProviderKey`).
+fn stored_provider_key(data: &AuthStorageData, provider_id: &str) -> Option<String> {
+    provider_key_spellings(provider_id)
+        .into_iter()
+        .find(|key| data.contains_key(key))
+}
+
 /// Removes every stored spelling of a provider, so a legacy copy can neither survive a sign-out
 /// nor reappear once the canonical entry is gone (senpi#6644).
 fn remove_provider_keys(data: &mut AuthStorageData, provider_id: &str) {
@@ -883,6 +891,7 @@ fn signed_out_duplicate(credential: &Value, accounts: Option<&[String]>) -> Opti
 fn clear_shadowed_provider_keys(
     data: &mut AuthStorageData,
     provider_id: &str,
+    key: &str,
     current: Option<&Value>,
     next: &Value,
 ) {
@@ -896,7 +905,7 @@ fn clear_shadowed_provider_keys(
         Some(signed_out)
     };
     for spelling in provider_key_spellings(provider_id) {
-        if spelling == provider_id {
+        if spelling == key {
             continue;
         }
         let Some(shadow) = data.get(&spelling).cloned() else {
@@ -1148,6 +1157,15 @@ impl ReadOnlyAuthStorage {
 
 type RefreshLocks = std::sync::Mutex<HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>>;
 
+/// What the in-memory snapshot was last loaded from (senpi#6511). `Unloaded` also stands for a
+/// failed load, so the next reader tries again; `Loaded(None)` is a store loaded with no auth.json
+/// present, which is a settled state rather than a reason to reload every time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ReadRevision {
+    Unloaded,
+    Loaded(Option<String>),
+}
+
 pub struct AuthStorage {
     storage: AuthStorageBackend,
     auth_path: Option<String>,
@@ -1159,6 +1177,11 @@ pub struct AuthStorage {
     seen_notices: crate::auth_notices::SeenCredentialNotices,
     taken_notices: std::sync::Mutex<std::collections::HashSet<String>>,
     replacements: std::sync::Mutex<HashMap<String, CredentialReplacement>>,
+    /// The auth.json content revision the in-memory snapshot was last read from (senpi#6511).
+    read_revision: std::sync::Mutex<ReadRevision>,
+    /// Serializes loads so `data` and `read_revision` move together, and an older load can never
+    /// overwrite a newer snapshot after a newer revision was recorded.
+    load_lock: std::sync::Mutex<()>,
     pub(crate) account_mutation: tokio::sync::Mutex<()>,
     refresh_locks: RefreshLocks,
 }
@@ -1171,7 +1194,7 @@ enum AuthStorageBackend {
 impl AuthStorage {
     pub fn create(auth_path: &str) -> Self {
         let normalized = normalize_path(auth_path, &crate::paths::PathInputOptions::default());
-        let mut storage = Self {
+        let storage = Self {
             storage: AuthStorageBackend::File(FileAuthStorageBackend::new(&normalized)),
             seen_notices: crate::auth_notices::SeenCredentialNotices::new(Some(
                 Path::new(&normalized)
@@ -1187,6 +1210,8 @@ impl AuthStorage {
             notices: std::sync::Mutex::new(Vec::new()),
             taken_notices: std::sync::Mutex::new(std::collections::HashSet::new()),
             replacements: std::sync::Mutex::new(HashMap::new()),
+            read_revision: std::sync::Mutex::new(ReadRevision::Unloaded),
+            load_lock: std::sync::Mutex::new(()),
             account_mutation: tokio::sync::Mutex::new(()),
             refresh_locks: std::sync::Mutex::new(HashMap::new()),
         };
@@ -1213,7 +1238,7 @@ impl AuthStorage {
     pub fn in_memory(data: AuthStorageData) -> Self {
         let backend = InMemoryAuthStorageBackend::default();
         let _ = backend.with_lock(|_| Ok(((), Some(serialize_auth_data(&data)))));
-        let mut storage = Self {
+        let storage = Self {
             storage: AuthStorageBackend::InMemory(backend),
             seen_notices: crate::auth_notices::SeenCredentialNotices::new(None),
             auth_path: None,
@@ -1224,6 +1249,8 @@ impl AuthStorage {
             notices: std::sync::Mutex::new(Vec::new()),
             taken_notices: std::sync::Mutex::new(std::collections::HashSet::new()),
             replacements: std::sync::Mutex::new(HashMap::new()),
+            read_revision: std::sync::Mutex::new(ReadRevision::Unloaded),
+            load_lock: std::sync::Mutex::new(()),
             account_mutation: tokio::sync::Mutex::new(()),
             refresh_locks: std::sync::Mutex::new(HashMap::new()),
         };
@@ -1399,31 +1426,40 @@ impl AuthStorage {
 
     /// A load writes nothing back; a `linked_signin` refusal is recorded but never overwrites the parsed
     /// snapshot. senpi#7815.
-    pub fn reload(&mut self) {
+    pub fn reload(&self) {
+        let _load = self
+            .load_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let linked = self.refuse_linked().is_err();
         let mut skipped = None;
-        let result: Result<(AuthStorageData, bool, bool), String> = match &self.storage {
-            AuthStorageBackend::File(backend) => backend.with_lock(|current| {
-                let (data, repaired, migrated, moved_skip) = Self::parse_storage_load(current)?;
-                skipped = moved_skip;
-                if migrated && !linked {
-                    backup_auth_file(self.auth_path.as_deref(), current);
-                }
-                if (repaired || migrated) && !linked {
-                    Ok((
-                        (data.clone(), repaired, migrated),
-                        Some(serialize_auth_data(&data)),
-                    ))
-                } else {
-                    Ok(((data, repaired, migrated), None))
-                }
-            }),
-            AuthStorageBackend::InMemory(backend) => backend.with_lock(|current| {
-                let (data, repaired, migrated, moved_skip) = Self::parse_storage_load(current)?;
-                skipped = moved_skip;
-                Ok(((data, repaired, migrated), None))
-            }),
-        };
+        let result: Result<(AuthStorageData, bool, bool, ReadRevision), String> =
+            match &self.storage {
+                AuthStorageBackend::File(backend) => backend.with_lock(|current| {
+                    // The revision is computed from the bytes this load actually read (or the
+                    // serialized bytes it writes back) under the store's lock, so it can never name
+                    // content newer than the snapshot.
+                    let (data, repaired, migrated, moved_skip) = Self::parse_storage_load(current)?;
+                    skipped = moved_skip;
+                    if migrated && !linked {
+                        backup_auth_file(self.auth_path.as_deref(), current);
+                    }
+                    if (repaired || migrated) && !linked {
+                        let serialized = serialize_auth_data(&data);
+                        let revision = ReadRevision::Loaded(Some(content_revision(&serialized)));
+                        Ok(((data, repaired, migrated, revision), Some(serialized)))
+                    } else {
+                        let revision = ReadRevision::Loaded(current.map(content_revision));
+                        Ok(((data, repaired, migrated, revision), None))
+                    }
+                }),
+                AuthStorageBackend::InMemory(backend) => backend.with_lock(|current| {
+                    let revision = ReadRevision::Loaded(current.map(content_revision));
+                    let (data, repaired, migrated, moved_skip) = Self::parse_storage_load(current)?;
+                    skipped = moved_skip;
+                    Ok(((data, repaired, migrated, revision), None))
+                }),
+            };
         if let Some(reason) = skipped {
             let message = format!(
                 "A Claude login in auth.json was left unchanged because {reason}. Claude logins from the old sign-in are no longer used; sign in again with Claude: run /login anthropic-subscription."
@@ -1437,12 +1473,19 @@ impl AuthStorage {
             }
         }
         match result {
-            Ok((data, _, _)) => {
+            Ok((data, _, _, revision)) => {
                 *Self::lock_set(&self.notices) = unused_login_notices(&data);
-                *self
+                // `data` lands before `read_revision`, under the same load lock, so a reader that
+                // sees the new revision always sees the snapshot it names.
+                let mut cached = self
                     .data
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = data;
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *cached = data;
+                *self
+                    .read_revision
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = revision;
             }
             Err(error) => self
                 .errors
@@ -1450,6 +1493,25 @@ impl AuthStorage {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(error),
         }
+    }
+
+    /// senpi `readLatestData` (senpi#6511): loads auth.json again when another process saved a new
+    /// one since this store last read it, so a sign-in saved or removed elsewhere is what this
+    /// store answers.
+    pub fn read_latest(&self) {
+        let Some(path) = self.auth_path.as_deref() else {
+            return;
+        };
+        let revision = get_file_content_revision(path);
+        let known = self
+            .read_revision
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if known == ReadRevision::Loaded(revision) {
+            return;
+        }
+        self.reload();
     }
 
     pub fn set_runtime_api_key(&self, provider: &str, api_key: &str) {
@@ -1613,7 +1675,13 @@ impl AuthStorage {
                     let previous = read_by_provider_id(&data, provider_id);
                     replacement =
                         self.note_replacement(provider_id, data.get(provider_id), value, current);
-                    clear_shadowed_provider_keys(&mut data, provider_id, previous.as_ref(), value);
+                    clear_shadowed_provider_keys(
+                        &mut data,
+                        provider_id,
+                        provider_id,
+                        previous.as_ref(),
+                        value,
+                    );
                     data.insert(provider_id.to_owned(), value.clone());
                 }
                 None => {
@@ -1655,15 +1723,20 @@ impl AuthStorage {
         type Applied = ((AuthStorageData, bool), Option<String>);
         let apply = |current: Option<&str>| -> Result<Applied, String> {
             let (mut data, _, _) = Self::parse_storage_content(current)?;
+            // The stored sign-in may live under a legacy spelling (senpi#6644): compare there, and a
+            // match removes every spelling so no readable copy survives the sign-out.
+            let Some(key) = stored_provider_key(&data, provider_id) else {
+                return Ok(((data, false), None));
+            };
             if data
-                .get(provider_id)
+                .get(&key)
                 .and_then(|credential| credential.get("loginId"))
                 .and_then(Value::as_str)
                 != Some(login_id)
             {
                 return Ok(((data, false), None));
             }
-            data.remove(provider_id);
+            remove_provider_keys(&mut data, provider_id);
             let serialized = serialize_auth_data(&data);
             Ok(((data, true), Some(serialized)))
         };
@@ -1854,7 +1927,12 @@ impl AuthStorage {
                 backend
                     .with_lock_async(async move |current| {
                         let (mut data, _, _) = Self::parse_storage_content(current)?;
-                        let existing = read_by_provider_id(&data, provider_id);
+                        // The write acts on the credential as reads find it and is written back under
+                        // the key it was found under, so the load seam's key migration stays the only
+                        // place a legacy key moves (senpi#6644).
+                        let key = stored_provider_key(&data, provider_id)
+                            .unwrap_or_else(|| provider_id.to_owned());
+                        let existing = data.get(&key).cloned();
                         let Some(next) = f(existing.clone()).await? else {
                             if delete_on_none {
                                 remove_provider_keys(&mut data, provider_id);
@@ -1867,10 +1945,11 @@ impl AuthStorage {
                         clear_shadowed_provider_keys(
                             &mut data,
                             provider_id,
+                            &key,
                             existing.as_ref(),
                             &next,
                         );
-                        data.insert(provider_id.to_owned(), next.clone());
+                        data.insert(key, next.clone());
                         let serialized = serialize_auth_data(&data);
                         Ok(((data, Some(next)), Some(serialized)))
                     })
@@ -1881,7 +1960,9 @@ impl AuthStorage {
                 match Self::parse_storage_content(content.as_deref()) {
                     Err(error) => Err(error),
                     Ok((mut data, _, _)) => {
-                        let existing = read_by_provider_id(&data, provider_id);
+                        let key = stored_provider_key(&data, provider_id)
+                            .unwrap_or_else(|| provider_id.to_owned());
+                        let existing = data.get(&key).cloned();
                         match f(existing.clone()).await {
                             Err(error) => Err(error),
                             Ok(None) if delete_on_none => {
@@ -1902,10 +1983,11 @@ impl AuthStorage {
                                 clear_shadowed_provider_keys(
                                     &mut data,
                                     provider_id,
+                                    &key,
                                     existing.as_ref(),
                                     &next,
                                 );
-                                data.insert(provider_id.to_owned(), next.clone());
+                                data.insert(key, next.clone());
                                 let serialized = serialize_auth_data(&data);
                                 backend
                                     .with_lock(|_| Ok(((), Some(serialized))))
@@ -1960,10 +2042,18 @@ impl AuthStorage {
     }
 
     /// Records the file revision the in-memory snapshot was read from.
+    /// The content revision of auth.json this store last loaded, so a caller that just called
+    /// `read_latest()` records the revision of the snapshot it actually holds (senpi#6511).
     pub fn revision(&self) -> Option<String> {
-        self.auth_path
-            .as_deref()
-            .and_then(get_file_content_revision)
+        match self
+            .read_revision
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            ReadRevision::Loaded(revision) => revision,
+            ReadRevision::Unloaded => None,
+        }
     }
 
     pub fn register_oauth_provider(&self, provider_id: &str, oauth: Arc<dyn OAuthAuth>) {
@@ -2394,7 +2484,13 @@ mod tests {
 
         // When: one account is signed out.
         let current = data["chatgpt-subscription"].clone();
-        clear_shadowed_provider_keys(&mut data, "chatgpt-subscription", Some(&current), &next);
+        clear_shadowed_provider_keys(
+            &mut data,
+            "chatgpt-subscription",
+            "chatgpt-subscription",
+            Some(&current),
+            &next,
+        );
 
         // Then: the same account is signed out under the legacy id and no token survives for it,
         // while the sibling account and the provider itself stay signed in.
@@ -2412,7 +2508,13 @@ mod tests {
             {"name": "personal", "access": "", "refresh": "", "signedOut": true}
         ]});
         let current = data["chatgpt-subscription"].clone();
-        clear_shadowed_provider_keys(&mut data, "chatgpt-subscription", Some(&current), &full);
+        clear_shadowed_provider_keys(
+            &mut data,
+            "chatgpt-subscription",
+            "chatgpt-subscription",
+            Some(&current),
+            &full,
+        );
 
         // Then: the whole duplicate is signed out, flat fields and every account.
         let shadow = &data["openai-codex"];
@@ -3290,6 +3392,142 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err, "Unknown OAuth provider: unknown-provider-xyz");
+    }
+
+    #[test]
+    fn delete_login_removes_a_credential_stored_only_under_the_legacy_id() {
+        // senpi#6644: the conditional delete compares and removes the spelling reads find.
+        let mut data = AuthStorageData::new();
+        data.insert(
+            "openai-codex".to_owned(),
+            json!({"type":"api_key","key":"legacy","loginId":"login-1"}),
+        );
+        let storage = AuthStorage::in_memory(data);
+
+        assert!(
+            storage
+                .delete_login("chatgpt-subscription", "login-1")
+                .expect("delete")
+        );
+        let raw = storage
+            .data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(raw.get("openai-codex").is_none());
+        assert!(raw.get("chatgpt-subscription").is_none());
+    }
+
+    #[test]
+    fn delete_login_removes_both_spellings_when_canonical_and_legacy_coexist() {
+        let mut data = AuthStorageData::new();
+        data.insert(
+            "chatgpt-subscription".to_owned(),
+            json!({"type":"api_key","key":"canonical","loginId":"login-1"}),
+        );
+        data.insert(
+            "openai-codex".to_owned(),
+            json!({"type":"api_key","key":"legacy","loginId":"login-1"}),
+        );
+        let storage = AuthStorage::in_memory(data);
+
+        assert!(
+            storage
+                .delete_login("chatgpt-subscription", "login-1")
+                .expect("delete")
+        );
+        let raw = storage
+            .data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(raw.get("chatgpt-subscription").is_none());
+        assert!(raw.get("openai-codex").is_none());
+    }
+
+    #[test]
+    fn read_latest_skips_an_unchanged_file_and_loads_a_deleted_one() {
+        // senpi#6511: a store whose file did not change keeps its snapshot; a removed file is
+        // reloaded so the signed-out credentials stop being answered.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("auth.json");
+        std::fs::write(&path, json!({"openai": api_key("first")}).to_string()).expect("auth");
+        let storage = AuthStorage::create(&path.to_string_lossy());
+        assert!(storage.get("openai").is_some());
+        assert_eq!(
+            *storage
+                .read_revision
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            ReadRevision::Loaded(Some(content_revision(
+                &std::fs::read_to_string(&path).expect("read")
+            )))
+        );
+
+        // Same revision: read_latest leaves the in-memory snapshot alone (a sentinel survives).
+        storage
+            .data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert("sentinel".to_owned(), api_key("kept"));
+        storage.read_latest();
+        assert!(storage.get("sentinel").is_some());
+
+        // Removed file: the next read drops the credential it carried.
+        std::fs::remove_file(&path).expect("remove auth");
+        storage.read_latest();
+        assert!(storage.get("openai").is_none());
+        assert!(storage.get("sentinel").is_none());
+    }
+
+    #[test]
+    fn read_latest_retries_after_a_failed_load() {
+        // senpi#6511: a load that failed leaves no revision recorded, so the next reader tries
+        // again once the file is readable.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("auth.json");
+        std::fs::create_dir(&path).expect("unreadable auth path");
+        let storage = AuthStorage::create(&path.to_string_lossy());
+        assert!(storage.get("openai").is_none());
+        assert_eq!(
+            *storage
+                .read_revision
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            ReadRevision::Unloaded
+        );
+
+        std::fs::remove_dir(&path).expect("clear unreadable path");
+        std::fs::write(&path, json!({"openai": api_key("recovered")}).to_string()).expect("auth");
+        storage.read_latest();
+        assert_eq!(storage.get("openai"), Some(api_key("recovered")));
+    }
+
+    #[tokio::test]
+    async fn modify_acts_on_a_credential_stored_only_under_the_legacy_id_and_keeps_it_under_that_key()
+     {
+        // Given: a legacy-keyed entry the load seam's key migration leaves alone (it is not an
+        // object), written behind the load like an older build leaves it.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("auth.json");
+        std::fs::write(&path, json!({"openai-codex": "legacy-value"}).to_string())
+            .expect("auth.json");
+        let storage = AuthStorage::create(&path.to_string_lossy());
+
+        // When: the write acts on the provider.
+        let next = storage
+            .modify_credential("chatgpt-subscription", |current| async move {
+                assert_eq!(current, Some(json!("legacy-value")));
+                Ok(Some(api_key("rotated")))
+            })
+            .await
+            .expect("modify");
+
+        // Then: it is written back under the key it was found under, as the closure saw it.
+        assert_eq!(next, Some(api_key("rotated")));
+        let stored: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read auth.json"))
+                .expect("json");
+        assert!(stored.get("chatgpt-subscription").is_none());
+        assert_eq!(stored.get("openai-codex"), Some(&api_key("rotated")));
     }
 
     #[test]

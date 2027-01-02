@@ -149,6 +149,9 @@ pub(crate) fn process_table() -> Result<Vec<(u32, u32)>, String> {
 /// `None` when every process found in the tree was ended; otherwise the first step that failed and
 /// why, because programs the root started may then still be running (senpi#9454, senpi#9474).
 ///
+/// `refused` carries the pid and creation time of what refused from one try to the next (mhc
+/// 184efaadc): its parents ended with the first try, so the process table no longer leads to it.
+///
 /// A forced stop signals the owned child before any CIM query: the identity lookup and the process
 /// listing can take seconds, and a caller's forced grace may expire with the child never signalled.
 /// Descendant cleanup is anchored on the root's recorded creation time, so it still runs after the
@@ -156,13 +159,44 @@ pub(crate) fn process_table() -> Result<Vec<(u32, u32)>, String> {
 ///
 /// A process counts as a child only if it was created no earlier than its parent, so a stale
 /// parent pid that now names a reused process never pulls an unrelated process into the tree.
-pub fn terminate_process_tree(root: u32) -> Option<String> {
-    let root = match Process::open(root) {
-        Ok(root) => root,
-        Err(reason) => return Some(reason),
-    };
-    let mut doubt = root.terminate().err();
-    let mut tree = vec![root];
+pub fn terminate_process_tree(root: u32, refused: &mut Vec<(u32, u64)>) -> Option<String> {
+    walk(root, refused, &Process::terminate)
+}
+
+fn walk(
+    root: u32,
+    refused: &mut Vec<(u32, u64)>,
+    terminate: &dyn Fn(&Process) -> Result<(), String>,
+) -> Option<String> {
+    let mut doubt = None;
+    let mut tree: Vec<Process> = Vec::new();
+    let earlier = std::mem::take(refused);
+    match Process::open(root) {
+        Ok(process) => {
+            if let Err(reason) = terminate(&process) {
+                refused.push((process.pid, process.created));
+                doubt = Some(reason);
+            }
+            tree.push(process);
+        }
+        Err(reason) => doubt = Some(reason),
+    }
+    for (pid, created) in earlier {
+        if pid == root {
+            continue;
+        }
+        let Ok(process) = Process::open(pid) else {
+            continue;
+        };
+        if process.created != created {
+            continue;
+        }
+        if let Err(reason) = terminate(&process) {
+            refused.push((pid, created));
+            doubt = doubt.take().or(Some(reason));
+        }
+        tree.push(process);
+    }
     for _ in 0..MAX_PASSES {
         let table = match process_table() {
             Ok(table) => table,
@@ -179,7 +213,10 @@ pub fn terminate_process_tree(root: u32) -> Option<String> {
             let parent_created = parent.created;
             let failure = match Process::open(pid) {
                 Ok(child) if child.created >= parent_created => {
-                    let failure = child.terminate().err();
+                    let failure = terminate(&child).err();
+                    if failure.is_some() {
+                        refused.push((pid, child.created));
+                    }
                     adopted.push(child);
                     failure
                 }
@@ -195,4 +232,77 @@ pub fn terminate_process_tree(root: u32) -> Option<String> {
         tree.extend(adopted);
     }
     doubt.or_else(|| Some("programs kept starting faster than they were ended".to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    fn child_of(parent: u32) -> (u32, Process) {
+        let pid = process_table()
+            .expect("the process table")
+            .into_iter()
+            .find_map(|(pid, candidate)| (candidate == parent).then_some(pid))
+            .expect("a child");
+        (pid, Process::open(pid).expect("a running child"))
+    }
+
+    fn ended(process: &Process) -> bool {
+        // SAFETY: `handle` is an open process handle with SYNCHRONIZE access.
+        unsafe { WaitForSingleObject(process.handle, 20_000) == WAIT_OBJECT_0 }
+    }
+
+    fn exited(process: &Process) -> bool {
+        // SAFETY: `handle` is an open process handle with SYNCHRONIZE access; the call does not wait.
+        unsafe { WaitForSingleObject(process.handle, 0) == WAIT_OBJECT_0 }
+    }
+
+    /// The parents of what refused end with the first try, which left the next one nothing to find:
+    /// it reported success while the process ran on (mhc 184efaadc).
+    #[test]
+    fn what_refused_is_tried_again_after_its_parents_ended() {
+        let mut root = Command::new("cmd.exe")
+            .args([
+                "/d",
+                "/c",
+                "cmd.exe",
+                "/d",
+                "/c",
+                "ping",
+                "-n",
+                "120",
+                "127.0.0.1",
+            ])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut output = root.stdout.take().expect("the output");
+        output.read_exact(&mut [0; 16]).unwrap();
+        let (shell_pid, shell) = child_of(root.id());
+        let (_, ping) = child_of(shell_pid);
+        let refusing = |process: &Process| {
+            if process.pid == ping.pid {
+                return Err("ending the process was refused".to_owned());
+            }
+            process.terminate()
+        };
+        let mut refused = Vec::new();
+
+        let first = walk(root.id(), &mut refused, &refusing);
+        assert!(ended(&shell), "the shell outlived the kill");
+        let second = walk(root.id(), &mut refused, &refusing);
+        let ran_on = !exited(&ping);
+        let third = terminate_process_tree(root.id(), &mut refused);
+        let ping_ended = ended(&ping);
+        ping.terminate().unwrap();
+        root.wait().unwrap();
+
+        assert!(first.is_some());
+        assert!(second.is_some(), "a second refusal went unnoticed");
+        assert!(ran_on);
+        assert!(third.is_none());
+        assert!(ping_ended, "ping outlived the kill that nothing refused");
+    }
 }

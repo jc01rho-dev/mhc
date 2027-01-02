@@ -27,6 +27,7 @@ pub struct HostSessionWait {
 }
 
 /// What a forwarded event means to the wait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Signal {
     Terminal(&'static str),
     Settled,
@@ -75,10 +76,13 @@ pub async fn wait_for_host_session(
 ) -> Result<HostOutcome, RpcClientError> {
     let started = Instant::now();
     let deadline = tokio::time::Instant::now() + Duration::from_millis(request.timeout_ms);
-    let (events, mut received) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let until = request.until;
+    let (events, mut received) = tokio::sync::mpsc::unbounded_channel::<Signal>();
     // Subscribe BEFORE the snapshot, including when settlement arrives with that reply.
     let _subscription = client.on_event(std::sync::Arc::new(move |event: &Value| {
-        let _waiter_gone = events.send(event.clone());
+        if let Some(signal) = classify(event, until) {
+            let _waiter_gone = events.send(signal);
+        }
     }));
     let finish = |outcome: &str, state: Option<&Value>| HostOutcome {
         exit_code: HOST_EXIT_OK,
@@ -114,7 +118,7 @@ pub async fn wait_for_host_session(
 async fn wait_events(
     client: &RpcClient,
     request: HostSessionWait,
-    received: &mut tokio::sync::mpsc::UnboundedReceiver<Value>,
+    received: &mut tokio::sync::mpsc::UnboundedReceiver<Signal>,
     finish: &impl Fn(&str, Option<&Value>) -> HostOutcome,
 ) -> Result<HostOutcome, RpcClientError> {
     let mut observed = false;
@@ -132,13 +136,12 @@ async fn wait_events(
             event = received.recv() => {
                 // The sender lives in this wait's own subscription; a closed channel means the
                 // client dropped its listeners with the transport.
-                let Some(event) = event else {
+                let Some(signal) = event else {
                     return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "RPC transport is gone").into());
                 };
-                match classify(&event, request.until) {
-                    None => {}
-                    Some(Signal::Terminal(kind)) => return Ok(finish(kind, state.as_ref())),
-                    Some(Signal::Settled) => {
+                match signal {
+                    Signal::Terminal(kind) => return Ok(finish(kind, state.as_ref())),
+                    Signal::Settled => {
                         observed = true;
                         snapshots.push(snapshot(false));
                     }

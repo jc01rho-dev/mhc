@@ -325,8 +325,12 @@ impl RpcChildHandle {
             task_id: options.task_id.clone(),
             store: options.input_store,
             send: Arc::new(move |command: &IdentifiedInput| {
-                write_command(send_client.as_ref(), command.wire(), command.kind.wire())
-                    .map_err(input_write_error)
+                write_command(
+                    send_client.as_ref(),
+                    input_wire(command),
+                    command.kind.wire(),
+                )
+                .map_err(input_write_error)
             }),
             read: Some(Arc::new(move |ids: &[String]| {
                 read_stdio_admissions(read_client.as_ref(), ids)
@@ -453,7 +457,7 @@ impl RpcChildHandle {
             .send_with(command, |identified| {
                 write_command(
                     self.client.as_ref(),
-                    identified.wire(),
+                    input_wire(identified),
                     identified.kind.wire(),
                 )
                 .map_err(|error| {
@@ -552,7 +556,12 @@ impl RpcChildHandle {
         text: &str,
         client_message_id: Option<&str>,
     ) -> Result<(), RpcClientError> {
-        self.begin_turn();
+        // Steering an idle session starts a new run. Once the turn settled, its outcome stays until
+        // that run's agent_start, which is what tells the manager to reopen the finished record.
+        let settled = self.shared.lock().turn_outcome.is_some();
+        if !settled {
+            self.begin_turn();
+        }
         match self.send_input(InputCommandType::Steer, text, None, client_message_id) {
             Err(error) if is_busy_child_rejection(&error) => {
                 self.deliver_prompt(text, true, client_message_id)
@@ -959,6 +968,15 @@ impl ManagedChildHandle for RpcChildHandle {
         state.aborted_by_user = true;
         self.shared.cancel_held(&mut state);
     }
+}
+
+/// The wire command of an input. A `steer` to a child that runs no turn starts one (omo fa3820adfe).
+fn input_wire(input: &IdentifiedInput) -> Value {
+    let mut wire = input.wire();
+    if wire["type"] == "steer" {
+        wire["whenIdle"] = json!("start");
+    }
+    wire
 }
 
 /// `writeCommand` + `assertOk`: the refused response's typed fields travel with the error.

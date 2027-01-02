@@ -450,20 +450,14 @@ pub async fn read_process_start_time(pid: u32) -> Option<String> {
 
 #[cfg(windows)]
 pub async fn read_process_start_time(pid: u32) -> Option<String> {
-    let command = format!(
-        "$process = Get-CimInstance Win32_Process -Filter \"ProcessId={pid}\" -ErrorAction Stop; if ($null -eq $process) {{ Write-Output '__SENPI_ABSENT__'; exit 0 }}; $process.CreationDate.ToFileTimeUtc().ToString(\"D\", [Globalization.CultureInfo]::InvariantCulture)"
-    );
-    let output = tokio::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &command])
-        .kill_on_drop(true)
-        .output();
-    let output = tokio::time::timeout(Duration::from_secs(1), output)
-        .await
-        .ok()?
-        .ok()?;
-    let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    (output.status.success() && !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()))
-        .then_some(text)
+    // In process, never a PowerShell/CIM probe: PATH may lack PowerShell (senpi#9446),
+    // Get-CimInstance took 22 to 37 s on Windows arm64 (senpi#9446), and the probe token keeps the
+    // whole-microsecond FILETIME text older records hold (senpi#3070).
+    match maho_support::process_probe::probe(pid) {
+        maho_support::process_probe::ProcessProbe::Alive { start, .. } => start,
+        maho_support::process_probe::ProcessProbe::Dead
+        | maho_support::process_probe::ProcessProbe::Unknown => None,
+    }
 }
 
 /// Local copy of `processStartTimeMs`, for the identity forms this crate records: an all-digit identity is clock
@@ -898,6 +892,19 @@ mod tests {
             assert_eq!(outcomes[0].verdict, GroupVerdict::Detached);
             assert!(still_there);
         }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_start_identity_comes_from_the_in_process_probe() {
+        let identity = read_process_start_time(std::process::id())
+            .await
+            .expect("own process start");
+        assert!(
+            identity.bytes().all(|byte| byte.is_ascii_digit()),
+            "{identity}"
+        );
+        assert!(process_start_time_ms(&identity).is_some());
     }
 
     // senpi#9868: a killed process's main thread ends first; its other threads can hold its sockets a little longer.

@@ -48,3 +48,73 @@ fn the_store_path_itself_is_protected_without_a_network_root() {
         &store
     ));
 }
+
+#[test]
+fn answers_the_store_took_leave_the_session_and_a_removed_rule_asks_again() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let agent = dir.path().join("agent");
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&project).expect("project");
+    let mut service = PermissionService::new(vec![], vec![], PermissionEventEmitter::default())
+        .with_store_paths(&agent, &project);
+    let allow = Rule {
+        preset: false,
+        narrow_only: false,
+        permission: "bash".into(),
+        pattern: "git status".into(),
+        action: Action::Allow,
+    };
+    service.approved.borrow_mut().push(allow.clone());
+    let stored = crate::storage::append_approved(&agent, &project, std::slice::from_ref(&allow))
+        .expect("append");
+    assert_eq!(stored, vec![allow.clone()]);
+    service.answers_stored(&stored);
+    assert!(service.session_approved().is_empty());
+    assert_eq!(
+        service
+            .decide("bash", "git status", &DecisionOptions::default())
+            .action,
+        Action::Allow
+    );
+    crate::storage::remove_remembered_permissions(
+        &agent,
+        &project,
+        &crate::storage::RememberedPermissionRemoval::All,
+    )
+    .expect("remove");
+    assert_eq!(
+        service
+            .decide("bash", "git status", &DecisionOptions::default())
+            .action,
+        Action::Ask
+    );
+}
+
+#[test]
+fn an_answer_the_store_cannot_hold_stays_in_the_session() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let agent = dir.path().join("agent");
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&project).expect("project");
+    let mut service = PermissionService::new(vec![], vec![], PermissionEventEmitter::default())
+        .with_store_paths(&agent, &project);
+    let allow = Rule {
+        preset: false,
+        narrow_only: false,
+        permission: "bash".into(),
+        pattern: "two\nlines".into(),
+        action: Action::Allow,
+    };
+    service.approved.borrow_mut().push(allow.clone());
+    let stored = crate::storage::append_approved(&agent, &project, std::slice::from_ref(&allow))
+        .expect("append");
+    assert!(stored.is_empty());
+    service.answers_stored(&stored);
+    assert_eq!(service.session_approved(), vec![allow]);
+    assert_eq!(
+        service
+            .decide("bash", "two\nlines", &DecisionOptions::default())
+            .action,
+        Action::Allow
+    );
+}

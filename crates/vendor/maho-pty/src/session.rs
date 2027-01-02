@@ -50,6 +50,8 @@ pub struct PtySessionOptions {
     pub args: Vec<String>,
     pub cwd: Option<PathBuf>,
     pub env: Vec<(String, String)>,
+    /// Variables whose value is not UTF-8, set before `env`, which wins over them.
+    pub non_utf8_env: Vec<(String, std::ffi::OsString)>,
     /// Variables the child must not inherit from this process (an `undefined` entry in the
     /// upstream env record); a later `env` for the same key sets it again.
     pub env_remove: Vec<String>,
@@ -68,6 +70,7 @@ impl PtySessionOptions {
             args: Vec::new(),
             cwd: None,
             env: Vec::new(),
+            non_utf8_env: Vec::new(),
             env_remove: Vec::new(),
             exact_env: false,
             cols: 80,
@@ -177,6 +180,9 @@ impl PtySession {
         }
         if opts.exact_env {
             command.env_clear();
+        }
+        for (key, value) in &opts.non_utf8_env {
+            command.env(key, value);
         }
         for (key, value) in &opts.env {
             command.env(key, value);
@@ -331,6 +337,13 @@ impl PtySession {
     /// After a stop: why it could not account for every program the command started (senpi#9454).
     pub fn programs_may_remain(&self) -> Option<String> {
         self.stop_doubt.reason()
+    }
+
+    /// A live view of the stop doubt, for a reader that outlives the borrow of the session
+    /// (a monitor's exit task reads it after the session settled).
+    pub fn programs_doubt_handle(&self) -> Arc<dyn Fn() -> Option<String> + Send + Sync> {
+        let doubt = Arc::clone(&self.stop_doubt);
+        Arc::new(move || doubt.reason())
     }
 
     /// Records a stop's doubt by hand, for the callers' reporting tests.

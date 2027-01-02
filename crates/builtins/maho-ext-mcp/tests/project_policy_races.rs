@@ -87,7 +87,8 @@ async fn real_service_reauthorization_disable_cancels_prompt_and_prevents_spawn(
             base_dir: root.path().into(),
             scope: Some("project".into()),
             ..Default::default()
-        }]);
+        }])
+        .await;
     let registry = Arc::new(maho_ext_mcp::host_registry::HostMcpRegistry::default());
     let mut service = maho_ext_mcp::service::McpService::new(registry.clone(), 73);
     service
@@ -168,7 +169,8 @@ async fn real_service_refuses_an_untrusted_project_skill_server_before_any_promp
             base_dir: root.path().into(),
             scope: Some("project".into()),
             ..Default::default()
-        }]);
+        }])
+        .await;
     let registry = Arc::new(maho_ext_mcp::host_registry::HostMcpRegistry::default());
     let mut service = maho_ext_mcp::service::McpService::new(registry.clone(), 73);
     service
@@ -244,7 +246,7 @@ async fn service_reload_reuses_identity_but_an_edit_is_seen_before_spawn() {
         .await
         .unwrap();
     let declarations =
-        maho_ext_mcp::skills::parse_skill_mcp_declarations(std::slice::from_ref(&skill));
+        maho_ext_mcp::skills::parse_skill_mcp_declarations(std::slice::from_ref(&skill)).await;
     service
         .attach_skill_mcp_servers(&declarations)
         .await
@@ -288,10 +290,9 @@ async fn service_reload_reuses_identity_but_an_edit_is_seen_before_spawn() {
     )
     .unwrap();
     assert!(authority.resolve().await.is_err());
+    let declarations = maho_ext_mcp::skills::parse_skill_mcp_declarations(&[skill]).await;
     service
-        .attach_skill_mcp_servers(&maho_ext_mcp::skills::parse_skill_mcp_declarations(&[
-            skill,
-        ]))
+        .attach_skill_mcp_servers(&declarations)
         .await
         .unwrap();
     assert!(!Arc::ptr_eq(

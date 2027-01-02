@@ -1,7 +1,7 @@
-//! Native Rust port of `@oh-my-opencode/omo-computer-prelude` (`10b7f7a9d3`):
-//! standalone JS and Python eval helpers for computer-use v3, kept separate from the
-//! v2 [`crate::ComputerPreludeAssets`] facade so v2 `computer.window(id)` retains its
-//! snapshot-handle contract.
+//! Native Rust port of `@oh-my-opencode/omo-computer-prelude` (`10b7f7a9d3`, stop
+//! receipts `e0a6539e0`, bare-report stops `79ae14713`): standalone JS and Python eval
+//! helpers for computer-use v3, kept separate from the v2 [`crate::ComputerPreludeAssets`]
+//! facade so v2 `computer.window(id)` retains its snapshot-handle contract.
 
 /// Standalone JS helper factory (`createComputerPrelude(tool)`), ported from
 /// `packages/omo-computer-prelude/src/functions.ts`.

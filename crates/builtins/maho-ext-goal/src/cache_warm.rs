@@ -7,19 +7,37 @@ pub const GOAL_CACHE_WARMUP_ENTRY_TYPE: &str = "goal-cache-warmup";
 pub const GOAL_MONITOR_CONTINUATION_FALLBACK_DELAY_MS: f64 = 240_000.0;
 pub const GOAL_MONITOR_BACKSTOP_DEFAULT_DELAY_MS: f64 = 270_000.0;
 pub const GOAL_MONITOR_BEST_EFFORT_BACKSTOP_SECONDS: f64 = 3570.0;
+/// The waits after re-checks that changed nothing (senpi#3877); the last one repeats.
+const GOAL_QUIET_WAIT_MAX_DELAY_MS: f64 = 14_400_000.0;
+const GOAL_QUIET_WAIT_STEPS_MS: [f64; 3] = [3_600_000.0, 7_200_000.0, GOAL_QUIET_WAIT_MAX_DELAY_MS];
+/// How long a channel that went away may take to deliver its result before the goal looks what happened to it.
+pub const GOAL_LOSS_GRACE_MS: f64 = 30_000.0;
+/// How long the sources of a parked wait may take to report after a restart; re-attaching child tasks takes the longest.
+pub const GOAL_REPORT_GRACE_MS: f64 = 300_000.0;
+/// The wait after a re-check that waited `checked_after_ms` and changed nothing: the next step, at least twice as
+/// long. A best-effort cache starts at about an hour, so its next look is after two (senpi dbe3480ea).
+pub fn next_goal_wait_delay_ms(checked_after_ms: f64) -> f64 {
+    GOAL_QUIET_WAIT_STEPS_MS
+        .iter()
+        .copied()
+        .find(|step_ms| *step_ms >= checked_after_ms * 2.0)
+        .unwrap_or(GOAL_QUIET_WAIT_MAX_DELAY_MS)
+}
 pub fn resolve_goal_monitor_continuation_delay_ms(seconds: Option<f64>) -> f64 {
     seconds
         .filter(|s| s.is_finite() && *s > 0.0)
         .map_or(GOAL_MONITOR_BACKSTOP_DEFAULT_DELAY_MS, |s| s * 1000.0)
         .clamp(1000.0, 3_600_000.0)
 }
+/// Backstop ceiling in seconds for the active model's cache lifetime. The built-in 270s default exists
+/// to land the re-check inside a 5-minute TTL; a best-effort cache has no TTL, so an unset backstop
+/// becomes the long liveness re-check. A period the user set is kept, also when it equals the default
+/// (senpi dbe3480ea): the settings getter reports an unset period as `None`.
 pub fn resolve_goal_backstop_seconds_for_cache(
     seconds: Option<f64>,
     best_effort: bool,
 ) -> Option<f64> {
-    if best_effort
-        && (seconds.is_none_or(|value| value * 1000.0 == GOAL_MONITOR_BACKSTOP_DEFAULT_DELAY_MS))
-    {
+    if seconds.is_none() && best_effort {
         Some(GOAL_MONITOR_BEST_EFFORT_BACKSTOP_SECONDS)
     } else {
         seconds
@@ -59,8 +77,14 @@ pub struct GoalCacheWarmupEntryData {
     pub active_monitor_count: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wake_sources: Option<BTreeMap<String, f64>>,
+    /// Keys of the notices about those channels the model has read; a restarted session does not repeat them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub told_notices: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache: Option<GoalCacheWarmMetrics>,
+    /// The wait goes on after a look that found nothing new: recorded for a restart, without a card (senpi#3877).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quiet: Option<bool>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -72,7 +96,11 @@ pub struct GoalCacheWarmScheduleData {
     pub active_monitor_count: f64,
     pub wake_sources: BTreeMap<String, f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub told_notices: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cache: Option<GoalCacheWarmMetrics>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quiet: Option<bool>,
 }
 pub fn create_goal_cache_warm_schedule_data(
     goal_id: String,
@@ -90,7 +118,9 @@ pub fn create_goal_cache_warm_schedule_data(
         iteration,
         active_monitor_count,
         wake_sources,
+        told_notices: None,
         cache,
+        quiet: None,
     }
 }
 fn clamp_tokens(value: f64) -> f64 {

@@ -180,8 +180,13 @@ pub fn build_notice(id: &str, view: &TerminalExitView) -> String {
             format!("was stopped when turn {turn_id} was interrupted ({status}{code_text}).")
         }
     };
+    let warning_text = view
+        .programs_warning
+        .as_ref()
+        .map(|warning| format!(" {warning}"))
+        .unwrap_or_default();
     format!(
-        "<system-reminder>Background terminal session {id} {ended}{tail_section}</system-reminder>"
+        "<system-reminder>Background terminal session {id} {ended}{warning_text}{tail_section}</system-reminder>"
     )
 }
 /// Once-only completion notices. An id is `pending` from the send until its receipt settles, then
@@ -389,6 +394,22 @@ mod tests {
             },
         );
         assert_eq!(sent, [NotificationDelivery::FollowUp]);
+    }
+    /// senpi#9454: every stop report says when programs may still be running.
+    #[test]
+    fn a_completion_notice_names_programs_that_may_still_be_running() {
+        let mut view = TerminalExitView::new(None, String::new());
+        view.programs_warning = Some(
+            "Programs it started may still be running: its shell (process id 42) was ended, but senpi could not look for the programs that shell started, or could not end them (no job). The command was: sleep 30"
+                .to_owned(),
+        );
+        let notice = build_notice("bash_2", &view);
+        assert!(
+            notice.contains(
+                "Background terminal session bash_2 finished: exited. Programs it started may still be running: its shell (process id 42) was ended"
+            ),
+            "{notice}"
+        );
     }
     #[test]
     fn once_only_after_deliverable() {

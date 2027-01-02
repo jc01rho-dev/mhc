@@ -312,6 +312,11 @@ impl WatchSubscription {
         if self.direct.take().is_some() {
             return Ok(None);
         }
+        // senpi deb548609: a watch closed right before the process exits makes the exit wait for the
+        // OS watcher to answer, so the exit itself ends the watch: the worker is left alone.
+        if maho_core::fs_watch_exit::watches_end_with_process() {
+            return Ok(None);
+        }
         let worker = {
             let mut registry = self.registry.lock().map_err(|error| error.to_string())?;
             if let Some(worker) = &registry.worker {
@@ -382,9 +387,12 @@ fn subscribe_in(
         let interval = registry.poll_interval;
         drop(registry);
         let active = Arc::new(AtomicBool::new(true));
-        let native_active = Arc::new(AtomicBool::new(true));
-        let watcher_slot: Arc<Mutex<Option<Box<dyn Send>>>> = Arc::new(Mutex::new(None));
-        let poller_slot: Arc<Mutex<Option<EntryPoller>>> = Arc::new(Mutex::new(None));
+        let direct_state = Arc::new(Mutex::new(DirectWatchState {
+            watcher: None,
+            poller: None,
+            closed: false,
+            fallback: false,
+        }));
         let subscription = Subscription {
             canonical_path: std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone()),
             path: path.clone(),
@@ -397,17 +405,21 @@ fn subscribe_in(
             on_error,
         };
         let callback_subscription = subscription.clone();
-        let callback_native_active = Arc::clone(&native_active);
-        let callback_watcher_slot = Arc::clone(&watcher_slot);
-        let callback_poller_slot = Arc::clone(&poller_slot);
+        let callback_state = Arc::clone(&direct_state);
         let watcher = factory(
             &path,
             recursive,
             Box::new(move |event| {
-                if !callback_subscription.active.load(Ordering::SeqCst)
-                    || !callback_native_active.load(Ordering::SeqCst)
                 {
-                    return;
+                    let state = callback_state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if state.closed
+                        || state.fallback
+                        || !callback_subscription.active.load(Ordering::SeqCst)
+                    {
+                        return;
+                    }
                 }
                 match event {
                     Err(error) => {
@@ -417,39 +429,64 @@ fn subscribe_in(
                         let missing = callback_subscription.catch_up
                             && (failure.code.as_deref() == Some("ENOENT")
                                 || failure.code.is_none() && !callback_subscription.path.exists());
-                        if callback_subscription.stat_fallback
-                            && (failure.is_watch_limit() || missing)
-                            && callback_native_active.swap(false, Ordering::SeqCst)
+                        if !(callback_subscription.stat_fallback
+                            && (failure.is_watch_limit() || missing))
                         {
-                            if let Ok(mut slot) = callback_watcher_slot.lock()
-                                && let Some(watcher) = slot.take()
+                            return;
+                        }
+                        let watcher = {
+                            let mut state = callback_state
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if state.closed
+                                || state.fallback
+                                || !callback_subscription.active.load(Ordering::SeqCst)
                             {
-                                let _ = thread::Builder::new()
-                                    .name("config-watch-close".into())
-                                    .spawn(move || drop(watcher));
+                                return;
                             }
-                            match spawn_directory_poller(
-                                callback_subscription.path.clone(),
-                                callback_subscription.entries.clone(),
-                                callback_subscription.recursive,
-                                Arc::clone(&callback_subscription.listener),
-                                Arc::clone(&callback_subscription.active),
-                                interval,
-                            ) {
-                                Ok((stop, join)) => {
-                                    if let Ok(mut poller) = callback_poller_slot.lock() {
-                                        *poller = Some(EntryPoller {
-                                            stop: Some(stop),
-                                            join: Some(join),
-                                        });
+                            state.fallback = true;
+                            state.watcher.take()
+                        };
+                        if let Some(watcher) = watcher {
+                            let _ = thread::Builder::new()
+                                .name("config-watch-close".into())
+                                .spawn(move || drop(watcher));
+                        }
+                        match spawn_directory_poller(
+                            callback_subscription.path.clone(),
+                            callback_subscription.entries.clone(),
+                            callback_subscription.recursive,
+                            Arc::clone(&callback_subscription.listener),
+                            Arc::clone(&callback_subscription.active),
+                            interval,
+                        ) {
+                            Ok((stop, join)) => {
+                                let mut poller = Some(EntryPoller {
+                                    stop: Some(stop),
+                                    join: Some(join),
+                                });
+                                let notify = {
+                                    let mut state = callback_state
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    if state.closed
+                                        || !callback_subscription.active.load(Ordering::SeqCst)
+                                    {
+                                        false
+                                    } else {
+                                        state.poller = poller.take();
+                                        true
                                     }
+                                };
+                                drop(poller);
+                                if notify && callback_subscription.active.load(Ordering::SeqCst) {
                                     (callback_subscription.listener)("change", None);
                                 }
-                                Err(error) => (callback_subscription.on_error)(WatchError::new(
-                                    error,
-                                    callback_subscription.path.clone(),
-                                )),
                             }
+                            Err(error) => (callback_subscription.on_error)(WatchError::new(
+                                error,
+                                callback_subscription.path.clone(),
+                            )),
                         }
                     }
                     Ok(event) => {
@@ -503,49 +540,103 @@ fn subscribe_in(
                     && (failure.code.as_deref() == Some("ENOENT")
                         || failure.code.is_none() && !path.exists());
                 if stat_fallback && (failure.is_watch_limit() || missing) {
-                    match spawn_directory_poller(
-                        path.clone(),
-                        entries,
-                        recursive,
-                        Arc::clone(&subscription.listener),
-                        Arc::clone(&active),
-                        interval,
-                    ) {
-                        Ok((stop, join)) => {
-                            if let Ok(mut poller) = poller_slot.lock() {
-                                *poller = Some(EntryPoller {
+                    let start_poller = {
+                        let mut state = direct_state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if state.closed || !active.load(Ordering::SeqCst) {
+                            drop(state);
+                            return Err(failure.message);
+                        }
+                        let start_poller = !state.fallback;
+                        if start_poller {
+                            state.fallback = true;
+                        }
+                        start_poller
+                    };
+                    if start_poller {
+                        match spawn_directory_poller(
+                            path.clone(),
+                            entries,
+                            recursive,
+                            Arc::clone(&subscription.listener),
+                            Arc::clone(&active),
+                            interval,
+                        ) {
+                            Ok((stop, join)) => {
+                                let mut poller = Some(EntryPoller {
                                     stop: Some(stop),
                                     join: Some(join),
                                 });
+                                let notify = {
+                                    let mut state = direct_state
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    if state.closed || !active.load(Ordering::SeqCst) {
+                                        false
+                                    } else {
+                                        state.poller = poller.take();
+                                        true
+                                    }
+                                };
+                                drop(poller);
+                                if notify && active.load(Ordering::SeqCst) {
+                                    (subscription.listener)("change", None);
+                                }
                             }
-                            (subscription.listener)("change", None);
-                            return Ok(WatchSubscription {
-                                id: 0,
-                                active,
-                                closed: false,
-                                registry: owner,
-                                close_completion: None,
-                                direct: Some(Box::new(DirectWatch {
-                                    watcher: watcher_slot,
-                                    poller: poller_slot,
-                                })),
-                            });
-                        }
-                        Err(error) => {
-                            let failure = WatchError::new(error, path);
-                            (subscription.on_error)(failure.clone());
-                            return Err(failure.message);
+                            Err(error) => {
+                                active.store(false, Ordering::SeqCst);
+                                let poller = {
+                                    let mut state = direct_state
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    state.closed = true;
+                                    state.poller.take()
+                                };
+                                drop(poller);
+                                let failure = WatchError::new(error, path);
+                                (subscription.on_error)(failure.clone());
+                                return Err(failure.message);
+                            }
                         }
                     }
+                    return Ok(WatchSubscription {
+                        id: 0,
+                        active,
+                        closed: false,
+                        registry: owner,
+                        close_completion: None,
+                        direct: Some(Box::new(DirectWatch {
+                            state: Arc::clone(&direct_state),
+                        })),
+                    });
                 }
+                active.store(false, Ordering::SeqCst);
+                let poller = {
+                    let mut state = direct_state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state.closed = true;
+                    state.poller.take()
+                };
+                drop(poller);
                 return Err(failure.message);
             }
         };
-        match watcher_slot.lock() {
-            Ok(mut slot) => *slot = Some(watcher),
-            Err(_) => return Err("Config watcher slot lock was poisoned".to_owned()),
-        }
-        if catch_up {
+        let mut watcher = Some(maho_core::fs_watch_exit::LeavableWatcher::new(watcher));
+        let notify = {
+            let mut state = direct_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.closed || state.fallback {
+                false
+            } else {
+                state.watcher = watcher.take();
+                catch_up && active.load(Ordering::SeqCst)
+            }
+        };
+        drop(watcher);
+        if notify {
             (subscription.listener)("change", None);
         }
         return Ok(WatchSubscription {
@@ -555,8 +646,7 @@ fn subscribe_in(
             registry: owner,
             close_completion: None,
             direct: Some(Box::new(DirectWatch {
-                watcher: watcher_slot,
-                poller: poller_slot,
+                state: Arc::clone(&direct_state),
             })),
         });
     }
@@ -609,10 +699,20 @@ fn notify_error_code(error: &notify::Error) -> Option<String> {
         notify::ErrorKind::Io(io) => {
             if let Some(raw) = io.raw_os_error() {
                 let named = match raw {
+                    #[cfg(unix)]
                     2 => Some("ENOENT"),
+                    #[cfg(unix)]
                     13 => Some("EACCES"),
+                    #[cfg(unix)]
                     24 => Some("EMFILE"),
+                    #[cfg(unix)]
                     28 => Some("ENOSPC"),
+                    #[cfg(windows)]
+                    2 | 3 => Some("ENOENT"),
+                    #[cfg(windows)]
+                    4 => Some("EMFILE"),
+                    #[cfg(windows)]
+                    5 => Some("EACCES"),
                     _ => None,
                 };
                 if let Some(name) = named {
@@ -629,17 +729,22 @@ fn notify_error_code(error: &notify::Error) -> Option<String> {
         _ => {}
     }
     let text = error.to_string();
-    for (needle, code) in [
+    #[cfg(unix)]
+    let os_error_needles = [("os error 28", "ENOSPC"), ("os error 24", "EMFILE")];
+    #[cfg(not(unix))]
+    let os_error_needles: [(&str, &str); 0] = [];
+    let needles = [
         ("ENOSPC", "ENOSPC"),
         ("No space left", "ENOSPC"),
-        ("os error 28", "ENOSPC"),
         ("watch limit", "ENOSPC"),
         ("EMFILE", "EMFILE"),
         ("Too many open files", "EMFILE"),
-        ("os error 24", "EMFILE"),
         ("ENOENT", "ENOENT"),
         ("No such file", "ENOENT"),
-    ] {
+    ]
+    .into_iter()
+    .chain(os_error_needles);
+    for (needle, code) in needles {
         if text.contains(needle) {
             return Some(code.to_owned());
         }
@@ -803,17 +908,28 @@ fn spawn_directory_poller(
         .map_err(|error| error.to_string())?;
     Ok((stop, join))
 }
+struct DirectWatchState {
+    watcher: Option<maho_core::fs_watch_exit::LeavableWatcher<Box<dyn Send>>>,
+    poller: Option<EntryPoller>,
+    closed: bool,
+    fallback: bool,
+}
 struct DirectWatch {
-    watcher: Arc<Mutex<Option<Box<dyn Send>>>>,
-    poller: Arc<Mutex<Option<EntryPoller>>>,
+    state: Arc<Mutex<DirectWatchState>>,
 }
 impl Drop for DirectWatch {
     fn drop(&mut self) {
-        // The callback holds the watcher slot too; taking the watcher breaks that cycle so the native
-        // watch is closed with the subscription. Drop both outside the locks: closing the watch joins
-        // the event thread, which may be running a callback that wants the same lock.
-        let watcher = self.watcher.lock().ok().and_then(|mut slot| slot.take());
-        let poller = self.poller.lock().ok().and_then(|mut slot| slot.take());
+        // The callback holds the state too; taking the watcher breaks that cycle so the native watch
+        // is closed with the subscription. Drop both handles outside the lock: closing the watch
+        // joins the event thread, which may be running a callback that wants the same lock.
+        let (watcher, poller) = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.closed = true;
+            (state.watcher.take(), state.poller.take())
+        };
         drop(watcher);
         drop(poller);
     }
@@ -936,7 +1052,13 @@ fn run_worker_with_factory(
     sender: mpsc::Sender<Command>,
     factory: WatcherFactory,
 ) {
-    let mut subscriptions: BTreeMap<u64, (Subscription, Box<dyn Send>)> = BTreeMap::new();
+    let mut subscriptions: BTreeMap<
+        u64,
+        (
+            Subscription,
+            maho_core::fs_watch_exit::LeavableWatcher<Box<dyn Send>>,
+        ),
+    > = BTreeMap::new();
     let mut polled: BTreeMap<u64, (mpsc::Sender<()>, thread::JoinHandle<()>)> = BTreeMap::new();
     while let Ok(command) = receiver.recv() {
         let shutdown = matches!(command, Command::Shutdown);
@@ -969,7 +1091,13 @@ fn run_worker_with_factory(
                         if subscription.active.load(Ordering::SeqCst) {
                             let catch_up = subscription.catch_up;
                             let listener = Arc::clone(&subscription.listener);
-                            subscriptions.insert(id, (subscription, watcher));
+                            subscriptions.insert(
+                                id,
+                                (
+                                    subscription,
+                                    maho_core::fs_watch_exit::LeavableWatcher::new(watcher),
+                                ),
+                            );
                             if catch_up {
                                 listener("change", None);
                             }
@@ -1118,7 +1246,13 @@ fn run_worker_with_factory(
                     }),
                 ) {
                     Ok(watcher) => {
-                        subscriptions.insert(id, (subscription, watcher));
+                        subscriptions.insert(
+                            id,
+                            (
+                                subscription,
+                                maho_core::fs_watch_exit::LeavableWatcher::new(watcher),
+                            ),
+                        );
                     }
                     Err(error) => {
                         (subscription.on_error)(WatchError::from_notify(&error, subscription.path))
@@ -1346,6 +1480,92 @@ mod tests {
         assert_ne!(first, second);
         assert_eq!(first.split(':').nth(4), Some("1"));
         assert_eq!(second.split(':').nth(4), Some("2"));
+    }
+    /// A watch that fails before the factory returns must not store the returned native watcher
+    /// or raise catch_up a second time.
+    #[test]
+    fn direct_fallback_before_watcher_storage_does_not_duplicate_catch_up() {
+        struct Handle {
+            dropped: tokio::sync::mpsc::UnboundedSender<()>,
+        }
+        impl Drop for Handle {
+            fn drop(&mut self) {
+                let _ = self.dropped.send(());
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let (dropped_tx, mut dropped_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (errors_tx, mut errors_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+        let source = FsWatchEventSource::with_platform_factory(
+            "win32",
+            Arc::new(move |_, _, mut listener| {
+                listener(Err(notify::Error::new(notify::ErrorKind::MaxFilesWatch)));
+                Ok(Box::new(Handle {
+                    dropped: dropped_tx.clone(),
+                }))
+            }),
+        );
+        let mut subscription = source
+            .subscribe_with_options(
+                root.path().into(),
+                WatchSubscribeOptions {
+                    recursive: false,
+                    entries: None,
+                    catch_up: true,
+                    stat_fallback: true,
+                },
+                Arc::new(move |kind, path| {
+                    let _ = events_tx.send((kind.to_owned(), path));
+                }),
+                Arc::new(move |error| {
+                    let _ = errors_tx.send(error);
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            errors_rx.try_recv().unwrap().code.as_deref(),
+            Some("ENOSPC")
+        );
+        assert_eq!(events_rx.try_recv().unwrap(), ("change".to_owned(), None));
+        assert!(
+            events_rx.try_recv().is_err(),
+            "catch_up must not be raised a second time"
+        );
+        assert!(
+            dropped_rx.try_recv().is_ok(),
+            "the returned native watcher must be dropped once the fallback took over"
+        );
+        subscription.close().unwrap();
+    }
+    #[cfg(unix)]
+    #[test]
+    fn posix_errno_values_map_to_watch_error_codes() {
+        let code = |raw| {
+            notify_error_code(&notify::Error::new(notify::ErrorKind::Io(
+                std::io::Error::from_raw_os_error(raw),
+            )))
+        };
+        assert_eq!(code(2).as_deref(), Some("ENOENT"));
+        assert_eq!(code(13).as_deref(), Some("EACCES"));
+        assert_eq!(code(24).as_deref(), Some("EMFILE"));
+        assert_eq!(code(28).as_deref(), Some("ENOSPC"));
+    }
+    #[cfg(windows)]
+    #[test]
+    fn windows_error_values_map_to_watch_error_codes() {
+        let code = |raw| {
+            notify_error_code(&notify::Error::new(notify::ErrorKind::Io(
+                std::io::Error::from_raw_os_error(raw),
+            )))
+        };
+        assert_eq!(code(2).as_deref(), Some("ENOENT"));
+        assert_eq!(code(3).as_deref(), Some("ENOENT"));
+        assert_eq!(code(4).as_deref(), Some("EMFILE"));
+        assert_eq!(code(5).as_deref(), Some("EACCES"));
+        assert_ne!(code(13).as_deref(), Some("EACCES"));
+        assert_ne!(code(24).as_deref(), Some("EMFILE"));
+        assert_ne!(code(28).as_deref(), Some("ENOSPC"));
     }
     #[cfg(not(windows))]
     #[test]
