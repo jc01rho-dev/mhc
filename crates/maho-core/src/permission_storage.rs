@@ -170,12 +170,18 @@ pub fn load_approved(agent_dir: &Path, project_dir: &Path) -> Ruleset {
             if marker.exists() || store.exists() {
                 return Ok(Some(read_stored(&store, true)));
             }
-            let legacy_raw = fs::read_to_string(&legacy).unwrap_or_default();
+            // One read of the legacy file: the rules and the line count come from the same snapshot,
+            // so the file is opened once and its content cannot change between the two.
+            let legacy_raw = if is_symlink(&legacy) {
+                String::new()
+            } else {
+                fs::read_to_string(&legacy).unwrap_or_default()
+            };
             let legacy_line_count = legacy_raw
                 .lines()
                 .filter(|line| !line.trim().is_empty())
                 .count();
-            let rules = read_stored(&legacy, false);
+            let rules = parse_stored(&legacy_raw, false);
             let mut file = fs::File::create(&store)?;
             for rule in &rules {
                 let mut stored = StoredRule::from(rule);
@@ -634,11 +640,8 @@ mod remembered_permission_tests {
         assert!(error.to_string().contains("not a file"));
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_legacy_import_does_not_overwrite_a_store_another_process_settled_first() {
-        use nix::sys::stat::Mode;
-        use nix::unistd::mkfifo;
         use std::thread;
 
         let agent = tempfile::tempdir().expect("agent dir");
@@ -647,55 +650,55 @@ mod remembered_permission_tests {
         let marker = PathBuf::from(format!("{}.migrated", store.display()));
         let legacy = project.path().join(LEGACY_FILE);
         fs::create_dir_all(legacy.parent().expect("legacy parent")).expect("legacy dir");
-        mkfifo(&legacy, Mode::S_IRUSR | Mode::S_IWUSR).expect("legacy fifo");
-        let legacy_content = format!(
-            "{}\n",
-            serde_json::to_string(&StoredRule {
-                permission: "bash".into(),
-                pattern: "legacy-rule".into(),
-                action: Action::Allow,
-                source: None,
-            })
-            .expect("legacy rule")
-        );
+        fs::write(
+            &legacy,
+            format!(
+                "{}\n",
+                serde_json::to_string(&StoredRule {
+                    permission: "bash".into(),
+                    pattern: "legacy-rule".into(),
+                    action: Action::Allow,
+                    source: None,
+                })
+                .expect("legacy rule")
+            ),
+        )
+        .expect("legacy file");
+        fs::create_dir_all(store.parent().expect("store parent")).expect("store dir");
+        // Another process holds the store lock while it settles the store, so the loader either sees
+        // the store before it looks or waits for the lock and re-reads the store once it gets it.
+        let lock_path = PathBuf::from(format!("{}.lock", store.display()));
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)
+            .expect("store lock");
+        lock.lock().expect("hold the store lock");
         let settled = rule("bash", "settled-rule");
-        let writer = {
-            let store = store.clone();
-            let marker = marker.clone();
-            let legacy = legacy.clone();
-            let legacy_content = legacy_content.clone();
-            let settled = settled.clone();
-            thread::spawn(move || {
-                // Opening the legacy FIFO for writing blocks until load_approved opens it for its
-                // first read, which is after its early check saw neither store nor marker.
-                let mut first = fs::OpenOptions::new()
-                    .write(true)
-                    .open(&legacy)
-                    .expect("first legacy write");
-                fs::create_dir_all(store.parent().expect("store parent")).expect("store dir");
-                let mut file = fs::File::create(&store).expect("settled store");
-                let mut stored = StoredRule::from(&settled);
-                stored.source = Some(USER_ANSWER_SOURCE.to_owned());
-                serde_json::to_writer(&mut file, &stored).expect("write settled");
-                file.write_all(b"\n").expect("newline");
-                drop(file);
-                fs::write(&marker, b"").expect("marker");
-                first
-                    .write_all(legacy_content.as_bytes())
-                    .expect("legacy content");
-                drop(first);
-                let mut second = fs::OpenOptions::new()
-                    .write(true)
-                    .open(&legacy)
-                    .expect("second legacy write");
-                second
-                    .write_all(legacy_content.as_bytes())
-                    .expect("legacy content again");
-            })
+        let loader = {
+            let agent = agent.path().to_path_buf();
+            let project = project.path().to_path_buf();
+            thread::spawn(move || load_approved(&agent, &project))
         };
-        let loaded = load_approved(agent.path(), project.path());
-        writer.join().expect("writer");
+        let mut file = fs::File::create(&store).expect("settled store");
+        let mut stored = StoredRule::from(&settled);
+        stored.source = Some(USER_ANSWER_SOURCE.to_owned());
+        serde_json::to_writer(&mut file, &stored).expect("write settled");
+        file.write_all(b"\n").expect("newline");
+        drop(file);
+        fs::write(&marker, b"").expect("marker");
+        lock.unlock().expect("release the store lock");
+        drop(lock);
+        let loaded = loader.join().expect("loader");
         assert_eq!(loaded, vec![settled]);
+        assert_eq!(
+            list_remembered_permissions(agent.path(), project.path()).expect("settled store"),
+            vec![RememberedPermission {
+                permission: "bash".into(),
+                pattern: "settled-rule".into(),
+            }]
+        );
         assert!(marker.exists());
         assert!(legacy.exists(), "the legacy file is left to its owner");
     }
