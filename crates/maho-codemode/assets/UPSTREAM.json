@@ -147,7 +147,7 @@
       "path": "kernels/js/parallel-settle.js",
       "status": "patched",
       "upstreamCommit": "e3d341c6e0cd70f3c504c39d7ec5f9f384eefbfe",
-      "sha256": "884994ab714c548aff6624e9149dc815bd74a54faa4656004d9b0f8441545ca7",
+      "sha256": "d82c00e07e6f0a0d395ee5270568aee7fba1157fb43182e4eabf8d301b786c56",
       "change": "upstream settleParallel with one change: upstream asks assertCellLive() whether the cell was released, but mhc runs a cell inside runInCell only under jsCells.scope, so a stop is recognised by the CellInterruptedError that worker-core rejects the cut-short thunks with, and that error is thrown instead of the aggregate (senpi#8037)"
     },
     {
