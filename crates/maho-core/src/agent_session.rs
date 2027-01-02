@@ -31008,19 +31008,19 @@ impl AgentSession {
                                 .iter()
                                 .rev()
                                 .any(|e| {
-                                let details_match = match (&custom.details, e.get("details")) {
-                                    (Some(expected), Some(actual)) => expected == actual,
-                                    (None, None) | (None, Some(Value::Null)) => true,
-                                    _ => false,
-                                };
-                                e.get("type").and_then(Value::as_str) == Some("custom_message")
-                                    && e.get("customType").and_then(Value::as_str)
-                                        == Some(custom.custom_type.as_str())
-                                    && e.get("content") == Some(&content_val)
-                                    && e.get("display").and_then(Value::as_bool)
-                                        == Some(custom.display)
-                                    && details_match
-                            })
+                                    let details_match = match (&custom.details, e.get("details")) {
+                                        (Some(expected), Some(actual)) => expected == actual,
+                                        (None, None) | (None, Some(Value::Null)) => true,
+                                        _ => false,
+                                    };
+                                    e.get("type").and_then(Value::as_str) == Some("custom_message")
+                                        && e.get("customType").and_then(Value::as_str)
+                                            == Some(custom.custom_type.as_str())
+                                        && e.get("content") == Some(&content_val)
+                                        && e.get("display").and_then(Value::as_bool)
+                                            == Some(custom.display)
+                                        && details_match
+                                })
                         })
                     });
             if !is_appended {
@@ -31259,18 +31259,18 @@ impl AgentSession {
                         .iter()
                         .rev()
                         .any(|e| {
-                        let details_match = match (&custom.details, e.get("details")) {
-                            (Some(expected), Some(actual)) => expected == actual,
-                            (None, None) | (None, Some(Value::Null)) => true,
-                            _ => false,
-                        };
-                        e.get("type").and_then(Value::as_str) == Some("custom_message")
-                            && e.get("customType").and_then(Value::as_str)
-                                == Some(custom.custom_type.as_str())
-                            && e.get("content") == Some(&content_val)
-                            && e.get("display").and_then(Value::as_bool) == Some(custom.display)
-                            && details_match
-                    })
+                            let details_match = match (&custom.details, e.get("details")) {
+                                (Some(expected), Some(actual)) => expected == actual,
+                                (None, None) | (None, Some(Value::Null)) => true,
+                                _ => false,
+                            };
+                            e.get("type").and_then(Value::as_str) == Some("custom_message")
+                                && e.get("customType").and_then(Value::as_str)
+                                    == Some(custom.custom_type.as_str())
+                                && e.get("content") == Some(&content_val)
+                                && e.get("display").and_then(Value::as_bool) == Some(custom.display)
+                                && details_match
+                        })
                 })
             })
     }
