@@ -21,6 +21,7 @@ pub mod control;
 pub mod control_tools;
 pub mod create_tool;
 pub mod decision;
+pub mod declared_tools;
 pub mod delivery_ledger;
 pub mod devices_tool;
 pub mod drain;

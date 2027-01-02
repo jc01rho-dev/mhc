@@ -357,14 +357,11 @@ impl GatewayThreadComponent {
         }
     }
 
-    /// Registers `tools` (the thread tools, as the host decorated them) and the extension tools the store declares for
-    /// `caller` (upstream `registerThreadTools` with `registerExtensionTools`). A declared tool whose name the session
-    /// already has is reported, never registered.
+    /// Registers `tools`, the thread tools as the host decorated them (upstream `registerThreadTools`).
     pub fn register_tools(
         &self,
         api: &mut maho_ext_api::ExtensionApi,
         tools: Vec<ThreadTool>,
-        caller: String,
     ) -> Result<(), maho_ext_api::ExtensionFailure> {
         if let Some(remote) = self.remote.clone()
             && let Some(surface) = remote.remote_surface_arc()
@@ -373,14 +370,26 @@ impl GatewayThreadComponent {
                 super::remote::monitor_source::create_remote_monitor_source(surface),
             );
         }
-        let mut present = api
-            .get_all_tools()?
-            .into_iter()
-            .map(|tool| tool.name)
+        for tool in tools {
+            api.try_register_tool(tool_definition(tool))?;
+        }
+        Ok(())
+    }
+
+    /// Registers the extension tools the store declares for `caller` (upstream `registerExtensionTools`), after the
+    /// thread tools. A declared tool whose name the session already has is reported, never registered.
+    pub fn register_declared_tools(
+        &self,
+        api: &mut maho_ext_api::ExtensionApi,
+        caller: String,
+    ) -> Result<(), maho_ext_api::ExtensionFailure> {
+        let mut present = self
+            .tools
+            .iter()
+            .map(|tool| tool.name.clone())
             .collect::<Vec<_>>();
-        present.extend(tools.iter().map(|tool| tool.name.clone()));
-        let admitted = self.extension_tools(Arc::new(move || caller.clone()), &present);
-        for tool in tools.into_iter().chain(admitted) {
+        present.extend(api.get_all_tools()?.into_iter().map(|tool| tool.name));
+        for tool in self.extension_tools(Arc::new(move || caller.clone()), &present) {
             api.try_register_tool(tool_definition(tool))?;
         }
         Ok(())
@@ -506,9 +515,9 @@ impl GatewayThreadComponent {
                         EventBus::default(),
                         runtime,
                     );
-                    component.register_tools(
+                    component.register_tools(&mut session_api, Vec::new())?;
+                    component.register_declared_tools(
                         &mut session_api,
-                        Vec::new(),
                         ctx.session_manager.session_id().to_owned(),
                     )?;
                     let entries = ctx.session_manager.get_entries();
