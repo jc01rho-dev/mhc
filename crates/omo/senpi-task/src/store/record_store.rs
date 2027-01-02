@@ -664,6 +664,7 @@ impl TaskRecordStore {
             .retain(|path, _| files.binary_search(path).is_ok() || sidecars.contains(path));
         let mut records = Vec::new();
         let mut diagnostics = Vec::new();
+        let mut any_live = false;
         for file_path in files {
             let path = resolved_in(&file_path, &sidecars);
             let text = match std::fs::read_to_string(&path) {
@@ -677,6 +678,10 @@ impl TaskRecordStore {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if let Some(cached) = cache.get(&path).filter(|cached| cached.matches(&text)) {
+                    any_live |= matches!(
+                        cached.record.status,
+                        TaskStatus::Pending | TaskStatus::Running | TaskStatus::Paused
+                    );
                     if keep(&cached.record) {
                         records.push(cached.full_record(&text)?);
                     }
@@ -692,6 +697,10 @@ impl TaskRecordStore {
             let mut warnings = Vec::new();
             match self.parse_and_cache(&path, text, &mut warnings) {
                 Ok(Some(record)) => {
+                    any_live |= matches!(
+                        record.status,
+                        TaskStatus::Pending | TaskStatus::Running | TaskStatus::Paused
+                    );
                     if keep(&record) {
                         records.push(record);
                     }
@@ -709,12 +718,7 @@ impl TaskRecordStore {
                 Err(error) => return Err(error),
             }
         }
-        if !records.iter().any(|record| {
-            matches!(
-                record.status,
-                TaskStatus::Pending | TaskStatus::Running | TaskStatus::Paused
-            )
-        }) {
+        if !any_live {
             let mut cache = self
                 .list_cache
                 .lock()
