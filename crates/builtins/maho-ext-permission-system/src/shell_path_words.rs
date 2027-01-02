@@ -294,16 +294,16 @@ impl<'a> PathReader<'a> {
             }
             return Ok(());
         }
+        let gives_separator =
+            matches!(text, "-d/" | "-F/" | "-t/") && SEPARATOR_PROGRAMS.contains(&program);
         if !text.starts_with('-') {
             self.add(text, guess)?;
-        } else if !text.starts_with("--")
-            && !(matches!(text, "-d/" | "-F/" | "-t/") && SEPARATOR_PROGRAMS.contains(&program))
-        {
+        } else if !(text.starts_with("--") || gives_separator) {
             // `-C../x`, and a cluster as in `-xf../x`.
             for (at, (index, _)) in text.char_indices().enumerate().take(8).skip(2) {
                 let value = &text[index..];
                 let value = value.strip_prefix('@').unwrap_or(value);
-                self.add(value, guess || (at > 2 && self.from_root(value)))?;
+                self.add(value, guess || (at > 2 && self.starts_at_root(value)))?;
                 if self.windows && starts_with_drive_path(value) {
                     break;
                 }
@@ -336,7 +336,7 @@ impl<'a> PathReader<'a> {
                 || (sign == b':' && is_assignment)
                 || index == 0
                 || bytes[index - 1] == b'=';
-            self.add(value, guess || (!is_path && self.from_root(value)))?;
+            self.add(value, guess || (!is_path && self.starts_at_root(value)))?;
             if sign == b'=' && count < 4 {
                 self.spend(text)?;
                 self.add(&text[index + 1..], guess)?;
@@ -365,14 +365,14 @@ impl<'a> PathReader<'a> {
             .collect()
     }
 
-    fn from_root(&self, text: &str) -> bool {
+    fn starts_at_root(&self, text: &str) -> bool {
         text.starts_with('/') || (self.windows && text.starts_with('\\'))
     }
 
     /// Whether `text` is a path that can lead out of a folder.
     fn leads_out(&self, text: &str) -> bool {
         let separators: &[char] = if self.windows { &['/', '\\'] } else { &['/'] };
-        self.from_root(text)
+        self.starts_at_root(text)
             || text.starts_with('~')
             || text.starts_with("$HOME")
             || (self.windows && starts_with_drive(text))
