@@ -1521,10 +1521,10 @@ pub async fn process_responses_stream(
         // DIVERGENCE(senpi openai-responses-shared.ts): a multibyte character split across two network chunks is carried to the next chunk instead of becoming two U+FFFD; Node's TextDecoder in stream mode keeps split characters, so this matches upstream behavior. A truncated tail at stream end is never framed (the buffer tail is dropped), so no flush is needed.
         utf8.push(&chunk, &mut buffer);
         while let Some((index, length)) = find_sse_boundary(&buffer, search_from) {
-            let raw: String = buffer[..index].to_owned();
-            buffer.drain(..index + length);
             search_from = 0;
-            let Some(event) = parse_sse_event(&raw)? else {
+            let parsed = parse_sse_event(&buffer[..index]);
+            buffer.drain(..index + length);
+            let Some(event) = parsed? else {
                 continue;
             };
             if let Some(hook) = options.async_on_provider_stream_event {
