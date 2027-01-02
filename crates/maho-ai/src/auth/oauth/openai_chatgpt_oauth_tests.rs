@@ -502,6 +502,91 @@ async fn validates_the_actual_fallback_uri_on_manual_input() {
     }
 }
 
+/// Pastes this sign-in's callback address with a foreign query once, then leaves the prompt open.
+struct WrongPasteFirst {
+    login: Arc<FakeLogin>,
+    query: &'static str,
+    prompts: Mutex<Vec<String>>,
+    asked_again: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl AuthInteraction for WrongPasteFirst {
+    fn signal(&self) -> Option<AbortSignal> {
+        None
+    }
+
+    async fn prompt(&self, prompt: AuthPrompt) -> anyhow::Result<String> {
+        let AuthPromptKind::ManualCode { message, .. } = prompt.kind else {
+            anyhow::bail!("expected the manual callback prompt");
+        };
+        let first = {
+            let mut prompts = self.prompts.lock().unwrap();
+            prompts.push(message);
+            prompts.len() == 1
+        };
+        if first {
+            let mut wrong = self.login.callback(false);
+            wrong.set_query(Some(self.query));
+            return Ok(wrong.into());
+        }
+        self.asked_again.notify_one();
+        std::future::pending().await
+    }
+
+    fn notify(&self, event: AuthEvent) {
+        self.login.notify(event);
+    }
+}
+
+// senpi#9574: only this sign-in's own state settles it; any other paste is asked again, listener open.
+#[tokio::test]
+async fn asks_again_after_a_wrong_paste_and_the_browser_still_finishes() {
+    let foreign = super::super::callback_server::FOREIGN_SIGN_IN_PASTE;
+    for (query, reason) in [
+        ("code=stale&state=earlier-attempt", foreign),
+        ("error=access_denied&state=earlier-attempt", foreign),
+        ("code=stale", INCOMPLETE_PASTE),
+    ] {
+        let (flow, fake, _) = fixture(
+            CallbackKind::Loopback,
+            Some(ISSUED_CLIENT),
+            false,
+            "test-subject",
+            DIRECT_TOKEN_SCOPE,
+            0,
+        );
+        let user = Arc::new(WrongPasteFirst {
+            login: fake.clone(),
+            query,
+            prompts: Mutex::new(Vec::new()),
+            asked_again: tokio::sync::Notify::new(),
+        });
+        let interaction =
+            ProviderAuthInteraction::new(AbortController::new().signal(), user.clone())
+                .with_device_id(DEVICE_ID);
+        let browser = async {
+            user.asked_again.notified().await;
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            client.get(fake.callback(false)).send().await.unwrap()
+        };
+        let (result, response) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(flow.login_with_options(&interaction, None), browser)
+        })
+        .await
+        .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK, "{query}");
+        assert_eq!(
+            result.unwrap().get_extra_str("clientId"),
+            Some(ISSUED_CLIENT),
+            "{query}"
+        );
+        let prompts = user.prompts.lock().unwrap().clone();
+        assert_eq!(prompts.len(), 2, "{query}");
+        assert!(prompts[1].starts_with(reason), "{}", prompts[1]);
+    }
+}
+
 #[tokio::test]
 async fn distinguishes_state_bound_consent_declines_from_unrelated_callbacks() {
     for kind in [CallbackKind::Manual, CallbackKind::Loopback] {

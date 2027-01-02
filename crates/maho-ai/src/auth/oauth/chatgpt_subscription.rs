@@ -541,15 +541,18 @@ impl ChatGptSubscriptionOAuth {
     }
 }
 
-/// Why a paste is no answer to this sign-in, so the prompt asks again (senpi#9574).
+/// Why a paste is no answer to this sign-in, so the prompt asks again (senpi#9574). A declined sign-in
+/// that carries this sign-in's own state is an answer: the login ends on its missing code.
 fn manual_input_refusal(input: &str, state: &str) -> Option<String> {
+    let filled = |value: Option<String>| value.filter(|value| !value.is_empty());
     let parsed = parse_authorization_input(input);
-    if let Some(parsed_state) = parsed.state.as_deref().filter(|state| !state.is_empty())
-        && parsed_state != state
-    {
-        return Some(super::callback_server::FOREIGN_SIGN_IN_PASTE.to_owned());
-    }
-    if parsed.code.as_deref().is_some_and(|code| !code.is_empty()) {
+    let own_state = match filled(parsed.state) {
+        Some(parsed_state) if parsed_state != state => {
+            return Some(super::callback_server::FOREIGN_SIGN_IN_PASTE.to_owned());
+        }
+        parsed_state => parsed_state.is_some(),
+    };
+    if filled(parsed.code).is_some() || (own_state && filled(parsed.error).is_some()) {
         None
     } else {
         Some("Paste the authorization code or the full redirect URL from the browser".into())
@@ -563,7 +566,7 @@ fn apply_manual_input(input: &str, state: &str) -> anyhow::Result<Option<String>
     {
         anyhow::bail!("State mismatch");
     }
-    Ok(parsed.code)
+    Ok(parsed.code.filter(|code| !code.is_empty()))
 }
 
 pub fn chatgpt_subscription_oauth() -> Arc<dyn OAuthAuth> {
@@ -1068,6 +1071,161 @@ mod tests {
         assert_eq!(fields["redirect_uri"], REDIRECT_URI);
     }
 
+    const STALE_PASTE: &str =
+        "http://localhost:1455/auth/callback?code=stale&state=earlier-attempt";
+
+    /// What the user pastes at the nth prompt; `None` leaves that prompt open for the browser.
+    type PasteScript = Box<dyn Fn(usize, &Url) -> Option<String> + Send + Sync>;
+
+    struct PastingLogin {
+        authorization: std::sync::OnceLock<Url>,
+        paste: PasteScript,
+        prompts: Mutex<Vec<String>>,
+        left_open: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl AuthInteraction for PastingLogin {
+        fn signal(&self) -> Option<AbortSignal> {
+            None
+        }
+
+        async fn prompt(&self, prompt: AuthPrompt) -> anyhow::Result<String> {
+            let AuthPromptKind::ManualCode { message, .. } = prompt.kind else {
+                anyhow::bail!("expected manual callback prompt");
+            };
+            let attempt = {
+                let mut prompts = self.prompts.lock().unwrap();
+                prompts.push(message);
+                prompts.len()
+            };
+            match (self.paste)(attempt, self.authorization.get().unwrap()) {
+                Some(input) => Ok(input),
+                None => {
+                    self.left_open.notify_one();
+                    std::future::pending().await
+                }
+            }
+        }
+
+        fn notify(&self, event: AuthEvent) {
+            if let AuthEvent::AuthUrl { url, .. } = event {
+                self.authorization.set(Url::parse(&url).unwrap()).unwrap();
+            }
+        }
+    }
+
+    /// A browser login whose user pastes what `paste` says and finishes in the browser at a prompt it
+    /// leaves open. Returns the outcome and every prompt message shown.
+    async fn login_pasting(
+        signal: AbortSignal,
+        paste: impl Fn(usize, &Url) -> Option<String> + Send + Sync + 'static,
+    ) -> (anyhow::Result<OAuthCredential>, Vec<String>) {
+        let user = Arc::new(PastingLogin {
+            authorization: std::sync::OnceLock::new(),
+            paste: Box::new(paste),
+            prompts: Mutex::new(Vec::new()),
+            left_open: tokio::sync::Notify::new(),
+        });
+        let interaction = ProviderAuthInteraction::new(signal, user.clone());
+        let flow = ChatGptSubscriptionOAuth::new(Arc::new(ScriptedTransport::new(vec![(
+            Some("oauth/token"),
+            token_exchange_response("acct"),
+        )])));
+        let login = flow.login_chatgpt_subscription(&interaction, Some(&[0]));
+        let browser = async {
+            user.left_open.notified().await;
+            issue_browser_redirect(user.authorization.get().unwrap()).await;
+        };
+        let outcome = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::pin!(login);
+            tokio::select! {
+                outcome = &mut login => outcome,
+                () = browser => login.await,
+            }
+        })
+        .await
+        .expect("the login settles");
+        let prompts = user.prompts.lock().unwrap().clone();
+        (outcome, prompts)
+    }
+
+    #[tokio::test]
+    async fn a_wrong_paste_keeps_the_listener_open_so_the_browser_still_finishes() {
+        let signal = AbortController::new().signal();
+        let (outcome, prompts) = login_pasting(signal, |attempt, _| {
+            (attempt == 1).then(|| STALE_PASTE.to_owned())
+        })
+        .await;
+        assert_eq!(outcome.unwrap().get_extra_str("accountId"), Some("acct"));
+        assert_eq!(prompts.len(), 2);
+        assert!(prompts[1].starts_with(super::super::callback_server::FOREIGN_SIGN_IN_PASTE));
+    }
+
+    #[tokio::test]
+    async fn the_right_address_is_taken_after_a_wrong_paste() {
+        for wrong in [
+            "stale#earlier-attempt",
+            "http://localhost/auth/callback",
+            "",
+        ] {
+            let signal = AbortController::new().signal();
+            let (outcome, prompts) = login_pasting(signal, move |attempt, authorization| {
+                Some(if attempt == 1 {
+                    wrong.to_owned()
+                } else {
+                    browser_redirect(authorization).into()
+                })
+            })
+            .await;
+            assert_eq!(
+                outcome.unwrap().get_extra_str("accountId"),
+                Some("acct"),
+                "{wrong:?}"
+            );
+            assert_eq!(prompts.len(), 2, "{wrong:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_declined_sign_in_with_its_own_state_ends_the_login() {
+        for declined in ["error=access_denied", "code=&error=access_denied"] {
+            let signal = AbortController::new().signal();
+            let (outcome, prompts) = login_pasting(signal, move |_, authorization| {
+                let redirect = browser_redirect(authorization);
+                Some(redirect.as_str().replace("code=the-code", declined))
+            })
+            .await;
+            assert_eq!(
+                outcome.unwrap_err().to_string(),
+                "Missing authorization code",
+                "{declined}"
+            );
+            assert_eq!(prompts.len(), 1, "{declined}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_foreign_state_is_never_accepted_however_often_it_is_pasted() {
+        let signal = AbortController::new().signal();
+        let (outcome, _) = login_pasting(signal, |_, _| Some(STALE_PASTE.to_owned())).await;
+        assert_eq!(outcome.unwrap_err().to_string(), "State mismatch");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_sign_in_is_not_asked_again() {
+        let cancel = AbortController::new();
+        let (outcome, prompts) = login_pasting(cancel.signal(), move |attempt, _| {
+            if attempt == 2 {
+                cancel.abort(None);
+            }
+            Some(STALE_PASTE.to_owned())
+        })
+        .await;
+        assert_eq!(outcome.unwrap_err().to_string(), "Login cancelled");
+        assert_eq!(prompts.len(), 2);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn logs_in_with_the_device_code_flow() {
         let transport = Arc::new(ScriptedTransport::new(vec![
@@ -1330,6 +1488,14 @@ mod tests {
         );
         assert_eq!(
             super::manual_input_refusal("stale#earlier-attempt", "own-state").as_deref(),
+            Some(super::super::callback_server::FOREIGN_SIGN_IN_PASTE)
+        );
+        assert_eq!(
+            super::manual_input_refusal(
+                "http://localhost:53692/auth/callback?error=access_denied&state=earlier-attempt",
+                "own-state"
+            )
+            .as_deref(),
             Some(super::super::callback_server::FOREIGN_SIGN_IN_PASTE)
         );
         assert_eq!(
