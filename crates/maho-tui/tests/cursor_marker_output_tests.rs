@@ -126,7 +126,7 @@ impl Screen for TuiAltScreen {
     fn mount(&mut self, component: Rc<RefCell<dyn Component>>, show_hardware_cursor: bool) {
         self.base.set_mux_detector(Box::new(|| false));
         self.base.set_show_hardware_cursor(show_hardware_cursor);
-        self.set_layout_root(Some(component));
+        self.base.add_child(component);
     }
 
     fn start(&mut self, terminal: &mut RecordingTerminal) {

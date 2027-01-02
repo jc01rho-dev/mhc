@@ -6,6 +6,7 @@ import { resolve } from "node:path";
  * Commit the golden fixtures under tools/golden/cases were generated from. It is a fixture pin, not a
  * parity claim: it may sit behind the PINS.md senpi row, which names the latest upstream commit whose
  * behaviour is ported. tools/check-pins.mjs only requires this commit to be an ancestor of that row.
+ * A case that follows a later commit names it in its own "pin" field.
  */
 export const SENPI_PIN = "f01af134919f0bbf24b2887000e2142dfd290567";
 /** senpi v2026.12.20: the commit crates/maho-ai/data/models.json is generated from (docs/divergences.md CAT-1). */

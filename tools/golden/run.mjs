@@ -3,7 +3,10 @@
 // into crates/<crate>/tests/golden/. Fixtures are only ever produced here; never hand-edit them.
 //
 //   bun tools/golden/run.mjs --case <name>   generate one case
-//   bun tools/golden/run.mjs --all           generate every case
+//   bun tools/golden/run.mjs --all           generate every case at SENPI_PIN
+//
+// A case whose behaviour was ported from a later senpi commit names it in "pin"; SENPI_SRC must be a
+// checkout of that commit, so --all skips it and it is generated with --case.
 //
 // Case kinds:
 //   component: {crate, module, export, props, widths, theme}
@@ -20,7 +23,7 @@
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { pinnedSenpiRoot } from "./pin.mjs";
+import { pinnedSenpiRoot, SENPI_PIN } from "./pin.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(here, "..", "..");
@@ -286,12 +289,17 @@ async function renderValidation(senpi, spec) {
 }
 
 const args = parseArgs(process.argv.slice(2));
-const senpi = pinnedSenpiRoot();
 const names = args.all
 	? readdirSync(casesDir).filter((f) => f.endsWith(".json")).map((f) => f.slice(0, -5)).sort()
 	: args.cases;
 for (const name of names) {
 	const spec = loadCase(name);
+	const pin = spec.pin ?? SENPI_PIN;
+	if (args.all && pin !== SENPI_PIN) {
+		console.log(`skipped ${name}: pinned to senpi ${pin}, generate it with --case`);
+		continue;
+	}
+	const senpi = pinnedSenpiRoot(pin);
 	const outputs =
 		spec.kind === "component"
 			? await renderComponent(senpi, spec)
