@@ -158,15 +158,11 @@ pub fn load_approved(agent_dir: &Path, project_dir: &Path) -> Ruleset {
     let marker = PathBuf::from(format!("{}.migrated", store.display()));
     let legacy = project_dir.join(LEGACY_FILE);
     if !marker.exists() && !store.exists() && legacy.exists() {
-        let legacy_raw = fs::read_to_string(&legacy).unwrap_or_default();
-        let legacy_line_count = legacy_raw
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .count();
-        let imported = read_stored(&legacy, false);
-        // The lock every writer of the store takes, so another process settling the old file first is
-        // seen instead of overwritten (senpi#8870).
+        // The legacy file is read inside the lock every writer of the store takes, so another process
+        // settling the old file first is seen instead of overwritten (senpi#8870), and the legacy file
+        // is opened after the lock is held.
         let mut release: Option<StoreLock> = None;
+        let mut imported: Ruleset = Vec::new();
         let settled = (|| -> io::Result<Option<Ruleset>> {
             fs::create_dir_all(store.parent().expect("store parent"))?;
             release = Some(StoreLock::acquire(&store)?);
@@ -174,6 +170,12 @@ pub fn load_approved(agent_dir: &Path, project_dir: &Path) -> Ruleset {
             if marker.exists() || store.exists() {
                 return Ok(Some(read_stored(&store, true)));
             }
+            let legacy_raw = fs::read_to_string(&legacy).unwrap_or_default();
+            let legacy_line_count = legacy_raw
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .count();
+            imported = read_stored(&legacy, false);
             let mut file = fs::File::create(&store)?;
             for rule in &imported {
                 let mut stored = StoredRule::from(rule);
