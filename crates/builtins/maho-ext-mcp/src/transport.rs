@@ -34,6 +34,7 @@ use crate::{
     transport_sdk::McpTransportSpec,
 };
 use crate::{log::McpLogger, transport_sdk::McpClient};
+use maho_ai::utils::abort::{AbortController, race_with_abort_signal};
 use std::collections::BTreeMap;
 use std::{
     sync::{Arc, Mutex},
@@ -138,6 +139,10 @@ pub struct McpTransportConnection {
     pub log_level: Option<String>,
     server_requests: Mutex<Option<tokio::task::JoinHandle<()>>>,
     shutdown: tokio::sync::Mutex<bool>,
+    connect_abort: Mutex<AbortController>,
+    /// The client a connect attempt is still probing, before it is published into `client`.
+    /// A shutdown that aborts the probe reaps this client's process tree instead of dropping it.
+    starting_client: Mutex<Option<Arc<McpClient>>>,
 }
 pub fn create_mcp_transport(
     server: &str,
@@ -178,9 +183,23 @@ pub fn create_mcp_transport(
         }),
         server_requests: Mutex::new(None),
         shutdown: tokio::sync::Mutex::new(false),
+        connect_abort: Mutex::new(AbortController::default()),
+        starting_client: Mutex::new(None),
     })
 }
 impl McpTransportConnection {
+    fn connect_abort_signal(&self) -> maho_ai::utils::abort::AbortSignal {
+        self.connect_abort
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .signal()
+    }
+    pub(crate) fn abort_connect(&self) {
+        self.connect_abort
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .abort(None);
+    }
     pub async fn resolve_before_start(&self) -> Result<McpTransportSpec, McpError> {
         if let Some(resolve) = &self.resolve_project_policy {
             let current = resolve().await?;
@@ -190,11 +209,11 @@ impl McpTransportConnection {
         }
     }
     pub async fn materialize(&self) -> Result<Arc<McpClient>, McpError> {
-        self.client
+        let result = self
+            .client
             .get_or_try_init(|| async {
                 let mut spec = self.resolve_before_start().await?;
-                let shutdown = self.shutdown.lock().await;
-                if *shutdown {
+                if *self.shutdown.lock().await {
                     return Err(McpError::new(
                         McpErrorKind::Connect,
                         "MCP transport was shut down before spawn",
@@ -221,6 +240,11 @@ impl McpTransportConnection {
                         )
                         .await?
                     };
+                    *self
+                        .starting_client
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some(Arc::clone(&client));
                     if let Some(auth) = &self.auth {
                         client.set_auth(auth.clone()).await;
                     }
@@ -247,16 +271,40 @@ impl McpTransportConnection {
                     spawn,
                 )
                 .await?;
+                // A shutdown that arrived while discovery or the stdio probe ran still owns the
+                // transport: close what it started instead of publishing a client that outlives it.
+                if *self.shutdown.lock().await {
+                    // If shutdown has not taken the starting client yet, this connect owns the
+                    // close and process-tree reap; otherwise shutdown already owns it.
+                    let owned = self
+                        .starting_client
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                    if owned.is_some() {
+                        let _ = close_client_transport(&client).await;
+                    }
+                    return Err(McpError::new(
+                        McpErrorKind::Connect,
+                        "MCP transport was shut down while starting",
+                    ));
+                }
                 *self
                     .server_requests
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) =
                     Some(client.install_elicitation(self.elicitation_ui.clone()));
-                drop(shutdown);
                 Ok::<_, McpError>(client)
             })
             .await
-            .cloned()
+            .cloned();
+        if result.is_ok() {
+            *self
+                .starting_client
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+        result
     }
     pub fn client(&self) -> Result<Arc<McpClient>, McpError> {
         self.client.get().cloned().ok_or_else(|| {
@@ -282,9 +330,28 @@ impl McpTransportConnection {
 pub async fn connect_mcp_transport(
     connection: &McpTransportConnection,
 ) -> Result<Arc<McpClient>, McpError> {
+    let abort = connection.connect_abort_signal();
+    let cancelled = |reason: maho_ai::utils::abort::AbortReason| {
+        let mut error = McpError::new(
+            McpErrorKind::Connect,
+            format!(
+                "MCP server {} connect was cancelled: {reason}",
+                connection.server_name
+            ),
+        );
+        error.phase = Some("cancelled".into());
+        error.server_name = Some(connection.server_name.clone());
+        error
+    };
     let connect = async {
-        let client = connection.materialize().await?;
-        let initialized = client.initialize(connection.connect_timeout).await;
+        let client = match race_with_abort_signal(connection.materialize(), &abort).await {
+            Ok(result) => result?,
+            Err(reason) => return Err(cancelled(reason)),
+        };
+        let initialized =
+            race_with_abort_signal(client.initialize(connection.connect_timeout), &abort)
+                .await
+                .map_err(&cancelled)?;
         // A legacy era is remembered once `initialize` succeeds and dropped when a modern-only server refuses it.
         if let Some(memory) = connection
             .era
@@ -318,6 +385,10 @@ pub async fn connect_mcp_transport(
                 Ok(Err(error)) if error.phase.as_deref() == Some("modern-stdio") => {
                     return Err(error);
                 }
+                // A shutdown or dispose cancel is not a server failure to diagnose.
+                Ok(Err(error)) if error.phase.as_deref() == Some("cancelled") => {
+                    return Err(error);
+                }
                 Ok(Err(error)) if error.kind == McpErrorKind::Auth => error,
                 Ok(Err(error)) if error.kind != McpErrorKind::Timeout => McpError::new(
                     McpErrorKind::Connect,
@@ -342,10 +413,56 @@ pub async fn connect_mcp_transport(
         }
     }
 }
+async fn close_client_transport(client: &McpClient) -> Result<(), McpError> {
+    // senpi mcp transport.ts `shutdownMcpTransport`: upstream waits the fixed grace on every shutdown, including
+    // remote (HTTP) transports and ones never connected, which have no process to reap. Without a root process the port
+    // waits only for the close itself, bounded by the same 500 ms (grace plus close wait)
+    // (lat-regress/mcp-close-grace).
+    match &client.root_process {
+        None => {
+            tokio::time::timeout(Duration::from_millis(500), client.close())
+                .await
+                .unwrap_or(Ok(()))?;
+        }
+        Some(root) => {
+            let cleanup = async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                crate::process_tree::reap_process_tree(
+                    root,
+                    Duration::from_millis(400),
+                    Duration::from_millis(500),
+                )
+                .await;
+            };
+            // Mirrors upstream: close runs concurrently, then is bounded to 400 ms after the reap
+            // (Promise.race).
+            let mut close = Box::pin(client.close());
+            tokio::pin!(cleanup);
+            let mut closed = None;
+            loop {
+                tokio::select! {result=&mut close,if closed.is_none()=>{closed=Some(result);},()=&mut cleanup=>break}
+            }
+            let result = match closed {
+                Some(result) => result,
+                None => tokio::time::timeout(Duration::from_millis(400), close)
+                    .await
+                    .unwrap_or(Ok(())),
+            };
+            result?;
+        }
+    }
+    Ok(())
+}
 pub async fn shutdown_mcp_transport(connection: &McpTransportConnection) -> Result<(), McpError> {
-    let mut shutdown = connection.shutdown.lock().await;
-    if *shutdown {
-        return Ok(());
+    // Wake any in-flight discovery or initialize before taking the close path: a quit must not
+    // wait for a connect the user never asked to finish.
+    connection.abort_connect();
+    {
+        let mut shutdown = connection.shutdown.lock().await;
+        if *shutdown {
+            return Ok(());
+        }
+        *shutdown = true;
     }
     if let Some(task) = connection
         .server_requests
@@ -355,46 +472,14 @@ pub async fn shutdown_mcp_transport(connection: &McpTransportConnection) -> Resu
     {
         task.abort();
     }
-    // senpi mcp transport.ts `shutdownMcpTransport`: upstream waits the fixed grace on every shutdown, including
-    // remote (HTTP) transports and ones never connected, which have no process to reap. Without a root process the port
-    // waits only for the close itself, bounded by the same 500 ms (grace plus close wait)
-    // (lat-regress/mcp-close-grace).
-    if let Some(client) = connection.client.get() {
-        match &client.root_process {
-            None => {
-                tokio::time::timeout(Duration::from_millis(500), client.close())
-                    .await
-                    .unwrap_or(Ok(()))?;
-            }
-            Some(root) => {
-                let cleanup = async {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    crate::process_tree::reap_process_tree(
-                        root,
-                        Duration::from_millis(400),
-                        Duration::from_millis(500),
-                    )
-                    .await;
-                };
-                // Mirrors upstream: close runs concurrently, then is bounded to 400 ms after the reap
-                // (Promise.race).
-                let mut close = Box::pin(client.close());
-                tokio::pin!(cleanup);
-                let mut closed = None;
-                loop {
-                    tokio::select! {result=&mut close,if closed.is_none()=>{closed=Some(result);},()=&mut cleanup=>break}
-                }
-                let result = match closed {
-                    Some(result) => result,
-                    None => tokio::time::timeout(Duration::from_millis(400), close)
-                        .await
-                        .unwrap_or(Ok(())),
-                };
-                result?;
-            }
-        }
+    let starting = connection
+        .starting_client
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(client) = connection.client.get().cloned().or(starting) {
+        close_client_transport(&client).await?;
     }
-    *shutdown = true;
     Ok(())
 }
 impl Drop for McpTransportConnection {

@@ -528,6 +528,20 @@ impl SharedMcpConnection {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         !state.disposed && state.leases.contains_key(&owner)
     }
+    /// A pooled startup connect is cancelled once no lease wants the connection anymore; the pool
+    /// object and its idle timer stay, so a later session reconnects on demand (#986).
+    pub fn cancel_in_flight_connect_when_unleased(&self) {
+        let unleased = {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.leases.is_empty()
+        };
+        if unleased {
+            self.connection.abort_in_flight_connect();
+        }
+    }
     pub fn elicitation_owner(&self) -> Option<u64> {
         let state = self
             .state

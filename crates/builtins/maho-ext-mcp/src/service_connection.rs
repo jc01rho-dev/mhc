@@ -372,6 +372,7 @@ pub async fn dispose_entry_connection(
     }
     if let Some(lease) = &entry.shared {
         lease.dispose();
+        lease.shared.cancel_in_flight_connect_when_unleased();
         return Ok(());
     }
     if let Some(reconnect) = &entry.reconnect {
