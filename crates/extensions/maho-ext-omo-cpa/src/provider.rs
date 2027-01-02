@@ -95,6 +95,7 @@ impl ProviderModel {
             headers: None,
             extra_body: None,
             compat: None,
+            release_date: None,
         }
     }
 }
@@ -138,6 +139,7 @@ pub fn config_into_model(config: &ProviderModelConfig, provider: &str) -> Model 
         recover_text_tool_calls: config.recover_text_tool_calls,
         compat: config.compat.clone(),
         input_limits: config.input_limits.clone(),
+        release_date: config.release_date.clone(),
     }
 }
 
@@ -653,6 +655,7 @@ fn provider_config_from_model(model: &Model) -> ProviderModelConfig {
         default_thinking_level: model.default_thinking_level,
         id: model.id.clone(),
         name: model.name.clone(),
+        release_date: model.release_date.clone(),
         upstream_model_id: model.upstream_model_id.clone(),
         api: (!model.api.is_empty()).then(|| model.api.clone()),
         base_url: (!model.base_url.is_empty()).then(|| model.base_url.clone()),

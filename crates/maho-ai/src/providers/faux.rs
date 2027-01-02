@@ -1341,6 +1341,7 @@ pub fn create_faux_core(options: &RegisterFauxProviderOptions) -> Arc<FauxCore> 
             compat: None,
             input_limits: definition.input_limits,
             deprecated: None,
+            release_date: None,
         })
         .collect();
 

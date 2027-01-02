@@ -136,6 +136,7 @@ fn extension_provider_model(
     Ok(crate::model_config_schema::ModelsJsonModel {
         id: model.id,
         name: Some(model.name),
+        release_date: model.release_date,
         upstream_model_id: model.upstream_model_id,
         api: model.api,
         base_url: model.base_url,
@@ -1614,6 +1615,7 @@ mod tests {
             headers: None,
             extra_body: None,
             compat: None,
+            release_date: None,
         };
         // Given
         let config = ProviderConfig {
@@ -1701,6 +1703,7 @@ mod tests {
             headers: None,
             extra_body: None,
             compat: None,
+            release_date: None,
         };
         api.register_provider_with_options(
             "fixture",

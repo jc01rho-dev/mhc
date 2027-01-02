@@ -102,6 +102,7 @@ fn case_model(spec: &Value, base_url: &str) -> Model {
         recover_text_tool_calls: None,
         compat: None,
         input_limits: None,
+        release_date: None,
     };
     built.thinking_level_map = None;
     built

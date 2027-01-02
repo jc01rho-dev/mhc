@@ -178,6 +178,7 @@ fn to_model(config: &ClientModelConfig, uid: &str, base_url: &str, is_router: bo
         recover_text_tool_calls: None,
         compat,
         input_limits: None,
+        release_date: None,
     }
 }
 

@@ -25,6 +25,7 @@ fn model() -> Model {
         compat: None,
         default_thinking_level: None,
         input_limits: None,
+        release_date: None,
     }
 }
 #[test]

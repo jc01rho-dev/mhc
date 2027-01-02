@@ -13888,6 +13888,7 @@ fn extension_provider_model(id: &str) -> maho_ext_api::ProviderModelConfig {
         headers: None,
         extra_body: None,
         compat: None,
+        release_date: None,
     }
 }
 
@@ -14481,6 +14482,7 @@ async fn reload_replaces_the_live_model_with_the_refreshed_catalog_window() {
                         headers: None,
                         extra_body: None,
                         compat: None,
+                        release_date: None,
                     }]),
                     ..Default::default()
                 }),

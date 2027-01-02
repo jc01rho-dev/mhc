@@ -641,6 +641,7 @@ pub struct ProviderModelConfig {
     pub default_thinking_level: Option<maho_ai::types::ModelThinkingLevel>,
     pub id: String,
     pub name: String,
+    pub release_date: Option<String>,
     pub upstream_model_id: Option<String>,
     pub api: Option<String>,
     pub base_url: Option<String>,
