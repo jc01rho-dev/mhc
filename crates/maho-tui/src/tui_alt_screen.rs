@@ -451,13 +451,13 @@ fn parse_kitty_image_reply(data: &str) -> Option<(u32, &str)> {
     Some((id, status))
 }
 
-const ENTER_ALT_SCREEN: &str = "\x1b[?1049h";
-const EXIT_ALT_SCREEN: &str = "\x1b[?1049l";
+pub(crate) const ENTER_ALT_SCREEN: &str = "\x1b[?1049h";
+pub(crate) const EXIT_ALT_SCREEN: &str = "\x1b[?1049l";
 const DISABLE_AUTOWRAP: &str = "\x1b[?7l";
 const ENABLE_AUTOWRAP: &str = "\x1b[?7h";
 const ENABLE_ALL_MOTION_MOUSE: &str = "\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1004h\x1b[?1006h";
 const ENABLE_BUTTON_MOTION_MOUSE: &str = "\x1b[?1000h\x1b[?1002h\x1b[?1004h\x1b[?1006h";
-const DISABLE_MOUSE: &str = "\x1b[?1006l\x1b[?1004l\x1b[?1003l\x1b[?1002l\x1b[?1000l";
+pub(crate) const DISABLE_MOUSE: &str = "\x1b[?1006l\x1b[?1004l\x1b[?1003l\x1b[?1002l\x1b[?1000l";
 const FOCUS_IN: &str = "\x1b[I";
 const FOCUS_OUT: &str = "\x1b[O";
 const BEGIN_SYNCHRONIZED_OUTPUT: &str = "\x1b[?2026h";
@@ -888,7 +888,9 @@ impl TuiAltScreen {
         screen = self.composite_flashes(screen, width, height);
 
         let cursor_pos = self.base.extract_cursor_position(&mut screen, height);
-        screen = TuiBase::apply_line_reset_result(&mut self.base.state.borrow_mut(), &screen).lines;
+        screen =
+            TuiBase::apply_line_reset_result(&mut self.base.state.borrow_mut(), &screen, false)
+                .lines;
         let mut last_fitted = if self.previous_screen_width == width {
             std::mem::take(&mut self.fitted_rows)
         } else {
@@ -1226,9 +1228,12 @@ impl TuiAltScreen {
             .iter()
             .map(|line| line.replace(CURSOR_MARKER, ""))
             .collect();
-        let normalized =
-            TuiBase::apply_line_reset_result(&mut self.base.state.borrow_mut(), &without_cursor)
-                .lines;
+        let normalized = TuiBase::apply_line_reset_result(
+            &mut self.base.state.borrow_mut(),
+            &without_cursor,
+            false,
+        )
+        .lines;
         self.last_document = normalized
             .into_iter()
             .map(|line| {

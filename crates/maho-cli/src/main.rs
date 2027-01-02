@@ -113,12 +113,13 @@ fn main() {
     let result = match entry {
         Ok(entry) => match entry.join() {
             Ok(result) => result,
-            // The panic hook already reported it, except a stale extension ctx, which it contains;
-            // keep the exit code a main-thread panic has.
+            // Unwinding has put the terminal back, so what the panic hook could not say there while
+            // the TUI owned it is said now; keep the exit code a main-thread panic has.
             Err(payload) => {
-                if let Some(message) = contained_entry_panic_report(payload.as_ref()) {
+                if let Some(text) = maho_core::output_guard::report_uncaught_panic(payload.as_ref())
+                {
                     use std::io::Write;
-                    let _ = writeln!(std::io::stderr(), "{message}");
+                    let _ = writeln!(std::io::stderr(), "{text}");
                 }
                 std::process::exit(101)
             }
@@ -138,13 +139,6 @@ fn main() {
             std::process::exit(1);
         }
     }
-}
-/// What is still unsaid about a panicked entry thread: the panic hook reported every payload except
-/// a stale extension ctx, which it contains.
-fn contained_entry_panic_report(payload: &(dyn std::any::Any + Send)) -> Option<&str> {
-    let failure = payload.downcast_ref::<maho_ext_api::ExtensionFailure>()?;
-    maho_core::stale_extension_containment::is_stale_extension_context_error(&failure.message)
-        .then_some(failure.message.as_str())
 }
 
 #[cfg(feature = "omo")]
@@ -1416,27 +1410,6 @@ mod exit_tests {
         drop(release);
     }
 }
-#[cfg(test)]
-mod entry_panic_report_tests {
-    use super::contained_entry_panic_report;
-    use maho_core::stale_extension_containment::STALE_EXTENSION_CONTEXT_ERROR_PREFIX;
-    use maho_ext_api::ExtensionFailure;
-
-    #[test]
-    fn only_a_contained_stale_context_failure_is_reported_again() {
-        let stale = format!("{STALE_EXTENSION_CONTEXT_ERROR_PREFIX} retired");
-        assert_eq!(
-            contained_entry_panic_report(&ExtensionFailure::new(stale.clone())),
-            Some(stale.as_str())
-        );
-        assert_eq!(
-            contained_entry_panic_report(&ExtensionFailure::new("boom")),
-            None
-        );
-        assert_eq!(contained_entry_panic_report(&"plain"), None);
-    }
-}
-
 #[cfg(test)]
 mod metadata_tests {
     use super::root_metadata_output;

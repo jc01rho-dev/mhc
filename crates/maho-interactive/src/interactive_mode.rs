@@ -9934,7 +9934,7 @@ impl InteractiveMode {
             })),
             None,
             Some(filter),
-            std::env::var("HOME").ok(),
+            home_dir(),
         );
         let copies = self.tree_copies.clone();
         selector.on_copy = Some(Box::new(move |text| {
@@ -11068,7 +11068,7 @@ impl InteractiveMode {
                 Some(self.session_rename_callback()),
                 Some(true),
                 self.host_session_file().as_deref(),
-                std::env::var("HOME").ok(),
+                home_dir(),
             )));
             return Ok(true);
         }
@@ -16009,7 +16009,7 @@ impl InteractiveMode {
             .is_some_and(|(provider, id)| *provider == model.provider && *id == model.id);
         crate::components::footer::FooterSnapshot {
             cwd: self.host_cwd(),
-            home: std::env::var("HOME").ok(),
+            home: home_dir(),
             branch: self.footer_data.git_branch(),
             session_name: self.host_session_name(),
             cache_read: cache_read as f64,
@@ -17287,18 +17287,28 @@ fn get_built_in_command_conflict_diagnostics(
     }).collect()
 }
 
+/// The user's home folder as text.
+fn home_dir() -> Option<String> {
+    maho_support::home_dir().map(|home| home.to_string_lossy().into_owned())
+}
+
 pub fn get_path_command_argument(text: &str, command: &str) -> Option<String> {
-    path_command_argument_in(text, command, || {
-        maho_core::config::home_dir_in(&maho_core::config::current_env())
-    })
+    path_command_argument_in(
+        text,
+        command,
+        || maho_core::config::home_dir_in(&maho_core::config::current_env()),
+        cfg!(windows),
+    )
 }
 
 /// [`get_path_command_argument`] over a given home. A `~` path with no home names no path, so it
-/// never lands in the working directory.
+/// never lands in the working directory. On Windows `~\` is a home path too; elsewhere a backslash
+/// is part of the name.
 fn path_command_argument_in(
     text: &str,
     command: &str,
     home: impl FnOnce() -> Option<std::path::PathBuf>,
+    windows: bool,
 ) -> Option<String> {
     let args = text.strip_prefix(command)?.strip_prefix(' ')?.trim_start();
     let first = args.chars().next()?;
@@ -17308,12 +17318,12 @@ fn path_command_argument_in(
     } else {
         args.split_whitespace().next()?
     };
-    if path == "~" {
-        home().map(|home| home.to_string_lossy().into_owned())
-    } else if let Some(relative) = path.strip_prefix("~/") {
-        home().map(|home| format!("{}/{relative}", home.to_string_lossy()))
-    } else {
-        Some(path.into())
+    let below_home = path.strip_prefix('~').filter(|rest| {
+        rest.is_empty() || rest.starts_with('/') || (windows && rest.starts_with('\\'))
+    });
+    match below_home {
+        Some(rest) => home().map(|home| format!("{}{rest}", home.to_string_lossy())),
+        None => Some(path.into()),
     }
 }
 
@@ -18965,15 +18975,54 @@ mod tests {
             ("/export ~/a.jsonl", "/home/me/a.jsonl", None),
             ("/export a.jsonl", "a.jsonl", Some("a.jsonl")),
         ] {
+            for windows in [false, true] {
+                assert_eq!(
+                    path_command_argument_in(input, "/export", home, windows).as_deref(),
+                    Some(with_home),
+                    "{input} windows={windows}"
+                );
+                assert_eq!(
+                    path_command_argument_in(input, "/export", || None, windows).as_deref(),
+                    without_home,
+                    "{input} windows={windows}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn path_arguments_start_at_the_home_folder() {
+        let windows_home = Some(r"C:\Users\me");
+        for (argument, home, windows, expected) in [
+            ("~/x.html", windows_home, true, Some(r"C:\Users\me/x.html")),
+            (
+                r"~\x.jsonl",
+                windows_home,
+                true,
+                Some(r"C:\Users\me\x.jsonl"),
+            ),
+            ("~", windows_home, true, Some(r"C:\Users\me")),
+            (
+                "'~/a b.html'",
+                Some("/home/me"),
+                false,
+                Some("/home/me/a b.html"),
+            ),
+            (r"~\x.jsonl", Some("/home/me"), false, Some(r"~\x.jsonl")),
+            ("~x", Some("/home/me"), false, Some("~x")),
+            ("~/x.html", None, false, None),
+            ("~", None, true, None),
+        ] {
             assert_eq!(
-                path_command_argument_in(input, "/export", home).as_deref(),
-                Some(with_home),
-                "{input}"
-            );
-            assert_eq!(
-                path_command_argument_in(input, "/export", || None).as_deref(),
-                without_home,
-                "{input}"
+                path_command_argument_in(
+                    &format!("/export {argument}"),
+                    "/export",
+                    || home.map(std::path::PathBuf::from),
+                    windows,
+                )
+                .as_deref(),
+                expected,
+                "{argument}"
             );
         }
     }

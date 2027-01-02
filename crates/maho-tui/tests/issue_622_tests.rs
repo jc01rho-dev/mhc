@@ -9,9 +9,12 @@ use maho_tui::autocomplete::{
 use maho_tui::components::image::{Image, ImageOptions, ImageTheme};
 use maho_tui::components::select_list::{SelectItem, SelectList, SelectListLayoutOptions};
 use maho_tui::overlay_images::prepare_overlay_images;
+use maho_tui::pane_text::PaneText;
 use maho_tui::process_env::with_overrides;
+use maho_tui::resize_placement::ScreenPosition;
 use maho_tui::terminal::{
-    ExternalWriteListener, InputHandler, ResizeHandler, Terminal, TerminalError,
+    ExternalWriteListener, InputHandler, ResizeHandler, ResizedCursorTicket, Terminal,
+    TerminalError,
 };
 use maho_tui::terminal_capabilities::ImageProtocol;
 use maho_tui::terminal_image::{
@@ -19,7 +22,6 @@ use maho_tui::terminal_image::{
     encode_kitty, with_capabilities,
 };
 use maho_tui::terminal_text::ImageDimensions;
-use maho_tui::tmux_reflow::TmuxReflow;
 use maho_tui::tui::{CURSOR_MARKER, Component, OverlayBounds, TuiBase, composite_tui_line};
 use maho_tui::tui_alt_screen::TuiAltScreen;
 use maho_tui::tui_main_screen::{MouseTrackingSupport, TuiMainScreen};
@@ -30,7 +32,9 @@ struct MockTerminal {
     columns: u16,
     rows: u16,
     restored: Vec<(String, String)>,
-    reflow: Option<TmuxReflow>,
+    resized_cursor: Option<Option<ScreenPosition>>,
+    pane: Option<PaneText>,
+    pane_reader: bool,
     observers: Vec<ExternalWriteListener>,
 }
 
@@ -41,7 +45,9 @@ impl MockTerminal {
             columns,
             rows,
             restored: Vec::new(),
-            reflow: None,
+            resized_cursor: None,
+            pane: None,
+            pane_reader: false,
             observers: Vec::new(),
         }
     }
@@ -62,8 +68,16 @@ impl Terminal for MockTerminal {
     fn restore_on_exit(&mut self, before: &str, after: &str) {
         self.restored.push((before.to_string(), after.to_string()));
     }
-    fn query_tmux_reflow(&mut self) -> Option<TmuxReflow> {
-        self.reflow.take()
+    fn query_resized_cursor(&mut self) -> Option<ResizedCursorTicket> {
+        self.resized_cursor
+            .take()
+            .map(ResizedCursorTicket::resolved)
+    }
+    fn read_pane(&mut self) -> Option<PaneText> {
+        self.pane.take()
+    }
+    fn has_pane_reader(&self) -> bool {
+        self.pane_reader
     }
     fn observe_external_writes(
         &mut self,
@@ -864,10 +878,11 @@ fn a_second_overlay_keeps_the_virtual_upload_of_a_row_the_first_one_covered() {
     assert_eq!(second.matches(&transfer).count(), 1, "{second:?}");
 }
 
-// --- #9199: width-change mux repaint uses tmux reflow and absolute home ---
+// --- #9199 / oh-my-openagent#18077: a multiplexer pane resize continues from what the
+// terminal kept ---
 
 #[test]
-fn width_change_mux_repaint_homes_absolutely_and_skips_committed_rows() {
+fn width_change_mux_repaint_continues_from_the_reported_cursor() {
     let lines = Rc::new(std::cell::RefCell::new(vec![
         "first".to_string(),
         "second".to_string(),
@@ -875,33 +890,54 @@ fn width_change_mux_repaint_homes_absolutely_and_skips_committed_rows() {
         "fourth".to_string(),
         "editor".to_string(),
     ]));
-    let mut base = TuiBase::new();
-    base.set_mux_detector(Box::new(|| true));
-    base.add_child(plain_component(lines));
+    let mut screen = TuiMainScreen::new();
+    screen.base.set_mux_detector(Box::new(|| true));
+    screen.base.add_child(plain_component(lines));
     let mut terminal = MockTerminal::new(15, 4);
-    base.prepare_start();
-    base.after_terminal_start(&mut terminal);
-    base.do_render(&mut terminal);
+    screen.base.prepare_start();
+    screen.base.after_terminal_start(&mut terminal);
+    screen.base.do_render(&mut terminal);
     terminal.out.clear();
     terminal.columns = 40;
-    terminal.reflow = Some(TmuxReflow {
-        width: 40,
-        height: 4,
-        cursor_row: 1,
-        rows: vec!["fourth".to_string(), "editor".to_string()],
-    });
-    base.do_render(&mut terminal);
+    terminal.resized_cursor = Some(Some(ScreenPosition { row: 4, column: 7 }));
+    screen.base.do_render(&mut terminal);
     let output = terminal.out.clone();
     assert!(
-        output.contains("\x1b[H"),
-        "width repaint must home absolutely: {output:?}"
+        output.contains("\x1b[1;1H"),
+        "the repaint starts at the screen row the terminal kept: {output:?}"
     );
-    assert!(output.contains("fourth"), "{output:?}");
+    assert!(output.contains("second"), "{output:?}");
     assert!(output.contains("editor"), "{output:?}");
     assert!(
-        !output.contains("second") && !output.contains("third"),
-        "rows above the live start must not be replayed: {output:?}"
+        !output.contains("first"),
+        "rows the terminal kept above the cursor must not be painted again: {output:?}"
     );
+    assert!(!output.contains("\x1b[2J") && !output.contains("\x1b[3J"));
+}
+
+#[test]
+fn width_change_mux_repaint_falls_back_when_no_answer_comes() {
+    let lines = Rc::new(std::cell::RefCell::new(vec![
+        "first".to_string(),
+        "second".to_string(),
+        "third".to_string(),
+        "fourth".to_string(),
+        "editor".to_string(),
+    ]));
+    let mut screen = TuiMainScreen::new();
+    screen.base.set_mux_detector(Box::new(|| true));
+    screen.base.add_child(plain_component(lines));
+    let mut terminal = MockTerminal::new(15, 4);
+    screen.base.prepare_start();
+    screen.base.after_terminal_start(&mut terminal);
+    screen.base.do_render(&mut terminal);
+    terminal.out.clear();
+    terminal.columns = 40;
+    terminal.resized_cursor = Some(None);
+    screen.base.do_render(&mut terminal);
+    let output = terminal.out.clone();
+    assert!(output.contains("editor"), "{output:?}");
+    assert!(!output.contains("\x1b[2J") && !output.contains("\x1b[3J"));
 }
 
 // --- #9238: image render cache follows scoped capability changes ---

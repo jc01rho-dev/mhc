@@ -38,12 +38,14 @@ pub mod native_platform_win32;
 
 pub mod oklab; // ledger sync-5152
 pub mod overlay_images;
+pub mod pane_text; // senpi pane-text.ts
 pub mod paste_markers; // todo 8
 pub mod process_env; // todo 6
 pub mod process_stdio; // todo 6
 pub mod program_resume; // ledger row 239 (senpi#7494)
 pub mod program_resume_reporter; // ledger row 239 (senpi#7494)
 pub mod program_status; // ledger sync-5152
+pub mod resize_placement; // senpi resize-placement.ts
 pub mod scroll_region; // senpi scroll-region.ts
 pub mod slash_command_autocomplete; // todo 8
 pub mod stderr_observer; // todo 6
@@ -58,7 +60,6 @@ pub mod tmux_cursor_query; // todo 6
 pub mod tmux_focus; // todo 6
 pub mod tmux_image_capability; // todo 9
 pub mod tmux_image_probe; // todo 9
-pub mod tmux_reflow; // senpi tmux-reflow.ts
 pub mod tui; // todo 7
 pub mod tui_alt_screen; // todo 7
 pub mod tui_main_screen; // todo 7

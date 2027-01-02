@@ -8,11 +8,13 @@ use std::sync::{Arc, Mutex};
 
 use super::*;
 use crate::keys::is_kitty_protocol_active;
+use crate::pane_text::PaneText;
 use crate::process_env::{env_from, with_overrides};
+use crate::resize_placement::ScreenPosition;
 
 #[cfg(windows)]
 mod console_input_tests {
-    use super::{ConsoleKey, decode_console_units, encode_console_key};
+    use super::{console_record_text, decode_console_units};
 
     #[test]
     fn preserves_a_surrogate_pair_across_console_reads() {
@@ -31,27 +33,28 @@ mod console_input_tests {
         assert_eq!(decode_console_units(vec![0xd83d], &mut pending), None);
         assert_eq!(
             decode_console_units(vec![u16::from(b'x')], &mut pending),
-            Some("�x".as_bytes().to_vec())
+            Some("\u{fffd}x".as_bytes().to_vec())
         );
         assert_eq!(pending, None);
     }
 
     #[test]
     fn encodes_modified_navigation_keys_as_terminal_sequences() {
+        const SHIFT_PRESSED: u32 = 0x0010;
+        const LEFT_ALT_PRESSED: u32 = 0x0002;
+        const CTRL_PRESSED: u32 = 0x0004;
+        const ENHANCED_KEY: u32 = 0x0100;
         let cases = [
-            (0x25, true, false, true, "\x1b[1;6D"),
-            (0x21, false, true, false, "\x1b[5;3~"),
-            (0x28, false, false, false, "\x1b[B"),
+            (
+                0x25,
+                SHIFT_PRESSED | CTRL_PRESSED | ENHANCED_KEY,
+                "\x1b[1;6D",
+            ),
+            (0x21, LEFT_ALT_PRESSED, "\x1b[5;3~"),
+            (0x28, 0, "\x1b[B"),
         ];
-        for (virtual_key_code, shift, alt, ctrl, expected) in cases {
-            let units = encode_console_key(ConsoleKey {
-                virtual_key_code,
-                u_char: 0,
-                repeat_count: 1,
-                shift,
-                alt,
-                ctrl,
-            });
+        for (virtual_key_code, control_state, expected) in cases {
+            let units = console_record_text(virtual_key_code, true, 0, control_state);
             assert_eq!(
                 String::from_utf16(&units).expect("valid sequence"),
                 expected
@@ -975,6 +978,231 @@ fn rethrows_unexpected_raw_mode_restoration_failures() {
     assert_eq!(stop_with_raw_mode_error(&error), Err(error));
 }
 
+// ---- leaving the terminal as it was found ----
+
+/// The raw-mode switches go into the same list as the writes, so the order between them shows.
+fn terminal_logging_raw_mode(writes: &Writes) -> ProcessTerminal {
+    let mut io = ScriptedIo::new(writes);
+    let log = Rc::clone(writes);
+    io.raw_mode = Some(Box::new(move |raw| {
+        log.borrow_mut().push(format!("<raw={raw}>"));
+        Ok(())
+    }));
+    terminal_with(io, &Arc::new(ManualClock::default()), None)
+}
+
+/// Starts a terminal, draws `frame`, panics in the owner and returns every write after the frame.
+fn writes_after_a_panic(frame: &str) -> String {
+    let writes: Writes = Rc::default();
+    let mut terminal = terminal_logging_raw_mode(&writes);
+    terminal.start(Box::new(|_| {}), Box::new(|| {}));
+    terminal.write(frame);
+    writes.borrow_mut().clear();
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _owned = terminal;
+        panic!("render loop failed");
+    }));
+    assert!(unwound.is_err());
+    assert!(!stdin_error_dispatcher_installed_for_tests());
+    writes.borrow().concat()
+}
+
+#[test]
+fn a_panic_in_fullscreen_resets_every_mode_and_leaves_the_alternate_screen() {
+    with_env(&[], || {
+        assert_eq!(
+            writes_after_a_panic("\x1b[?1049h\x1b[?7l\x1b[?1000h\x1b[2J\x1b[H\x1b[?25l"),
+            concat!(
+                "\x1b[?1006l\x1b[?1004l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?2031l",
+                "\x1b[?2004l\x1b[<u",
+                "\x1b[0m\x1b[?7h\x1b[?2026l\x1b[?1049l\x1b[?25h",
+                "<raw=false>",
+            )
+        );
+    });
+}
+
+#[test]
+fn a_panic_on_the_main_screen_keeps_the_cursor_there_and_drops_the_rest_of_the_frame() {
+    with_env(&[("TMUX", Some("/tmp/tmux,1,0"))], || {
+        assert_eq!(
+            writes_after_a_panic("\x1b[?2026h\x1b[?7lframe\x1b[?7h\x1b[?2026l"),
+            concat!(
+                "\x1b[?1006l\x1b[?1004l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?2031l",
+                "\x1b[?2004l\x1b[<u\x1b[>4;0m",
+                "\x1b[0m\x1b[?7h\x1b[?2026l\r\n\x1b[J\x1b[?25h",
+                "<raw=false>",
+            )
+        );
+    });
+}
+
+#[test]
+fn a_normal_stop_writes_only_its_own_reset_and_drop_adds_nothing() {
+    with_env(&[], || {
+        let writes: Writes = Rc::default();
+        let mut terminal = terminal_logging_raw_mode(&writes);
+        terminal.start(Box::new(|_| {}), Box::new(|| {}));
+        terminal.write("\x1b[?1049h\x1b[?25l");
+        writes.borrow_mut().clear();
+        terminal.stop().expect("stop");
+        // The renderer leaves the alternate screen after the terminal stopped.
+        terminal.write("\x1b[?2026h\x1b[?1049l\x1b[?25h\x1b[?2026l");
+        drop(terminal);
+        assert_eq!(
+            writes.borrow().concat(),
+            "\x1b[?2004l\x1b[<u<raw=false>\x1b[?2026h\x1b[?1049l\x1b[?25h\x1b[?2026l"
+        );
+    });
+}
+
+#[test]
+fn a_panic_between_stop_and_the_screen_switch_still_leaves_the_alternate_screen() {
+    with_env(&[], || {
+        let writes: Writes = Rc::default();
+        let mut terminal = terminal_logging_raw_mode(&writes);
+        terminal.start(Box::new(|_| {}), Box::new(|| {}));
+        terminal.write("\x1b[?1049h");
+        terminal.stop().expect("stop");
+        writes.borrow_mut().clear();
+        drop(terminal);
+        assert!(writes.borrow().concat().contains("\x1b[?1049l\x1b[?25h"));
+    });
+}
+
+struct RecordingConsole(ConsoleLog);
+
+impl crate::native_platform::NativeClipboard for RecordingConsole {
+    fn get_text(&self) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+    fn get_image(&self) -> Result<Option<Vec<u8>>, String> {
+        Ok(None)
+    }
+}
+
+impl NativePlatformHelper for RecordingConsole {
+    fn enable_virtual_terminal_input(&self) -> Option<bool> {
+        log_console(&self.0, "input on");
+        Some(true)
+    }
+    fn restore_console_input(&self) {
+        log_console(&self.0, "input restored");
+    }
+    fn enable_virtual_terminal_output(&self) -> Option<bool> {
+        log_console(&self.0, "output on");
+        Some(true)
+    }
+    fn restore_console_output(&self) {
+        log_console(&self.0, "output restored");
+    }
+}
+
+fn started_terminal_on_console(
+    log: &ConsoleLog,
+    leave_raw: Result<(), TerminalError>,
+) -> ProcessTerminal {
+    let mut io = ScriptedIo::new(&Rc::default());
+    let raw_log = Arc::clone(log);
+    io.raw_mode = Some(Box::new(move |raw| {
+        log_console(&raw_log, &format!("raw={raw}"));
+        if raw { Ok(()) } else { leave_raw.clone() }
+    }));
+    let mut terminal = ProcessTerminal::new(ProcessTerminalOptions {
+        io: Some(Box::new(io)),
+        clock: Some(Arc::new(ManualClock::default())),
+        native_platform: Some(Arc::new(RecordingConsole(Arc::clone(log)))),
+        ..ProcessTerminalOptions::default()
+    });
+    terminal.start(Box::new(|_| {}), Box::new(|| {}));
+    terminal
+}
+
+const CONSOLE_ROUND_TRIP: [&str; 6] = [
+    "output on",
+    "raw=true",
+    "input on",
+    "raw=false",
+    "input restored",
+    "output restored",
+];
+
+#[test]
+fn the_console_modes_are_restored_once_after_raw_mode_is_off() {
+    with_env(&[], || {
+        let stopped = ConsoleLog::default();
+        let mut terminal = started_terminal_on_console(&stopped, Ok(()));
+        terminal.stop().expect("stop");
+        drop(terminal);
+        assert_eq!(*stopped.lock().expect("console log"), CONSOLE_ROUND_TRIP);
+
+        let abandoned = ConsoleLog::default();
+        drop(started_terminal_on_console(&abandoned, Ok(())));
+        assert_eq!(*abandoned.lock().expect("console log"), CONSOLE_ROUND_TRIP);
+    });
+}
+
+#[test]
+fn a_failed_raw_mode_switch_does_not_keep_the_other_console_modes() {
+    with_env(&[], || {
+        let log = ConsoleLog::default();
+        let error = err("unexpected setRawMode failure");
+        let mut terminal = started_terminal_on_console(&log, Err(error.clone()));
+        assert_eq!(terminal.stop(), Err(error));
+        assert_eq!(*log.lock().expect("console log"), CONSOLE_ROUND_TRIP);
+    });
+}
+
+// ---- Windows console records (libuv tty.c) ----
+
+const VK_MENU: u16 = 0x12;
+const LEFT_ALT: u32 = 0x0002;
+const ENHANCED: u32 = 0x0100;
+
+#[test]
+fn a_console_record_carries_text_on_press_and_not_on_release() {
+    let a = u16::from(b'a');
+    assert_eq!(console_record_text(0x41, true, a, 0), [a]);
+    assert!(console_record_text(0x41, false, a, 0).is_empty());
+}
+
+#[test]
+fn releasing_alt_delivers_the_composed_character() {
+    assert_eq!(console_record_text(VK_MENU, false, 0x00e9, 0), [0x00e9]);
+    assert!(console_record_text(VK_MENU, false, 0, 0).is_empty());
+    assert!(console_record_text(VK_MENU, true, 0, LEFT_ALT).is_empty());
+}
+
+#[test]
+fn numpad_presses_under_the_left_alt_only_compose_the_code() {
+    // VK_NUMPAD2 with Num Lock, VK_DOWN and VK_CLEAR without it.
+    for (key, unit) in [(0x62, u16::from(b'2')), (0x28, 0), (0x0c, 0)] {
+        assert!(console_record_text(key, true, unit, LEFT_ALT).is_empty());
+    }
+    assert_eq!(
+        console_record_text(0x62, true, u16::from(b'2'), 0),
+        [u16::from(b'2')]
+    );
+    // The dedicated arrow is a shortcut, not part of a code.
+    assert_eq!(
+        String::from_utf16_lossy(&console_record_text(0x28, true, 0, LEFT_ALT | ENHANCED)),
+        "\x1b[1;3B"
+    );
+}
+
+#[test]
+fn a_surrogate_pair_split_over_two_alt_releases_is_joined() {
+    let mut pending = None;
+    let half = |unit| console_record_text(VK_MENU, false, unit, 0);
+    assert_eq!(decode_console_units(half(0xd83d), &mut pending), None);
+    assert_eq!(decode_console_units(Vec::new(), &mut pending), None);
+    assert_eq!(
+        decode_console_units(half(0xde00), &mut pending),
+        Some("😀".as_bytes().to_vec())
+    );
+    assert_eq!(pending, None);
+}
+
 // ---- progress, dimensions, title ----
 
 #[test]
@@ -1227,39 +1455,150 @@ fn restore_on_exit_releases_each_mode_once_when_repeated_or_followed_by_stop() {
 }
 
 #[test]
-fn tmux_reflow_asks_tmux_only_inside_a_tmux_session() {
+fn reads_the_tmux_pane_only_when_tmux_pane_names_one() {
     let calls = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&calls);
-    let exec: TmuxExecFile = Arc::new(move |_file: &str, args: &[String]| {
+    let exec: TmuxExecFile = Arc::new(move |file: &str, args: &[String]| {
+        assert_eq!(file, "tmux");
         assert!(args.iter().any(|arg| arg == "%3"), "{args:?}");
         counted.fetch_add(1, Ordering::SeqCst);
-        Ok("60 4 1\nfourth\neditor\n".to_string())
+        Ok("60 2\nfirst\nsecond\n".to_string())
     });
-    let clock = Arc::new(ManualClock::default());
-    let mut terminal = terminal_with(ScriptedIo::new(&Rc::default()), &clock, Some(exec));
-    // GNU screen or zellij can inherit the pane id of a tmux session that is not this one.
-    for server in [None, Some("")] {
-        let reflow = with_env(&[("TMUX", server), ("TMUX_PANE", Some("%3"))], || {
-            terminal.query_tmux_reflow()
-        });
-        assert_eq!(reflow, None, "TMUX={server:?}");
-    }
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
-
-    let inside = [
-        ("TMUX", Some("/tmp/tmux-1000/default,1,0")),
-        ("TMUX_PANE", Some("%3")),
-    ];
-    assert_eq!(
-        with_env(&inside, || terminal.query_tmux_reflow()),
-        Some(crate::tmux_reflow::TmuxReflow {
-            width: 60,
-            height: 4,
-            cursor_row: 1,
-            rows: vec!["fourth".to_string(), "editor".to_string()],
-        })
-    );
+    with_env(&[("TMUX_PANE", Some("%3"))], || {
+        let clock = Arc::new(ManualClock::default());
+        let writes: Writes = Rc::default();
+        let mut terminal = terminal_with(ScriptedIo::new(&writes), &clock, Some(Arc::clone(&exec)));
+        assert!(terminal.has_pane_reader());
+        assert_eq!(
+            terminal.read_pane(),
+            Some(PaneText {
+                columns: 60,
+                height: 2,
+                rows: vec!["first".to_string(), "second".to_string()],
+            })
+        );
+    });
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    for pane in [None, Some("3"), Some("%"), Some("%x")] {
+        with_env(&[("TMUX_PANE", pane)], || {
+            let clock = Arc::new(ManualClock::default());
+            let writes: Writes = Rc::default();
+            let mut terminal =
+                terminal_with(ScriptedIo::new(&writes), &clock, Some(Arc::clone(&exec)));
+            assert!(!terminal.has_pane_reader(), "TMUX_PANE={pane:?}");
+            assert_eq!(terminal.read_pane(), None, "TMUX_PANE={pane:?}");
+        });
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn resized_cursor_query_before_start_resolves_undefined() {
+    let writes: Writes = Rc::default();
+    let clock = Arc::new(ManualClock::default());
+    let mut terminal = terminal_with(ScriptedIo::new(&writes), &clock, None);
+    assert_eq!(
+        terminal.query_resized_cursor().expect("ticket").result(),
+        Some(None)
+    );
+    assert!(writes.borrow().is_empty());
+}
+
+#[test]
+fn takes_the_report_before_the_status_after_a_resize() {
+    with_env(&[], || {
+        let mut s = Scripted::new(None, false, None);
+        let query = s.terminal.query_resized_cursor().expect("ticket");
+        s.send("\x1b[12;3R");
+        s.send("\x1b[0n");
+        assert_eq!(
+            query.result(),
+            Some(Some(ScreenPosition { row: 12, column: 3 }))
+        );
+        assert!(s.input().is_empty());
+        s.send("\x1b[1;2R");
+        assert_eq!(s.input(), ["\x1b[1;2R"]);
+    });
+}
+
+#[test]
+fn takes_the_last_report_and_not_shift_f3_after_a_resize() {
+    with_env(&[], || {
+        let mut s = Scripted::new(None, false, None);
+        let query = s.terminal.query_resized_cursor().expect("ticket");
+        s.send("\x1b[1;2R");
+        s.send("\x1b[12;3R");
+        s.send("\x1b[0n");
+        assert_eq!(
+            query.result(),
+            Some(Some(ScreenPosition { row: 12, column: 3 }))
+        );
+        assert!(s.input().is_empty());
+    });
+}
+
+#[test]
+fn goes_on_asking_after_an_answer_that_never_came_or_came_late() {
+    with_env(&[], || {
+        let mut s = Scripted::new(None, false, None);
+        let lost = s.terminal.query_resized_cursor().expect("ticket");
+        s.tick(250);
+        assert_eq!(lost.result(), Some(None));
+
+        let alone = s.terminal.query_resized_cursor().expect("ticket");
+        s.send("\x1b[7;3R");
+        s.send("\x1b[0n");
+        s.send("\x1b[1;2R");
+        s.tick(250);
+        assert_eq!(
+            alone.result(),
+            Some(Some(ScreenPosition { row: 7, column: 3 }))
+        );
+
+        let late = s.terminal.query_resized_cursor().expect("ticket");
+        s.tick(250);
+        assert_eq!(late.result(), Some(None));
+        let next = s.terminal.query_resized_cursor().expect("ticket");
+        for report in ["\x1b[5;3R", "\x1b[0n", "\x1b[9;3R", "\x1b[0n"] {
+            s.send(report);
+        }
+        assert_eq!(
+            next.result(),
+            Some(Some(ScreenPosition { row: 9, column: 3 }))
+        );
+        assert!(s.input().is_empty());
+    });
+}
+
+#[test]
+fn keeps_shift_f3_a_key_when_a_terminal_never_answers() {
+    with_env(&[], || {
+        let mut s = Scripted::new(None, false, None);
+        let lost = s.terminal.query_resized_cursor().expect("ticket");
+        s.tick(250);
+        assert_eq!(lost.result(), Some(None));
+        s.tick(1_000);
+        s.send("\x1b[1;2R");
+        assert_eq!(s.input(), ["\x1b[1;2R"]);
+    });
+}
+
+#[test]
+fn gives_each_resized_cursor_question_its_own_answer() {
+    with_env(&[], || {
+        let mut s = Scripted::new(None, false, None);
+        let first = s.terminal.query_resized_cursor().expect("ticket");
+        let second = s.terminal.query_resized_cursor().expect("ticket");
+        assert_eq!(first.result(), Some(None));
+        for report in ["\x1b[4;3R", "\x1b[0n", "\x1b[8;3R", "\x1b[0n"] {
+            s.send(report);
+        }
+        assert_eq!(
+            second.result(),
+            Some(Some(ScreenPosition { row: 8, column: 3 }))
+        );
+        assert!(s.input().is_empty());
+    });
 }
 
 #[test]

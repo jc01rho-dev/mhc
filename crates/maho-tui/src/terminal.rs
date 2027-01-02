@@ -20,8 +20,10 @@ use crate::keys::set_kitty_protocol_active;
 use crate::mux::is_multiplexer_session_in;
 use crate::native_modifiers::{ModifierKey, is_native_modifier_pressed};
 use crate::native_platform::{NativePlatformHelper, get_native_platform_helper, node_platform};
+use crate::pane_text::{PaneText, read_tmux_pane, tmux_pane_reader};
 use crate::process_env::{self, Env};
 use crate::process_stdio::{self, StreamWrite};
+use crate::resize_placement::ScreenPosition;
 use crate::stderr_observer::observe_process_stderr_writes;
 use crate::stdin_buffer::{
     Clock, StdinBuffer, StdinBufferOptions, StdinEvent, StdinInput, SystemClock,
@@ -29,11 +31,20 @@ use crate::stdin_buffer::{
 use crate::tmux_cursor_query::{
     TmuxCursorQuery, TmuxExecFile, finish_tmux_cursor_query, query_tmux_cursor_position,
 };
+use crate::tui::{DISABLE_TERMINAL_COLOR_SCHEME_NOTIFICATIONS, FRAME_END};
+use crate::tui_alt_screen::{DISABLE_MOUSE, ENTER_ALT_SCREEN, EXIT_ALT_SCREEN};
 use crate::wsl_session::is_wsl_session;
 
 const TERMINAL_PROGRESS_KEEPALIVE_MS: u64 = 1000;
 const TERMINAL_PROGRESS_ACTIVE_SEQUENCE: &str = "\x1b]9;4;3\x07";
 const TERMINAL_PROGRESS_CLEAR_SEQUENCE: &str = "\x1b]9;4;0\x07";
+/// A multiplexer answers from its own memory; without an answer the resize is painted as before.
+const RESIZED_CURSOR_TIMEOUT_MS: u64 = 250;
+const LATE_CURSOR_ANSWER_MS: u64 = 1_000;
+const STATUS_REQUEST: &str = "\x1b[5n";
+const STATUS_REPORT: &str = "\x1b[0n";
+/// What [`ENTER_ALT_SCREEN`] and [`EXIT_ALT_SCREEN`] have in common.
+const ALT_SCREEN_SWITCH: &str = "\x1b[?1049";
 const NATIVE_SHIFT_ENTER_SEQUENCE: &str = "\x1b[13;2u";
 const APPLE_TERMINAL_ESCAPED_RETURN_SEQUENCE: &str = "\x1b\r";
 const DESIRED_KITTY_KEYBOARD_PROTOCOL_FLAGS: u32 = 7;
@@ -61,6 +72,8 @@ static KITTY_FLAGS_PATTERN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\x1b\[\?(\d+)u$").expect("valid regex"));
 static DEVICE_ATTRIBUTES_PATTERN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\x1b\[\?[\d;]*c$").expect("valid regex"));
+static CURSOR_REPORT_PATTERN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\x1b\[(\d+);(\d+)R$").expect("valid regex"));
 static PRIVATE_PREFIX_PATTERN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\x1b\[\?[\d;]*$").expect("valid regex"));
 static FINAL_BYTE_PATTERN: LazyLock<Regex> =
@@ -677,69 +690,87 @@ fn read_console_input(
         if console.number_of_console_input_events()? > 0 {
             let mut units = Vec::new();
             for record in console.read_console_input()? {
-                if let InputRecord::KeyEvent(key) = record
-                    && key.key_down
-                {
-                    units.extend(console_key_units(&key));
+                if let InputRecord::KeyEvent(key) = record {
+                    // crossterm_winapi hides the raw mask behind `has_state`; bits 0-8 are all of it.
+                    let control_state: u32 = (0..9)
+                        .map(|bit| 1u32 << bit)
+                        .filter(|mask| key.control_key_state.has_state(*mask))
+                        .sum();
+                    let text = console_record_text(
+                        key.virtual_key_code,
+                        key.key_down,
+                        key.u_char,
+                        control_state,
+                    );
+                    units.extend(text.repeat(usize::from(key.repeat_count.max(1))));
                 }
             }
-            if !units.is_empty()
-                && let Some(decoded) = decode_console_units(units, pending_high_surrogate)
-            {
-                return Ok(Some(decoded));
+            if let Some(bytes) = decode_console_units(units, pending_high_surrogate) {
+                return Ok(Some(bytes));
             }
-            // Only focus, mouse, menu or resize records were queued: consumed, wait again.
+            // Only releases, focus, mouse, menu or resize records were queued: consumed, wait again.
         }
     }
 }
 
-#[cfg(windows)]
-fn decode_console_units(mut units: Vec<u16>, pending: &mut Option<u16>) -> Option<Vec<u8>> {
-    if let Some(high) = pending.take() {
+/// Joins the UTF-16 units of one read into bytes. A high surrogate at the end waits in
+/// `pending_high_surrogate` for its other half; `None` when nothing is complete yet.
+#[cfg(any(windows, test))]
+fn decode_console_units(
+    mut units: Vec<u16>,
+    pending_high_surrogate: &mut Option<u16>,
+) -> Option<Vec<u8>> {
+    if units.is_empty() {
+        return None;
+    }
+    if let Some(high) = pending_high_surrogate.take() {
         units.insert(0, high);
     }
-    if units
-        .last()
-        .is_some_and(|unit| (0xd800..=0xdbff).contains(unit))
-    {
-        *pending = units.pop();
+    if units.last().is_some_and(|u| (0xd800..=0xdbff).contains(u)) {
+        *pending_high_surrogate = units.pop();
     }
     (!units.is_empty()).then(|| String::from_utf16_lossy(&units).into_bytes())
 }
 
-#[cfg(windows)]
-struct ConsoleKey {
-    virtual_key_code: u16,
-    u_char: u16,
-    repeat_count: u16,
-    shift: bool,
-    alt: bool,
-    ctrl: bool,
-}
-
-/// `KEY_EVENT_RECORD` → the UTF-16 units Node's raw-mode stdin would have delivered.
+/// The `KEY_EVENT_RECORD` fields → the UTF-16 units Node's raw-mode stdin would have delivered.
+///
+/// Which records carry text is libuv's rule (`src/win/tty.c`): a key release counts only when it is
+/// Alt's and carries a character, which is how the console reports an Alt code and some emoji input;
+/// the numpad presses that compose such a code under the left Alt are not input themselves.
 ///
 /// With `ENABLE_VIRTUAL_TERMINAL_INPUT` the console already expands special keys into VT
 /// sequences, so `u_char` carries every byte. When the console rejects that mode (legacy conhost,
 /// redirected handle) the same keys arrive with `u_char == 0` and only a virtual-key code, which
 /// would otherwise be dropped; this maps those to the sequences the renderer expects.
-#[cfg(windows)]
-fn console_key_units(key: &crossterm_winapi::KeyEventRecord) -> Vec<u16> {
-    encode_console_key(ConsoleKey {
-        virtual_key_code: key.virtual_key_code,
-        u_char: key.u_char,
-        repeat_count: key.repeat_count,
-        shift: key.control_key_state.has_state(0x0010),
-        alt: key.control_key_state.has_state(0x0001) || key.control_key_state.has_state(0x0002),
-        ctrl: key.control_key_state.has_state(0x0004) || key.control_key_state.has_state(0x0008),
-    })
-}
+#[cfg(any(windows, test))]
+fn console_record_text(
+    virtual_key: u16,
+    key_down: bool,
+    unit: u16,
+    control_state: u32,
+) -> Vec<u16> {
+    const RIGHT_ALT_PRESSED: u32 = 0x0001;
+    const LEFT_ALT_PRESSED: u32 = 0x0002;
+    const CTRL_PRESSED: u32 = 0x0004 | 0x0008;
+    const SHIFT_PRESSED: u32 = 0x0010;
+    /// Set for the dedicated navigation keys, clear for the same keys on the numpad.
+    const ENHANCED_KEY: u32 = 0x0100;
+    const VK_MENU: u16 = 0x12;
 
-#[cfg(windows)]
-fn encode_console_key(key: ConsoleKey) -> Vec<u16> {
-    let sequence: &[u16] = match key.virtual_key_code {
+    if !key_down && (virtual_key != VK_MENU || unit == 0) {
+        return Vec::new();
+    }
+    // VK_CLEAR, VK_PRIOR..=VK_DOWN, VK_INSERT and VK_NUMPAD0..=VK_NUMPAD9.
+    if control_state & LEFT_ALT_PRESSED != 0
+        && control_state & ENHANCED_KEY == 0
+        && matches!(virtual_key, 0x0c | 0x21..=0x28 | 0x2d | 0x60..=0x69)
+    {
+        return Vec::new();
+    }
+    let shift = control_state & SHIFT_PRESSED != 0;
+    let sequence: &[u16] = match virtual_key {
         // A shifted Tab is reported as a plain 0x09 tab even without VT input.
-        0x09 if key.shift => &[0x1b, b'[' as u16, b'Z' as u16],
+        0x09 if shift => &[0x1b, b'[' as u16, b'Z' as u16],
         0x09 => &[0x09],
         0x0d => &[0x0d],
         0x1b => &[0x1b],
@@ -766,26 +797,27 @@ fn encode_console_key(key: ConsoleKey) -> Vec<u16> {
         0x79 => &[0x1b, b'[' as u16, b'2' as u16, b'1' as u16, b'~' as u16],
         0x7a => &[0x1b, b'[' as u16, b'2' as u16, b'3' as u16, b'~' as u16],
         0x7b => &[0x1b, b'[' as u16, b'2' as u16, b'4' as u16, b'~' as u16],
-        _ if key.u_char != 0 => &[key.u_char],
+        _ if unit != 0 => &[unit],
         _ => &[],
     };
-    let repeat = usize::from(key.repeat_count.max(1));
-    if key.u_char == 0 && matches!(key.virtual_key_code, 0x21..=0x28 | 0x2d..=0x2e) {
-        let modifier = 1 + u16::from(key.shift) + 2 * u16::from(key.alt) + 4 * u16::from(key.ctrl);
+    if unit == 0 && matches!(virtual_key, 0x21..=0x28 | 0x2d..=0x2e) {
+        let alt = control_state & (LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED) != 0;
+        let ctrl = control_state & CTRL_PRESSED != 0;
+        let modifier = 1 + u16::from(shift) + 2 * u16::from(alt) + 4 * u16::from(ctrl);
         if modifier != 1 {
             let mut modified = sequence[..sequence.len() - 1].to_vec();
             if modified.len() == 2 {
-                modified.push(u16::from(b'1'));
+                modified.push(b'1' as u16);
             }
             modified.extend([
-                u16::from(b';'),
-                u16::from(b'0') + modifier,
+                b';' as u16,
+                b'0' as u16 + modifier,
                 sequence[sequence.len() - 1],
             ]);
-            return modified.repeat(repeat);
+            return modified;
         }
     }
-    sequence.repeat(repeat)
+    sequence.to_vec()
 }
 
 /// Blocks until the console input buffer holds a record or `timeout` passes; `Ok(false)` on timeout.
@@ -971,6 +1003,26 @@ impl CursorQueryTicket {
     }
 }
 
+/// Resolution of a [`ProcessTerminal::query_resized_cursor`] call.
+#[derive(Clone, Default)]
+pub struct ResizedCursorTicket(Rc<RefCell<Option<Option<ScreenPosition>>>>);
+
+impl ResizedCursorTicket {
+    /// `None` while pending; `Some(result)` once settled.
+    pub fn result(&self) -> Option<Option<ScreenPosition>> {
+        *self.0.borrow()
+    }
+
+    /// A ticket that already holds its answer, for virtual terminals and tests.
+    pub fn resolved(position: Option<ScreenPosition>) -> Self {
+        Self(Rc::new(RefCell::new(Some(position))))
+    }
+
+    fn settle(&self, position: Option<ScreenPosition>) {
+        *self.0.borrow_mut() = Some(position);
+    }
+}
+
 pub type InputHandler = Box<dyn FnMut(&str)>;
 pub type ResizeHandler = Box<dyn FnMut()>;
 pub type ExternalWriteListener = Arc<dyn Fn() + Send + Sync>;
@@ -992,9 +1044,18 @@ pub trait Terminal {
     /// Synchronously restore owned protocols on process exit. Kitty must pop before the TUI
     /// leaves its screen.
     fn restore_on_exit(&mut self, _before: &str, _after: &str) {}
-    /// Optional tmux pane soft-wrap snapshot for a regular-screen width change.
-    fn query_tmux_reflow(&mut self) -> Option<crate::tmux_reflow::TmuxReflow> {
+    /// Where the cursor is after the multiplexer around this pane applied a resize; `None`
+    /// without an answer in time.
+    fn query_resized_cursor(&mut self) -> Option<ResizedCursorTicket> {
         None
+    }
+    /// What is in this multiplexer pane, where it can be asked.
+    fn read_pane(&mut self) -> Option<PaneText> {
+        None
+    }
+    /// Whether this terminal can read its multiplexer pane at all.
+    fn has_pane_reader(&self) -> bool {
+        false
     }
     /// Observe external writes without changing their output policy; returns the unsubscribe.
     fn observe_external_writes(
@@ -1052,12 +1113,9 @@ pub struct ProcessTerminalOptions {
     pub observe_external_stderr_writes: Option<ObserveExternalStderrWrites>,
     pub io: Option<Box<dyn TerminalIo>>,
     pub clock: Option<Arc<dyn Clock>>,
-    /// Console helper to use instead of the registered one, on any platform.
+    /// Console modes to switch and put back; the registered Windows helper by default.
     pub native_platform: Option<Arc<dyn NativePlatformHelper>>,
 }
-
-/// What entering and leaving the alternate screen have in common.
-const ALT_SCREEN_SWITCH: &str = "\x1b[?1049";
 
 struct PendingCursorQuery {
     ticket: CursorQueryTicket,
@@ -1066,6 +1124,12 @@ struct PendingCursorQuery {
     tmux_pane: Option<String>,
     deadline: u64,
     tmux_second_read: Option<(u64, CursorPosition)>,
+}
+
+struct PendingResizedCursorQuery {
+    ticket: ResizedCursorTicket,
+    deadline: u64,
+    position: Option<ScreenPosition>,
 }
 
 type Observers = Arc<Mutex<Vec<(u64, ExternalWriteListener)>>>;
@@ -1088,6 +1152,7 @@ pub struct ProcessTerminal {
     clock: Arc<dyn Clock>,
     was_raw: Option<bool>,
     native_platform: Option<Arc<dyn NativePlatformHelper>>,
+    /// Between `start` and `stop`: the terminal's modes are this object's to put back.
     started: bool,
     /// The renderer's last screen switch was into the alternate screen.
     alt_screen_open: bool,
@@ -1106,6 +1171,13 @@ pub struct ProcessTerminal {
     keyboard_negotiation_settled: bool,
     cursor_query_timed_out: bool,
     cursor_query: Option<PendingCursorQuery>,
+    /// The tmux pane this process runs in, when one names it.
+    tmux_pane: Option<String>,
+    resized_cursor_query: Option<PendingResizedCursorQuery>,
+    /// Runs while an answer that did not come in time can still come.
+    owed_cursor_answer: Option<u64>,
+    /// A report whose status has not come yet.
+    reported_cursor: Option<ScreenPosition>,
     forwarding_external_write: Arc<AtomicBool>,
     input_handler: Option<InputHandler>,
     resize_handler: Option<ResizeHandler>,
@@ -1203,6 +1275,10 @@ impl ProcessTerminal {
             keyboard_negotiation_settled: false,
             cursor_query_timed_out: false,
             cursor_query: None,
+            tmux_pane: tmux_pane_reader(),
+            resized_cursor_query: None,
+            owed_cursor_answer: None,
+            reported_cursor: None,
             forwarding_external_write: Arc::new(AtomicBool::new(false)),
             input_handler: None,
             resize_handler: None,
@@ -1235,6 +1311,77 @@ impl ProcessTerminal {
         if let Some(pending) = self.cursor_query.take() {
             pending.ticket.settle(position);
         }
+    }
+
+    fn settle_resized_cursor(&mut self) {
+        self.reported_cursor = None;
+        if let Some(pending) = self.resized_cursor_query.take() {
+            pending.ticket.settle(pending.position);
+        }
+    }
+
+    /// Expects a late answer for a while. A terminal that never answers must not keep the keys
+    /// that look like one.
+    fn owe_cursor_answer(&mut self) {
+        self.owed_cursor_answer = Some(self.now() + LATE_CURSOR_ANSWER_MS);
+    }
+
+    fn drop_owed_cursor_answer(&mut self) {
+        self.owed_cursor_answer = None;
+    }
+
+    /// The standard report, not the private one of `query_cursor_position`: every multiplexer
+    /// answers it for its own pane, and it comes in order with what this terminal wrote before.
+    fn start_resized_cursor_query(&mut self) -> ResizedCursorTicket {
+        if self.input_handler.is_none() {
+            return ResizedCursorTicket::resolved(None);
+        }
+        // A question asked again before its answer leaves that answer owed.
+        if self.resized_cursor_query.is_some() {
+            self.owe_cursor_answer();
+        }
+        self.settle_resized_cursor();
+        let ticket = ResizedCursorTicket::default();
+        self.resized_cursor_query = Some(PendingResizedCursorQuery {
+            ticket: ticket.clone(),
+            deadline: self.now() + RESIZED_CURSOR_TIMEOUT_MS,
+            position: None,
+        });
+        self.raw_write(&format!("\x1b[6n{STATUS_REQUEST}"));
+        ticket
+    }
+
+    /// Takes the answer to `query_resized_cursor`: the last report before the status that ends
+    /// the answer. Shift+F3 can look like a report for the first row, so a report counts only
+    /// once its status is there.
+    fn take_cursor_report(&mut self, sequence: &str) -> bool {
+        if self.resized_cursor_query.is_none() && self.owed_cursor_answer.is_none() {
+            return false;
+        }
+        if sequence == STATUS_REPORT {
+            if let Some(pending) = self.resized_cursor_query.as_mut() {
+                pending.position = self.reported_cursor.take();
+            }
+            self.reported_cursor = None;
+            // The first of two answers owed belongs to the older question.
+            if self.owed_cursor_answer.is_some() {
+                self.drop_owed_cursor_answer();
+            } else {
+                self.settle_resized_cursor();
+            }
+            return true;
+        }
+        let Some(captures) = CURSOR_REPORT_PATTERN.captures(sequence) else {
+            return false;
+        };
+        let (Some(row), Some(column)) = (
+            captures[1].parse::<usize>().ok(),
+            captures[2].parse::<usize>().ok(),
+        ) else {
+            return false;
+        };
+        self.reported_cursor = Some(ScreenPosition { row, column });
+        true
     }
 
     fn issue_cursor_query(&mut self) {
@@ -1449,6 +1596,9 @@ impl ProcessTerminal {
                 return;
             }
         }
+        if self.take_cursor_report(sequence) {
+            return;
+        }
         match self.read_keyboard_protocol_negotiation_sequence(sequence) {
             NegotiationRead::Pending => {
                 // Wait briefly for the rest of a split Kitty response.
@@ -1646,6 +1796,71 @@ impl ProcessTerminal {
         }
     }
 
+    /// Puts back everything `start` changed. `abandoned` means the renderer never ran its own stop
+    /// (a panic, an early return), so the modes it turned on are reset here too. Those writes go
+    /// around the protocol reset in the order the screens need: Kitty keeps one keyboard stack per
+    /// screen, so the pop must reach the alternate screen before it closes.
+    fn release(&mut self, abandoned: bool) -> Result<(), TerminalError> {
+        self.drop_owed_cursor_answer();
+        self.settle_cursor_query(None);
+        self.settle_resized_cursor();
+        if let Some(stop) = self.stop_external_stderr_observation.take() {
+            stop();
+        }
+        if abandoned {
+            self.raw_write(&format!(
+                "{DISABLE_MOUSE}{DISABLE_TERMINAL_COLOR_SCHEME_NOTIFICATIONS}"
+            ));
+        }
+        if self.clear_progress_interval() {
+            self.raw_write(TERMINAL_PROGRESS_CLEAR_SEQUENCE);
+        }
+        self.raw_write("\x1b[?2004l");
+        self.paste_active = false;
+        self.disable_keyboard_protocols();
+        if abandoned {
+            // Leaving an alternate screen that is not open would move the cursor, so the main screen
+            // instead drops what is left of the frame below the cursor.
+            let screen = if self.alt_screen_open {
+                EXIT_ALT_SCREEN
+            } else {
+                "\r\n\x1b[J"
+            };
+            self.raw_write(&format!("\x1b[0m{FRAME_END}{screen}\x1b[?25h"));
+            self.alt_screen_open = false;
+        }
+        if let Some(mut buffer) = self.stdin_buffer.take() {
+            buffer.destroy();
+        }
+        self.stdin_data_listening = false;
+        self.input_handler = None;
+        self.resize_handler = None;
+        // Pause stdin so buffered input (e.g. Ctrl+D) is not re-read after raw mode ends.
+        self.io.pause();
+        let restored = match self.was_raw {
+            Some(was_raw) => {
+                let restored = self.io.set_raw_mode(was_raw);
+                if restored.is_ok() {
+                    self.was_raw = None;
+                }
+                restored
+            }
+            None => Ok(()),
+        };
+        self.remove_external_stdout_guard();
+        if let Some(helper) = self.console_helper() {
+            // After raw mode: both are bits of the same input mode.
+            helper.restore_console_input();
+        }
+        self.started = false;
+        self.restore_windows_console_output();
+        self.schedule_stdin_error_handler_cleanup();
+        match restored {
+            Err(error) if !is_dead_terminal_error(&error) => Err(error),
+            _ => Ok(()),
+        }
+    }
+
     /// Follows the screen switch in output that has just been written.
     fn after_screen_switch(&mut self, opened: Option<bool>) {
         if let Some(opened) = opened {
@@ -1726,6 +1941,11 @@ impl ProcessTerminal {
                 .and_then(|q| q.tmux_second_read)
                 .map(|(d, _)| (d, DueTimer::TmuxSecondRead)),
             query.map(|q| (q.timer_due, DueTimer::CursorTimeout)),
+            self.resized_cursor_query
+                .as_ref()
+                .map(|q| (q.deadline, DueTimer::ResizedCursorTimeout)),
+            self.owed_cursor_answer
+                .map(|due| (due, DueTimer::OwedCursorAnswer)),
             self.progress_due.map(|d| (d, DueTimer::Progress)),
             self.stdin_error_cleanup_due
                 .map(|d| (d, DueTimer::StdinErrorCleanup)),
@@ -1771,6 +1991,21 @@ impl ProcessTerminal {
                 self.cursor_query_timed_out = true;
                 self.settle_cursor_query(None);
             }
+            DueTimer::ResizedCursorTimeout => {
+                // With an older answer still missing, one that came alone is this one's: the
+                // older is lost.
+                if self
+                    .resized_cursor_query
+                    .as_ref()
+                    .is_some_and(|pending| pending.position.is_none())
+                {
+                    self.owe_cursor_answer();
+                }
+                self.settle_resized_cursor();
+            }
+            DueTimer::OwedCursorAnswer => {
+                self.owed_cursor_answer = None;
+            }
             DueTimer::Progress => {
                 self.progress_due = Some(self.now() + TERMINAL_PROGRESS_KEEPALIVE_MS);
                 self.raw_write(TERMINAL_PROGRESS_ACTIVE_SEQUENCE);
@@ -1791,6 +2026,8 @@ enum DueTimer {
     NegotiationFlush,
     TmuxSecondRead,
     CursorTimeout,
+    ResizedCursorTimeout,
+    OwedCursorAnswer,
     Progress,
     StdinErrorCleanup,
 }
@@ -1804,11 +2041,17 @@ enum NegotiationRead {
 /// Whether the last screen switch in `data` opens the alternate screen; `None` without a switch.
 fn opens_alt_screen(data: &str) -> Option<bool> {
     data.rfind(ALT_SCREEN_SWITCH)
-        .map(|at| data[at + ALT_SCREEN_SWITCH.len()..].starts_with('h'))
+        .map(|at| data[at..].starts_with(ENTER_ALT_SCREEN))
 }
 
 impl Drop for ProcessTerminal {
+    /// The owner unwound or returned without `stop` (or before the renderer left the alternate
+    /// screen). This is the place to restore, not the panic hook: panics are also caught on purpose.
     fn drop(&mut self) {
+        if self.started || self.alt_screen_open {
+            // Nobody is left to report a failed raw-mode switch to.
+            let _ = self.release(true);
+        }
         if let Some(id) = self.stdin_error_subscription.take() {
             unsubscribe_from_stdin_errors(id);
         }
@@ -1824,6 +2067,7 @@ impl Terminal for ProcessTerminal {
         self.install_external_stderr_observer();
         self.keyboard_negotiation_settled = !keyboard_enhancement_enabled();
         self.cursor_query_timed_out = false;
+        self.drop_owed_cursor_answer();
         self.discarding_private_response = false;
         self.input_handler = Some(on_input);
         self.resize_handler = Some(on_resize);
@@ -1849,19 +2093,17 @@ impl Terminal for ProcessTerminal {
         self.query_and_enable_kitty_protocol();
     }
 
-    fn query_tmux_reflow(&mut self) -> Option<crate::tmux_reflow::TmuxReflow> {
-        // `TMUX` names the server. With only an inherited `TMUX_PANE`, tmux would ask whatever server
-        // owns the default socket about a pane that is not this one.
-        if process_env::var("TMUX").is_none_or(|server| server.is_empty()) {
-            return None;
-        }
-        let pane = process_env::var("TMUX_PANE")?;
-        let valid = pane
-            .strip_prefix('%')
-            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()));
-        valid
-            .then(|| crate::tmux_reflow::read_tmux_reflow(&pane, self.tmux_exec_file.as_ref()))
-            .flatten()
+    fn query_resized_cursor(&mut self) -> Option<ResizedCursorTicket> {
+        Some(self.start_resized_cursor_query())
+    }
+
+    fn read_pane(&mut self) -> Option<PaneText> {
+        let pane = self.tmux_pane.clone()?;
+        read_tmux_pane(&pane, self.tmux_exec_file.as_ref())
+    }
+
+    fn has_pane_reader(&self) -> bool {
+        self.tmux_pane.is_some()
     }
 
     fn restore_on_exit(&mut self, before: &str, after: &str) {
@@ -1900,40 +2142,7 @@ impl Terminal for ProcessTerminal {
     }
 
     fn stop(&mut self) -> Result<(), TerminalError> {
-        self.settle_cursor_query(None);
-        if let Some(stop) = self.stop_external_stderr_observation.take() {
-            stop();
-        }
-        if self.clear_progress_interval() {
-            self.raw_write(TERMINAL_PROGRESS_CLEAR_SEQUENCE);
-        }
-        self.raw_write("\x1b[?2004l");
-        self.paste_active = false;
-        self.disable_keyboard_protocols();
-        if let Some(mut buffer) = self.stdin_buffer.take() {
-            buffer.destroy();
-        }
-        self.stdin_data_listening = false;
-        self.input_handler = None;
-        self.resize_handler = None;
-        // Pause stdin so buffered input (e.g. Ctrl+D) is not re-read after raw mode ends.
-        self.io.pause();
-        if let Some(was_raw) = self.was_raw {
-            let restored = self.io.set_raw_mode(was_raw);
-            if let Err(error) = &restored
-                && !is_dead_terminal_error(error)
-            {
-                return Err(error.clone());
-            }
-            if restored.is_ok() {
-                self.was_raw = None;
-            }
-        }
-        self.remove_external_stdout_guard();
-        self.started = false;
-        self.restore_windows_console_output();
-        self.schedule_stdin_error_handler_cleanup();
-        Ok(())
+        self.release(false)
     }
 
     fn drain_input(&mut self, max_ms: u64, idle_ms: u64) {

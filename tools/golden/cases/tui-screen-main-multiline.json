@@ -1,6 +1,7 @@
 {
 	"name": "tui-screen-main-multiline",
 	"kind": "tui-screen",
+	"pin": "c60d57f6cdd568199213ca628873a1683f36e6bb",
 	"crate": "maho-tui",
 	"mode": "main",
 	"cols": 30,

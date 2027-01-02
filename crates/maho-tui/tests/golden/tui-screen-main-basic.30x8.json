@@ -2,13 +2,13 @@
  "cols": 30,
  "rows": 8,
  "cursor": {
-  "x": 30,
+  "x": 0,
   "y": 2
  },
  "viewport": [
-  "                              ",
-  " Hello, world.                ",
-  "                              ",
+  "",
+  " Hello, world.",
+  "",
   "",
   "",
   "",
@@ -18,181 +18,181 @@
  "cells": [
   [
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
@@ -284,97 +284,97 @@
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
@@ -382,181 +382,181 @@
   ],
   [
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []
    },
    {
-    "ch": " ",
+    "ch": "",
     "fg": "default",
     "bg": "default",
     "attrs": []

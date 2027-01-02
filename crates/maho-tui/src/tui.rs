@@ -21,8 +21,12 @@ use crate::image_stub::{
     delete_kitty_image, extract_kitty_image_ids, extract_kitty_image_rows, get_capabilities,
     is_image_line,
 };
+use crate::pane_text::{FrameMark, PaneText, mark_frame, place_after_pane_text};
 use crate::program_status::{ProgramStatus, ProgramStatusState, encode_program_status};
-use crate::terminal::Terminal;
+use crate::resize_placement::{
+    PaintedFrame, ScreenPosition, place_after_resize, without_trailing_blanks,
+};
+use crate::terminal::{ResizedCursorTicket, Terminal};
 use crate::terminal_colors::{
     TerminalColorScheme, is_terminal_color_da1, parse_osc_color_response,
     parse_terminal_color_scheme_report,
@@ -102,14 +106,14 @@ pub fn frame_line_bytes(line: &str) -> usize {
 /// second time just to answer "did this row change?".
 const IMAGE_RAW_MARKER: &str = "\0image";
 const FRAME_BEGIN: &str = "\x1b[?2026h\x1b[?7l";
-const FRAME_END: &str = "\x1b[?7h\x1b[?2026l";
+pub(crate) const FRAME_END: &str = "\x1b[?7h\x1b[?2026l";
 /// Zero-width APC marker: components emit this at the cursor position when focused.
 pub const CURSOR_MARKER: &str = "\x1b_pi:c\x07";
 const FAKE_CURSOR_START: &str = "\x1b[7m";
 const FAKE_CURSOR_END: &str = "\x1b[27m";
 const FAKE_CURSOR_RESET: &str = "\x1b[0m";
 const ENABLE_TERMINAL_COLOR_SCHEME_NOTIFICATIONS: &str = "\x1b[?2031h";
-const DISABLE_TERMINAL_COLOR_SCHEME_NOTIFICATIONS: &str = "\x1b[?2031l";
+pub(crate) const DISABLE_TERMINAL_COLOR_SCHEME_NOTIFICATIONS: &str = "\x1b[?2031l";
 const QUERY_CELL_SIZE: &str = "\x1b[16t";
 const QUERY_TERMINAL_COLOR_SCHEME: &str = "\x1b[?996n";
 
@@ -439,10 +443,7 @@ pub fn render_diagnostic_lines_scanned_for_test() -> Option<u64> {
 /// senpi `defaultDiagnosticLogDirectory`: `~/.senpi/agent`. `os.homedir()` honors `HOME`, read
 /// through [`crate::process_env`] so tests can redirect it per thread.
 fn default_diagnostic_log_directory() -> std::path::PathBuf {
-    crate::process_env::var("HOME")
-        .filter(|home| !home.is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(dirs::home_dir)
+    crate::process_env::home_dir()
         .map(|home| home.join(".senpi").join("agent"))
         .unwrap_or_else(|| std::path::PathBuf::from(".senpi/agent"))
 }
@@ -1872,12 +1873,44 @@ pub struct TuiBase {
     /// components render virtual placeholders there and direct placements everywhere else.
     pub(crate) regular_mode: bool,
     release_regular_images: Option<crate::terminal_image::RegularImagesGuard>,
-    reflow: Option<crate::tmux_reflow::TmuxReflow>,
+    /// senpi `#resized`: what a multiplexer answered for the resize being painted.
+    resized: Option<ResizedPane>,
+    /// senpi `#resizedPending`: the in-flight resize query, polled on the next render.
+    resized_pending: Option<PendingResizedRender>,
+    /// senpi `#frameMarks`: marks of the last frames, kept where the pane can be read.
+    frame_marks: Vec<FrameMark>,
+    /// senpi `#muxLeft`: rows left to the multiplexer that a pane pulling them back can show again.
+    mux_left: MuxLeft,
     mux_live_start: usize,
     pub(crate) exit_screen: Option<ExitScreen>,
     mouse_write_unsubscribe: Option<Box<dyn FnOnce()>>,
     mouse_external_write_signal: Option<Arc<AtomicBool>>,
 }
+
+/// What a multiplexer answers after a resize.
+#[derive(Default)]
+struct ResizedPane {
+    cursor: Option<ScreenPosition>,
+    text: Option<PaneText>,
+}
+
+/// One resize query in flight; polled by [`TuiBase::advance_resized_render`].
+struct PendingResizedRender {
+    columns: u16,
+    rows: u16,
+    attempt: usize,
+    ticket: Option<ResizedCursorTicket>,
+    next_attempt_at_ms: u64,
+}
+
+#[derive(Clone, Copy, Default)]
+struct MuxLeft {
+    width: usize,
+    count: usize,
+}
+
+const PANE_SIZE_WAIT_MS: u64 = 40;
+const PANE_SIZE_ATTEMPTS: usize = 8;
 
 struct PendingKittyGraphicsProbe {
     image_id: u32,
@@ -2018,7 +2051,10 @@ impl TuiBase {
             focus_reporting: false,
             regular_mode: false,
             release_regular_images: None,
-            reflow: None,
+            resized: None,
+            resized_pending: None,
+            frame_marks: Vec::new(),
+            mux_left: MuxLeft::default(),
             mux_live_start: 0,
             exit_screen: None,
             mouse_write_unsubscribe: None,
@@ -3407,8 +3443,9 @@ impl TuiBase {
     /// Reset renderer-side state for the next `start()`; mirrors senpi's `stop()` clearing the
     /// diff cache so a stopped-then-restarted (or handed-off) renderer starts clean.
     pub fn reset_for_stop(&mut self) {
-        self.reflow = None;
-        self.mux_live_start = 0;
+        self.resized_pending = None;
+        self.frame_marks.clear();
+        self.leave_no_rows();
         self.staged_raw_tail = None;
         let mut state = self.state.borrow_mut();
         // The hold itself belongs to the turn; a stop()/start() handover for an external editor
@@ -3496,8 +3533,9 @@ impl TuiBase {
     /// `reset_render_state_pending`: there is no virtual dispatch from `TuiBase` back onto
     /// [`crate::tui_alt_screen::TuiAltScreen`], which consumes the flag before its next frame.
     pub fn reset_forced_render_state(&mut self) {
-        self.reflow = None;
-        self.mux_live_start = 0;
+        self.resized_pending = None;
+        self.frame_marks.clear();
+        self.leave_no_rows();
         self.staged_raw_tail = None;
         let mut state = self.state.borrow_mut();
         if state.scrollback_catchup_pending {
@@ -4012,23 +4050,51 @@ impl TuiBase {
         None
     }
 
-    /// Whether `normalize_terminal_output` can change `line` (TAB or Thai/Lao AM vowel);
-    /// otherwise the normalized form is just `line` + `SEGMENT_RESET` and needs no memo.
+    /// Whether the normalized form of `line` differs from the row itself: a TAB, a Thai/Lao AM
+    /// vowel, or a cursor marker that must never reach the terminal. Rows answered `false` need no
+    /// memo: their normalized form is just `line` + `SEGMENT_RESET`.
     fn needs_terminal_normalization(line: &str) -> bool {
-        line.contains(['\t', '\u{0e33}', '\u{0eb3}'])
+        line.contains(['\t', '\u{0e33}', '\u{0eb3}']) || line.contains(CURSOR_MARKER)
     }
 
-    fn normalize_line(state: &mut TuiBaseState, line: &str) -> (String, bool) {
+    /// A row as the terminal should see it: cursor extraction consumed only the winning marker, so
+    /// any other marker still in a row (scrollback included) is removed here before normalization.
+    fn normalize_text_row(line: &str) -> String {
+        let text = if line.contains(CURSOR_MARKER) {
+            line.replace(CURSOR_MARKER, "")
+        } else {
+            line.to_owned()
+        };
+        format!("{}{}", normalize_terminal_output(&text), SEGMENT_RESET)
+    }
+
+    /// senpi `normalizeRow`: the main screen keeps its rows in the terminal's history, where a
+    /// resize wraps them again, so invisible trailing blanks are dropped before normalization.
+    fn normalize_row(line: &str, regular: bool) -> String {
+        if regular {
+            Self::normalize_text_row(&without_trailing_blanks(line))
+        } else {
+            Self::normalize_text_row(line)
+        }
+    }
+
+    /// Whether [`Self::normalize_row`] can differ from the row itself.
+    fn needs_row_normalization(line: &str, regular: bool) -> bool {
+        Self::needs_terminal_normalization(line)
+            || (regular && (line.ends_with(' ') || line.ends_with('m')))
+    }
+
+    fn normalize_line(state: &mut TuiBaseState, line: &str, regular: bool) -> (String, bool) {
         if is_image_line(line) {
             return (line.to_string(), false);
         }
-        if !Self::needs_terminal_normalization(line) {
+        if !Self::needs_row_normalization(line, regular) {
             return (format!("{line}{SEGMENT_RESET}"), true);
         }
         if let Some(cached) = state.normalize_memo.get(line) {
             return (cached.clone(), false);
         }
-        let normalized = format!("{}{}", normalize_terminal_output(line), SEGMENT_RESET);
+        let normalized = Self::normalize_row(line, regular);
         state
             .normalize_memo
             .insert(line.to_string(), normalized.clone());
@@ -4038,6 +4104,7 @@ impl TuiBase {
     pub(crate) fn apply_line_reset_result(
         state: &mut TuiBaseState,
         lines: &[String],
+        regular: bool,
     ) -> NormalizedLinesResult {
         let mut previous_memo = std::mem::take(&mut state.normalize_memo);
         let mut next_memo = std::collections::HashMap::new();
@@ -4047,7 +4114,7 @@ impl TuiBase {
                 normalized_lines.push(line.clone());
                 continue;
             }
-            if !Self::needs_terminal_normalization(line) {
+            if !Self::needs_row_normalization(line, regular) {
                 normalized_lines.push(format!("{line}{SEGMENT_RESET}"));
                 continue;
             }
@@ -4055,7 +4122,7 @@ impl TuiBase {
                 .get(line)
                 .cloned()
                 .or_else(|| previous_memo.remove(line))
-                .unwrap_or_else(|| format!("{}{}", normalize_terminal_output(line), SEGMENT_RESET));
+                .unwrap_or_else(|| Self::normalize_row(line, regular));
             next_memo.insert(line.clone(), normalized.clone());
             normalized_lines.push(normalized);
         }
@@ -4110,16 +4177,17 @@ impl TuiBase {
         viewport_top: usize,
         height: usize,
         stable_dimensions: bool,
+        regular: bool,
     ) -> NormalizedLinesResult {
         if !crate::mux::viewport_render_enabled()
             || !stable_dimensions
             || state.previous_lines.is_empty()
             || state.previous_raw_lines.len() != state.previous_lines.len()
         {
-            return Self::apply_line_reset_result(state, raw_lines);
+            return Self::apply_line_reset_result(state, raw_lines, regular);
         }
         if state.previous_raw_lines.len() != raw_lines.len() {
-            return Self::apply_resized_line_resets(state, raw_lines);
+            return Self::apply_resized_line_resets(state, raw_lines, regular);
         }
 
         let window_start = viewport_top.saturating_sub(VIEWPORT_RENDER_OVERSCAN);
@@ -4133,7 +4201,7 @@ impl TuiBase {
                 first_raw_changed = Some(i);
             }
             if i < window_start || i >= window_end {
-                return Self::apply_line_reset_result(state, raw_lines);
+                return Self::apply_line_reset_result(state, raw_lines, regular);
             }
         }
 
@@ -4155,7 +4223,7 @@ impl TuiBase {
             // The memo is keyed by the raw row, so the replaced raw row is what must be evicted
             // (image rows never enter the memo: `normalize_line` returns early for them).
             state.normalize_memo.remove(raw_lines[i].as_str());
-            let (normalized, _) = Self::normalize_line(state, &raw_lines[i]);
+            let (normalized, _) = Self::normalize_line(state, &raw_lines[i], regular);
             lines[i] = normalized;
         }
 
@@ -4175,6 +4243,7 @@ impl TuiBase {
     fn apply_resized_line_resets(
         state: &mut TuiBaseState,
         raw_lines: &[String],
+        regular: bool,
     ) -> NormalizedLinesResult {
         let shared_length = raw_lines.len().min(state.previous_raw_lines.len());
         let mut first_raw_changed = 0usize;
@@ -4189,14 +4258,13 @@ impl TuiBase {
                 lines.push(raw.clone());
                 continue;
             }
-            let normalized = if !Self::needs_terminal_normalization(raw) {
+            let normalized = if !Self::needs_row_normalization(raw, regular) {
                 format!("{raw}{SEGMENT_RESET}")
             } else {
                 match state.normalize_memo.get(raw.as_str()) {
                     Some(existing) => existing.clone(),
                     None => {
-                        let normalized =
-                            format!("{}{}", normalize_terminal_output(raw), SEGMENT_RESET);
+                        let normalized = Self::normalize_row(raw, regular);
                         state.normalize_memo.insert(raw.clone(), normalized.clone());
                         normalized
                     }
@@ -4269,35 +4337,291 @@ impl TuiBase {
         terminal: &mut dyn Terminal,
         append_after_external_write: bool,
     ) {
-        let should_query_reflow = {
+        if self.resized_pending.is_some() {
+            self.advance_resized_render(terminal, append_after_external_write);
+            return;
+        }
+        let columns = terminal.columns();
+        let rows = terminal.rows();
+        let should_query_resize = {
             let state = self.state.borrow();
-            !state.stopped
+            self.regular_mode
                 && state.previous_width > 0
-                && state.previous_width != terminal.columns() as i64
-                && state.previous_lines.len() >= state.previous_height.max(0) as usize
-                && !state.previous_lines.iter().any(|line| is_image_line(line))
+                && (state.previous_width != columns as i64 || state.previous_height != rows as i64)
+                && !state.previous_lines.is_empty()
                 && self.should_preserve_mux_scrollback()
+                && !state.has_any_image_line()
         };
-        if should_query_reflow {
-            let columns = terminal.columns();
-            let rows = terminal.rows();
-            if let Some(snapshot) = terminal.query_tmux_reflow() {
-                if columns != terminal.columns() || rows != terminal.rows() {
-                    self.request_render(false, 0);
+        if should_query_resize && let Some(ticket) = terminal.query_resized_cursor() {
+            self.resized_pending = Some(PendingResizedRender {
+                columns,
+                rows,
+                attempt: 0,
+                ticket: Some(ticket),
+                next_attempt_at_ms: 0,
+            });
+            self.advance_resized_render(terminal, append_after_external_write);
+            return;
+        }
+        self.paint(terminal, append_after_external_write);
+    }
+
+    /// Polls the resize query and paints once the multiplexer answered (or did not answer in
+    /// time). senpi's `#findResized` was awaited in `#render`; this port keeps it poll-driven.
+    fn advance_resized_render(
+        &mut self,
+        terminal: &mut dyn Terminal,
+        append_after_external_write: bool,
+    ) {
+        loop {
+            let (columns, rows, attempt, next_attempt_at_ms, ticket) = {
+                let Some(pending) = self.resized_pending.as_ref() else {
+                    return;
+                };
+                (
+                    pending.columns,
+                    pending.rows,
+                    pending.attempt,
+                    pending.next_attempt_at_ms,
+                    pending.ticket.clone(),
+                )
+            };
+            let now = self.state.borrow().last_render_at_ms;
+            let Some(ticket) = ticket else {
+                if now < next_attempt_at_ms {
+                    self.arm_render_poll_at(next_attempt_at_ms);
                     return;
                 }
-                if snapshot.width == columns as usize && snapshot.height == rows as usize {
-                    self.reflow = Some(snapshot);
+                let Some(ticket) = terminal.query_resized_cursor() else {
+                    self.finish_resized_render(
+                        ResizedPane::default(),
+                        terminal,
+                        append_after_external_write,
+                    );
+                    return;
+                };
+                if let Some(pending) = self.resized_pending.as_mut() {
+                    pending.ticket = Some(ticket);
                 }
+                continue;
+            };
+            let Some(cursor) = ticket.result() else {
+                self.arm_render_poll(now);
+                return;
+            };
+            let text = if cursor.is_some() {
+                terminal.read_pane()
             } else {
-                self.reflow = None;
+                None
+            };
+            let pane_matches = text.as_ref().is_none_or(|text| {
+                text.columns == columns as usize && text.height == rows as usize
+            });
+            let stopped = self.state.borrow().stopped;
+            let changed = terminal.columns() != columns || terminal.rows() != rows;
+            if stopped {
+                self.resized_pending = None;
+                return;
             }
-        } else {
-            self.reflow = None;
+            let resolved = if pane_matches {
+                Some(ResizedPane { cursor, text })
+            } else if changed || attempt >= PANE_SIZE_ATTEMPTS {
+                Some(ResizedPane::default())
+            } else {
+                None
+            };
+            if let Some(resized) = resolved {
+                if changed {
+                    self.resized_pending = None;
+                    self.arm_render_poll(now);
+                    return;
+                }
+                self.finish_resized_render(resized, terminal, append_after_external_write);
+                return;
+            }
+            let wait_until = now.saturating_add(PANE_SIZE_WAIT_MS);
+            if let Some(pending) = self.resized_pending.as_mut() {
+                pending.attempt = attempt + 1;
+                pending.ticket = None;
+                pending.next_attempt_at_ms = wait_until;
+            }
+            self.arm_render_poll_at(wait_until);
+            return;
         }
+    }
+
+    fn finish_resized_render(
+        &mut self,
+        resized: ResizedPane,
+        terminal: &mut dyn Terminal,
+        append_after_external_write: bool,
+    ) {
+        self.resized_pending = None;
+        self.resized = Some(resized);
+        self.paint(terminal, append_after_external_write);
+        self.resized = None;
+    }
+
+    /// Keeps a deferred render due after `now` or at `due`, so the driver polls again.
+    fn arm_render_poll(&mut self, now: u64) {
+        let due = now.saturating_add(self.state.borrow().min_render_interval_ms.max(1));
+        self.arm_render_poll_at(due);
+    }
+
+    fn arm_render_poll_at(&mut self, due: u64) {
+        let mut state = self.state.borrow_mut();
+        state.render_requested = true;
+        state.render_due_at_ms = Some(due);
+        state.render_awaits_write_drain = false;
+    }
+
+    /// Paints a frame and notes where it is, in case the pane is resized meanwhile.
+    fn paint(&mut self, terminal: &mut dyn Terminal, append_after_external_write: bool) {
+        let before = self.state.borrow().lines_generation;
         self.render_frame(terminal, append_after_external_write);
-        self.reflow = None;
         self.write_pending_title(terminal);
+        if !terminal.has_pane_reader() || !self.regular_mode {
+            return;
+        }
+        let state = self.state.borrow();
+        if state.lines_generation == before {
+            return;
+        }
+        let marks = std::mem::take(&mut self.frame_marks);
+        self.frame_marks = mark_frame(
+            marks,
+            &state.previous_lines,
+            state.previous_viewport_top,
+            state.last_render_at_ms,
+        );
+    }
+
+    /// The rows on the screen and in the history as they were written last.
+    fn painted_frame(&self) -> PaintedFrame {
+        let state = self.state.borrow();
+        let cursor_line = state
+            .previous_lines
+            .get(state.hardware_cursor_row)
+            .map(String::as_str)
+            .unwrap_or("");
+        let previous_width = state.previous_width.max(0) as usize;
+        PaintedFrame {
+            rows: state.previous_lines.clone(),
+            cursor_row: state.hardware_cursor_row,
+            cursor_column: state
+                .hardware_cursor_col
+                .unwrap_or_else(|| visible_width(cursor_line).min(previous_width)),
+            floor: self.mux_live_start.min(state.hardware_cursor_row),
+        }
+    }
+
+    fn leave_no_rows(&mut self) {
+        self.mux_live_start = 0;
+        self.mux_left = MuxLeft::default();
+    }
+
+    /// senpi `renderAfterMuxResize`: paints the frame after a multiplexer resized the pane, from
+    /// where the terminal says the last one is.
+    #[allow(clippy::too_many_arguments)]
+    fn render_after_mux_resize(
+        &mut self,
+        terminal: &mut dyn Terminal,
+        painted: &PaintedFrame,
+        new_lines: &[String],
+        raw_lines: &[String],
+        cursor_pos: Option<(usize, usize)>,
+        width: usize,
+        height: usize,
+    ) -> bool {
+        let (cursor, text) = match &self.resized {
+            Some(resized) => (resized.cursor, resized.text.as_ref()),
+            None => (None, None),
+        };
+        let floor = painted.floor;
+        let mut place = match (text, self.frame_marks.first()) {
+            (Some(text), Some(mark)) => place_after_pane_text(text, mark, new_lines),
+            _ => None,
+        };
+        if place.is_some() {
+            self.mux_left = MuxLeft::default();
+        } else {
+            place = cursor
+                .and_then(|cursor| place_after_resize(painted, cursor, width, height, new_lines));
+        }
+        let Some(place) = place else {
+            return false;
+        };
+        let mut next = place.next;
+        let mut screen_row = place.screen_row;
+        let previous_width = self.state.borrow().previous_width.max(0) as usize;
+        if place.left > floor {
+            let joins = self.mux_left.width == previous_width;
+            self.mux_left = MuxLeft {
+                width: previous_width,
+                count: place.left - floor + if joins { self.mux_left.count } else { 0 },
+            };
+        }
+        if self.mux_left.width == width {
+            let back = self.mux_left.count.min(screen_row).min(next);
+            next -= back;
+            screen_row -= back;
+            self.mux_left.count -= back;
+        }
+        let end = (next as isize - screen_row as isize + height as isize)
+            .max(new_lines.len() as isize) as usize;
+        let slice_end = end.min(new_lines.len());
+        if new_lines
+            .get(next..slice_end)
+            .is_some_and(|rows| rows.iter().any(|line| is_image_line(line)))
+        {
+            return false;
+        }
+        let mut buffer = format!("{FRAME_BEGIN}\x1b[{};1H", screen_row + 1);
+        for i in next..end {
+            if i > next {
+                buffer += "\r\n";
+            }
+            buffer += &format!("\r\x1b[2K{SEGMENT_RESET}");
+            buffer += new_lines.get(i).map(String::as_str).unwrap_or("");
+        }
+        let free = end.saturating_sub(new_lines.len().max(next + 1));
+        if free > 0 {
+            buffer += &format!("\x1b[{free}A");
+        }
+        let last_row = end.saturating_sub(1).saturating_sub(free);
+        buffer = self.finish_frame(buffer, cursor_pos, new_lines.len(), last_row, width);
+        write_bounded(terminal, &buffer);
+        self.mux_live_start = next;
+        self.note_mux_repaint(
+            new_lines.to_vec(),
+            raw_lines.to_vec(),
+            end.saturating_sub(height),
+            width,
+            height,
+        );
+        true
+    }
+
+    fn note_mux_repaint(
+        &mut self,
+        new_lines: Vec<String>,
+        raw_lines: Vec<String>,
+        viewport_top: usize,
+        width: usize,
+        height: usize,
+    ) {
+        let kitty_image_ids = Self::collect_kitty_image_ids(&new_lines);
+        let mut state = self.state.borrow_mut();
+        state.mux_viewport_repaint_count += 1;
+        state.cursor_row = new_lines.len().saturating_sub(1);
+        state.max_lines_rendered = new_lines.len();
+        state.previous_viewport_top = viewport_top;
+        Self::set_previous_lines(&mut state, new_lines, 0);
+        Self::store_previous_raw_lines(&mut state, raw_lines);
+        state.previous_kitty_image_ids = kitty_image_ids;
+        state.previous_width = width as i64;
+        state.previous_height = height as i64;
+        state.placement_epoch += 1;
     }
 
     /// Apply the differential rendering algorithm and write the resulting frame(s) to
@@ -4325,6 +4649,12 @@ impl TuiBase {
         };
         let width_changed = previous_width != 0 && previous_width != width as i64;
         let height_changed = previous_height != 0 && previous_height != height as i64;
+        // Taken before the resize below forgets the column.
+        let painted = self
+            .resized
+            .as_ref()
+            .is_some_and(|resized| resized.cursor.is_some())
+            .then(|| self.painted_frame());
         if width_changed || height_changed {
             let mut state = self.state.borrow_mut();
             state.placement_epoch += 1;
@@ -4381,6 +4711,7 @@ impl TuiBase {
         let raw_lines = std::mem::take(&mut new_lines);
 
         let preserve_mux_scrollback = self.should_preserve_mux_scrollback();
+        let regular = self.regular_mode;
         let mut normalized = {
             let mut state = self.state.borrow_mut();
             Self::apply_viewport_line_resets(
@@ -4389,6 +4720,7 @@ impl TuiBase {
                 prev_viewport_top,
                 height,
                 !width_changed && !height_changed,
+                regular,
             )
         };
         if append_after_external_write {
@@ -4465,6 +4797,19 @@ impl TuiBase {
                 false,
                 false,
                 append_after_external_write,
+            );
+            return;
+        }
+
+        if let Some(painted) = painted
+            && self.render_after_mux_resize(
+                terminal, &painted, &new_lines, &raw_lines, cursor_pos, width, height,
+            )
+        {
+            self.log_redraw(
+                &format!("multiplexer pane resized ({width}x{height})"),
+                new_lines.len(),
+                height,
             );
             return;
         }
@@ -5407,25 +5752,8 @@ impl TuiBase {
             }
         }
 
-        // Grow by scrolling live rows into history. On contraction keep the space *above* the tail:
-        // otherwise a subsequent native reflow can commit the start of a paragraph above empty rows.
-        let start = match &self.reflow {
-            Some(snapshot) => {
-                let state = self.state.borrow();
-                crate::tmux_reflow::live_start(
-                    snapshot,
-                    &state.previous_lines,
-                    hardware_cursor_row,
-                    self.mux_live_start,
-                    &new_lines,
-                )
-            }
-            None => None,
-        };
-        if let Some(start) = start {
-            self.mux_live_start = start.max(viewport_top);
-        } else if self.mux_live_start > 0 {
-            // A replacement document does not inherit the previous transcript's committed rows.
+        // A replacement document does not inherit the rows left to the multiplexer.
+        if self.mux_live_start > 0 {
             let changed = {
                 let state = self.state.borrow();
                 (0..self.mux_live_start)
@@ -5435,39 +5763,25 @@ impl TuiBase {
                 self.mux_live_start = index;
             }
         }
-        let live_from = start.unwrap_or(self.mux_live_start);
-        // A first row ahead of `viewport_top` only adds rows; the tmux reflow start still decides
-        // the earliest row written.
-        let first = start
-            .unwrap_or(viewport_top)
-            .min(first_row.unwrap_or(viewport_top))
-            .min(viewport_top);
+        // A first row ahead of `viewport_top` scrolls rows above it into the pane's history on
+        // their way up (senpi#9898).
+        let first = first_row.unwrap_or(viewport_top).min(viewport_top);
         for index in first..(viewport_top + height) {
             if index > first {
                 buffer += "\r\n";
             }
-            buffer += &format!("\r\x1b[2K{SEGMENT_RESET}");
-            if index >= live_from {
-                buffer += new_lines.get(index).map(String::as_str).unwrap_or("");
+            if index < self.mux_live_start {
+                continue;
             }
+            buffer += &format!("\r\x1b[2K{SEGMENT_RESET}");
+            buffer += new_lines.get(index).map(String::as_str).unwrap_or("");
         }
 
         let final_cursor_row = viewport_top + height.saturating_sub(1);
         buffer = self.finish_frame(buffer, cursor_pos, new_lines.len(), final_cursor_row, width);
         write_bounded(terminal, &buffer);
 
-        let kitty_image_ids = Self::collect_kitty_image_ids(&new_lines);
-        let mut state = self.state.borrow_mut();
-        state.mux_viewport_repaint_count += 1;
-        state.cursor_row = new_lines.len().saturating_sub(1);
-        state.max_lines_rendered = new_lines.len();
-        state.previous_viewport_top = viewport_top;
-        Self::set_previous_lines(&mut state, new_lines, 0);
-        Self::store_previous_raw_lines(&mut state, raw_lines);
-        state.previous_kitty_image_ids = kitty_image_ids;
-        state.previous_width = width as i64;
-        state.previous_height = height as i64;
-        state.placement_epoch += 1;
+        self.note_mux_repaint(new_lines, raw_lines, viewport_top, width, height);
         Ok(())
     }
 
@@ -5732,6 +6046,7 @@ impl TuiBase {
             .extract_cursor_position(tail_raw, height)
             .map(|(row, col)| (doc_len + row, col));
 
+        let regular = self.regular_mode;
         let (mut tail_norm, previous_lines_len, first_changed, last_changed, pass_unchanged) = {
             let mut state = self.state.borrow_mut();
             let previous_lines_len = state.previous_lines.len();
@@ -5748,7 +6063,7 @@ impl TuiBase {
                     tail_norm.push(state.previous_lines[idx].clone());
                 } else {
                     state.normalize_memo.remove(raw_line.as_str());
-                    let (norm, _) = Self::normalize_line(&mut state, raw_line);
+                    let (norm, _) = Self::normalize_line(&mut state, raw_line, regular);
                     tail_norm.push(norm);
                 }
             }
@@ -6131,7 +6446,7 @@ impl TuiBase {
         clear_scrollback: bool,
         append_after_external_write: bool,
     ) {
-        self.mux_live_start = 0;
+        self.leave_no_rows();
         self.state.borrow_mut().full_redraw_count += 1;
         let mut buffer = FRAME_BEGIN.to_string();
         if clear {
