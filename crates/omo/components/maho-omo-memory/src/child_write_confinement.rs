@@ -69,7 +69,8 @@ impl Roots {
             ));
         }
         if std::fs::metadata(target).is_ok_and(|metadata| metadata.is_file())
-            && std::fs::read_to_string(target).is_ok_and(|content| is_read_only_note(&content))
+            && std::fs::read(target)
+                .is_ok_and(|bytes| is_read_only_note(&String::from_utf8_lossy(&bytes)))
         {
             return Some(format!(
                 "{path} is marked read_only: true and stays as it is."
@@ -421,6 +422,24 @@ mod tests {
         )
         .await;
         assert!(decision.is_err(), "read_only note stays as it is");
+        std::fs::write(
+            worktree.join("notes/binary-locked.md"),
+            b"---\ndescription: Locked\nread_only: true\n---\n\n\xffbody\n",
+        )
+        .unwrap();
+        let decision = check_filesystem_policy(
+            Some(&policy.check),
+            &canonicalize_filesystem_path(&worktree.join("notes/binary-locked.md"))
+                .await
+                .unwrap(),
+            FilesystemOperation::Write,
+            "edit",
+        )
+        .await;
+        assert!(
+            decision.is_err(),
+            "a read_only note stays protected even with a non-UTF-8 body"
+        );
         let decision = check_filesystem_policy(
             Some(&policy.check),
             &canonicalize_filesystem_path(&worktree.join("notes/facts/2026-12.md"))

@@ -343,7 +343,7 @@ if [ -n "$staged_names" ]; then
       done
 
     printf '%s\n' "$staged_names" |
-      grep '\.md$' | grep -vE '^(memory/)?((system|reference|people)/|skills/.+/SKILL\.md$)' |
+      grep -i '\.md$' | grep -vE '^(memory/)?((system|reference|people)/|skills/.+/SKILL\.md$)' |
       while IFS= read -r file; do
         check_read_only "$file"
       done

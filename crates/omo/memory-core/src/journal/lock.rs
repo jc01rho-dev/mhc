@@ -155,6 +155,7 @@ fn is_owner_dead(owner: &OwnerPayload) -> bool {
 struct AcquiredOwner<'a> {
     path: &'a Path,
     file: Option<File>,
+    payload: &'a str,
 }
 
 impl Drop for AcquiredOwner<'_> {
@@ -163,7 +164,7 @@ impl Drop for AcquiredOwner<'_> {
             return;
         };
         let still_linked = link_count(&file) > 0;
-        let ours = same_file_identity(&file, self.path);
+        let ours = same_file_identity(&file, self.path, self.payload);
         drop(file);
         if still_linked && ours {
             let _ = unlink_if_present(self.path);
@@ -173,7 +174,7 @@ impl Drop for AcquiredOwner<'_> {
 
 /// True when `path` still names the open file, so a replacement owner is never unlinked.
 #[cfg(unix)]
-fn same_file_identity(file: &File, path: &Path) -> bool {
+fn same_file_identity(file: &File, path: &Path, _payload: &str) -> bool {
     use std::os::unix::fs::MetadataExt;
     let Ok(opened) = file.metadata() else {
         return false;
@@ -184,9 +185,18 @@ fn same_file_identity(file: &File, path: &Path) -> bool {
     opened.dev() == current.dev() && opened.ino() == current.ino()
 }
 
+/// Off Unix there is no inode to compare: the file that owns the lock must still carry exactly the
+/// payload this holder published, so a replacement owner is never unlinked.
 #[cfg(not(unix))]
-fn same_file_identity(_file: &File, _path: &Path) -> bool {
-    true
+fn same_file_identity(file: &File, path: &Path, payload: &str) -> bool {
+    let Ok(opened) = file.metadata() else {
+        return false;
+    };
+    let Ok(current) = fs::metadata(path) else {
+        return false;
+    };
+    opened.len() == current.len()
+        && fs::read_to_string(path).is_ok_and(|content| content == payload)
 }
 
 enum DirectoryGuard {
@@ -195,7 +205,10 @@ enum DirectoryGuard {
         _file: File,
     },
     Busy,
+    /// The filesystem or platform has no working directory lock.
     Unavailable,
+    /// Opening or locking the guard failed; the original error is kept so the caller sees why.
+    Failed(io::Error),
 }
 
 #[cfg(unix)]
@@ -203,21 +216,26 @@ fn try_lock_directory(lock_path: &Path) -> DirectoryGuard {
     use crate::locks::os_file_lock::{OsLockAttempt, try_lock_exclusive};
     use std::os::fd::AsRawFd;
     let Some(parent) = lock_path.parent() else {
-        return DirectoryGuard::Unavailable;
+        return DirectoryGuard::Failed(io::Error::new(
+            ErrorKind::InvalidInput,
+            "journal lock path has no parent directory",
+        ));
     };
     let directory = if parent.as_os_str().is_empty() {
         Path::new(".")
     } else {
         parent
     };
-    let Ok(file) = File::open(directory) else {
-        return DirectoryGuard::Unavailable;
+    let file = match File::open(directory) {
+        Ok(file) => file,
+        Err(error) => return DirectoryGuard::Failed(error),
     };
     match try_lock_exclusive(file.as_raw_fd()) {
         OsLockAttempt::Acquired => DirectoryGuard::Held { _file: file },
         OsLockAttempt::Busy => DirectoryGuard::Busy,
-        OsLockAttempt::Unavailable { .. } | OsLockAttempt::Failed { .. } => {
-            DirectoryGuard::Unavailable
+        OsLockAttempt::Unavailable { .. } => DirectoryGuard::Unavailable,
+        OsLockAttempt::Failed { errno } => {
+            DirectoryGuard::Failed(io::Error::from_raw_os_error(errno))
         }
     }
 }
@@ -240,13 +258,25 @@ fn try_lock_directory(lock_path: &Path) -> DirectoryGuard {
     {
         Ok(file) => DirectoryGuard::Held { _file: file },
         Err(error) if matches!(error.raw_os_error(), Some(5 | 32 | 33)) => DirectoryGuard::Busy,
-        Err(_) => DirectoryGuard::Unavailable,
+        Err(error) => DirectoryGuard::Failed(error),
     }
 }
 
 #[cfg(not(any(unix, windows)))]
 fn try_lock_directory(_lock_path: &Path) -> DirectoryGuard {
     DirectoryGuard::Unavailable
+}
+
+/// Turn a guard attempt into the held/busy state or the exact failure the caller must report: a
+/// missing or unreadable directory, or a failed flock, keeps its own `io::Error`.
+fn lock_directory_guard(lock_path: &Path) -> Result<DirectoryGuard, JournalError> {
+    match try_lock_directory(lock_path) {
+        DirectoryGuard::Failed(error) => Err(JournalError::Io(error)),
+        DirectoryGuard::Unavailable => Err(JournalError::Io(io::Error::other(
+            "no safe journal lock guard is available on this filesystem",
+        ))),
+        guard => Ok(guard),
+    }
 }
 
 fn link_count(file: &File) -> u64 {
@@ -276,8 +306,7 @@ fn create_exclusive(lock_path: &Path) -> io::Result<File> {
     options.open(lock_path)
 }
 
-fn write_owner(file: &mut File, start_identity: &str) -> io::Result<()> {
-    let payload = format!("{}\n{start_identity}\n", std::process::id());
+fn write_owner(file: &mut File, payload: &str) -> io::Result<()> {
     file.write_all(payload.as_bytes())
         .and_then(|()| file.flush())
 }
@@ -329,16 +358,12 @@ fn acquire_and_run<T>(
 ) -> Result<T, JournalError> {
     let deadline = crate::support::time::now_millis() as u64 + wait_ms;
     let start_identity = get_process_start_identity(std::process::id()).unwrap_or_default();
+    let payload = format!("{}\n{start_identity}\n", std::process::id());
     let mut reclaimed_once = false;
+    let mut guard = lock_directory_guard(lock_path)?;
     loop {
         if cancel.is_some_and(|c| c()) {
             return Err(JournalError::Aborted);
-        }
-        let guard = try_lock_directory(lock_path);
-        if matches!(&guard, DirectoryGuard::Unavailable) {
-            return Err(JournalError::Io(io::Error::other(
-                "no safe journal lock guard is available on this filesystem",
-            )));
         }
         if matches!(&guard, DirectoryGuard::Busy) {
             if wait_ms == 0 || (crate::support::time::now_millis() as u64) >= deadline {
@@ -350,56 +375,67 @@ fn acquire_and_run<T>(
                 return Err(JournalError::Aborted);
             }
             std::thread::sleep(std::time::Duration::from_millis(RETRY_DELAY_MS));
+            guard = lock_directory_guard(lock_path)?;
             continue;
         }
-        let mut file = match create_exclusive(lock_path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                let can_reclaim = (crate::support::time::now_millis() as u64) < deadline
-                    || (wait_ms == 0 && !reclaimed_once);
-                if !can_reclaim {
-                    return Err(JournalError::LockTimeout(JournalLockTimeoutError::new(
-                        lock_path,
-                    )));
-                }
-                if cancel.is_some_and(|c| c()) {
-                    return Err(JournalError::Aborted);
-                }
-                try_reclaim_stale_lock(lock_path);
-                if cancel.is_some_and(|c| c()) {
-                    return Err(JournalError::Aborted);
-                }
-                if !lock_path.exists() {
-                    // The stale lock is gone; retry at once instead of sleeping out the wait.
-                    continue;
-                }
-                if (crate::support::time::now_millis() as u64) >= deadline {
-                    if wait_ms == 0 && !reclaimed_once {
-                        reclaimed_once = true;
+        // Holding the directory guard: create the lock file, reclaiming a stale owner at most once.
+        let file = loop {
+            match create_exclusive(lock_path) {
+                Ok(file) => break Some(file),
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                    let can_reclaim = (crate::support::time::now_millis() as u64) < deadline
+                        || (wait_ms == 0 && !reclaimed_once);
+                    if !can_reclaim {
+                        return Err(JournalError::LockTimeout(JournalLockTimeoutError::new(
+                            lock_path,
+                        )));
+                    }
+                    if cancel.is_some_and(|c| c()) {
+                        return Err(JournalError::Aborted);
+                    }
+                    reclaimed_once = true;
+                    try_reclaim_stale_lock(lock_path);
+                    if cancel.is_some_and(|c| c()) {
+                        return Err(JournalError::Aborted);
+                    }
+                    if !lock_path.exists() {
+                        // The stale lock is gone; retry at once while still holding the guard.
                         continue;
                     }
-                    return Err(JournalError::LockTimeout(JournalLockTimeoutError::new(
-                        lock_path,
-                    )));
+                    if (crate::support::time::now_millis() as u64) >= deadline {
+                        return Err(JournalError::LockTimeout(JournalLockTimeoutError::new(
+                            lock_path,
+                        )));
+                    }
+                    break None;
                 }
-                drop(guard);
-                std::thread::sleep(std::time::Duration::from_millis(RETRY_DELAY_MS));
-                continue;
+                Err(error) => return Err(JournalError::Io(error)),
             }
-            Err(error) => return Err(JournalError::Io(error)),
         };
-        if let Err(error) = write_owner(&mut file, &start_identity) {
-            let linked = link_count(&file) > 0;
-            drop(file);
-            if linked {
-                let _ = unlink_if_present(lock_path);
+        let Some(mut file) = file else {
+            // A live owner still holds the lock; release the guard, back off and try again.
+            drop(guard);
+            if cancel.is_some_and(|c| c()) {
+                return Err(JournalError::Aborted);
             }
+            std::thread::sleep(std::time::Duration::from_millis(RETRY_DELAY_MS));
+            guard = lock_directory_guard(lock_path)?;
+            continue;
+        };
+        if let Err(error) = write_owner(&mut file, &payload) {
+            let owner = AcquiredOwner {
+                path: lock_path,
+                file: Some(file),
+                payload: &payload,
+            };
+            drop(owner);
             drop(guard);
             return Err(JournalError::Io(error));
         }
         let owner = AcquiredOwner {
             path: lock_path,
             file: Some(file),
+            payload: &payload,
         };
         let outcome = if cancel.is_some_and(|c| c()) {
             Err(JournalError::Aborted)
@@ -632,6 +668,26 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(error, JournalError::LockTimeout(_)), "{error:?}");
+        assert!(!ran.load(Ordering::SeqCst));
+        assert!(!lock_path.exists());
+    }
+
+    #[test]
+    fn a_missing_lock_directory_is_reported_as_an_io_error_without_running_the_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join("missing").join("state.lock");
+        let ran = AtomicBool::new(false);
+        let error = acquire_and_run(
+            &lock_path,
+            || {
+                ran.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            None,
+            0,
+        )
+        .unwrap_err();
+        assert!(matches!(error, JournalError::Io(_)), "{error:?}");
         assert!(!ran.load(Ordering::SeqCst));
         assert!(!lock_path.exists());
     }

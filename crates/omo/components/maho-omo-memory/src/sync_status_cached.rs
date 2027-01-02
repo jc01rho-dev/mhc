@@ -54,9 +54,32 @@ pub struct SyncStatusNotifier {
     read: SyncStatusReader,
     announced: Mutex<BTreeMap<String, String>>,
     // One transition at a time per repo: two transitions in flight could pass the announced check
-    // together or finish out of order and keep an older state (#17970). An entry is dropped once no
-    // transition holds or waits on it, so the map stays bounded by the repos in flight.
-    queues: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
+    // together or finish out of order and keep an older state (#17970). The entry carries the count
+    // of transitions holding or waiting on it and is removed when the last one releases its slot,
+    // including while unwinding a panic, so the map stays bounded by the repos in flight.
+    queues: Mutex<BTreeMap<String, QueueEntry>>,
+}
+
+struct QueueEntry {
+    queue: Arc<Mutex<()>>,
+    waiters: usize,
+}
+
+struct QueueSlot<'a> {
+    queues: &'a Mutex<BTreeMap<String, QueueEntry>>,
+    key: String,
+}
+
+impl Drop for QueueSlot<'_> {
+    fn drop(&mut self) {
+        let mut queues = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = queues.get_mut(&self.key) {
+            entry.waiters = entry.waiters.saturating_sub(1);
+            if entry.waiters == 0 {
+                queues.remove(&self.key);
+            }
+        }
+    }
 }
 
 impl SyncStatusNotifier {
@@ -72,22 +95,21 @@ impl SyncStatusNotifier {
         let key_repo = repo.to_string_lossy().into_owned();
         let queue = {
             let mut queues = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
-            Arc::clone(
-                queues
-                    .entry(key_repo.clone())
-                    .or_insert_with(|| Arc::new(Mutex::new(()))),
-            )
+            let entry = queues
+                .entry(key_repo.clone())
+                .or_insert_with(|| QueueEntry {
+                    queue: Arc::new(Mutex::new(())),
+                    waiters: 0,
+                });
+            entry.waiters += 1;
+            Arc::clone(&entry.queue)
         };
-        {
-            let _serialized = queue.lock().unwrap_or_else(PoisonError::into_inner);
-            self.announce(&key_repo, repo, ui);
-        }
-        let mut queues = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
-        // The map's own copy and the local `queue` are the only holders left once the transition
-        // finished and nothing queued behind it.
-        if Arc::strong_count(&queue) == 2 {
-            queues.remove(&key_repo);
-        }
+        let _slot = QueueSlot {
+            queues: &self.queues,
+            key: key_repo.clone(),
+        };
+        let _serialized = queue.lock().unwrap_or_else(PoisonError::into_inner);
+        self.announce(&key_repo, repo, ui);
     }
 
     fn announce(&self, key_repo: &str, repo: &Path, ui: Option<&dyn SyncNoticeUi>) {
@@ -278,7 +300,7 @@ mod tests {
     fn concurrent_changes_for_one_repo_are_serialized_and_announce_once() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::mpsc;
-        use std::time::Duration;
+        use std::time::{Duration, Instant};
 
         let (first_started_tx, first_started_rx) = mpsc::channel::<()>();
         let (release_tx, release_rx) = mpsc::channel::<()>();
@@ -308,13 +330,6 @@ mod tests {
         first_started_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("first read started");
-        let queue = notifier
-            .queues
-            .lock()
-            .unwrap()
-            .get("/repo")
-            .cloned()
-            .expect("the first transition registered its queue");
         let second = {
             let notifier = Arc::clone(&notifier);
             let ui = Arc::clone(&ui);
@@ -323,14 +338,20 @@ mod tests {
                 let _ = second_done_tx.send(());
             })
         };
-        // The map, the first transition, and this test hold the queue; the second transition's
-        // clone is the fourth holder, after which it can only wait on the held lock.
-        let mut spins = 0usize;
-        while Arc::strong_count(&queue) < 4 {
-            spins += 1;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let queued = notifier
+                .queues
+                .lock()
+                .unwrap()
+                .get("/repo")
+                .is_some_and(|entry| entry.waiters == 2);
+            if queued {
+                break;
+            }
             assert!(
-                spins < 1_000_000,
-                "the second transition never reached its queue"
+                Instant::now() < deadline,
+                "the second transition never queued behind the first"
             );
             std::thread::yield_now();
         }
@@ -339,7 +360,6 @@ mod tests {
             "the second transition must wait for the first"
         );
         assert_eq!(reads.load(Ordering::SeqCst), 1);
-        drop(queue);
         release_tx.send(()).unwrap();
         first.join().unwrap();
         second.join().unwrap();
