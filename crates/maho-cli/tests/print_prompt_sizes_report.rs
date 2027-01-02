@@ -70,3 +70,66 @@ fn print_prompt_sizes_emits_the_json_report_on_stdout() {
         "contextWindow must be a positive count: {stdout}"
     );
 }
+
+#[tokio::test]
+async fn print_prompt_sizes_does_not_wait_for_an_open_stdin_pipe() {
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let home = tempfile::tempdir().expect("isolated home");
+    let agent_dir = home.path().join(".omo/agent");
+    fs::create_dir_all(&agent_dir).expect("isolated agent state");
+    fs::write(home.path().join(".omo/onboarding-completed"), "{}\n")
+        .expect("onboarding already complete");
+    fs::write(
+        agent_dir.join("models.json"),
+        serde_json::json!({
+            "providers": { "offline": {
+                "api": "openai-completions",
+                "baseUrl": "http://127.0.0.1:9/v1",
+                "apiKey": "offline-fixture",
+                "models": [{
+                    "id": "offline",
+                    "reasoning": false,
+                    "input": ["text"],
+                    "contextWindow": 128000,
+                    "maxTokens": 4096,
+                }],
+            } }
+        })
+        .to_string(),
+    )
+    .expect("model catalog fixture");
+
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_mhc"));
+    command
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home.path())
+        .env("NO_COLOR", "1")
+        .current_dir(home.path())
+        .args(["--print-prompt-sizes", "--offline"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if cfg!(windows) {
+        command.env("USERPROFILE", home.path());
+        if let Some(sysroot) = std::env::var_os("SystemRoot") {
+            command.env("SystemRoot", sysroot);
+        }
+    }
+    let mut child = command.spawn().expect("real mhc");
+    let _open_stdin = child.stdin.take().expect("piped stdin stays open");
+    let output = tokio::time::timeout(Duration::from_secs(20), child.wait_with_output())
+        .await
+        .expect("mhc --print-prompt-sizes must exit without waiting for stdin EOF")
+        .expect("mhc child");
+    assert!(
+        output.status.success(),
+        "mhc --print-prompt-sizes failed: status={:?}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
