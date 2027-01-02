@@ -221,9 +221,19 @@ pub fn migrate_auth_to_auth_json(agent: &Path) -> std::io::Result<Vec<String>> {
     if moving.try_exists()? {
         recovered = move_credentials(agent, Vec::new(), &|| Ok(()))?.added;
     }
-    let persisted = persisted || auth.try_exists()?;
-    let half_finished = persisted && pending.try_exists()?;
     let mut legacy = read_legacy_credentials(agent)?;
+    let persisted = persisted || auth.try_exists()?;
+    let half_finished = persisted
+        && pending.try_exists()?
+        && read_source(&auth)?
+            .as_ref()
+            .and_then(Value::as_object)
+            .is_some_and(|data| {
+                legacy
+                    .migrated
+                    .iter()
+                    .all(|(provider, value)| data.get(provider) == Some(value))
+            });
     if half_finished {
         let existing = read_source(&auth)?;
         if !existing
@@ -364,7 +374,6 @@ fn move_credentials(
             }
             if let Err(error) = clean() {
                 // Still in the source, so it must not become active: signing out could not remove it.
-                write_legacy(&moving, &left).map_err(|error| error.to_string())?;
                 return Err(error.to_string());
             }
             displaced = names;
