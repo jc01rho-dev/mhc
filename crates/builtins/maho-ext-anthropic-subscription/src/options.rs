@@ -89,13 +89,7 @@ pub fn build_query_configuration(input: QueryOptionsInput<'_>) -> anyhow::Result
         (!tool_less && !empty_tools).then(crate::system_prompt::host_tool_handoff_note);
     let system_prompt = match mode.as_str() {
         "preset-append" => {
-            let agent_dir_only = input
-                .settings
-                .values
-                .get("contextFiles")
-                .and_then(|c| c.get("agentDirOnly"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+            let scope = crate::settings::instruction_scope(input.settings, input.agent_dir);
             let append = [
                 // Without `context.files` the session's policy appends no AGENTS.md (senpi#7944).
                 grant_holds(grants.as_ref(), GRANT_CONTEXT_FILES)
@@ -104,8 +98,7 @@ pub fn build_query_configuration(input: QueryOptionsInput<'_>) -> anyhow::Result
                             input.cwd,
                             input.agent_dir,
                             input.config_directory,
-                            agent_dir_only,
-                            &maho_core::config::home_dir(),
+                            &scope,
                         )
                     })
                     .flatten(),
@@ -257,13 +250,9 @@ pub fn setting_sources(
         });
     // senpi `claude-setting-sources.ts` (`query.scope.agentDirOnly ? sources.filter(s => s !== "user") : sources`):
     // with `contextFiles.agentDirOnly` on, the user's own Claude settings never load into the turn.
-    let agent_dir_only = settings
-        .values
-        .get("contextFiles")
-        .and_then(|c| c.get("agentDirOnly"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    if agent_dir_only && let Some(items) = sources.as_array() {
+    if crate::settings::agent_dir_only(settings)
+        && let Some(items) = sources.as_array()
+    {
         return Value::Array(
             items
                 .iter()

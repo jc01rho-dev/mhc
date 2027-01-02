@@ -1021,8 +1021,8 @@ struct SnapshotRecord {
 /// A superseded update keeps its event and position; its cumulative fields are null, so it carries no media either.
 fn superseded_record(superseded_line: String) -> SnapshotRecord {
     SnapshotRecord {
-        line: superseded_line.clone(),
-        placeholder_line: Some(superseded_line),
+        line: superseded_line,
+        placeholder_line: None,
         may_carry_media: false,
         rendered: false,
         superseded_line: None,

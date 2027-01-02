@@ -984,36 +984,36 @@ pub fn prepare_compaction(
     }
 
     let mut previous_summary: Option<String> = None;
-    let mut compactable_entries: Vec<Entry> = path_entries.to_vec();
-    if let Some(index) = prev_compaction_index {
-        let prev_compaction = &path_entries[index];
-        if let EntryKind::Compaction {
+    let compactable_entries: Vec<Entry>;
+    if let Some(index) = prev_compaction_index
+        && let EntryKind::Compaction {
             summary,
             retained_tail,
             ..
-        } = &prev_compaction.kind
-        {
-            previous_summary = Some(summary.clone());
-            let mut virtual_retained: Vec<Entry> = Vec::new();
-            for (position, message) in retained_tail.iter().enumerate() {
-                virtual_retained.push(Entry {
-                    id: format!("{}:retained:{position}", prev_compaction.id),
-                    parent_id: Some(if position == 0 {
-                        prev_compaction.id.clone()
-                    } else {
-                        format!("{}:retained:{}", prev_compaction.id, position - 1)
-                    }),
-                    seq: prev_compaction.seq,
-                    timestamp: message_timestamp(message),
-                    kind: EntryKind::Message {
-                        message: message.clone(),
-                        terminate: None,
-                    },
-                });
-            }
-            compactable_entries = virtual_retained;
-            compactable_entries.extend(path_entries[index + 1..].iter().cloned());
+        } = &path_entries[index].kind
+    {
+        previous_summary = Some(summary.clone());
+        let mut virtual_retained: Vec<Entry> = Vec::new();
+        for (position, message) in retained_tail.iter().enumerate() {
+            virtual_retained.push(Entry {
+                id: format!("{}:retained:{position}", path_entries[index].id),
+                parent_id: Some(if position == 0 {
+                    path_entries[index].id.clone()
+                } else {
+                    format!("{}:retained:{}", path_entries[index].id, position - 1)
+                }),
+                seq: path_entries[index].seq,
+                timestamp: message_timestamp(message),
+                kind: EntryKind::Message {
+                    message: message.clone(),
+                    terminate: None,
+                },
+            });
         }
+        virtual_retained.extend(path_entries[index + 1..].iter().cloned());
+        compactable_entries = virtual_retained;
+    } else {
+        compactable_entries = path_entries.to_vec();
     }
     let boundary_end = compactable_entries.len();
 

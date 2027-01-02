@@ -305,9 +305,11 @@ pub fn is_external_path(input: &str, cwd: &Path, home: &Path) -> bool {
 /// archive the move into `auth.json` (maho-cli `migrations.rs`) leaves beside it. Not `settings.json`, as agents read
 /// and edit the settings for the user: its `apiKeys` are moved out at the first start, or at a later one while the
 /// settings cannot be written.
-const CREDENTIAL_FILES: [&str; 4] = [
+const CREDENTIAL_FILES: [&str; 6] = [
     "auth.json",
     "auth.json.lock",
+    "legacy-credentials.json",
+    ".legacy-credentials-moving.json",
     "oauth.json",
     "oauth.json.migrated",
 ];

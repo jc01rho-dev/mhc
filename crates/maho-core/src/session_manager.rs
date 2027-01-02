@@ -3213,8 +3213,12 @@ impl SessionManager {
         &mut self,
         identity: Option<crate::session_file_identity::FileIdentity>,
     ) {
-        let entries = self.file_entries.clone();
-        self.transcript_file.capture(identity, Some(&entries), None);
+        let Self {
+            transcript_file,
+            file_entries,
+            ..
+        } = self;
+        transcript_file.capture(identity, Some(file_entries.as_slice()), None);
         let persistence = self.transcript_persistence_with(true);
         let unavailable = self.transcript_file.unavailable;
         if let Some(journal) = &mut self.transcript_journal {

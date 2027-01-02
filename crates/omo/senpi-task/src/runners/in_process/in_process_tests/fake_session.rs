@@ -33,6 +33,7 @@ struct FakeState {
     text_options: Vec<String>,
     pending_work: Option<PendingAsyncWork>,
     idle: Option<bool>,
+    streaming: Option<bool>,
     hold_timing: Option<HoldTiming>,
     pending_polls: usize,
     model: Option<crate::runners::pinned_model_equivalence::ModelIdentity>,
@@ -134,6 +135,10 @@ impl FakeSession {
 
     pub(super) fn set_idle(&self, idle: Option<bool>) {
         self.lock().idle = idle;
+    }
+
+    pub(super) fn set_streaming(&self, streaming: Option<bool>) {
+        self.lock().streaming = streaming;
     }
 
     pub(super) fn set_hold_timing(&self, timing: HoldTiming) {
@@ -292,6 +297,10 @@ impl ChildSession for FakeSession {
 
     fn is_idle(&self) -> Option<bool> {
         self.lock().idle
+    }
+
+    fn is_streaming(&self) -> Option<bool> {
+        self.lock().streaming
     }
 
     fn wait_until_settled(&self) {
