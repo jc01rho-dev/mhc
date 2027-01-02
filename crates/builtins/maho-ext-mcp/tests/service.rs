@@ -1127,3 +1127,86 @@ async fn session_instructions_carry_only_the_servers_that_session_declares() {
     assert_eq!(service.mcp_instructions(None), "");
     service.registry.dispose().await.unwrap();
 }
+
+/// #986: disposing while a cold server's startup connect is still in flight must cancel that
+/// connect and return promptly instead of spending the deferred-dispose deadline on a connect
+/// the session never asked to finish.
+#[tokio::test]
+async fn dispose_cancels_an_in_flight_startup_connect() {
+    use axum::{Router, http::StatusCode, routing::post};
+    use maho_ext_mcp::startup_race::MCP_DEFERRED_DISPOSE_TIMEOUT_ENV;
+    use std::time::{Duration, Instant};
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (handler_entered, handler_release) = (entered.clone(), release.clone());
+    let app = Router::new().route(
+        "/mcp",
+        post(move || {
+            let entered = handler_entered.clone();
+            let release = handler_release.clone();
+            async move {
+                entered.notify_one();
+                release.notified().await;
+                StatusCode::ACCEPTED
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+    });
+    let root = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let registry = Arc::new(HostMcpRegistry::default());
+    let mut service = McpService::new(registry.clone(), 1);
+    let declaration = maho_ext_api::RegisteredMcpServerDeclaration {
+        name: "cold-remote".into(),
+        config: maho_ext_api::McpServerDeclaration {
+            transport: Some(maho_ext_api::McpTransport::Http),
+            url: Some(format!("http://{address}/mcp")),
+            lifecycle: Some(maho_ext_api::McpLifecycle::Lazy),
+            ..Default::default()
+        },
+        extension_path: "fixture-extension".into(),
+        registration_cwd: cwd.path().into(),
+    };
+    service
+        .attach_session(
+            cwd.path(),
+            root.path(),
+            &BTreeMap::from([(
+                MCP_DEFERRED_DISPOSE_TIMEOUT_ENV.to_owned(),
+                "10000".to_owned(),
+            )]),
+            true,
+            &[declaration],
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("the startup connect reached the blocking server");
+    let started = Instant::now();
+    let disposed = tokio::time::timeout(Duration::from_secs(1), service.dispose()).await;
+    assert!(
+        disposed.is_ok(),
+        "dispose waited for an in-flight startup connect: {:?}",
+        started.elapsed()
+    );
+    disposed.unwrap().unwrap();
+    release.notify_one();
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .unwrap()
+        .unwrap();
+    registry.dispose().await.unwrap();
+}

@@ -618,6 +618,7 @@ impl ServerConnection {
             // connection.ts #connectTransport: modern discovery and needs-auth failures pass through undiagnosed.
             (Err(error), Some(reruns))
                 if error.phase.as_deref() != Some("modern-stdio")
+                    && error.phase.as_deref() != Some("cancelled")
                     && !crate::needs_auth::is_mcp_needs_auth_error(&error) =>
             {
                 Err(crate::diagnose::diagnose_mcp_connect_failure(
@@ -773,6 +774,25 @@ impl ServerConnection {
     pub async fn dispose(&self) -> Result<(), McpError> {
         self.stop_form_readiness();
         self.invalidate(true, false).await
+    }
+    /// Cancels an in-flight discovery/initialize attempt without disposing a live connection: a
+    /// pooled connection whose last lease was released on shutdown must not keep the quitter waiting
+    /// for the server answer, while the pool itself stays warm for the next session (#986).
+    pub fn abort_in_flight_connect(&self) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if inner.state == ServerConnectionState::Connecting {
+            // The aborted attempt is superseded: no caller may treat it as this generation's
+            // failure or run stdio diagnostics for it.
+            inner.generation += 1;
+            inner.pending = None;
+            self.transition(&mut inner, ServerConnectionState::Idle, None);
+        }
+        if let Some(transport) = &inner.transport {
+            transport.abort_connect();
+        }
     }
     pub async fn renew(self: &Arc<Self>) -> Result<Arc<McpClient>, McpError> {
         if self.state() == ServerConnectionState::Disabled {
