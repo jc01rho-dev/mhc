@@ -416,6 +416,8 @@ fn http_error(status: u16, headers: &HeaderMap, body: &str) -> OpenAiCompletions
 struct SseState {
     response: reqwest::Response,
     buffer: Vec<u8>,
+    consumed: usize,
+    scanned: usize,
     pending: String,
     done: bool,
     failed: bool,
@@ -432,6 +434,8 @@ fn sse_chunks(
         SseState {
             response,
             buffer: Vec::new(),
+            consumed: 0,
+            scanned: 0,
             pending: String::new(),
             done: false,
             failed: false,
@@ -443,11 +447,21 @@ fn sse_chunks(
                     return None;
                 }
                 loop {
-                    if let Some(index) = state.buffer.iter().position(|byte| *byte == b'\n') {
-                        let line: Vec<u8> = state.buffer.drain(..=index).collect();
-                        let line = String::from_utf8_lossy(&line[..line.len() - 1])
+                    let from = state.consumed.max(state.scanned);
+                    if let Some(offset) =
+                        state.buffer[from..].iter().position(|byte| *byte == b'\n')
+                    {
+                        let end = from + offset;
+                        let line = String::from_utf8_lossy(&state.buffer[state.consumed..end])
                             .trim_end_matches('\r')
                             .to_owned();
+                        state.consumed = end + 1;
+                        state.scanned = state.consumed;
+                        if state.consumed == state.buffer.len() {
+                            state.buffer.clear();
+                            state.consumed = 0;
+                            state.scanned = 0;
+                        }
                         if line.is_empty() {
                             if state.pending.is_empty() {
                                 continue;
@@ -465,6 +479,15 @@ fn sse_chunks(
                             state.pending.push_str(rest.trim_start());
                         }
                         continue;
+                    }
+                    state.scanned = state.buffer.len();
+                    if state.consumed == state.buffer.len() {
+                        state.buffer.clear();
+                        state.consumed = 0;
+                    } else if state.consumed > 0 {
+                        state.buffer.drain(..state.consumed);
+                        state.scanned -= state.consumed;
+                        state.consumed = 0;
                     }
                     if state.failed {
                         return None;
