@@ -9722,7 +9722,16 @@ impl InteractiveMode {
                 }
             }
             Pasted::Image(image) => {
-                self.attach_clipboard_image(image);
+                let blocked = self
+                    .session
+                    .with_settings_manager(|settings| settings.get_block_images());
+                if blocked {
+                    self.show_status(
+                        "Image paste blocked by the images.blockImages setting".into(),
+                    );
+                } else {
+                    self.attach_clipboard_image(image);
+                }
             }
             Pasted::Text(None) => {}
             Pasted::Text(Some(text)) => {

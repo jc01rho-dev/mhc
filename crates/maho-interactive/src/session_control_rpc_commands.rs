@@ -625,8 +625,9 @@ fn terminal_position(
         "queuePosition".to_owned(),
         json!(waiting.map(|(position, _)| position)),
     );
-    if let Some((_, line)) = waiting
-        && let Some(hold) = maho_rpc::session_row_hold::session_row_hold(&session.holds(), line)
+    if let Some((_, queue_depth)) = waiting
+        && let Some(hold) =
+            maho_rpc::session_row_hold::session_row_hold(&session.holds(), queue_depth)
     {
         fields.insert("hold".to_owned(), hold);
     }
