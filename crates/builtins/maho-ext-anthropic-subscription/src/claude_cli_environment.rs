@@ -60,13 +60,13 @@ fn keeps_non_utf8_name_on(name: &str, windows: bool) -> bool {
     let same = |blocked: &str| maho_support::env::same_name_on(name, blocked, windows);
     same("CLAUDE_CONFIG_DIR")
         || !(crate::auth_environment::is_managed_auth_name(name)
-            || HOST_REDIRECT_NAMES.iter().any(|blocked| same(*blocked))
+            || HOST_REDIRECT_NAMES.iter().any(|blocked| same(blocked))
             || INHERITED_CREDENTIAL_DESCRIPTORS
                 .iter()
-                .any(|blocked| same(*blocked))
+                .any(|blocked| same(blocked))
             || ["NODE_OPTIONS", "DEBUG", "DEBUG_CLAUDE_AGENT_SDK"]
                 .iter()
-                .any(|blocked| same(*blocked)))
+                .any(|blocked| same(blocked)))
 }
 
 #[cfg(test)]
