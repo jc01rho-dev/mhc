@@ -215,6 +215,7 @@ fn render_with(name: &str, summary: &Value, options: &WidgetOptions<'_>) -> Opti
         spinner_frame: None,
         now_ms: 0.0,
         invalidate: Rc::new(|| {}),
+        last_component: None,
     };
     let component = renderer.borrow_mut().render_call(&native, &context)?;
     let rendered: Vec<String> = component

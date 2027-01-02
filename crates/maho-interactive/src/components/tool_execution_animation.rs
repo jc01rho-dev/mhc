@@ -12,11 +12,15 @@ use crate::tool_progress::read_tool_progress;
 
 pub const PENDING_RENDER_FRAME_INTERVAL_MS: u64 = 80;
 
+/// Edit-like cards spin while their arguments stream in.
+pub fn streams_edit_like_args(tool_name: &str, args_complete: bool) -> bool {
+    !args_complete && matches!(tool_name, "edit" | "write" | "apply_patch")
+}
+
 /// A card spins while edit-like arguments stream in, or while a partial task or progress result
 /// is showing.
 pub fn tool_card_spins(tool_name: &str, card: &ToolExecutionRenderState) -> bool {
-    let is_streaming_args =
-        !card.args_complete && matches!(tool_name, "edit" | "write" | "apply_patch");
+    let is_streaming_args = streams_edit_like_args(tool_name, card.args_complete);
     let is_partial_task = card.is_partial && tool_name == "task" && card.result.is_some();
     let is_partial_progress = card.is_partial
         && card
@@ -47,6 +51,8 @@ pub trait ToolExecutionAnimationHost {
     fn invalidate(&mut self);
     /// Rebuild the card's display and ask the terminal for a frame.
     fn redraw(&mut self);
+    /// Whether the card draws the spinner frame: a step it does not draw changes nothing on screen.
+    fn draws_spinner_frame(&self) -> bool;
 }
 
 /// A tool card's spinner and todo-strike timers and the frame they advance. Each timer is the
@@ -103,8 +109,10 @@ impl ToolExecutionAnimation {
         {
             self.spinner = Some(last + PENDING_RENDER_FRAME_INTERVAL_MS);
             self.frame = Some((self.frame.unwrap_or(-1) + 1) % 10);
-            host.invalidate();
-            host.redraw();
+            if host.draws_spinner_frame() {
+                host.invalidate();
+                host.redraw();
+            }
         }
         while let Some(last) = self.strike
             && now_ms.saturating_sub(last) >= TODO_STRIKE_FRAME_INTERVAL_MS
@@ -154,6 +162,7 @@ mod tests {
     struct Host {
         invalidations: usize,
         redraws: usize,
+        still: bool,
     }
 
     impl ToolExecutionAnimationHost for Host {
@@ -163,6 +172,22 @@ mod tests {
         fn redraw(&mut self) {
             self.redraws += 1;
         }
+        fn draws_spinner_frame(&self) -> bool {
+            !self.still
+        }
+    }
+
+    #[test]
+    fn a_spinner_step_the_card_does_not_draw_asks_for_no_redraw() {
+        let mut host = Host {
+            still: true,
+            ..Host::default()
+        };
+        let mut animation = ToolExecutionAnimation::new();
+        animation.spin(true, 0, &mut host);
+        animation.tick(PENDING_RENDER_FRAME_INTERVAL_MS * 3, &mut host);
+        assert_eq!(animation.frame(), Some(2));
+        assert_eq!((host.invalidations, host.redraws), (0, 0));
     }
 
     fn card() -> ToolExecutionRenderState {

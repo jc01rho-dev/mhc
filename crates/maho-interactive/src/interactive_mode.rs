@@ -1826,12 +1826,13 @@ impl InteractiveMode {
         renderers: Arc<maho_ext_api::ToolRenderers<S, serde_json::Value>>,
     ) {
         self.frame_dirty = true;
-        self.native_tool_renderer_snapshots.insert(
-            name,
-            Rc::new(RefCell::new(
-                crate::tools::renderers::native::NativeToolRenderers::new(renderers),
-            )),
-        );
+        let mut renderers = crate::tools::renderers::native::NativeToolRenderers::new(renderers);
+        // The apply_patch renderers never read the spinner frame.
+        if name == "apply_patch" {
+            renderers = renderers.without_spinner_frame();
+        }
+        self.native_tool_renderer_snapshots
+            .insert(name, Rc::new(RefCell::new(renderers)));
     }
     pub fn clear_native_tool_renderers(&mut self) {
         self.native_tool_renderer_snapshots.clear();

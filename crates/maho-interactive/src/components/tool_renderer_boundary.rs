@@ -10,6 +10,7 @@ pub type CreateFallback = Box<dyn FnMut() -> Option<Rc<RefCell<dyn Component>>>>
 pub struct ToolRendererBoundary {
     component: Rc<RefCell<dyn Component>>,
     component_disposed: bool,
+    /// Builds the fallback from the card state of the last rebuild; only a failure builds it.
     create_fallback: CreateFallback,
     fallback: Option<Rc<RefCell<dyn Component>>>,
     fallback_built: bool,
@@ -18,8 +19,6 @@ pub struct ToolRendererBoundary {
 }
 
 impl ToolRendererBoundary {
-    /// `create_fallback` runs only once the renderer fails: building a fallback can cost a pass
-    /// over the whole tool input.
     pub fn new(
         component: Rc<RefCell<dyn Component>>,
         create_fallback: CreateFallback,
@@ -34,6 +33,15 @@ impl ToolRendererBoundary {
             failed: false,
             on_failure,
         }
+    }
+
+    /// A rebuild that keeps this boundary hands it the fallback for the newer state.
+    pub fn set_fallback(&mut self, create_fallback: CreateFallback) {
+        self.create_fallback = create_fallback;
+    }
+
+    pub fn has_failed(&self) -> bool {
+        self.failed
     }
 
     fn fail(&mut self) {

@@ -11,3 +11,5 @@ mod native_patch;
 mod render_patch;
 #[path = "source_cases.rs"]
 mod source_cases;
+#[path = "tool_card_streaming.rs"]
+mod tool_card_streaming;

@@ -1,4 +1,8 @@
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use maho_ext_api::{Theme as ExtensionTheme, ToolRenderers};
 use maho_interactive::{
@@ -16,7 +20,21 @@ use crate::{
     types::{ApplyPatchPreview, ApplyPatchToolDetails},
 };
 
+/// The native theme for `source`. The last one is kept, so every render under one theme gets the
+/// same instance: the kept streaming box and the diff highlight cache both key on it.
 fn theme(source: &ExtensionTheme) -> Theme {
+    static LAST: Mutex<Option<(ExtensionTheme, Theme)>> = Mutex::new(None);
+    if let Some((kept, theme)) = &*LAST.lock().unwrap_or_else(PoisonError::into_inner)
+        && kept == source
+    {
+        return theme.clone();
+    }
+    let theme = convert_theme(source);
+    *LAST.lock().unwrap_or_else(PoisonError::into_inner) = Some((source.clone(), theme.clone()));
+    theme
+}
+
+fn convert_theme(source: &ExtensionTheme) -> Theme {
     use maho_interactive::theme::{
         theme::ColorMode,
         theme_json::{ColorValue, ThemeJson},
@@ -77,7 +95,7 @@ fn theme(source: &ExtensionTheme) -> Theme {
     .unwrap_or_else(|error| std::panic::panic_any(error))
 }
 
-fn line(text: &str, theme: &Theme) -> String {
+pub(crate) fn line(text: &str, theme: &Theme) -> String {
     match text.trim_start().chars().next() {
         Some('+') => theme.fg(ThemeColor::ToolDiffAdded, text),
         Some('-') => theme.fg(ThemeColor::ToolDiffRemoved, text),
@@ -164,33 +182,14 @@ pub fn renderers() -> ToolRenderers<ApplyPatchRenderState, Value> {
                     .state
                     .streaming
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                streaming.update(&input);
-                let (title, body) = if let Some(error) = &streaming.error {
-                    ("Invalid patch stream", error.clone())
-                } else if !streaming.hunks.is_empty() {
-                    ("Applying patch", streaming.format_hunks())
-                } else {
-                    (
-                        "Applying patch",
-                        crate::text::extract_patched_paths(&input)
-                            .iter()
-                            .map(|path| format!("• {path}"))
-                            .collect::<Vec<_>>()
-                            .join("\n"),
-                    )
-                };
-                if !body.is_empty() {
-                    return boxed(
-                        title,
-                        &body
-                            .split('\n')
-                            .map(|text| line(text, &theme))
-                            .collect::<Vec<_>>()
-                            .join("\n"),
-                        ThemeBg::ToolPendingBg,
-                        &theme,
-                    );
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(card) = crate::streaming_render::render_streaming_patch_call(
+                    &input,
+                    &theme,
+                    &mut streaming,
+                    context.last_component.as_mut(),
+                ) {
+                    return card;
                 }
             }
             let text = if context.args_complete {
@@ -199,9 +198,7 @@ pub fn renderers() -> ToolRenderers<ApplyPatchRenderState, Value> {
                     &context.cwd.to_string_lossy(),
                     &input,
                 );
-                let state = state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let state = state.lock().unwrap_or_else(PoisonError::into_inner);
                 format!("apply_patch: {}", state.call_text)
             } else {
                 "apply_patch: Patching".into()

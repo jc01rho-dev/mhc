@@ -13,10 +13,12 @@ use super::tool_execution_fallback::{
     format_tool_execution_fallback,
 };
 use super::tool_execution_types::ToolExecutionRenderState;
-use super::tool_renderer_boundary::ToolRendererBoundary;
+use super::tool_renderer_boundary::{CreateFallback, ToolRendererBoundary};
 use crate::theme::{Theme, ThemeBg, ThemeColor};
 use crate::tool_progress::{format_tool_progress_line, read_tool_progress};
-use crate::tools::renderers::{ToolRenderContext, ToolRenderers, create_tool_renderer};
+use crate::tools::renderers::{
+    RenderedComponent, ToolRenderContext, ToolRenderers, create_tool_renderer, same_children,
+};
 
 pub struct ToolExecutionIdentity {
     pub tool_name: String,
@@ -54,6 +56,44 @@ fn built_in_render_shell(tool_name: &str, cwd: &str) -> RenderShell {
         .unwrap_or(RenderShell::Default)
 }
 
+/// The component a renderer returned for its call or result, with the boundary that shows it.
+struct RenderedSlot {
+    component: RenderedComponent,
+    boundary: Rc<RefCell<ToolRendererBoundary>>,
+}
+
+/// The component to hand back to its renderer: one that failed is dropped, so the next rebuild
+/// gets a new boundary.
+fn last_component(slot: Option<&RenderedSlot>) -> Option<RenderedComponent> {
+    slot.filter(|slot| !slot.boundary.borrow().has_failed())
+        .map(|slot| Rc::clone(&slot.component))
+}
+
+/// A renderer that returns its last component keeps the boundary that shows it.
+fn show_component(
+    slot: &mut Option<RenderedSlot>,
+    component: RenderedComponent,
+    create_fallback: CreateFallback,
+) -> RenderedComponent {
+    if let Some(current) = slot.as_ref()
+        && Rc::ptr_eq(&current.component, &component)
+        && !current.boundary.borrow().has_failed()
+    {
+        current.boundary.borrow_mut().set_fallback(create_fallback);
+        return current.boundary.clone();
+    }
+    let boundary = Rc::new(RefCell::new(ToolRendererBoundary::new(
+        Rc::clone(&component),
+        create_fallback,
+        Box::new(|| {}),
+    )));
+    *slot = Some(RenderedSlot {
+        component,
+        boundary: boundary.clone(),
+    });
+    boundary
+}
+
 pub struct ToolExecutionRenderer {
     identity: ToolExecutionIdentity,
     built_in: Option<Rc<RefCell<dyn ToolRenderers>>>,
@@ -69,8 +109,10 @@ pub struct ToolExecutionRenderer {
     state: ToolExecutionRenderState,
     theme: Theme,
     on_invalidate: Rc<dyn Fn()>,
-    call_component: Option<Rc<RefCell<dyn Component>>>,
-    result_component: Option<Rc<RefCell<dyn Component>>>,
+    /// Whether the last `update` drew a progress line, which shows the spinner frame.
+    shows_progress: bool,
+    call_slot: Option<RenderedSlot>,
+    result_slot: Option<RenderedSlot>,
 }
 
 impl ToolExecutionRenderer {
@@ -95,8 +137,9 @@ impl ToolExecutionRenderer {
             state,
             theme,
             on_invalidate,
-            call_component: None,
-            result_component: None,
+            shows_progress: false,
+            call_slot: None,
+            result_slot: None,
         }
     }
 
@@ -106,8 +149,8 @@ impl ToolExecutionRenderer {
         self.content_box.detach_all();
         self.self_render_container.clear();
         self.content_text.set_text(String::new());
-        self.call_component = None;
-        self.result_component = None;
+        self.call_slot = None;
+        self.result_slot = None;
         self.state = ToolExecutionRenderState {
             args: Value::Null,
             execution_started: false,
@@ -150,10 +193,18 @@ impl ToolExecutionRenderer {
         self.custom.clone().or_else(|| self.built_in.clone())
     }
 
-    fn context(
-        &self,
-        _last_component: Option<&Rc<RefCell<dyn Component>>>,
-    ) -> ToolRenderContext<'_> {
+    /// Whether the card shows the spinner frame: a progress line, or a renderer that draws it.
+    pub fn draws_spinner_frame(&self) -> bool {
+        self.shows_progress
+            || self
+                .get_call_renderer()
+                .is_some_and(|renderer| renderer.borrow().draws_spinner_frame())
+    }
+
+    fn context<'a>(
+        &'a self,
+        last_component: Option<&'a RenderedComponent>,
+    ) -> ToolRenderContext<'a> {
         ToolRenderContext {
             args: &self.state.args,
             tool_call_id: &self.identity.tool_call_id,
@@ -168,6 +219,7 @@ impl ToolExecutionRenderer {
             spinner_frame: self.state.spinner_frame,
             now_ms: self.state.now_ms,
             invalidate: Rc::clone(&self.on_invalidate),
+            last_component,
         }
     }
 
@@ -193,6 +245,7 @@ impl ToolExecutionRenderer {
         } else {
             None
         };
+        self.shows_progress = progress.is_some();
 
         if !self.has_renderer_definition() {
             self.content_text.set_custom_bg_fn(Some(background));
@@ -223,11 +276,8 @@ impl ToolExecutionRenderer {
         }
 
         let use_self = self.render_shell() == RenderShell::Own;
-        if use_self {
-            self.self_render_container.clear();
-        } else {
+        if !use_self {
             self.content_box.set_bg_fn(Some(background));
-            self.content_box.detach_all();
         }
         // senpi's edit renderer rebuilds its call component inside `renderResult`, because the call
         // body and its background show the preview the result settles. A renderer that asks for
@@ -249,26 +299,36 @@ impl ToolExecutionRenderer {
         if rebuild_call_after_result {
             call_child = self.render_call();
         }
-        if let Some(child) = call_child {
-            self.add_child(use_self, child);
-        }
-        if let Some(child) = result_child {
-            self.add_child(use_self, child);
-        }
+        let mut children: Vec<RenderedComponent> = Vec::new();
+        children.extend(call_child);
+        children.extend(result_child);
         if let Some(progress) = &progress {
             let line =
                 format_tool_progress_line(progress, self.state.now_ms, self.state.spinner_frame);
-            let child =
-                Rc::new(RefCell::new(Text::with_padding(line, 0, 0))) as Rc<RefCell<dyn Component>>;
-            self.add_child(use_self, child);
+            children.push(Rc::new(RefCell::new(Text::with_padding(line, 0, 0))));
         }
+        self.show_children(use_self, children);
     }
 
-    fn add_child(&mut self, use_self: bool, component: Rc<RefCell<dyn Component>>) {
+    /// The same children keep the container's render cache, so the rebuild repaints only the rows
+    /// that changed.
+    fn show_children(&mut self, use_self: bool, children: Vec<RenderedComponent>) {
         if use_self {
-            self.self_render_container.add_child(component);
+            if same_children(&self.self_render_container.children, &children) {
+                return;
+            }
+            self.self_render_container.detach_all();
+            for child in children {
+                self.self_render_container.add_child(child);
+            }
         } else {
-            self.content_box.add_child(component);
+            if same_children(&self.content_box.children, &children) {
+                return;
+            }
+            self.content_box.detach_all();
+            for child in children {
+                self.content_box.add_child(child);
+            }
         }
     }
 
@@ -288,22 +348,18 @@ impl ToolExecutionRenderer {
             return fallback();
         };
         let component = {
-            let last = self.call_component.clone();
+            let last = last_component(self.call_slot.as_ref());
             let context = self.context(last.as_ref());
             renderer.borrow_mut().render_call(&self.theme, &context)
         };
         match component {
-            Some(component) => {
-                self.call_component = Some(Rc::clone(&component));
-                let boundary = Rc::new(RefCell::new(ToolRendererBoundary::new(
-                    component,
-                    Box::new(fallback),
-                    Box::new(|| {}),
-                ))) as Rc<RefCell<dyn Component>>;
-                Some(boundary)
-            }
+            Some(component) => Some(show_component(
+                &mut self.call_slot,
+                component,
+                Box::new(fallback),
+            )),
             None => {
-                self.call_component = None;
+                self.call_slot = None;
                 fallback()
             }
         }
@@ -325,24 +381,20 @@ impl ToolExecutionRenderer {
             is_partial: self.state.is_partial,
         };
         let component = {
-            let last = self.result_component.clone();
+            let last = last_component(self.result_slot.as_ref());
             let context = self.context(last.as_ref());
             renderer
                 .borrow_mut()
                 .render_result(&tool_result, options, &self.theme, &context)
         };
         match component {
-            Some(component) => {
-                self.result_component = Some(Rc::clone(&component));
-                let boundary = Rc::new(RefCell::new(ToolRendererBoundary::new(
-                    component,
-                    Box::new(fallback),
-                    Box::new(|| {}),
-                ))) as Rc<RefCell<dyn Component>>;
-                Some(boundary)
-            }
+            Some(component) => Some(show_component(
+                &mut self.result_slot,
+                component,
+                Box::new(fallback),
+            )),
             None => {
-                self.result_component = None;
+                self.result_slot = None;
                 fallback()
             }
         }
@@ -411,22 +463,23 @@ mod fallback_meter {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
-    use maho_tools::definition::ToolResult;
+    use maho_tools::definition::{RenderShell, ToolResult};
     use maho_tui::components::text::Text;
     use maho_tui::tui::Component;
     use maho_tui::utils::strip_terminal_sequences;
     use serde_json::{Value, json};
 
-    use super::fallback_meter;
+    use super::{ToolExecutionIdentity, ToolExecutionRenderer, fallback_meter};
     use crate::components::tool_execution::{
         ToolExecutionComponent, ToolExecutionOptions, ToolExecutionPresentation,
     };
+    use crate::components::tool_execution_types::ToolExecutionRenderState;
     use crate::theme::{ColorMode, Theme};
     use crate::tools::renderers::{
-        RenderedComponent, ToolRenderContext, ToolRenderResultOptions, ToolRenderers,
+        RenderedComponent, ToolRenderContext, ToolRenderResultOptions, ToolRenderers, same_children,
     };
 
     struct WorkingCallRenderers;
@@ -515,6 +568,117 @@ mod tests {
         }
         assert_eq!(fallback_meter::take_call_fallbacks(), 0);
         assert!(rendered.contains("custom call"), "{rendered}");
+    }
+
+    struct FailsOnDemand(Rc<Cell<bool>>);
+
+    impl Component for FailsOnDemand {
+        fn render(&mut self, _width: usize) -> Vec<String> {
+            assert!(!self.0.get(), "invalid render");
+            vec!["custom call".to_owned()]
+        }
+    }
+
+    struct KeptCallRenderers(RenderedComponent);
+
+    impl ToolRenderers for KeptCallRenderers {
+        fn render_call(
+            &mut self,
+            _theme: &Theme,
+            _context: &ToolRenderContext<'_>,
+        ) -> Option<RenderedComponent> {
+            Some(Rc::clone(&self.0))
+        }
+        fn render_result(
+            &mut self,
+            _result: &ToolResult,
+            _options: ToolRenderResultOptions,
+            _theme: &Theme,
+            _context: &ToolRenderContext<'_>,
+        ) -> Option<RenderedComponent> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_kept_call_component_that_fails_falls_back_to_the_newest_arguments() {
+        let failing = Rc::new(Cell::new(false));
+        let mut component = card(
+            Rc::new(RefCell::new(KeptCallRenderers(Rc::new(RefCell::new(
+                FailsOnDemand(Rc::clone(&failing)),
+            ))))),
+            json!({ "value": "first" }),
+        );
+        assert!(component.render(120).join("\n").contains("custom call"));
+        component.update_args(json!({ "value": "second" }));
+        failing.set(true);
+        let fallback = strip_terminal_sequences(&component.render(120).join("\n"));
+        assert!(fallback.contains("second"), "{fallback}");
+        assert!(!fallback.contains("first"), "{fallback}");
+
+        // The failure dropped the boundary, so the next rebuild shows the component again.
+        failing.set(false);
+        component.update_args(json!({ "value": "third" }));
+        assert!(component.render(120).join("\n").contains("custom call"));
+    }
+
+    #[test]
+    fn a_streaming_rebuild_keeps_the_children_the_renderer_returned_last() {
+        for (tool, deltas) in [
+            (
+                "write",
+                [
+                    json!({ "path": "a.rs", "content": "fn a() {}\n" }),
+                    json!({ "path": "a.rs", "content": "fn a() {}\nfn b() {}\n" }),
+                ],
+            ),
+            (
+                "edit",
+                [json!({ "path": "a.r" }), json!({ "path": "a.rs" })],
+            ),
+        ] {
+            let state = |args: &Value| ToolExecutionRenderState {
+                args: args.clone(),
+                execution_started: false,
+                args_complete: false,
+                is_partial: true,
+                expanded: false,
+                show_images: false,
+                spinner_frame: Some(0),
+                result: None,
+                is_error: false,
+                now_ms: 0.0,
+            };
+            let mut renderer = ToolExecutionRenderer::new(
+                ToolExecutionIdentity {
+                    tool_name: tool.to_owned(),
+                    tool_call_id: "call".to_owned(),
+                    cwd: "/tmp/project".to_owned(),
+                },
+                state(&deltas[0]),
+                None,
+                Theme::builtin("dark", ColorMode::Color256).expect("builtin theme"),
+                Rc::new(|| {}),
+            );
+            let children = |renderer: &ToolExecutionRenderer| {
+                if renderer.render_shell() == RenderShell::Own {
+                    renderer.self_render_container.children.clone()
+                } else {
+                    renderer.content_box.children.clone()
+                }
+            };
+            renderer.update(state(&deltas[0]));
+            let first = children(&renderer);
+            assert_eq!(first.len(), 1, "{tool}");
+            renderer.update(state(&deltas[1]));
+            assert!(same_children(&first, &children(&renderer)), "{tool}");
+            let rendered = strip_terminal_sequences(&renderer.render(80).join("\n"));
+            assert!(rendered.contains("a.rs"), "{tool}: {rendered}");
+
+            renderer.release_content();
+            renderer.update(state(&deltas[1]));
+            assert!(!same_children(&first, &children(&renderer)), "{tool}");
+        }
     }
 
     #[test]

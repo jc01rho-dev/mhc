@@ -66,6 +66,10 @@ impl Text {
 }
 
 impl Component for Text {
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
     fn invalidate(&mut self) {
         self.cached_text = None;
         self.cached_width = None;

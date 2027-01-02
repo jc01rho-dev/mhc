@@ -7,7 +7,9 @@ use maho_tui::components::text::Text;
 use maho_tui::tui::Container;
 use serde_json::Value;
 
-use super::{RenderedComponent, ToolRenderContext, ToolRenderResultOptions, ToolRenderers};
+use super::{
+    RenderedComponent, ToolRenderContext, ToolRenderResultOptions, ToolRenderers, update_or_create,
+};
 use crate::components::keybinding_hints::key_hint;
 use crate::components::write_result::format_write_result;
 use crate::theme::{Theme, ThemeColor};
@@ -18,15 +20,22 @@ use crate::tools::render_utils::{
 
 const WRITE_PARTIAL_FULL_HIGHLIGHT_LINES: usize = 50;
 
+/// Streamed content kept line by line, so a delta normalizes and styles only the lines it changed.
+/// Normalizing drops `\r` and expands tabs one character at a time, so a normalized delta appended
+/// to the kept lines equals the whole content normalized.
 #[derive(Clone, Debug)]
-pub struct WriteHighlightCache {
+pub struct WriteStreamCache {
     raw_path: Option<String>,
-    lang: &'static str,
-    /// The theme every highlighted line was styled with; another active theme rebuilds the cache.
+    lang: Option<&'static str>,
+    /// The theme every styled line was made with; another active theme rebuilds the cache.
     theme_identity: usize,
     raw_content: String,
     normalized_lines: Vec<String>,
-    highlighted_lines: Vec<String>,
+    styled_lines: Vec<String>,
+    /// Whether a delta highlighted the first lines as one block since the cache was built.
+    prefix_highlighted: bool,
+    /// The lines up to the last one with text.
+    text_lines: usize,
 }
 
 fn highlight_single_line(line: &str, lang: &str, theme: &Theme) -> String {
@@ -36,91 +45,107 @@ fn highlight_single_line(line: &str, lang: &str, theme: &Theme) -> String {
         .unwrap_or_default()
 }
 
-fn refresh_write_highlight_prefix(cache: &mut WriteHighlightCache, theme: &Theme) {
+fn refresh_write_highlight_prefix(cache: &mut WriteStreamCache, lang: &str, theme: &Theme) {
     let prefix_count = WRITE_PARTIAL_FULL_HIGHLIGHT_LINES.min(cache.normalized_lines.len());
-    if prefix_count == 0 {
-        return;
-    }
     let prefix_source = cache.normalized_lines[..prefix_count].join("\n");
-    let prefix_highlighted = crate::theme::highlight_code(theme, &prefix_source, Some(cache.lang));
+    let prefix_highlighted = crate::theme::highlight_code(theme, &prefix_source, Some(lang));
     for index in 0..prefix_count {
-        cache.highlighted_lines[index] =
-            prefix_highlighted.get(index).cloned().unwrap_or_else(|| {
-                highlight_single_line(
-                    cache.normalized_lines.get(index).map_or("", String::as_str),
-                    cache.lang,
-                    theme,
-                )
-            });
+        cache.styled_lines[index] = prefix_highlighted.get(index).cloned().unwrap_or_else(|| {
+            highlight_single_line(
+                cache.normalized_lines.get(index).map_or("", String::as_str),
+                lang,
+                theme,
+            )
+        });
     }
+    cache.prefix_highlighted = true;
 }
 
-fn rebuild_write_highlight_cache_full(
+fn build_write_stream_cache(
     raw_path: Option<&str>,
     file_content: &str,
     theme: &Theme,
-) -> Option<WriteHighlightCache> {
-    let lang = raw_path.and_then(crate::theme::get_language_from_path)?;
-    let display_content = normalize_display_text(file_content);
-    let normalized = replace_tabs(&display_content);
-    Some(WriteHighlightCache {
+) -> WriteStreamCache {
+    let lang = raw_path.and_then(crate::theme::get_language_from_path);
+    let normalized = replace_tabs(&normalize_display_text(file_content));
+    let normalized_lines: Vec<String> = normalized.split('\n').map(str::to_owned).collect();
+    let styled_lines = match lang {
+        Some(_) => crate::theme::highlight_code(theme, &normalized, lang),
+        None => normalized_lines
+            .iter()
+            .map(|line| theme.fg(ThemeColor::ToolOutput, line))
+            .collect(),
+    };
+    WriteStreamCache {
         raw_path: raw_path.map(str::to_owned),
         lang,
         theme_identity: theme.identity(),
         raw_content: file_content.to_owned(),
-        normalized_lines: normalized.split('\n').map(str::to_owned).collect(),
-        highlighted_lines: crate::theme::highlight_code(theme, &normalized, Some(lang)),
-    })
+        text_lines: text_line_count(&normalized),
+        normalized_lines,
+        styled_lines,
+        prefix_highlighted: false,
+    }
 }
 
-fn update_write_highlight_cache_incremental(
-    cache: Option<WriteHighlightCache>,
+fn update_write_stream_cache(
+    cache: Option<WriteStreamCache>,
     raw_path: Option<&str>,
     file_content: &str,
     theme: &Theme,
-) -> Option<WriteHighlightCache> {
-    let lang = raw_path.and_then(crate::theme::get_language_from_path)?;
-    let Some(mut cache) = cache else {
-        return rebuild_write_highlight_cache_full(raw_path, file_content, theme);
+) -> WriteStreamCache {
+    let Some(mut cache) = cache.filter(|cache| {
+        cache.raw_path.as_deref() == raw_path
+            && cache.theme_identity == theme.identity()
+            && file_content.starts_with(&cache.raw_content)
+    }) else {
+        return build_write_stream_cache(raw_path, file_content, theme);
     };
-    if cache.lang != lang
-        || cache.raw_path.as_deref() != raw_path
-        || cache.theme_identity != theme.identity()
-    {
-        return rebuild_write_highlight_cache_full(raw_path, file_content, theme);
-    }
-    if !file_content.starts_with(&cache.raw_content) {
-        return rebuild_write_highlight_cache_full(raw_path, file_content, theme);
-    }
-    if file_content.len() == cache.raw_content.len() {
-        return Some(cache);
+    let delta = &file_content[cache.raw_content.len()..];
+    if delta.is_empty() {
+        return cache;
     }
 
-    let delta_raw = &file_content[cache.raw_content.len()..];
-    let delta_display = normalize_display_text(delta_raw);
-    let delta_normalized = replace_tabs(&delta_display);
-    cache.raw_content.push_str(delta_raw);
-    if cache.normalized_lines.is_empty() {
-        cache.normalized_lines.push(String::new());
-        cache.highlighted_lines.push(String::new());
-    }
-
-    let segments: Vec<&str> = delta_normalized.split('\n').collect();
+    let normalized = replace_tabs(&normalize_display_text(delta));
+    cache.raw_content.push_str(delta);
     let last_index = cache.normalized_lines.len() - 1;
-    cache.normalized_lines[last_index].push_str(segments[0]);
-    cache.highlighted_lines[last_index] =
-        highlight_single_line(&cache.normalized_lines[last_index], cache.lang, theme);
-    for segment in segments.iter().skip(1) {
-        cache.normalized_lines.push((*segment).to_owned());
-        cache
-            .highlighted_lines
-            .push(highlight_single_line(segment, cache.lang, theme));
+    let mut segments = normalized.split('\n');
+    cache.normalized_lines[last_index].push_str(segments.next().unwrap_or_default());
+    cache.normalized_lines.extend(segments.map(str::to_owned));
+    cache
+        .styled_lines
+        .resize(cache.normalized_lines.len(), String::new());
+    // Only lines from `last_index` on changed. A delta that reaches the prefix highlights it again as
+    // one block, which restyles every line in it; a prefix that ends before `last_index` stays as
+    // the last delta highlighted it.
+    let prefix_lang = cache
+        .lang
+        .filter(|_| last_index < WRITE_PARTIAL_FULL_HIGHLIGHT_LINES || !cache.prefix_highlighted);
+    for (index, line) in cache.normalized_lines.iter().enumerate().skip(last_index) {
+        if prefix_lang.is_none() || index >= WRITE_PARTIAL_FULL_HIGHLIGHT_LINES {
+            cache.styled_lines[index] = match cache.lang {
+                Some(lang) => highlight_single_line(line, lang, theme),
+                None => theme.fg(ThemeColor::ToolOutput, line),
+            };
+        }
+        if !line.is_empty() {
+            cache.text_lines = index + 1;
+        }
     }
-    // PERF-DIVERGENCE(senpi core/tools/renderers/write.ts): upstream re-highlights the first 50 lines on every delta; this port skips that when the delta only touched lines at index >= 50, since the prefix cannot change then. Output is identical.
-    if last_index < WRITE_PARTIAL_FULL_HIGHLIGHT_LINES {
-        refresh_write_highlight_prefix(&mut cache, theme);
+    if let Some(lang) = prefix_lang {
+        refresh_write_highlight_prefix(&mut cache, lang, theme);
     }
-    Some(cache)
+    cache
+}
+
+/// The line count of `content` after trimming trailing empty lines.
+fn text_line_count(content: &str) -> usize {
+    content
+        .split('\n')
+        .enumerate()
+        .filter(|(_, line)| !line.is_empty())
+        .last()
+        .map_or(0, |(index, _)| index + 1)
 }
 
 fn trim_trailing_empty_lines(lines: &mut Vec<String>) {
@@ -148,12 +173,13 @@ fn generate_added_content_diff(content: &str, visible_line_count: usize) -> Stri
     output.join("\n")
 }
 
+/// `stream` holds the lines of content that is still streaming; complete content renders as the diff
+/// view.
 fn format_write_call(
     args: Option<&Value>,
     options: ToolRenderResultOptions,
-    args_complete: bool,
     theme: &Theme,
-    cache: Option<&WriteHighlightCache>,
+    stream: Option<&WriteStreamCache>,
     cwd: &str,
 ) -> String {
     let raw_path = args
@@ -162,89 +188,76 @@ fn format_write_call(
     let file_content = args
         .and_then(|args| str_value(args.get("content")))
         .flatten();
-    let path_display = render_tool_path(raw_path.clone(), theme, cwd, None);
-    let mut text = format!(
-        "{} {path_display}",
-        theme.fg(ThemeColor::ToolTitle, &theme.bold("write"))
+    let title = format!(
+        "{} {}",
+        theme.fg(ThemeColor::ToolTitle, &theme.bold("write")),
+        render_tool_path(raw_path.clone(), theme, cwd, None)
     );
+    let Some(file_content) = file_content else {
+        return format!(
+            "{title}\n\n{}",
+            theme.fg(ThemeColor::Error, "[invalid content arg - expected string]")
+        );
+    };
+    if file_content.is_empty() {
+        return title;
+    }
 
-    match &file_content {
-        None => {
-            text += &format!(
-                "\n\n{}",
-                theme.fg(ThemeColor::Error, "[invalid content arg - expected string]")
+    let (total_lines, max_lines, body) = match stream {
+        Some(stream) => {
+            let total_lines = stream.text_lines;
+            let max_lines = if options.expanded { total_lines } else { 10 };
+            // Highlighted lines keep the trailing empty lines that fall within the first ten; plain
+            // lines are trimmed first.
+            let shown = match stream.lang {
+                Some(_) => max_lines,
+                None => max_lines.min(total_lines),
+            };
+            let shown = shown.min(stream.styled_lines.len());
+            (
+                total_lines,
+                max_lines,
+                stream.styled_lines[..shown].join("\n"),
             )
         }
-        Some(content) if !content.is_empty() => {
-            let lang = raw_path
-                .as_deref()
-                .and_then(crate::theme::get_language_from_path);
-            let normalized_content = replace_tabs(&normalize_display_text(content));
-            // Line count after trimming trailing empty lines, without materializing every line.
-            let total_lines = normalized_content
-                .split('\n')
-                .enumerate()
-                .filter(|(_, line)| !line.is_empty())
-                .last()
-                .map_or(0, |(index, _)| index + 1);
+        None => {
+            let normalized_content = replace_tabs(&normalize_display_text(&file_content));
+            let total_lines = text_line_count(&normalized_content);
             let max_lines = if options.expanded { total_lines } else { 10 };
-            let remaining = total_lines.saturating_sub(max_lines);
-            if args_complete {
-                text += &format!(
-                    "\n\n{}",
-                    render_tool_diff(
-                        &generate_added_content_diff(&normalized_content, max_lines),
-                        raw_path.as_deref(),
-                        theme
-                    )
-                );
-            } else {
-                let shown: Vec<String> = match (lang, cache) {
-                    (Some(_), Some(cache)) => cache
-                        .highlighted_lines
-                        .iter()
-                        .take(max_lines)
-                        .cloned()
-                        .collect(),
-                    (Some(_), None) => {
-                        crate::theme::highlight_code(theme, &normalized_content, lang)
-                            .into_iter()
-                            .take(max_lines)
-                            .collect()
-                    }
-                    (None, _) => normalized_content
-                        .split('\n')
-                        .take(max_lines.min(total_lines))
-                        .map(|line| theme.fg(ThemeColor::ToolOutput, line))
-                        .collect(),
-                };
-                text += &format!("\n\n{}", shown.join("\n"));
-            }
-            if remaining > 0 {
-                text += &format!(
-                    "{} {}{}",
-                    theme.fg(
-                        ThemeColor::Muted,
-                        &format!("\n... ({remaining} more lines, {total_lines} total,")
-                    ),
-                    key_hint("app.tools.expand", "to expand", theme),
-                    theme.fg(ThemeColor::Muted, ")")
-                );
-            }
+            let body = render_tool_diff(
+                &generate_added_content_diff(&normalized_content, max_lines),
+                raw_path.as_deref(),
+                theme,
+            );
+            (total_lines, max_lines, body)
         }
-        Some(_) => {}
+    };
+    let remaining = total_lines.saturating_sub(max_lines);
+    if remaining == 0 {
+        return format!("{title}\n\n{body}");
     }
-    text
+    format!(
+        "{title}\n\n{body}{} {}{}",
+        theme.fg(
+            ThemeColor::Muted,
+            &format!("\n... ({remaining} more lines, {total_lines} total,")
+        ),
+        key_hint("app.tools.expand", "to expand", theme),
+        theme.fg(ThemeColor::Muted, ")")
+    )
 }
 
 #[derive(Default)]
 pub struct WriteRenderers {
-    cache: Option<WriteHighlightCache>,
+    stream: Option<WriteStreamCache>,
 }
 
 impl ToolRenderers for WriteRenderers {
     fn is_built_in(&self) -> bool {
         true
+    }
+    fn draws_spinner_frame(&self) -> bool {
+        false
     }
     fn render_call(
         &mut self,
@@ -258,14 +271,14 @@ impl ToolRenderers for WriteRenderers {
             .and_then(Value::as_str)
             .map(str::to_owned);
         let file_content = str_value(context.args.get("content")).flatten();
-        // Complete arguments render through the diff view, which reads no streaming highlight cache.
-        self.cache = match &file_content {
-            Some(content) if !context.args_complete => update_write_highlight_cache_incremental(
-                self.cache.take(),
+        // Complete arguments render through the diff view, which reads no streamed lines.
+        self.stream = match &file_content {
+            Some(content) if !context.args_complete => Some(update_write_stream_cache(
+                self.stream.take(),
                 raw_path.as_deref(),
                 content,
                 theme,
-            ),
+            )),
             _ => None,
         };
         let text = format_write_call(
@@ -274,12 +287,15 @@ impl ToolRenderers for WriteRenderers {
                 expanded: context.expanded,
                 is_partial: context.is_partial,
             },
-            context.args_complete,
             theme,
-            self.cache.as_ref(),
+            self.stream.as_ref(),
             context.cwd,
         );
-        Some(Rc::new(RefCell::new(Text::with_padding(text, 0, 0))))
+        Some(update_or_create(
+            context.last_component,
+            || Text::with_padding("", 0, 0),
+            |component: &mut Text| component.set_text(text),
+        ))
     }
 
     fn render_result(
@@ -318,6 +334,7 @@ mod tests {
             spinner_frame: None,
             now_ms: 0.0,
             invalidate: Rc::new(|| {}),
+            last_component: None,
         }
     }
 
@@ -329,39 +346,35 @@ mod tests {
     fn the_streaming_cache_keeps_the_theme_it_was_built_with() {
         let dark = Theme::builtin("dark", ColorMode::Color256).expect("dark theme");
         let light = Theme::builtin("light", ColorMode::Color256).expect("light theme");
-        let dark_cache =
-            update_write_highlight_cache_incremental(None, Some("src/a.rs"), "fn a() {}\n", &dark)
-                .expect("cache");
+        let dark_cache = update_write_stream_cache(None, Some("src/a.rs"), "fn a() {}\n", &dark);
         assert_eq!(dark_cache.theme_identity, dark.identity());
         // The same content under another theme is re-highlighted rather than kept.
-        let light_cache = update_write_highlight_cache_incremental(
+        let light_cache = update_write_stream_cache(
             Some(dark_cache.clone()),
             Some("src/a.rs"),
             "fn a() {}\n",
             &light,
-        )
-        .expect("cache");
+        );
         assert_eq!(light_cache.theme_identity, light.identity());
         assert_ne!(
-            light_cache.highlighted_lines, dark_cache.highlighted_lines,
+            light_cache.styled_lines, dark_cache.styled_lines,
             "the old theme colors are dropped, not reused"
         );
         // Growing content under the matching theme extends the rebuilt lines.
-        let grown = update_write_highlight_cache_incremental(
+        let grown = update_write_stream_cache(
             Some(light_cache.clone()),
             Some("src/a.rs"),
             "fn a() {}\nfn b() {}\n",
             &light,
-        )
-        .expect("cache");
+        );
         assert_eq!(grown.theme_identity, light.identity());
         assert_eq!(
-            grown.highlighted_lines.len(),
-            light_cache.highlighted_lines.len() + 1,
+            grown.styled_lines.len(),
+            light_cache.styled_lines.len() + 1,
             "the delta adds exactly the new line to the rebuilt lines"
         );
         assert_eq!(
-            grown.highlighted_lines[0], light_cache.highlighted_lines[0],
+            grown.styled_lines[0], light_cache.styled_lines[0],
             "an untouched line keeps the rebuilt theme colors"
         );
     }
@@ -375,18 +388,18 @@ mod tests {
         let dark_component = renderer
             .render_call(&dark, &context(&args, false))
             .expect("call");
-        let dark_cache = renderer.cache.as_ref().expect("streaming cache");
+        let dark_cache = renderer.stream.as_ref().expect("streaming cache");
         assert_eq!(dark_cache.theme_identity, dark.identity());
-        let dark_lines = dark_cache.highlighted_lines.clone();
+        let dark_lines = dark_cache.styled_lines.clone();
         assert!(!render_text(&dark_component).is_empty());
 
         let light_component = renderer
             .render_call(&light, &context(&args, false))
             .expect("call");
-        let light_cache = renderer.cache.as_ref().expect("streaming cache");
+        let light_cache = renderer.stream.as_ref().expect("streaming cache");
         assert_eq!(light_cache.theme_identity, light.identity());
         assert_ne!(
-            light_cache.highlighted_lines, dark_lines,
+            light_cache.styled_lines, dark_lines,
             "another theme re-highlights the streaming lines instead of reusing the old colors"
         );
         assert!(!render_text(&light_component).is_empty());
@@ -401,7 +414,7 @@ mod tests {
             .render_call(&dark, &context(&args, false))
             .expect("call");
         assert!(
-            renderer.cache.is_some(),
+            renderer.stream.is_some(),
             "streaming arguments keep the highlight cache"
         );
 
@@ -409,7 +422,7 @@ mod tests {
             .render_call(&dark, &context(&args, true))
             .expect("call");
         assert!(
-            renderer.cache.is_none(),
+            renderer.stream.is_none(),
             "complete arguments drop the streaming highlight cache"
         );
         let text = maho_tui::utils::strip_terminal_sequences(&render_text(&complete));
@@ -417,5 +430,35 @@ mod tests {
             text.contains("1 fn a() {}"),
             "the complete call renders through the diff view: {text:?}"
         );
+    }
+
+    #[test]
+    fn streamed_lines_styled_by_another_theme_are_styled_again_in_the_kept_component() {
+        let dark = Theme::builtin("dark", ColorMode::Color256).expect("dark theme");
+        let light = Theme::builtin("light", ColorMode::Color256).expect("light theme");
+        let content = (0..12)
+            .map(|index| format!("plain line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let partial = serde_json::json!({"path": "notes.txt", "content": &content[..90]});
+        let whole = serde_json::json!({"path": "notes.txt", "content": content});
+        let mut renderer = WriteRenderers::default();
+        let styled_light = renderer
+            .render_call(&light, &context(&partial, false))
+            .expect("call");
+        let kept = renderer
+            .render_call(
+                &dark,
+                &ToolRenderContext {
+                    last_component: Some(&styled_light),
+                    ..context(&whole, false)
+                },
+            )
+            .expect("call");
+        assert!(Rc::ptr_eq(&kept, &styled_light));
+        let fresh = WriteRenderers::default()
+            .render_call(&dark, &context(&whole, false))
+            .expect("call");
+        assert_eq!(render_text(&kept), render_text(&fresh));
     }
 }

@@ -1,5 +1,7 @@
 //! Stateful native extension cards. Each tool call owns separate call/result slots.
-use super::{RenderedComponent, ToolRenderContext, ToolRenderResultOptions, ToolRenderers};
+use super::{
+    RenderedComponent, ToolRenderContext, ToolRenderResultOptions, ToolRenderers, update_or_create,
+};
 use crate::theme::Theme;
 use maho_ext_api::{AgentToolResult, ToolRendererSession, ToolRendererSlots};
 use maho_tools::definition::ToolResult;
@@ -10,6 +12,7 @@ use std::{cell::RefCell, collections::HashMap, path::PathBuf, rc::Rc, sync::Arc}
 pub struct NativeToolRenderers<S> {
     renderers: Arc<maho_ext_api::ToolRenderers<S, Value>>,
     cards: HashMap<String, Rc<RefCell<ToolRendererSlots<S, Value>>>>,
+    draws_spinner_frame: bool,
 }
 
 impl<S: Default + 'static> NativeToolRenderers<S> {
@@ -41,7 +44,14 @@ impl<S: Default + 'static> NativeToolRenderers<S> {
                 render_result,
             }),
             cards: HashMap::new(),
+            draws_spinner_frame: true,
         }
+    }
+
+    /// For renderers that never read `spinner_frame`: a spinner step leaves their cards untouched.
+    pub fn without_spinner_frame(mut self) -> Self {
+        self.draws_spinner_frame = false;
+        self
     }
 
     fn slots(
@@ -106,7 +116,32 @@ struct NativeCardHalf<S> {
     result: Option<AgentToolResult>,
 }
 
+fn card_half<S: 'static>(
+    last: Option<&RenderedComponent>,
+    slots: Rc<RefCell<ToolRendererSlots<S, Value>>>,
+    theme: &Theme,
+    result: Option<AgentToolResult>,
+) -> RenderedComponent {
+    update_or_create(
+        last,
+        || NativeCardHalf {
+            slots: Rc::clone(&slots),
+            theme: Default::default(),
+            result: None,
+        },
+        |half: &mut NativeCardHalf<S>| {
+            half.slots = Rc::clone(&slots);
+            half.theme = crate::interactive_extension_ui::extension_theme(theme);
+            half.result = result;
+        },
+    )
+}
+
 impl<S: 'static> Component for NativeCardHalf<S> {
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
     fn render(&mut self, width: usize) -> Vec<String> {
         let mut slots = self.slots.borrow_mut();
         match &self.result {
@@ -119,6 +154,9 @@ impl<S: 'static> Component for NativeCardHalf<S> {
 
 struct OwnedComponent(Box<dyn Component>);
 impl Component for OwnedComponent {
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        self.0.as_any_mut()
+    }
     fn render(&mut self, width: usize) -> Vec<String> {
         self.0.render(width)
     }
@@ -133,6 +171,9 @@ impl Drop for OwnedComponent {
 }
 
 impl<S: Default + 'static> ToolRenderers for NativeToolRenderers<S> {
+    fn draws_spinner_frame(&self) -> bool {
+        self.draws_spinner_frame
+    }
     fn has_result_renderer(&self) -> bool {
         self.renderers.render_result.is_some()
     }
@@ -142,11 +183,8 @@ impl<S: Default + 'static> ToolRenderers for NativeToolRenderers<S> {
         context: &ToolRenderContext<'_>,
     ) -> Option<RenderedComponent> {
         self.renderers.render_call.as_ref()?;
-        Some(Rc::new(RefCell::new(NativeCardHalf {
-            slots: self.slots(context),
-            theme: crate::interactive_extension_ui::extension_theme(theme),
-            result: None,
-        })))
+        let slots = self.slots(context);
+        Some(card_half(context.last_component, slots, theme, None))
     }
     fn render_result(
         &mut self,
@@ -159,10 +197,11 @@ impl<S: Default + 'static> ToolRenderers for NativeToolRenderers<S> {
         let slots = self.slots(context);
         slots.borrow_mut().session.context.expanded = options.expanded;
         slots.borrow_mut().session.context.is_partial = options.is_partial;
-        Some(Rc::new(RefCell::new(NativeCardHalf {
+        Some(card_half(
+            context.last_component,
             slots,
-            theme: crate::interactive_extension_ui::extension_theme(theme),
-            result: Some(super::registered::to_agent_result(result)),
-        })))
+            theme,
+            Some(super::registered::to_agent_result(result)),
+        ))
     }
 }

@@ -367,6 +367,12 @@ pub trait Component {
         None
     }
 
+    /// Downcast support for a renderer that updates the component it returned last (senpi's
+    /// `lastComponent instanceof X`).
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        None
+    }
+
     /// Downcast support for senpi's `component[LAYOUT_NODE]()` duck-typed check
     /// ([`crate::layout_node::LayoutComponent`]).
     fn as_layout_component(&self) -> Option<&dyn crate::layout_node::LayoutComponent> {
