@@ -2,7 +2,7 @@
 
 use url::Url;
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct AuthorizationInput {
     pub code: Option<String>,
     pub state: Option<String>,
