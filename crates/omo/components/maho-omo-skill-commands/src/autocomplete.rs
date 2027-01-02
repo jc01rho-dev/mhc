@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use maho_omo_bundled_skills::HostCommands;
 use maho_tui::autocomplete::{
     ApplyCompletionResult, AutocompleteItem, AutocompleteProvider, AutocompleteSignal,
-    AutocompleteSuggestions, MentionRange, SuggestionRequest,
+    AutocompleteSuggestions, MentionRange, PartialSuggestionSink, SuggestionRequest,
 };
 
 use crate::bare_skill_command::{
@@ -114,6 +114,32 @@ impl AutocompleteProvider for BareSkillCommandsProvider {
             return self
                 .inner
                 .request_suggestions(lines, cursor_line, cursor_col, force, signal);
+        }
+        SuggestionRequest::Ready(self.get_suggestions(lines, cursor_line, cursor_col, force))
+    }
+
+    fn request_suggestions_with_partial(
+        &mut self,
+        lines: &[String],
+        cursor_line: usize,
+        cursor_col: usize,
+        force: bool,
+        signal: &AutocompleteSignal,
+        on_partial: Option<PartialSuggestionSink>,
+    ) -> SuggestionRequest {
+        if force
+            || cursor_line != 0
+            || leading_command_token(lines.first().map(String::as_str).unwrap_or(""), cursor_col)
+                .is_none()
+        {
+            return self.inner.request_suggestions_with_partial(
+                lines,
+                cursor_line,
+                cursor_col,
+                force,
+                signal,
+                on_partial,
+            );
         }
         SuggestionRequest::Ready(self.get_suggestions(lines, cursor_line, cursor_col, force))
     }
