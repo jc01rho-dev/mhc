@@ -4409,12 +4409,14 @@ mod tests {
         }
     }
 
-    /// The first call runs at once; every later call holds until released, so a test can set the
-    /// order the two passes publish in.
+    /// Every call holds inside `check` until its own release, so a test can put both passes in
+    /// flight before either publishes.
     struct GatedBothAvailabilityAuth {
         calls: Arc<std::sync::atomic::AtomicUsize>,
-        entered: Arc<tokio::sync::Notify>,
-        release: Arc<tokio::sync::Notify>,
+        first_entered: Arc<tokio::sync::Notify>,
+        first_release: Arc<tokio::sync::Notify>,
+        second_entered: Arc<tokio::sync::Notify>,
+        second_release: Arc<tokio::sync::Notify>,
     }
     impl ModelsAuth for GatedBothAvailabilityAuth {
         fn resolve<'a>(
@@ -4446,10 +4448,13 @@ mod tests {
         ) -> BoxFuture<'a, Result<Option<AuthCheck>, ModelsError>> {
             Box::pin(async move {
                 let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                if call >= 2 {
-                    self.entered.notify_one();
-                    self.release.notified().await;
-                }
+                let (entered, release) = if call == 1 {
+                    (&self.first_entered, &self.first_release)
+                } else {
+                    (&self.second_entered, &self.second_release)
+                };
+                entered.notify_one();
+                release.notified().await;
                 Ok(Some(AuthCheck {
                     ambient: false,
                     source: Some(format!("pass-{call}")),
@@ -4465,13 +4470,17 @@ mod tests {
         // before it keeps its snapshot rather than being thrown away.
         let mut runtime = filtering_registry().model_runtime;
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
+        let first_entered = Arc::new(tokio::sync::Notify::new());
+        let first_release = Arc::new(tokio::sync::Notify::new());
+        let second_entered = Arc::new(tokio::sync::Notify::new());
+        let second_release = Arc::new(tokio::sync::Notify::new());
         runtime.models = create_models(Some(CreateModelsOptions {
             auth: Some(Arc::new(GatedBothAvailabilityAuth {
                 calls: calls.clone(),
-                entered: entered.clone(),
-                release: release.clone(),
+                first_entered: first_entered.clone(),
+                first_release: first_release.clone(),
+                second_entered: second_entered.clone(),
+                second_release: second_release.clone(),
             })),
             ..Default::default()
         }));
@@ -4481,27 +4490,30 @@ mod tests {
             let runtime = runtime.clone();
             tokio::spawn(async move { runtime.get_available(None).await })
         };
-        // Let the older pass start before the newer one, so it takes sequence 1.
-        tokio::task::yield_now().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), first_entered.notified())
+            .await
+            .expect("the older pass reaches its auth check");
         let newer = {
             let runtime = runtime.clone();
             tokio::spawn(async move { runtime.get_available(None).await })
         };
-        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+        tokio::time::timeout(std::time::Duration::from_secs(5), second_entered.notified())
             .await
             .expect("the newer pass reaches its auth check");
-        // The newer pass holds; the older one is free to publish first.
-        let mut first_published = false;
-        for _ in 0..5_000 {
-            if runtime.availability_state().published_seq == 1 {
-                first_published = true;
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-        }
-        assert!(first_published, "the older pass published first");
         {
             let state = runtime.availability_state();
+            assert_eq!(state.published_seq, 0, "neither pass has published yet");
+        }
+        // The newer pass holds; the older one finishes and publishes first.
+        first_release.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(5), older)
+            .await
+            .expect("the older pass finishes")
+            .expect("join")
+            .expect("older pass");
+        {
+            let state = runtime.availability_state();
+            assert_eq!(state.published_seq, 1);
             assert_eq!(
                 state
                     .snapshot
@@ -4511,17 +4523,12 @@ mod tests {
                 Some("pass-1")
             );
         }
-        release.notify_one();
+        second_release.notify_one();
         tokio::time::timeout(std::time::Duration::from_secs(5), newer)
             .await
             .expect("the newer pass finishes")
             .expect("join")
             .expect("newer pass");
-        tokio::time::timeout(std::time::Duration::from_secs(5), older)
-            .await
-            .expect("the older pass finishes")
-            .expect("join")
-            .expect("older pass");
         let state = runtime.availability_state();
         assert_eq!(state.published_seq, 2);
         assert_eq!(
