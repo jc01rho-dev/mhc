@@ -7,8 +7,11 @@
 //! colliding with `SessionManager`'s `<session>.jsonl.lock` retention sidecar file, and without
 //! ever removing or stealing another holder's live lock.
 
+use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 use crate::lockfile_policy::{FILE_STORAGE_LOCK_STALE_MS, is_lock_error};
 
@@ -180,8 +183,7 @@ fn publish_lock_file(path: &Path, owner: &str) -> std::io::Result<bool> {
             options.mode(0o600);
         }
         let mut file = options.open(&temp)?;
-        file.write_all(owner.as_bytes())?;
-        file.sync_all()
+        file.write_all(owner.as_bytes())
     };
     if let Err(error) = write_temp() {
         let _ = std::fs::remove_file(&temp);
@@ -325,6 +327,30 @@ fn sweep_orphan_lock_temps(lock_path: &Path) {
     }
 }
 
+fn sweep_due_slots() -> &'static Mutex<HashMap<PathBuf, Instant>> {
+    static LAST_SWEEP: OnceLock<Mutex<HashMap<PathBuf, Instant>>> = OnceLock::new();
+    LAST_SWEEP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Sweeps orphan lock temps on the first acquisition of a lock path, after a stale lock was
+/// reclaimed, or once the stale window elapsed since the previous sweep. A sweep reads the whole
+/// parent directory, so running it on every acquisition costs O(files in directory) per append.
+fn sweep_orphan_lock_temps_when_due(lock_path: &Path, reclaimed: bool) {
+    let now = Instant::now();
+    let stale_window = std::time::Duration::from_millis(FILE_STORAGE_LOCK_STALE_MS);
+    let mut last_sweeps = sweep_due_slots()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let due = reclaimed
+        || last_sweeps
+            .get(lock_path)
+            .is_none_or(|last| now.saturating_duration_since(*last) >= stale_window);
+    if due {
+        sweep_orphan_lock_temps(lock_path);
+        last_sweeps.insert(lock_path.to_path_buf(), now);
+    }
+}
+
 /// Acquires the non-blocking canonical transcript lock `<realpath>.write.lock`
 /// (senpi `lockTranscript`).
 pub fn lock_transcript(path: &str) -> std::io::Result<TranscriptLock> {
@@ -336,10 +362,15 @@ pub fn lock_transcript(path: &str) -> std::io::Result<TranscriptLock> {
         std::fs::create_dir_all(parent)?;
     }
     let owner = lock_owner_record();
-    if publish_lock_file(&lock_path, &owner)?
-        || (reclaim_stale_lock(&lock_path)? && publish_lock_file(&lock_path, &owner)?)
-    {
-        sweep_orphan_lock_temps(&lock_path);
+    if publish_lock_file(&lock_path, &owner)? {
+        sweep_orphan_lock_temps_when_due(&lock_path, false);
+        return Ok(TranscriptLock {
+            path: lock_path,
+            owner,
+        });
+    }
+    if reclaim_stale_lock(&lock_path)? && publish_lock_file(&lock_path, &owner)? {
+        sweep_orphan_lock_temps_when_due(&lock_path, true);
         return Ok(TranscriptLock {
             path: lock_path,
             owner,
