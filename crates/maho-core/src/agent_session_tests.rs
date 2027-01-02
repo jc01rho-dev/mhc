@@ -42708,3 +42708,81 @@ async fn extension_end_response_ends_the_streamed_reply_from_message_update() {
     );
     session.dispose().await;
 }
+
+/// senpi#6511: a person's prompt acts on a sign-in another process saved; an engine turn keeps
+/// its admission order and does not refresh the credential store.
+#[tokio::test]
+async fn a_person_prompt_takes_another_processs_sign_in_while_an_engine_turn_does_not() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let auth_path = temp.path().join("auth.json");
+    std::fs::write(&auth_path, "{}").expect("auth.json");
+    let runtime = ModelRuntime::create_sync(crate::model_runtime::CreateModelRuntimeOptions {
+        auth_path: Some(auth_path.clone()),
+        providers: Some(Vec::new()),
+        refresh_on_create: Some(false),
+        ..Default::default()
+    })
+    .expect("runtime");
+    let session = AgentSession::new(AgentSessionConfig {
+        agent: stub_agent(),
+        session_manager: SessionManager::in_memory("/tmp", None, None),
+        settings_manager: SettingsManager::from_storage(
+            Box::new(crate::settings_manager::InMemorySettingsStorage::default()),
+            false,
+        ),
+        cwd: "/tmp".to_owned(),
+        agent_dir: Some("/tmp/maho-agent".to_owned()),
+        fallback_now: None,
+        retry_random: None,
+        scoped_models: Vec::new(),
+        favorite_models: Vec::new(),
+        flag_values: BTreeMap::new(),
+        custom_tools: Vec::new(),
+        model_runtime: Some(runtime),
+        model_registry: None,
+        uses_default_stream_function: Some(true),
+        initial_active_tool_names: None,
+        default_tool_names: None,
+        eval_only_tool_names: None,
+        allowed_tool_names: None,
+        excluded_tool_names: None,
+        base_tools_override: None,
+        session_start_event: None,
+        auto_title_sessions: None,
+    })
+    .expect("session");
+
+    // Another process saves a sign-in while the session is open.
+    std::fs::write(
+        &auth_path,
+        json!({"openai": {"type":"api_key","key":"late-key"}}).to_string(),
+    )
+    .expect("save");
+
+    // An engine turn skips the refresh, so the store still answers its stale snapshot.
+    let _ = session
+        .prompt(
+            "engine",
+            PromptOptions {
+                input_origin: Some(InputOrigin::Engine),
+                expand_prompt_templates: Some(false),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(session.model_runtime().credentials.get("openai").is_none());
+
+    // A person's turn refreshes first, so the saved sign-in is what the store answers.
+    let _ = session
+        .prompt(
+            "person",
+            PromptOptions {
+                input_origin: Some(InputOrigin::Person),
+                expand_prompt_templates: Some(false),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(session.model_runtime().credentials.get("openai").is_some());
+    session.dispose().await;
+}

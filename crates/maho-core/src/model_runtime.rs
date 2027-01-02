@@ -727,6 +727,8 @@ struct ModelRuntimeSnapshot {
     configured_providers: HashSet<String>,
     stored_providers: HashSet<String>,
     auth: HashMap<String, AuthCheck>,
+    /// The credential store's revision before the last full pass read it (senpi#6511).
+    credentials_revision: Option<String>,
 }
 
 /// Snapshot plus the availability sequence counters and last availability error. Shared by
@@ -736,6 +738,8 @@ struct AvailabilityState {
     snapshot: ModelRuntimeSnapshot,
     initialized: bool,
     refresh_seq: u64,
+    /// The sequence of the last pass that published its snapshot (senpi#6511).
+    published_seq: u64,
     error_seq: u64,
     provider_seq: HashMap<String, u64>,
     error: Option<ModelsError>,
@@ -1147,6 +1151,9 @@ impl ModelRuntime {
     ) -> Result<(), ModelsError> {
         // PERF-DIVERGENCE(packages/coding-agent/src/core/model-runtime.ts): upstream runs `checkAuth`
         // for every provider after `getAvailable`; the checks come from the same pass instead.
+        // senpi `credentials.revision()` reads the store again first (senpi#6511).
+        self.credentials.read_latest();
+        let credentials_revision = self.credentials.revision();
         let (available, checks) = self
             .models
             .get_available_with_auth(None, Some(signal.clone()))
@@ -1164,9 +1171,12 @@ impl ModelRuntime {
         }
         let all = self.models.get_models(None);
         let mut guard = self.availability_state();
-        if seq != guard.refresh_seq {
+        // A newer pass that has only started has published nothing its caller could read
+        // instead (senpi#6511).
+        if seq < guard.published_seq {
             return Ok(());
         }
+        guard.published_seq = seq;
         guard.snapshot = ModelRuntimeSnapshot {
             all,
             available,
@@ -1176,6 +1186,7 @@ impl ModelRuntime {
                 .map(|entry| entry.provider_id)
                 .collect(),
             auth,
+            credentials_revision,
         };
         guard.initialized = true;
         guard.busy_retries = 0;
@@ -1242,16 +1253,17 @@ impl ModelRuntime {
         provider_id: &str,
         signal: AbortSignal,
     ) -> Result<(), ModelsError> {
-        // Invalidate any full availability pass that started before this credential change.
-        let (provider_seq, error_seq) = {
+        // Publishing at this sequence invalidates any full pass that started before this credential change.
+        let (seq, provider_seq, error_seq) = {
             let mut guard = self.availability_state();
             guard.refresh_seq += 1;
+            let seq = guard.refresh_seq;
             let provider_seq = guard.provider_seq.get(provider_id).copied().unwrap_or(0) + 1;
             guard
                 .provider_seq
                 .insert(provider_id.to_owned(), provider_seq);
             guard.error_seq += 1;
-            (provider_seq, guard.error_seq)
+            (seq, provider_seq, guard.error_seq)
         };
         let result = async {
             let mut available = self
@@ -1279,6 +1291,7 @@ impl ModelRuntime {
                 return Ok(());
             }
             let state = &mut *guard;
+            state.published_seq = state.published_seq.max(seq);
             let snapshot = &mut state.snapshot;
             match auth {
                 Some(auth) => {
@@ -1793,6 +1806,9 @@ impl ModelRuntime {
             .await?;
             self.retire_signed_out_slot_health(&id, before.as_ref())
                 .await;
+            // senpi#6644: the sign-out is committed, so account pickers refresh before the sync
+            // below, which a failure cannot turn into a stale signed-in view.
+            crate::provider_account_events::emit_provider_accounts_changed(&id);
             self.synchronize_credential_state(&id, "logout", &signal)
                 .await
         })
@@ -1842,6 +1858,8 @@ impl ModelRuntime {
             };
             self.retire_signed_out_slot_health(&id, before.as_ref())
                 .await;
+            // senpi#6644: account pickers refresh once the sign-out is committed.
+            crate::provider_account_events::emit_provider_accounts_changed(&id);
             self.synchronize_credential_state(&id, "logout", &signal)
                 .await?;
             Ok(result)
@@ -2281,6 +2299,24 @@ impl ModelRuntime {
         }
         result.aborted = result.aborted || signal.as_ref().is_some_and(AbortSignal::aborted);
         result
+    }
+    /// senpi `refreshIfCredentialsChanged` (senpi#6511): rebuilds providers and availability when the credential store
+    /// changed since the last pass read it. Before a first pass there is no snapshot to rebuild, but the store is still
+    /// synced to auth.json so callers reading it directly see what another process saved.
+    pub async fn refresh_if_credentials_changed(&mut self) {
+        self.credentials.read_latest();
+        if !self.has_availability_snapshot() {
+            return;
+        }
+        if self.credentials.revision() == self.availability_state().snapshot.credentials_revision {
+            return;
+        }
+        let _ = self
+            .refresh(ModelsRefreshOptions {
+                allow_network: Some(false),
+                ..Default::default()
+            })
+            .await;
     }
     /// senpi `refreshIfConfigChanged` (senpi#7645): rebuilds every provider when models.json changed since this runtime
     /// last read it; answers whether it did.
@@ -4251,6 +4287,386 @@ mod tests {
             auth.auth.headers.expect("gateway headers")["cf-aig-authorization"].as_deref(),
             Some("Bearer cf-key")
         );
+    }
+
+    #[tokio::test]
+    async fn refresh_if_credentials_changed_takes_a_sign_in_another_process_saved() {
+        // senpi#6511: an open session sees a sign-in another process saved, and its removal, on
+        // its next person-driven turn or model switch.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let auth_path = dir.path().join("auth.json");
+        std::fs::write(&auth_path, "{}").expect("auth.json");
+        let openai = maho_ai::providers::all::builtin_providers()
+            .expect("builtin providers")
+            .into_iter()
+            .find(|provider| provider.id() == "openai")
+            .expect("openai provider");
+        let mut runtime = ModelRuntime::create_sync(CreateModelRuntimeOptions {
+            auth_path: Some(auth_path.clone()),
+            providers: Some(vec![openai]),
+            refresh_on_create: Some(false),
+            ..Default::default()
+        })
+        .expect("runtime");
+        runtime.get_available(None).await.expect("first pass");
+        let openai_available = |runtime: &ModelRuntime| {
+            runtime
+                .get_available_snapshot()
+                .iter()
+                .any(|model| model.provider == "openai")
+        };
+        assert!(!openai_available(&runtime));
+
+        // When another process saves a sign-in, the last pass's snapshot is stale until the
+        // credential change is noticed.
+        std::fs::write(
+            &auth_path,
+            r#"{"openai":{"type":"api_key","key":"late-key"}}"#,
+        )
+        .expect("save");
+        assert!(!openai_available(&runtime));
+        runtime.refresh_if_credentials_changed().await;
+        assert!(openai_available(&runtime));
+
+        // And once that sign-in is removed, the next check sees it gone.
+        std::fs::write(&auth_path, "{}").expect("remove");
+        runtime.refresh_if_credentials_changed().await;
+        assert!(!openai_available(&runtime));
+    }
+
+    #[tokio::test]
+    async fn refresh_if_credentials_changed_syncs_the_store_before_the_first_snapshot() {
+        // senpi#6511: a store with no availability snapshot yet still picks up another process's
+        // sign-in, because callers read the store directly before the first pass.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let auth_path = dir.path().join("auth.json");
+        std::fs::write(&auth_path, "{}").expect("auth.json");
+        let mut runtime = ModelRuntime::create_sync(CreateModelRuntimeOptions {
+            auth_path: Some(auth_path.clone()),
+            providers: Some(Vec::new()),
+            refresh_on_create: Some(false),
+            ..Default::default()
+        })
+        .expect("runtime");
+        assert!(!runtime.has_availability_snapshot());
+
+        std::fs::write(
+            &auth_path,
+            r#"{"openai":{"type":"api_key","key":"late-key"}}"#,
+        )
+        .expect("save");
+        assert!(runtime.credentials.get("openai").is_none());
+        runtime.refresh_if_credentials_changed().await;
+        assert!(runtime.credentials.get("openai").is_some());
+        assert!(!runtime.has_availability_snapshot());
+    }
+
+    struct GatedAvailabilityAuth {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+    impl ModelsAuth for GatedAvailabilityAuth {
+        fn resolve<'a>(
+            &'a self,
+            _: &'a dyn Provider,
+            _: &'a AuthResolutionOverrides,
+        ) -> BoxFuture<'a, Result<Option<AuthResolution>, ModelsError>> {
+            Box::pin(async { Ok(Some(AuthResolution::default())) })
+        }
+        fn read_credential<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a AbortSignal,
+        ) -> BoxFuture<'a, Result<Option<serde_json::Value>, ModelsError>> {
+            Box::pin(async { Ok(Some(serde_json::json!({"type":"api_key","key":"fixture"}))) })
+        }
+        fn refresh_credential<'a>(
+            &'a self,
+            _: &'a dyn Provider,
+            stored: Option<&'a serde_json::Value>,
+            _: &'a AbortSignal,
+        ) -> BoxFuture<'a, Result<Option<serde_json::Value>, ModelsError>> {
+            Box::pin(async move { Ok(stored.cloned()) })
+        }
+        fn check<'a>(
+            &'a self,
+            _: &'a dyn Provider,
+            _: &'a AbortSignal,
+        ) -> BoxFuture<'a, Result<Option<AuthCheck>, ModelsError>> {
+            Box::pin(async move {
+                let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                if call == 1 {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
+                Ok(Some(AuthCheck {
+                    ambient: false,
+                    source: Some(format!("pass-{call}")),
+                    auth_type: AuthType::ApiKey,
+                }))
+            })
+        }
+    }
+
+    /// Every call holds inside `check` until its own release, so a test can put both passes in
+    /// flight before either publishes.
+    struct GatedBothAvailabilityAuth {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        first_entered: Arc<tokio::sync::Notify>,
+        first_release: Arc<tokio::sync::Notify>,
+        second_entered: Arc<tokio::sync::Notify>,
+        second_release: Arc<tokio::sync::Notify>,
+    }
+    impl ModelsAuth for GatedBothAvailabilityAuth {
+        fn resolve<'a>(
+            &'a self,
+            _: &'a dyn Provider,
+            _: &'a AuthResolutionOverrides,
+        ) -> BoxFuture<'a, Result<Option<AuthResolution>, ModelsError>> {
+            Box::pin(async { Ok(Some(AuthResolution::default())) })
+        }
+        fn read_credential<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a AbortSignal,
+        ) -> BoxFuture<'a, Result<Option<serde_json::Value>, ModelsError>> {
+            Box::pin(async { Ok(Some(serde_json::json!({"type":"api_key","key":"fixture"}))) })
+        }
+        fn refresh_credential<'a>(
+            &'a self,
+            _: &'a dyn Provider,
+            stored: Option<&'a serde_json::Value>,
+            _: &'a AbortSignal,
+        ) -> BoxFuture<'a, Result<Option<serde_json::Value>, ModelsError>> {
+            Box::pin(async move { Ok(stored.cloned()) })
+        }
+        fn check<'a>(
+            &'a self,
+            _: &'a dyn Provider,
+            _: &'a AbortSignal,
+        ) -> BoxFuture<'a, Result<Option<AuthCheck>, ModelsError>> {
+            Box::pin(async move {
+                let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                let (entered, release) = if call == 1 {
+                    (&self.first_entered, &self.first_release)
+                } else {
+                    (&self.second_entered, &self.second_release)
+                };
+                entered.notify_one();
+                release.notified().await;
+                Ok(Some(AuthCheck {
+                    ambient: false,
+                    source: Some(format!("pass-{call}")),
+                    auth_type: AuthType::ApiKey,
+                }))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_slower_newer_pass_waits_while_an_earlier_pass_publishes_first() {
+        // senpi#6511: a newer pass that has only started has published nothing, so a pass that finishes
+        // before it keeps its snapshot rather than being thrown away.
+        let mut runtime = filtering_registry().model_runtime;
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let first_entered = Arc::new(tokio::sync::Notify::new());
+        let first_release = Arc::new(tokio::sync::Notify::new());
+        let second_entered = Arc::new(tokio::sync::Notify::new());
+        let second_release = Arc::new(tokio::sync::Notify::new());
+        runtime.models = create_models(Some(CreateModelsOptions {
+            auth: Some(Arc::new(GatedBothAvailabilityAuth {
+                calls: calls.clone(),
+                first_entered: first_entered.clone(),
+                first_release: first_release.clone(),
+                second_entered: second_entered.clone(),
+                second_release: second_release.clone(),
+            })),
+            ..Default::default()
+        }));
+        runtime.models.set_provider(Arc::new(FilteringProvider));
+
+        let older = {
+            let runtime = runtime.clone();
+            tokio::spawn(async move { runtime.get_available(None).await })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), first_entered.notified())
+            .await
+            .expect("the older pass reaches its auth check");
+        let newer = {
+            let runtime = runtime.clone();
+            tokio::spawn(async move { runtime.get_available(None).await })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), second_entered.notified())
+            .await
+            .expect("the newer pass reaches its auth check");
+        {
+            let state = runtime.availability_state();
+            assert_eq!(state.published_seq, 0, "neither pass has published yet");
+        }
+        // The newer pass holds; the older one finishes and publishes first.
+        first_release.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(5), older)
+            .await
+            .expect("the older pass finishes")
+            .expect("join")
+            .expect("older pass");
+        {
+            let state = runtime.availability_state();
+            assert_eq!(state.published_seq, 1);
+            assert_eq!(
+                state
+                    .snapshot
+                    .auth
+                    .get("filtering")
+                    .and_then(|auth| auth.source.as_deref()),
+                Some("pass-1")
+            );
+        }
+        second_release.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(5), newer)
+            .await
+            .expect("the newer pass finishes")
+            .expect("join")
+            .expect("newer pass");
+        let state = runtime.availability_state();
+        assert_eq!(state.published_seq, 2);
+        assert_eq!(
+            state
+                .snapshot
+                .auth
+                .get("filtering")
+                .and_then(|auth| auth.source.as_deref()),
+            Some("pass-2")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_slow_older_availability_pass_is_discarded_after_a_newer_one_publishes() {
+        // senpi#6511: a pass that started before a newer pass published is thrown away, so the
+        // slower, older read cannot overwrite what the newer pass already answered.
+        let mut runtime = filtering_registry().model_runtime;
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        runtime.models = create_models(Some(CreateModelsOptions {
+            auth: Some(Arc::new(GatedAvailabilityAuth {
+                calls: calls.clone(),
+                entered: entered.clone(),
+                release: release.clone(),
+            })),
+            ..Default::default()
+        }));
+        runtime.models.set_provider(Arc::new(FilteringProvider));
+
+        let older = {
+            let runtime = runtime.clone();
+            tokio::spawn(async move { runtime.get_available(None).await })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+            .await
+            .expect("the older pass reaches its auth check");
+        let newer = {
+            let runtime = runtime.clone();
+            tokio::spawn(async move { runtime.get_available(None).await })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), newer)
+            .await
+            .expect("the newer pass finishes")
+            .expect("join")
+            .expect("newer pass");
+        release.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(5), older)
+            .await
+            .expect("the older pass finishes")
+            .expect("join")
+            .expect("older pass");
+
+        let state = runtime.availability_state();
+        assert_eq!(state.published_seq, 2);
+        assert_eq!(
+            state
+                .snapshot
+                .auth
+                .get("filtering")
+                .and_then(|auth| auth.source.as_deref()),
+            Some("pass-2")
+        );
+    }
+
+    #[tokio::test]
+    async fn logout_emits_accounts_changed_before_a_failing_synchronization() {
+        // senpi#6644: account pickers refresh once the sign-out is committed, even when the local
+        // synchronization after it fails.
+        let (_dir, runtime) = configured_runtime(
+            r#"{"providers":{"logout-emit-fixture":{"models":[{"id":"sol"}]}}}"#,
+        );
+        runtime
+            .credentials
+            .set(
+                "logout-emit-fixture",
+                Some(serde_json::json!({"type":"api_key","key":"fixture"})),
+            )
+            .expect("seed");
+        let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = observed.clone();
+        let unsubscribe = crate::provider_account_events::subscribe_provider_account_events(
+            Arc::new(move |event| {
+                if matches!(&event, crate::provider_account_events::ProviderAccountEvent::AccountsChanged { provider } if provider == "logout-emit-fixture")
+                {
+                    sink.lock().expect("observed").push(event);
+                }
+            }),
+        );
+        let error = runtime
+            .logout("logout-emit-fixture", None, Default::default())
+            .await
+            .expect_err("an uncomposable provider fails synchronization");
+        unsubscribe();
+        assert!(
+            error.message.contains("local synchronization failed"),
+            "{error:?}"
+        );
+        assert!(runtime.credentials.get("logout-emit-fixture").is_none());
+        assert_eq!(observed.lock().expect("observed").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn logout_with_revocation_emits_accounts_changed_before_a_failing_synchronization() {
+        let (_dir, runtime) = configured_runtime(
+            r#"{"providers":{"logout-revoke-fixture":{"models":[{"id":"sol"}]}}}"#,
+        );
+        runtime
+            .credentials
+            .set(
+                "logout-revoke-fixture",
+                Some(serde_json::json!({"type":"api_key","key":"fixture"})),
+            )
+            .expect("seed");
+        let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = observed.clone();
+        let unsubscribe = crate::provider_account_events::subscribe_provider_account_events(
+            Arc::new(move |event| {
+                if matches!(&event, crate::provider_account_events::ProviderAccountEvent::AccountsChanged { provider } if provider == "logout-revoke-fixture")
+                {
+                    sink.lock().expect("observed").push(event);
+                }
+            }),
+        );
+        let error = runtime
+            .logout_with_revocation(
+                "logout-revoke-fixture",
+                maho_ai::auth::types::LogoutOptions::default(),
+            )
+            .await
+            .expect_err("an uncomposable provider fails synchronization");
+        unsubscribe();
+        assert!(
+            error.message.contains("local synchronization failed"),
+            "{error:?}"
+        );
+        assert!(runtime.credentials.get("logout-revoke-fixture").is_none());
+        assert_eq!(observed.lock().expect("observed").len(), 1);
     }
 
     #[tokio::test]

@@ -11390,6 +11390,18 @@ impl AgentSession {
             };
         let waits_for_manual_compaction =
             pending_compaction.is_some() || compaction_generation.is_some();
+        // senpi#6511: a person's prompt acts on the sign-ins as they are saved now. It happens
+        // before the queue/start decision below, so no await can open a window between that
+        // decision and the turn entry. The engine's own turns keep their admission order; their
+        // request reads the credential itself.
+        if options
+            .input_origin
+            .unwrap_or_else(|| input_origin_of(options.source))
+            == InputOrigin::Person
+        {
+            let mut runtime = self.model_runtime().clone();
+            runtime.refresh_if_credentials_changed().await;
+        }
         let streaming = self.is_streaming();
         let compacting = self.is_compacting();
         // senpi#9274: a plain prompt arriving while an engine wake is starting or streaming joins that wake's
