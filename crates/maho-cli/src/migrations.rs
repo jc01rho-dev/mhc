@@ -257,39 +257,6 @@ pub fn migrate_auth_to_auth_json(agent: &Path) -> std::io::Result<Vec<String>> {
                 pending.display()
             )));
         }
-        // Back up credentials that lost the conflict (e.g. an API key for a provider that also has OAuth),
-        // mirroring move_credentials, so they are not silently deleted.
-        let mut displaced = Vec::new();
-        for l in &legacy.all {
-            if let Some(winner) = legacy.migrated.get(&l.provider)
-                && *winner != l.credential
-                && !displaced
-                    .iter()
-                    .any(|d: &Legacy| d.provider == l.provider && d.credential == l.credential)
-            {
-                displaced.push(l.clone());
-            }
-        }
-        if !displaced.is_empty() {
-            let displaced_path = agent.join(DISPLACED);
-            let mut kept = read_legacy(&displaced_path).unwrap_or_default();
-            for d in &displaced {
-                if !kept.contains(d) {
-                    kept.push(d.clone());
-                }
-            }
-            let _ = write_legacy(&displaced_path, &kept);
-            maho_core::output_guard::maho_write_stderr(&format!(
-                "Warning: {} already has a credential for {}. The older one is kept in {} and is not used.\n",
-                auth.display(),
-                displaced
-                    .iter()
-                    .map(|d| d.provider.clone())
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                displaced_path.display()
-            ));
-        }
         recovered.extend(std::mem::take(&mut legacy.providers));
         retire_legacy_credentials(agent, legacy)?;
         fs::remove_file(pending)?;
@@ -338,6 +305,37 @@ pub fn migrate_auth_to_auth_json(agent: &Path) -> std::io::Result<Vec<String>> {
     serde_json::to_writer_pretty(&mut staged, &legacy.migrated)?;
     staged.as_file().sync_all()?;
     staged.persist_noclobber(&auth)?;
+    let mut displaced = Vec::new();
+    for l in &legacy.all {
+        if let Some(winner) = legacy.migrated.get(&l.provider)
+            && *winner != l.credential
+            && !displaced
+                .iter()
+                .any(|d: &Legacy| d.provider == l.provider && d.credential == l.credential)
+        {
+            displaced.push(l.clone());
+        }
+    }
+    if !displaced.is_empty() {
+        let displaced_path = agent.join(DISPLACED);
+        let mut kept = read_legacy(&displaced_path).unwrap_or_default();
+        for d in &displaced {
+            if !kept.contains(d) {
+                kept.push(d.clone());
+            }
+        }
+        let _ = write_legacy(&displaced_path, &kept);
+        maho_core::output_guard::maho_write_stderr(&format!(
+            "Warning: {} already has a credential for {}. The older one is kept in {} and is not used.\n",
+            auth.display(),
+            displaced
+                .iter()
+                .map(|d| d.provider.clone())
+                .collect::<Vec<_>>()
+                .join(", "),
+            displaced_path.display()
+        ));
+    }
     recovered.extend(std::mem::take(&mut legacy.providers));
     retire_legacy_credentials(agent, legacy)?;
     fs::remove_file(pending)?;
