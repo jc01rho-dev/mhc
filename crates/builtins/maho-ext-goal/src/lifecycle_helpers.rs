@@ -98,7 +98,7 @@ pub async fn admit_and_record_goal_continuation(
             // senpi#4085: a limit-wait wake spends no continuation budget at all (neither the streak
             // nor the unattended/no-progress counters); every other wake counts the streak and,
             // unless it is a monitor-delayed wait, the unattended counters too.
-            let counts = if input.is_limit_wait() {
+            let counts = if input.is_limit_wait() || input.wait_look {
                 crate::store::ContinuationDeliveryCounts {
                     count_unattended: false,
                     count_streak: false,
@@ -479,6 +479,7 @@ mod tests {
             continuation_pending: false,
             last_turn_stuck_on_context_overflow: false,
             limit_wait: false,
+            wait_look: false,
         }
     }
     #[tokio::test]
@@ -838,6 +839,7 @@ mod tests {
             continuation_pending: false,
             last_turn_stuck_on_context_overflow: false,
             limit_wait: false,
+            wait_look: false,
         }
     }
     #[tokio::test]

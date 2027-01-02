@@ -3814,18 +3814,15 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
         )
         .map(|value| value as f64)
     }
-    fn get_prompt_cache_goal_backstop_max_seconds(&self) -> f64 {
-        self.session()
-            .ok()
-            .and_then(|session| {
-                session.with_settings_manager(|manager| {
-                    manager
-                        .get_value("promptCache")
-                        .and_then(|value| value.get("goalBackstopMaxSeconds"))
-                        .and_then(Value::as_f64)
-                })
+    fn get_prompt_cache_goal_backstop_max_seconds(&self) -> Option<f64> {
+        self.session().ok().and_then(|session| {
+            session.with_settings_manager(|manager| {
+                manager
+                    .get_value("promptCache")
+                    .and_then(|value| value.get("goalBackstopMaxSeconds"))
+                    .and_then(Value::as_f64)
             })
-            .unwrap_or(270.0)
+        })
     }
     fn on_user_activity(
         &self,

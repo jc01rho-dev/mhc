@@ -3,6 +3,7 @@
 use maho_ext_api::*;
 use maho_ext_herdr::reporter::{
     Herdr, HerdrDebug, HerdrDependencies, HerdrExtension, count_running_child_tasks, user_reporter,
+    with_shared_listing,
 };
 use serde_json::{Value, json};
 use std::path::Path;
@@ -176,6 +177,43 @@ fn a_record_is_parsed_again_once_it_changes() {
     )
     .expect("rewrite");
     assert_eq!(count_running_child_tasks(directory.path(), "s1"), 1);
+}
+
+#[test]
+fn a_batch_lists_a_directory_once_for_every_session_that_reads_it() {
+    let (directory, tasks) = child_task_directory(3);
+    with_shared_listing(|| {
+        assert_eq!(count_running_child_tasks(directory.path(), "s0"), 1);
+        // A record that changes inside the batch is read in the next batch, not this one.
+        std::fs::write(
+            tasks.join("st_0.json"),
+            serde_json::json!({"status":"completed","root_session_id":"s0"}).to_string(),
+        )
+        .expect("rewrite");
+        assert_eq!(count_running_child_tasks(directory.path(), "s0"), 1);
+        assert_eq!(count_running_child_tasks(directory.path(), "s1"), 0);
+    });
+    with_shared_listing(|| {
+        assert_eq!(count_running_child_tasks(directory.path(), "s0"), 0);
+    });
+}
+
+#[test]
+fn a_batch_keeps_the_listing_it_made_when_the_directory_goes_away() {
+    let (directory, tasks) = child_task_directory(1);
+    with_shared_listing(|| {
+        assert_eq!(count_running_child_tasks(directory.path(), "s0"), 1);
+        std::fs::rename(&tasks, tasks.with_extension("moved")).expect("move tasks");
+        assert_eq!(
+            count_running_child_tasks(directory.path(), "s0"),
+            1,
+            "the batch keeps the listing it made"
+        );
+        assert_eq!(count_running_child_tasks(directory.path(), "s9"), 0);
+    });
+    with_shared_listing(|| {
+        assert_eq!(count_running_child_tasks(directory.path(), "s0"), 0);
+    });
 }
 
 struct Session {

@@ -110,6 +110,34 @@ Continue exactly where it stopped: resume the interrupted sentence, tool call, o
 - Keep the continuation focused so this response fits within the limit."###.into()
 }
 
+/// What changed about the channels a goal waited for; the continuation prompt follows it (senpi dbe3480ea).
+pub fn build_goal_wait_notice(notices: &[String]) -> String {
+    let mut lines = vec![
+        "<goal_wait_notice>".to_owned(),
+        "This wait was checked early because of the channels it depends on:".to_owned(),
+    ];
+    for notice in notices {
+        lines.push(format!("- {}", escape_xml_text(notice)));
+    }
+    lines.push(
+        "Do not go on waiting for a channel that cannot deliver: re-arm it, replace it, or continue without it."
+            .to_owned(),
+    );
+    lines.push("</goal_wait_notice>".to_owned());
+    lines.join("\n")
+}
+
+/// Asks for the one row a timed look at a wait may add when nothing happened (senpi#3877).
+pub fn build_goal_wait_look_notice() -> String {
+    [
+        "<goal_wait_look>",
+        "This is a timed look at a wait; no channel has reported anything since the last turn.",
+        "If nothing changed, reply with exactly one short line, \"Still waiting: <what for>\", in the language of the conversation, and end the turn. No summary, no plan, no blocker you have already reported.",
+        "</goal_wait_look>",
+    ]
+    .join("\n")
+}
+
 pub fn build_goal_stall_notice(count: u64, live_sources: &[String]) -> String {
     if live_sources.is_empty() {
         return r###"<goal_stall_check>
