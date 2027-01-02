@@ -1,29 +1,11 @@
 use crate::bridges::schema_bridge::EvalSchemaToolInfo;
+use maho_ext_api::{EvalBindingInfo, kernel_prelude::is_kernel_global_reserved};
 use maho_tools::definition::KernelPrelude;
 use std::collections::HashSet;
 
 pub type ActiveToolsSource = std::sync::Arc<dyn Fn() -> Result<Vec<String>, String> + Send + Sync>;
 pub type AllToolsSource =
     std::sync::Arc<dyn Fn() -> Result<Vec<EvalSchemaToolInfo>, String> + Send + Sync>;
-
-pub const KERNEL_BUILTIN_GLOBALS: &[&str] = &[
-    "agent",
-    "completion",
-    "display",
-    "env",
-    "log",
-    "output",
-    "parallel",
-    "phase",
-    "pipeline",
-    "print",
-    "read",
-    "tool",
-    "tool_schema",
-    "tools",
-    "workpool",
-    "write",
-];
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error(
@@ -39,9 +21,8 @@ pub fn project_kernel_prelude(
     prelude: Option<KernelPrelude>,
 ) -> Result<Option<KernelPrelude>, KernelPreludeCollisionError> {
     if let Some(prelude) = prelude {
-        let builtins: HashSet<&str> = KERNEL_BUILTIN_GLOBALS.iter().copied().collect();
         for export in &prelude.exports {
-            if builtins.contains(export.as_str()) || export.starts_with("__") {
+            if is_kernel_global_reserved(export) {
                 return Err(KernelPreludeCollisionError {
                     tool_name: tool_name.to_owned(),
                     colliding_export: export.clone(),
@@ -54,11 +35,12 @@ pub fn project_kernel_prelude(
     }
 }
 
-/// Kernel globals of the tools a cell can reach right now (active, or eval-exposed and withheld from the
-/// model; senpi#6276).
+/// Standalone bindings (senpi#9082) plus the kernel globals of the tools a cell can reach right now (active, or
+/// eval-exposed and withheld from the model; senpi#6276).
 pub fn active_kernel_preludes(
     active_tools: &[String],
     all_tools: &[EvalSchemaToolInfo],
+    bindings: &[EvalBindingInfo],
 ) -> Vec<KernelPrelude> {
     let reachable = super::reachable_tools::reachable_tool_names(active_tools, all_tools);
     let active_set: HashSet<&str> = reachable.iter().map(|s| s.as_str()).collect();
@@ -71,6 +53,13 @@ pub fn active_kernel_preludes(
                 None
             }
         })
+        .chain(bindings.iter().map(|binding| KernelPrelude {
+            exports: vec![binding.name.clone()],
+            javascript: binding.javascript.clone(),
+            python: binding.python.clone(),
+            documentation: binding.documentation.clone(),
+            ..Default::default()
+        }))
         .collect()
 }
 
@@ -85,9 +74,10 @@ pub fn kernel_prelude_docs_key(preludes: &[KernelPrelude]) -> String {
 pub fn prompt_kernel_preludes(
     active_tools: Option<&[String]>,
     all_tools: Option<&[EvalSchemaToolInfo]>,
+    bindings: &[EvalBindingInfo],
 ) -> Vec<KernelPrelude> {
     match (active_tools, all_tools) {
-        (Some(active), Some(all)) => active_kernel_preludes(active, all),
+        (Some(active), Some(all)) => active_kernel_preludes(active, all, bindings),
         _ => Vec::new(),
     }
 }
@@ -172,7 +162,7 @@ mod tests {
             },
         ];
         let active = vec!["t1".into()];
-        let preludes = active_kernel_preludes(&active, &all);
+        let preludes = active_kernel_preludes(&active, &all, &[]);
         assert_eq!(preludes.len(), 1);
         assert_eq!(preludes[0].exports, vec!["tool1".to_string()]);
     }

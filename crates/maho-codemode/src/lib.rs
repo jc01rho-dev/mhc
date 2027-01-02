@@ -16,6 +16,7 @@ pub mod prompt;
 pub mod timeouts;
 pub mod tool;
 
+use bridge::host_call_contract::BindingSession;
 use maho_ext_api::{EventKind, EventResult, ExtensionApi, ExtensionContext, ExtensionFailure};
 use std::{
     collections::HashMap,
@@ -70,6 +71,7 @@ struct ExtensionState {
     completion_handles: Arc<bridges::handles::CompletionHandleRegistry>,
     recovery: Option<Arc<extension::start_recovery::StartRecovery<ExtensionContext>>>,
     eval_execute: Option<maho_tools::definition::ToolExecutor>,
+    bindings: Arc<BindingSession>,
 }
 
 pub fn register(
@@ -87,6 +89,7 @@ pub fn register(
         completion_handles: Arc::new(Default::default()),
         recovery: None,
         eval_execute: None,
+        bindings: Arc::new(BindingSession::new(Arc::new(api.runtime.clone()))),
     }));
     let host = Arc::new(Mutex::new(ExtensionApi::new(
         api.registered.clone(),
@@ -172,7 +175,12 @@ pub fn register(
                     host.ok_or_else(|| ExtensionFailure::new("codemode extension is disposed"))?;
                 let state =
                     state.ok_or_else(|| ExtensionFailure::new("codemode extension is disposed"))?;
-                state.lock().expect("extension state").context = Some(context.clone());
+                let bindings = {
+                    let mut state = state.lock().expect("extension state");
+                    state.context = Some(context.clone());
+                    state.bindings.clone()
+                };
+                bindings.close();
                 let previous = state.lock().expect("extension state").cells.clone();
                 {
                     let mut state = state.lock().expect("extension state");
@@ -285,6 +293,7 @@ pub fn register(
                 if !proxy.replace(generation, runtime.manager.clone()).await {
                     return Ok(());
                 }
+                bindings.start(context.session_manager.session_id(), generation);
                 notifier.lock().expect("notifier").reset();
                 let ledger = Arc::new(Mutex::new(
                     extension::detached_cell_ledger::DetachedCellLedger::open(
@@ -399,6 +408,8 @@ pub fn register(
                     recovery.session_ended();
                 }
                 Box::pin(async move {
+                    let bindings = state.lock().expect("extension state").bindings.clone();
+                    bindings.close();
                     let cells = {
                         let mut state = state.lock().expect("extension state");
                         state.generation += 1;
@@ -484,8 +495,12 @@ pub fn register(
     let turn_options = options.clone();
     api.on(
         EventKind::TurnStart,
-        Arc::new(move |_, context| {
+        Arc::new(move |event, context| {
             let result = (|| {
+                if let maho_ext_api::ExtensionEvent::TurnStart { turn_index, .. } = event {
+                    let bindings = turn_state.lock().expect("extension state").bindings.clone();
+                    bindings.begin_turn(*turn_index);
+                }
                 let mut state = turn_state.lock().expect("extension state");
                 if state.runtime.is_none() {
                     return Ok(());
@@ -760,8 +775,11 @@ fn install_eval(
             .into_iter()
             .map(bridges::schema_bridge::EvalSchemaToolInfo::from)
             .collect::<Vec<_>>();
+        let bindings = host
+            .get_eval_bindings()
+            .map_err(|error| error.to_string())?;
         Ok(extension::kernel_preludes::active_kernel_preludes(
-            &active, &all,
+            &active, &all, &bindings,
         ))
     });
     let prompt_active = api.get_active_tools().unwrap_or_default();
@@ -771,8 +789,11 @@ fn install_eval(
         .into_iter()
         .map(bridges::schema_bridge::EvalSchemaToolInfo::from)
         .collect::<Vec<_>>();
-    let prompt_preludes =
-        extension::kernel_preludes::active_kernel_preludes(&prompt_active, &prompt_tools);
+    let prompt_preludes = extension::kernel_preludes::active_kernel_preludes(
+        &prompt_active,
+        &prompt_tools,
+        &api.get_eval_bindings().unwrap_or_default(),
+    );
     let eval_only_tools = extension::reachable_tools::eval_only_tool_names(&prompt_tools);
     let prompt = prompt::eval_prompt::EvalPromptOptions {
         model_id: state.model_id.clone(),
@@ -787,6 +808,7 @@ fn install_eval(
         ..Default::default()
     };
     let mut definition = tool::eval_tool::create_eval_tool(Arc::new(CreateEvalToolOptions {
+        bindings: Some(state.bindings.clone()),
         kernel_manager: proxy.clone(),
         executor,
         list_tools: Some(catalog),
@@ -1114,6 +1136,7 @@ mod status_ticker_wiring_tests {
             completion_handles: Arc::new(Default::default()),
             recovery: None,
             eval_execute: None,
+            bindings: Arc::new(BindingSession::new(Arc::new(ExtensionRuntime::default()))),
         }));
         let ticker = Arc::new(Mutex::new(
             extension::eval_status_ticker::EvalStatusTicker::new_with_try_render(

@@ -5,7 +5,7 @@
 //! equivalent, so ownership is by scope: code running inside [`run_owned_by`] / [`owned_by`] records
 //! handles it registers through [`track_handle`], and the ledger of that extension closes them.
 use maho_ext_api::{
-    EventResult, ExtensionContext, ExtensionEvent, ExtensionFuture, ExtensionHandler,
+    EvalBinding, EventResult, ExtensionContext, ExtensionEvent, ExtensionFuture, ExtensionHandler,
     LoadedExtension,
 };
 use std::{
@@ -159,6 +159,24 @@ pub fn owned_by(
             future
         },
     )
+}
+
+/// `binding`, its callback entered as the owner's code on every call; `None` ledgers get the binding back.
+pub fn owned_eval_binding(
+    ledger: Option<Arc<ExtensionHandleLedger>>,
+    binding: EvalBinding,
+) -> EvalBinding {
+    let Some(ledger) = ledger else { return binding };
+    let EvalBinding { info, dispatch } = binding;
+    EvalBinding {
+        info,
+        dispatch: Arc::new(move |input, scope| {
+            let dispatch = Arc::clone(&dispatch);
+            Box::pin(CURRENT_OWNER.scope(Arc::clone(&ledger), async move {
+                dispatch(input, scope).await
+            }))
+        }),
+    }
 }
 
 fn plural(count: usize, noun: &str) -> String {

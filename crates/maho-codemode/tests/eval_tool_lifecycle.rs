@@ -422,6 +422,7 @@ async fn resolved_file_and_environment_capacity_is_enforced_by_callable() {
         });
         let (host, _unused) = tokio::sync::mpsc::unbounded_channel();
         let tool = create_eval_tool(Arc::new(CreateEvalToolOptions {
+            bindings: None,
             completion_handles: std::sync::Arc::new(Default::default()),
             resolve_secret_for_fill: None,
             eval_handle_host: None,
@@ -501,6 +502,7 @@ async fn callable_eval_is_cancelled_by_session_replacement_before_worker_retirem
     );
     let (started, mut events) = tokio::sync::mpsc::unbounded_channel();
     let options = Arc::new(CreateEvalToolOptions {
+        bindings: None,
         completion_handles: std::sync::Arc::new(Default::default()),
         resolve_secret_for_fill: None,
         eval_handle_host: None,
@@ -594,6 +596,7 @@ fn capacity_tool(
         },
     )));
     create_eval_tool(Arc::new(CreateEvalToolOptions {
+        bindings: None,
         completion_handles: Arc::new(Default::default()),
         resolve_secret_for_fill: None,
         eval_handle_host: None,

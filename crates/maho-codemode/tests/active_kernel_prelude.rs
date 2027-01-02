@@ -118,11 +118,12 @@ async fn test_active_tool_kernel_prelude_js_execution() {
     let all_tools_clone = all_tools.clone();
     let active_preludes_provider = Arc::new(move || {
         let active = active_tools_clone.lock().unwrap().clone();
-        Ok(active_kernel_preludes(&active, &all_tools_clone))
+        Ok(active_kernel_preludes(&active, &all_tools_clone, &[]))
     });
 
     let cells = Arc::new(Mutex::new(EvalDetachedCellManager::new(Default::default())));
     let options = Arc::new(CreateEvalToolOptions {
+        bindings: None,
         completion_handles: std::sync::Arc::new(Default::default()),
         resolve_secret_for_fill: None,
         eval_handle_host: None,

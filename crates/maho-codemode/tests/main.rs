@@ -41,6 +41,8 @@ mod detached_notification_queue;
 mod display_code;
 #[path = "engine_spawn.rs"]
 mod engine_spawn;
+#[path = "eval_bindings_e2e.rs"]
+mod eval_bindings_e2e;
 #[path = "eval_execution_event.rs"]
 mod eval_execution_event;
 #[path = "eval_handle_close.rs"]
@@ -73,6 +75,8 @@ mod eval_turn_hold;
 mod extension_bindings;
 #[path = "extension_factory.rs"]
 mod extension_factory;
+#[path = "host_call_contract.rs"]
+mod host_call_contract;
 #[path = "host_package_installs.rs"]
 mod host_package_installs;
 #[path = "idle_parking_kernel.rs"]

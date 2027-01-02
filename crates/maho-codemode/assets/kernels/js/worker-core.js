@@ -1,4 +1,4 @@
-import { assertCellLive, releaseCell, releasedCellError, runInCell } from "./cell-run-context.js";
+import { assertCellLive, currentCell, releaseCell, releasedCellError, runInCell } from "./cell-run-context.js";
 import { kernelToolCallContext } from "./kernel-tools-context.js";
 import { kernelToolError } from "./kernel-tools-errors.js";
 import { createKernelToolPump } from "./kernel-tools-pump.js";
@@ -36,7 +36,7 @@ export function createWorkerCore(transport, options) {
 	let globalBaseline = null;
 	let heapProbe = null;
 	let activeCell = null;
-	// `jsCells.scope`: cells run inside their record, so stopping one releases what its scope() opened.
+	// `jsCells.scope`: stopping a cell releases what its scope() opened.
 	let releasesCells = false;
 	const pendingTools = new Map();
 	const nestedInvokes = new Map();
@@ -62,7 +62,7 @@ export function createWorkerCore(transport, options) {
 			return;
 		}
 		const startedAtMs = performance.now();
-		const cell = { cellId: message.cellId, interruption: null };
+		const cell = { cellId: message.cellId, bridgeCellToken: message.bridgeCellToken, interruption: null };
 		const finish = result => {
 			emit({ type: "result", cellId: message.cellId, ...result, durationMs: durationMs(startedAtMs), ...runtime.memoryReport, ...globalsReport() });
 		};
@@ -76,7 +76,7 @@ export function createWorkerCore(transport, options) {
 				},
 				callTool,
 			});
-			const outcome = await (releasesCells ? runInCell(cell, run) : run());
+			const outcome = await runInCell(cell, run);
 			finish({ ok: true, valueRepr: formatValueRepr(outcome.value, { autoDisplay: outcome.autoDisplay }) });
 		} catch (error) {
 			finish({ ok: false, error: bridgeError(error) });
@@ -108,7 +108,8 @@ export function createWorkerCore(transport, options) {
 		const promise = new Promise((resolve, reject) => bag.set(callId, { resolve, reject }));
 		// A tool call waits on the host: the worker must stay alive even if a retire offer is open.
 		retire.end();
-		emit({ type: "tool-call", callId, toolName, args, ...(scoped ? { scoped: true } : {}) });
+		const cellToken = toolName === "__eval_binding__" ? currentCell()?.bridgeCellToken : undefined;
+		emit({ type: "tool-call", callId, toolName, args, ...(scoped ? { scoped: true } : {}), ...(cellToken === undefined ? {} : { cellToken }) });
 		return await promise;
 	}
 

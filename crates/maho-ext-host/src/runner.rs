@@ -1547,6 +1547,29 @@ impl ExtensionRunner {
             crate::extension_handle_ledger::RunnerHandleLedgers::register_runner_extensions(
                 &extensions,
             );
+        runtime.bind_session_manager(&context.session_manager);
+        let errors = runtime.bind_eval_bindings(
+            extensions
+                .iter()
+                .map(|extension| {
+                    let path = extension.identity.path.as_str();
+                    EvalBindingOwner {
+                        path,
+                        tools: &extension.tools,
+                        bindings: extension
+                            .eval_bindings
+                            .iter()
+                            .map(|binding| {
+                                crate::extension_handle_ledger::owned_eval_binding(
+                                    handle_ledgers.ledger_for(path),
+                                    binding.clone(),
+                                )
+                            })
+                            .collect(),
+                    }
+                })
+                .collect(),
+        );
         let extensions = Arc::new(extensions);
         let reload: ReloadState = Arc::new(std::sync::Mutex::new(None));
         let models_reload: ReloadState<bool> = Arc::new(std::sync::Mutex::new(None));
@@ -1595,7 +1618,7 @@ impl ExtensionRunner {
             factory_context: context.clone(),
             context,
             error_listeners: Vec::new(),
-            errors: Vec::new(),
+            errors,
             warnings: Vec::new(),
             shutdown_warn_ms: 2000,
             shutdown_timeout_ms: 10000,
@@ -1780,6 +1803,7 @@ impl ExtensionRunner {
             .base_context
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = context.clone();
+        self.runtime.bind_session_manager(&context.session_manager);
         self.context = context;
         *self
             .context_session_manager

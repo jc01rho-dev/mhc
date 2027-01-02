@@ -21,6 +21,8 @@ pub struct PendingJavaScriptRun {
     pub loaded_path: Option<String>,
     /// senpi#8614 `modelEnv`: the requesting model's environment, sent with the run message.
     pub model_env: Option<crate::kernels::session_env::SessionEnvironment>,
+    /// senpi#9093 `bridgeCellToken`: the run's eval binding secret, sent with the run message.
+    pub bridge_cell_token: Option<String>,
     settlement: tokio::sync::watch::Sender<Option<Result<Value, String>>>,
 }
 
@@ -79,6 +81,11 @@ impl JavaScriptRunQueue {
             run.model_env = model_env;
         }
     }
+    pub fn set_last_bridge_cell_token(&mut self, token: Option<String>) {
+        if let Some(run) = self.queue.back_mut() {
+            run.bridge_cell_token = token;
+        }
+    }
 
     pub fn enqueue(
         &mut self,
@@ -110,6 +117,7 @@ impl JavaScriptRunQueue {
             settled_by_worker: false,
             loaded_path: None,
             model_env: None,
+            bridge_cell_token: None,
             settlement,
         });
         receiver

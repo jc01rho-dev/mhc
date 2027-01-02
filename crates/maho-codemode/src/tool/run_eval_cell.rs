@@ -38,6 +38,10 @@ pub async fn run_eval_cell(
     let started_at = cell.lock().expect("managed cell lock").source.started_at_ms;
     let controller = AbortController::new();
     let bridge_signal = controller.signal();
+    let binding_cell = options
+        .bindings
+        .as_ref()
+        .map(|bindings| Arc::new(bindings.bind(&invocation.cell_id, &bridge_signal)));
     let active = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let active_abort = active.clone();
     // senpi catches `EvalBackgroundCapacityError` by type; the native abort reason carries its name.
@@ -256,6 +260,7 @@ pub async fn run_eval_cell(
     let mut handler = CellHandler::new(
         builder,
         CellBridgeRuntime {
+            binding_cell: binding_cell.clone(),
             executor: options.executor.clone(),
             tools: options.list_tools.clone(),
             settings: options.settings.clone(),
@@ -393,7 +398,7 @@ pub async fn run_eval_cell(
             let _ = messages_tx.send(message.clone());
         })),
         resolve_at_start: load_at_start(&invocation, &options),
-        bridge_cell_token: None,
+        bridge_cell_token: binding_cell.map(|cell| cell.token.clone()),
         host_executor: super::magic_cell_host::plan_magic_cell(
             &invocation.input.code,
             environments.clone(),

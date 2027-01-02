@@ -5,9 +5,12 @@ pub use background_jobs::{
     stop_background_jobs,
 };
 pub mod blocking_question_registry;
+pub mod eval_bindings;
+pub use eval_bindings::*;
 pub mod goal_lifecycle;
 /// Per-call input identity the host scopes over a call's hooks and body (permission dispatch).
 pub use maho_agent::invocation_input;
+pub mod kernel_prelude;
 pub mod lifecycle_api;
 pub use lifecycle_api::*;
 pub mod mcp_wire;

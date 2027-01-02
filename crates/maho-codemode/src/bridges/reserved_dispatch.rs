@@ -3,6 +3,9 @@ use super::{
     output_bridge::{OutputBridgeError, OutputExecuteTool, run_eval_output},
     schema_bridge::{EvalSchemaToolInfo, SchemaError, run_eval_schema},
 };
+use crate::bridge::host_call_contract::{
+    BINDING_CALL, BindingCell, BindingDispatchError, dispatch_binding,
+};
 use crate::bridge::reserved::{
     RESERVED_AGENT_TOOL, RESERVED_OUTPUT_TOOL, RESERVED_PACKAGES_INSTALL_TOOL,
     RESERVED_SCHEMA_TOOL, RESERVED_SECRET_FILL_TOOL,
@@ -12,6 +15,9 @@ use serde_json::Value;
 use std::sync::Arc;
 
 pub struct ReservedDispatchContext<'a> {
+    /// The running cell's binding authority, and the token the call carried (senpi#9093).
+    pub binding_cell: Option<&'a BindingCell>,
+    pub cell_token: Option<&'a str>,
     pub call_id: &'a str,
     pub args: &'a Value,
     pub executor: &'a dyn OutputExecuteTool,
@@ -54,12 +60,15 @@ pub enum ReservedDispatchError {
     Serialize(#[from] serde_json::Error),
     #[error(transparent)]
     PackagesInstall(#[from] crate::bridges::packages_install::PackagesInstallError),
+    #[error(transparent)]
+    Binding(#[from] BindingDispatchError),
 }
 
 pub fn is_reserved_tool_name(name: &str) -> bool {
     matches!(
         name,
-        RESERVED_AGENT_TOOL
+        BINDING_CALL
+            | RESERVED_AGENT_TOOL
             | RESERVED_OUTPUT_TOOL
             | RESERVED_SCHEMA_TOOL
             | RESERVED_PACKAGES_INSTALL_TOOL
@@ -68,7 +77,7 @@ pub fn is_reserved_tool_name(name: &str) -> bool {
 }
 
 impl ReservedDispatchError {
-    pub fn code(&self) -> Option<&'static str> {
+    pub fn code(&self) -> Option<&str> {
         match self {
             Self::Agent(AgentBridgeError::Tool(error))
             | Self::Output(OutputBridgeError::Tool(error)) => {
@@ -76,6 +85,7 @@ impl ReservedDispatchError {
             }
             Self::Agent(error) => error.code(),
             Self::PackagesInstall(error) => Some(error.code()),
+            Self::Binding(error) => error.code(),
             _ => None,
         }
     }
@@ -95,6 +105,13 @@ pub async fn run_reserved_tool(
     context: ReservedDispatchContext<'_>,
 ) -> Result<Value, ReservedDispatchError> {
     match name {
+        BINDING_CALL => Ok(dispatch_binding(
+            context.binding_cell,
+            context.cell_token,
+            context.args,
+            context.execute_options.signal.as_ref(),
+        )
+        .await?),
         RESERVED_AGENT_TOOL => Ok(context
             .agent_bridge
             .run(

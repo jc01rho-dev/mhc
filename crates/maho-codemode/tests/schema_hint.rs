@@ -178,6 +178,7 @@ mod cell_handler_failures {
         let mut handler = CellHandler::new(
             builder,
             CellBridgeRuntime {
+                binding_cell: None,
                 resolve_secret_for_fill: None,
                 completion_handles: Arc::new(Default::default()),
                 eval_handle_host: None,

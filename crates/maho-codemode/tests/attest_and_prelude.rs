@@ -30,7 +30,7 @@ fn an_eval_exposed_tool_withheld_from_the_model_keeps_its_kernel_prelude() {
         tool("computer", ToolExposure::Direct, false, true),
     ];
     let active = vec!["read".to_owned(), "eval".to_owned()];
-    let preludes = active_kernel_preludes(&active, &all);
+    let preludes = active_kernel_preludes(&active, &all, &[]);
     assert_eq!(
         preludes
             .iter()

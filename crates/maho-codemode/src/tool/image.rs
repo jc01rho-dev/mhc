@@ -283,7 +283,7 @@ impl EvalOutputCollector {
     }
 }
 
-fn validate_display_image(encoded: &str) -> Option<(String, String)> {
+pub(crate) fn validate_display_image(encoded: &str) -> Option<(String, String)> {
     let data = encoded
         .chars()
         .filter(|character| !character.is_whitespace())

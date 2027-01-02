@@ -41,8 +41,8 @@ export async function settleParallel(thunks, width) {
 	};
 	await Promise.all(Array.from({ length: workerCount }, worker));
 	if (!results.some((result) => result.status === "rejected")) return results.map((result) => result.value);
-	// A stopped cell ends with its interruption, not with an aggregate of the thunks it cut short. mhc runs a
-	// cell inside `runInCell` only under `jsCells.scope`, so upstream's `assertCellLive()` cannot see a stop here; worker-core marks the thunks it
+	// A stopped cell ends with its interruption, not with an aggregate of the thunks it cut short. mhc releases a
+	// stopped cell only under `jsCells.scope`, so upstream's `assertCellLive()` cannot see a stop here; worker-core marks the thunks it
 	// cut short with its own CellInterruptedError, which is what this looks for.
 	const stopped = results.find((result) => result.status === "rejected" && result.reason?.name === "CellInterruptedError");
 	if (stopped !== undefined) throw stopped.reason;

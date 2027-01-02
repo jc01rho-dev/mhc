@@ -189,6 +189,8 @@ impl CodemodeSessionManager {
                         run_reserved_tool(
                             &request.tool_name,
                             ReservedDispatchContext {
+                                binding_cell: None,
+                                cell_token: None,
                                 call_id: &request.call_id,
                                 args: &request.args,
                                 executor: executor.as_ref(),

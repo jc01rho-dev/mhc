@@ -54,6 +54,8 @@ pub struct EvalInvocationContext {
     pub goal_store_file: Option<PathBuf>,
 }
 pub struct CreateEvalToolOptions {
+    /// Binds each cell to the session and turn its eval binding calls answer to (senpi#9093).
+    pub bindings: Option<Arc<crate::bridge::host_call_contract::BindingSession>>,
     pub kernel_manager: Arc<dyn EvalKernelManager>,
     pub executor: Arc<dyn OutputExecuteTool>,
     pub list_tools: Option<EvalToolCatalog>,
@@ -86,6 +88,7 @@ impl CreateEvalToolOptions {
         image_sdk: Arc<dyn EvalImageSdk>,
     ) -> Self {
         Self {
+            bindings: None,
             kernel_manager,
             executor,
             list_tools: None,
