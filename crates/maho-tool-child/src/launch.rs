@@ -76,12 +76,17 @@ fn spawn_tool_child_withholding(
     // senpi#7901: names the launch declared engine-only stay in the engine and its extensions; the tool child
     // runs the model's terminal jobs, so every child it starts inherits this view (senpi `tool-child/client.ts`).
     maho_process_env::env_scrub::withhold_names(&mut env, engine_only);
+    // The values the text map cannot hold follow the same withholding: a host hand-off name (senpi#5635) and an
+    // engine-only name (senpi#7901) never reach the tool child through the process environment either.
+    let mut non_utf8_env = maho_support::non_utf8_env(|_| true);
+    maho_process_env::env_scrub::retain_child_names(&mut non_utf8_env, None, engine_only);
 
     let mut command = Command::new(&options.command.command);
     command
         .args(&options.command.args)
         .current_dir(&options.cwd)
         .env_clear()
+        .envs(non_utf8_env)
         .envs(&env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -171,6 +176,55 @@ mod tests {
                 .expect("exit in time")
                 .expect("output");
         assert_eq!(String::from_utf8_lossy(&output.stdout), "unset|unset|keep");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_withholds_a_launch_declared_engine_only_name_whose_value_is_not_utf8() {
+        use maho_support::test_env::has_not_utf8_variables_with;
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        if !has_not_utf8_variables_with(
+            concat!(
+                module_path!(),
+                "::spawn_withholds_a_launch_declared_engine_only_name_whose_value_is_not_utf8"
+            ),
+            &[
+                ("X_SECRET_SOCKET", OsStr::from_bytes(b"sock\xff")),
+                ("SENPI_RPC_HOST_INSTANCE_ID", OsStr::from_bytes(b"host\xff")),
+            ],
+        ) {
+            return;
+        }
+        let engine_only = ["X_SECRET_SOCKET".to_owned()];
+        let dir = tempfile::tempdir().expect("tempdir");
+        let command = ToolChildCommand {
+            command: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "printf '%s|%s' \"${X_SECRET_SOCKET:-unset}\" \"${SENPI_RPC_HOST_INSTANCE_ID:-unset}\"".into(),
+            ],
+        };
+        let child = spawn_tool_child_withholding(
+            SpawnToolChildOptions {
+                generation: 1,
+                channel_env: HashMap::new(),
+                env: HashMap::new(),
+                command,
+                cwd: dir.path().to_path_buf(),
+                refs_root: "/refs".into(),
+                ledger_path: "/ledger".into(),
+                job_name: None,
+            },
+            &engine_only,
+        )
+        .expect("spawn");
+        let output =
+            tokio::time::timeout(std::time::Duration::from_secs(30), child.wait_with_output())
+                .await
+                .expect("exit in time")
+                .expect("output");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "unset|unset");
     }
 
     /// senpi#5635 (`modes/rpc/tool-child/client.ts`): the tool child gets the origin attribution instead of the

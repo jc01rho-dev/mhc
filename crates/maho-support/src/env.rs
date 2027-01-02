@@ -33,6 +33,35 @@ fn utf8_folders(path: &OsStr) -> Option<String> {
     (!kept.is_empty()).then_some(kept)
 }
 
+/// The variables of this process whose value is not UTF-8, which a map from [`utf8_vars`] cannot hold.
+/// A child that starts from an empty environment and gets such a map needs them as well; add them
+/// before the map, which wins where both name a variable (`PATH`).
+///
+/// `keep` is the rule the map was filtered with. It judges names, so a variable whose name is not
+/// UTF-8 cannot be judged and is left out. So is one that [`crate::process_env::delete`] removed.
+pub fn non_utf8_env(keep: impl Fn(&str) -> bool) -> Vec<(String, OsString)> {
+    std::env::vars_os()
+        .filter(|(_, value)| value.to_str().is_none())
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value)))
+        .filter(|(name, _)| !crate::process_env::is_deleted(name) && keep(name))
+        .collect()
+}
+
+/// Whether two names are the same variable: Windows ignores their case.
+pub fn same_name(left: &str, right: &str) -> bool {
+    same_name_on(left, right, cfg!(windows))
+}
+
+/// [`same_name`] with the platform comparison made explicit, so a test can exercise the Windows rule on
+/// any host.
+pub fn same_name_on(left: &str, right: &str, windows: bool) -> bool {
+    if windows {
+        left.eq_ignore_ascii_case(right)
+    } else {
+        left == right
+    }
+}
+
 /// The arguments after the program name, or a message that names the first one that is not UTF-8.
 pub fn utf8_args() -> Result<Vec<String>, String> {
     utf8_args_from(std::env::args_os().skip(1))

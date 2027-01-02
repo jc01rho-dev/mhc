@@ -210,6 +210,19 @@ pub async fn answer_begin_handover(
 
 const SUCCESSOR_PROBE_TIMEOUT_MS: u64 = 10_000;
 
+/// Overrides that leave exactly `requested`: every other name this process has, whatever its value, is deleted.
+fn exact_environment(
+    requested: &std::collections::BTreeMap<String, String>,
+) -> std::collections::HashMap<String, Option<String>> {
+    let mut env: std::collections::HashMap<String, Option<String>> = std::env::vars_os()
+        .filter_map(|(name, _)| Some((name.into_string().ok()?, None)))
+        .collect();
+    for (name, value) in requested {
+        env.insert(name.clone(), Some(value.clone()));
+    }
+    env
+}
+
 /// Runs the handover the host decided on (senpi `performIdleHandover`): the ordinary generation handoff, launched
 /// from the runtime of the CLI that asked, with that CLI's daemon environment. The successor is told the runtime
 /// it must report (`EXPECTED_RUNTIME_BUILD_ID_ENV`) and exits before it listens when it computes another one. The
@@ -222,12 +235,7 @@ pub async fn perform_idle_handover(
     agent_dir: &std::path::Path,
     presenter_bootstrap: Option<crate::mcp_presenter_wire::BoxedPrivateStream>,
 ) -> crate::host_idle_handover::HandoverOutcome {
-    let mut env: std::collections::HashMap<String, Option<String>> = maho_support::env_vars()
-        .map(|(name, _)| (name, None))
-        .collect();
-    for (name, value) in &request.env {
-        env.insert(name.clone(), Some(value.clone()));
-    }
+    let env = exact_environment(&request.env);
     let policy = request
         .policy
         .as_ref()
@@ -304,6 +312,20 @@ pub async fn perform_idle_handover(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn a_handover_deletes_the_names_whose_value_is_not_utf8() {
+        if !maho_support::test_env::has_not_utf8_variables(concat!(
+            module_path!(),
+            "::a_handover_deletes_the_names_whose_value_is_not_utf8"
+        )) {
+            return;
+        }
+        let requested = [("FORCE_COLOR".to_owned(), "1".to_owned())].into();
+        let env = exact_environment(&requested);
+        assert_eq!(env.get("DATA"), Some(&None));
+        assert_eq!(env.get("FORCE_COLOR"), Some(&Some("1".to_owned())));
+    }
     fn record(extra: Value) -> Map<String, Value> {
         let mut base = json!({"type":"begin_handover","id":"r","operation_id":"op","if_instance_id":"i","if_generation":1,"target_runtime_build_id":"new","launch":{"command":"senpi","args":[]},"host_args":[],"env":{"A":"1"}});
         for (key, value) in extra.as_object().unwrap() {

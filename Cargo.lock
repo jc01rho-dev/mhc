@@ -6425,6 +6425,9 @@ dependencies = [
 [[package]]
 name = "maho-process-env"
 version = "0.0.0"
+dependencies = [
+ "maho-support",
+]
 
 [[package]]
 name = "maho-prompts-core"

@@ -235,6 +235,17 @@ pub fn terminal_child_job(ctx: &TerminalToolContext, kind: &'static str) -> Tool
                         TimeoutAction::Kill => "kill",
                     },
                 });
+                // JSON holds text only. The child inherited the values, so their names are enough.
+                let non_utf8: Vec<Value> = policy
+                    .non_utf8_env()
+                    .into_iter()
+                    .map(|(name, _)| name.into())
+                    .collect();
+                if !non_utf8.is_empty()
+                    && let Some(fields) = args.as_object_mut()
+                {
+                    fields.insert("nonUtf8Env".to_owned(), Value::Array(non_utf8));
+                }
                 if let Some(fields) = args.as_object_mut() {
                     let agent_dir = policy
                         .agent_dir
@@ -560,5 +571,24 @@ mod tests {
         assert!(after[1].1.contains("tool child (generation 1) exited"));
         child_exited(1);
         assert_eq!(snapshot(&exits).len(), 2);
+    }
+
+    /// JSON cannot hold the value, so the tool child is told which of its own variables to hand on.
+    #[cfg(unix)]
+    #[test]
+    fn the_child_is_told_the_names_of_the_values_that_are_not_utf8() {
+        if !maho_support::test_env::has_not_utf8_variables(concat!(
+            module_path!(),
+            "::the_child_is_told_the_names_of_the_values_that_are_not_utf8"
+        )) {
+            return;
+        }
+        let job = terminal_child_job(&context(), TERMINAL_CHILD_JOB_KINDS.bash);
+        let args = (job.args)(&json!({ "command": "x" }), "call", None);
+        let names = args["nonUtf8Env"].as_array().expect("names");
+        assert!(names.contains(&json!("DATA")), "{names:?}");
+        assert!(!names.contains(&json!("DB_PASSWORD")), "{names:?}");
+        let parsed = crate::terminal_jobs::parse_args(&args).expect("the child reads them");
+        assert!(parsed.non_utf8_env.iter().any(|name| name == "DATA"));
     }
 }

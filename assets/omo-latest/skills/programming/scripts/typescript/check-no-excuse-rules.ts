@@ -50,6 +50,10 @@ function loadTypescriptFromCaller(): TsModule {
   // the caller so the script uses the project it audits.
   const callerRequire = createRequire(path.join(process.cwd(), "no-excuse-anchor.cjs"))
   try {
+    // Look before requiring: without a node_modules folder Bun would auto-install the package into its global cache,
+    // where TypeScript 7 cannot find its platform binary.
+    const lookupDirs = callerRequire.resolve.paths("typescript") ?? []
+    if (!lookupDirs.some((dir) => fs.existsSync(path.join(dir, "typescript")))) return reportMissingTypescript()
     const api: Partial<TsApiModule> = callerRequire("typescript/unstable/async")
     const ast: Partial<TsAstModule> = callerRequire("typescript/unstable/ast")
     if (typeof api.API === "function" && typeof ast.isAsExpression === "function") {
@@ -57,8 +61,12 @@ function loadTypescriptFromCaller(): TsModule {
     }
   } catch {
     // no-excuse-ok: catch
-    // fall through to the clear error below
+    return reportMissingTypescript()
   }
+  return reportMissingTypescript()
+}
+
+function reportMissingTypescript(): never {
   console.error(
     `error: cannot resolve "typescript" from the caller project (${process.cwd()}). ` +
       "Install it in the project being checked (e.g. `bun add -d typescript`) and re-run.",

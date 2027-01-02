@@ -220,6 +220,7 @@ pub async fn execute_configured_bash_with_launch(
             Some(&launch.cwd),
             policy,
             launch.env.clone(),
+            launch.non_utf8_env.clone(),
         ),
         None => super::spawn::command_options(
             command,
@@ -933,6 +934,7 @@ mod tests {
         let launch = super::super::context::TerminalChildLaunch {
             barrier: Arc::new(RefusingBarrier(admitted.clone())),
             env: maho_support::env_vars().collect(),
+            non_utf8_env: Vec::new(),
             cwd: dir.path().to_path_buf(),
         };
         let outcome = execute_configured_bash_with_launch(
@@ -976,6 +978,7 @@ mod tests {
         super::super::context::TerminalChildLaunch {
             barrier: Arc::new(AdmittingBarrier),
             env,
+            non_utf8_env: Vec::new(),
             cwd: dir.to_path_buf(),
         }
     }
