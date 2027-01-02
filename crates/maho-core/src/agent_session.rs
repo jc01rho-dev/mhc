@@ -28768,7 +28768,7 @@ impl AgentSession {
         let entry_id = self
             .with_session_manager(|manager| {
                 manager
-                    .entries()
+                    .entries_of_types(&["custom_message"])
                     .iter()
                     .rev()
                     .find(|e| {
@@ -31003,7 +31003,11 @@ impl AgentSession {
                     .ok()
                     .is_some_and(|content_val| {
                         self.with_session_manager(|manager| {
-                            manager.entries().iter().rev().any(|e| {
+                            manager
+                                .entries_of_types(&["custom_message"])
+                                .iter()
+                                .rev()
+                                .any(|e| {
                                 let details_match = match (&custom.details, e.get("details")) {
                                     (Some(expected), Some(actual)) => expected == actual,
                                     (None, None) | (None, Some(Value::Null)) => true,
@@ -31250,7 +31254,11 @@ impl AgentSession {
             .ok()
             .is_some_and(|content_val| {
                 self.with_session_manager(|manager| {
-                    manager.entries().iter().rev().any(|e| {
+                    manager
+                        .entries_of_types(&["custom_message"])
+                        .iter()
+                        .rev()
+                        .any(|e| {
                         let details_match = match (&custom.details, e.get("details")) {
                             (Some(expected), Some(actual)) => expected == actual,
                             (None, None) | (None, Some(Value::Null)) => true,
@@ -33713,7 +33721,7 @@ impl AgentSession {
                 let run_id = lock(&session.custody_run_id).clone();
                 let entry_id = session.with_session_manager(|manager| {
                     manager
-                        .entries()
+                        .entries_tail(1)
                         .last()
                         .and_then(|e| e["id"].as_str())
                         .unwrap_or_default()
