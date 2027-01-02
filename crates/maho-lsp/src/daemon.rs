@@ -802,14 +802,18 @@ mod tests {
         let raw = owned.into_raw_fd();
         #[allow(unsafe_code)]
         // SAFETY: clears CLOEXEC on this test's own descriptor so a child would inherit it.
-        unsafe { nix::libc::fcntl(raw, nix::libc::F_SETFD, 0) };
+        unsafe {
+            nix::libc::fcntl(raw, nix::libc::F_SETFD, 0)
+        };
         let mut command = std::process::Command::new("/bin/sh");
         command.args(["-c", "sleep 5"]);
         detach_daemon_command(&mut command, &[raw]);
         let mut child = command.spawn().expect("detached child");
         #[allow(unsafe_code)]
         // SAFETY: closes this test's copy; only an inherited copy in the child could remain.
-        unsafe { nix::libc::close(raw) };
+        unsafe {
+            nix::libc::close(raw)
+        };
         let mut file = read;
         let read = tokio::task::spawn_blocking(move || {
             let mut buf = [0_u8; 1];
