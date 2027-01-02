@@ -1041,6 +1041,8 @@ async fn run_actor(
                         if let Some(entry)=host_entry.take() {entry.abort().await;}
                         runs.settle_all("JS kernel closed");calls.clear_tool_calls();
                         if let Err(error)=slot.retire().await {maho_ext_api::diagnostic(&format!("JS retirement failed: {error}"));}
+                        // The loop ends here, so the `offer_answer` branch never runs: answer the caller directly.
+                        if let Some(response)=offer_response.take() {let _=response.send(Ok(true));}
                         break;
                     }
                     runs.globals.on_worker_lost(super::worker_host::bridge_error(&error)["message"].as_str().unwrap_or("JavaScript worker failed"),options.isolation == crate::config::feature_settings::JsIsolation::Process);
