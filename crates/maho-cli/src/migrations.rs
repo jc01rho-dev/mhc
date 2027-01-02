@@ -318,13 +318,13 @@ pub fn migrate_auth_to_auth_json(agent: &Path) -> std::io::Result<Vec<String>> {
     }
     if !displaced.is_empty() {
         let displaced_path = agent.join(DISPLACED);
-        let mut kept = read_legacy(&displaced_path).unwrap_or_default();
+        let mut kept = read_legacy(&displaced_path)?;
         for d in &displaced {
             if !kept.contains(d) {
                 kept.push(d.clone());
             }
         }
-        let _ = write_legacy(&displaced_path, &kept);
+        write_legacy(&displaced_path, &kept)?;
         maho_core::output_guard::maho_write_stderr(&format!(
             "Warning: {} already has a credential for {}. The older one is kept in {} and is not used.\n",
             auth.display(),
