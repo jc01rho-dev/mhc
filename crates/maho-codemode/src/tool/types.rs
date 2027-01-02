@@ -80,6 +80,7 @@ pub struct EvalKernelRunInput {
     pub on_started: Option<crate::kernels::shared::subprocess_run::KernelStartedCallback>,
     pub on_message: Option<crate::kernels::shared::subprocess_run::KernelMessageCallback>,
     pub resolve_at_start: Option<ResolveAtStart>,
+    /// The run's secret, sent back with its eval binding calls so a later run cannot answer for it.
     pub bridge_cell_token: Option<String>,
     pub host_executor: Option<HostCellExecutor>,
     pub package_root: Option<PackageRootResolver>,

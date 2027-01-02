@@ -17,6 +17,7 @@ fn round_trips_core_message_kinds() {
         json!({"type":"text","stream":"stderr","data":"warn"}),
         json!({"type":"display","mimeType":"image/png","dataBase64":"abc"}),
         json!({"type":"tool-call","callId":"call","toolName":"read","args":{}}),
+        json!({"type":"tool-call","callId":"call","toolName":"__eval_binding__","args":{},"cellToken":"t"}),
         json!({"type":"log","message":"message"}),
         json!({"type":"phase","title":"Running"}),
         json!({"type":"result","cellId":"c","ok":true,"valueRepr":"2","durationMs":12}),
@@ -113,6 +114,8 @@ fn rejects_invalid_fields() {
         json!({"type":"text","stream":"other","data":"x"}),
         json!({"type":"init","sessionId":"s","connection":{"port":0,"token":"t"}}),
         json!({"type":"run","cellId":"","code":"x"}),
+        json!({"type":"run","cellId":"c","code":"x","bridgeCellToken":""}),
+        json!({"type":"tool-call","callId":"call","toolName":"read","args":{},"cellToken":""}),
         json!({"type":"status","event":{}}),
         Value::Null,
     ] {

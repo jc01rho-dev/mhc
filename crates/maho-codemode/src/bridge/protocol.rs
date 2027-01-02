@@ -214,6 +214,9 @@ pub(crate) fn nonempty(value: &Value, key: &str) -> bool {
         .and_then(Value::as_str)
         .is_some_and(|s| !s.is_empty())
 }
+fn nonempty_string(value: &Value) -> bool {
+    value.as_str().is_some_and(|s| !s.is_empty())
+}
 pub(crate) fn optional(value: &Value, key: &str, valid: impl FnOnce(&Value) -> bool) -> bool {
     value.get(key).is_none_or(valid)
 }
@@ -272,11 +275,10 @@ fn valid_host_message(value: &Value) -> bool {
             nonempty(value, "cellId")
                 && string(value, "code")
                 && optional(value, "timeoutMs", |v| integer(v, 1))
+                && optional(value, "bridgeCellToken", nonempty_string)
                 && optional(value, "modelEnv", map_strings)
                 && optional(value, "envRoot", Value::is_string)
-                && optional(value, "sourceFile", |v| {
-                    v.as_str().is_some_and(|s| !s.is_empty())
-                })
+                && optional(value, "sourceFile", nonempty_string)
                 && optional(value, "preludes", |v| {
                     v.is_object()
                         && v.get("install")
@@ -357,7 +359,10 @@ pub fn is_kernel_to_host_message(value: &Value) -> bool {
         }
         Some("display") => nonempty(value, "mimeType") && string(value, "dataBase64"),
         Some("tool-call") => {
-            nonempty(value, "callId") && nonempty(value, "toolName") && value.get("args").is_some()
+            nonempty(value, "callId")
+                && nonempty(value, "toolName")
+                && value.get("args").is_some()
+                && optional(value, "cellToken", nonempty_string)
         }
         Some("log") => string(value, "message"),
         Some("phase") => string(value, "title"),

@@ -2,7 +2,7 @@ use maho_codemode::tool::image_resize::*;
 use maho_ext_api::*;
 use std::sync::Arc;
 
-struct Images;
+pub(super) struct Images;
 
 struct CompletionDrop(Option<tokio::sync::oneshot::Sender<()>>);
 impl Drop for CompletionDrop {
@@ -685,7 +685,7 @@ impl ExtensionUi for Ui {
         Theme::default()
     }
 }
-fn context(root: &Path) -> ExtensionContext {
+pub(super) fn context(root: &Path) -> ExtensionContext {
     ExtensionContext {
         ui: Arc::new(Ui),
         mode: ExtensionMode::Print,
@@ -718,8 +718,8 @@ fn context(root: &Path) -> ExtensionContext {
     }
 }
 #[derive(Default)]
-struct Host {
-    tools: Mutex<Vec<RegisteredTool>>,
+pub(super) struct Host {
+    pub(super) tools: Mutex<Vec<RegisteredTool>>,
 }
 impl ExtensionActions for Host {
     fn send_message(

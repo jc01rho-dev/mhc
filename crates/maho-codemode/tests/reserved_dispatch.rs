@@ -33,6 +33,8 @@ async fn run_with(
     run_reserved_tool(
         name,
         ReservedDispatchContext {
+            binding_cell: None,
+            cell_token: None,
             call_id: "call",
             args: &args,
             executor: &Fixture,

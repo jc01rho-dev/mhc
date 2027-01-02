@@ -6,6 +6,7 @@ use super::{
     tool_result_marshal::{marshal_tool_result, tool_result_is_error},
 };
 use crate::{
+    bridge::host_call_contract::{BINDING_CALL, BindingCell},
     bridges::{
         agent_bridge::AgentBridge,
         output_bridge::OutputExecuteTool,
@@ -21,6 +22,7 @@ use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct CellBridgeRuntime {
+    pub binding_cell: Option<Arc<BindingCell>>,
     pub executor: Arc<dyn OutputExecuteTool>,
     pub tools: Option<EvalToolCatalog>,
     pub settings: CodemodeSettings,
@@ -62,7 +64,7 @@ pub struct PendingCellToolResult {
     message: Value,
     capture: ToolCallCapture,
     metric_index: usize,
-    error_code: Option<&'static str>,
+    error_code: Option<String>,
     reply: Result<(Value, bool, Option<String>, Option<String>), String>,
 }
 pub type PendingCellToolCall =
@@ -198,7 +200,7 @@ impl CellHandler {
                 signal: Some(runtime.signal.clone()),
                 ..Default::default()
             };
-            let mut error_code = None;
+            let mut error_code: Option<String> = None;
             let reply = if refused {
                 Err("Invalid scoped watch request".into())
             } else if name == "completion"
@@ -293,7 +295,7 @@ impl CellHandler {
                     )
                     .await
                     .map_err(|error| {
-                        error_code = error.code();
+                        error_code = error.code().map(str::to_owned);
                         error.to_string()
                     })
                     .map(|value| (value, true, None, None))
@@ -303,13 +305,16 @@ impl CellHandler {
             } else if name == "eval" {
                 Err("recursive eval is not allowed".into())
             } else if is_reserved_tool_name(name) {
-                let tools = if name == crate::bridge::reserved::RESERVED_OUTPUT_TOOL {
+                let tools = if matches!(
+                    name,
+                    crate::bridge::reserved::RESERVED_OUTPUT_TOOL | BINDING_CALL
+                ) {
                     Ok(None)
                 } else {
                     runtime.tools.as_ref().map(|list| list()).transpose()
                 };
                 match tools {
-                Ok(tools)=>run_reserved_tool(name,ReservedDispatchContext {call_id,args:&message["args"],executor:runtime.executor.as_ref(),task_tool_name:&runtime.settings.task_tools.task,task_output_tool_name:&runtime.settings.task_tools.output,tools:tools.as_deref(),execute_options:options,emit_status,agent_bridge:&agent_bridge,environments:environments.as_deref().map(|environment|environment as &dyn crate::bridges::packages_install::PackagesInstallEnvironments),resolve_secret_for_fill:runtime.resolve_secret_for_fill.clone()}).await.map(|value|(value,true,None,None)).map_err(|error| {error_code=error.code();error.to_string()}),
+                Ok(tools)=>run_reserved_tool(name,ReservedDispatchContext {binding_cell:runtime.binding_cell.as_deref(),cell_token:message["cellToken"].as_str(),call_id,args:&message["args"],executor:runtime.executor.as_ref(),task_tool_name:&runtime.settings.task_tools.task,task_output_tool_name:&runtime.settings.task_tools.output,tools:tools.as_deref(),execute_options:options,emit_status,agent_bridge:&agent_bridge,environments:environments.as_deref().map(|environment|environment as &dyn crate::bridges::packages_install::PackagesInstallEnvironments),resolve_secret_for_fill:runtime.resolve_secret_for_fill.clone()}).await.map(|value|(value,true,None,None)).map_err(|error| {error_code=error.code().map(str::to_owned);error.to_string()}),
                 Err(error)=>Err(error),
             }
             } else {
@@ -337,7 +342,7 @@ impl CellHandler {
                 {
                     Err(timeout) => {
                         error_code =
-                            Some(super::nested_tool_deadline::NestedToolTimeoutError::CODE);
+                            Some(super::nested_tool_deadline::NestedToolTimeoutError::CODE.into());
                         Err(timeout.to_string())
                     }
                     Ok(outcome) => outcome
@@ -377,10 +382,12 @@ impl CellHandler {
                             (value, ok, preview, error)
                         })
                         .map_err(|error| {
-                            error_code =
-                                Some(crate::bridges::reserved_dispatch::execute_tool_error_code(
+                            error_code = Some(
+                                crate::bridges::reserved_dispatch::execute_tool_error_code(
                                     &error.code,
-                                ));
+                                )
+                                .into(),
+                            );
                             error.to_string()
                         }),
                 }
@@ -441,8 +448,9 @@ impl CellHandler {
                 // A blocked call (a permission denial or another hook's veto) is not an argument problem.
                 // A host tool's own deadline (senpi#8099) is not an argument problem either.
                 let error = if name == "eval"
-                    || error_code == Some("blocked")
-                    || error_code == Some(super::nested_tool_deadline::NestedToolTimeoutError::CODE)
+                    || error_code.as_deref() == Some("blocked")
+                    || error_code.as_deref()
+                        == Some(super::nested_tool_deadline::NestedToolTimeoutError::CODE)
                 {
                     error
                 } else {

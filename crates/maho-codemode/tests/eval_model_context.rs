@@ -100,6 +100,7 @@ async fn callable_eval_uses_each_invocations_model_for_display_images() {
         .unwrap(),
     );
     let options = Arc::new(CreateEvalToolOptions {
+        bindings: None,
         completion_handles: std::sync::Arc::new(Default::default()),
         resolve_secret_for_fill: None,
         eval_handle_host: None,
@@ -191,6 +192,7 @@ async fn callable_eval_refreshes_model_env_per_invocation() {
         .unwrap(),
     );
     let options = Arc::new(CreateEvalToolOptions {
+        bindings: None,
         completion_handles: std::sync::Arc::new(Default::default()),
         resolve_secret_for_fill: None,
         eval_handle_host: None,

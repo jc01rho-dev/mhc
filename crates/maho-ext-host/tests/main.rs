@@ -5,6 +5,8 @@
 mod account_facade;
 #[path = "account_storage.rs"]
 mod account_storage;
+#[path = "eval_bindings.rs"]
+mod eval_bindings;
 #[path = "exec.rs"]
 mod exec;
 #[path = "full_branch.rs"]

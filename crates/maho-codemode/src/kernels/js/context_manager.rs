@@ -864,6 +864,9 @@ async fn run_actor(
                     if let Some(model_env) = &run.model_env {
                         message["modelEnv"] = json!(model_env);
                     }
+                    if let Some(token) = &run.input.bridge_cell_token {
+                        message["bridgeCellToken"] = json!(token);
+                    }
                     message
                 };
                 let posted=async {

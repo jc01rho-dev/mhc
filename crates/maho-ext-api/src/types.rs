@@ -6070,6 +6070,8 @@ pub struct LoadedExtension {
     pub fast_mode_action: Option<FastModeAction>,
     /// Child modules registered through `register_child_module`, keyed by registration id.
     pub child_modules: BTreeMap<String, RegisteredChildModule>,
+    /// Standalone kernel globals registered through `register_eval_binding` (senpi#9082).
+    pub eval_bindings: Vec<crate::eval_bindings::EvalBinding>,
 }
 impl LoadedExtension {
     pub fn new(path: &str, cwd: PathBuf, source_info: SourceInfo) -> Self {
@@ -6105,6 +6107,7 @@ impl LoadedExtension {
             config_watch_registrations: Vec::new(),
             fast_mode_action: None,
             child_modules: BTreeMap::new(),
+            eval_bindings: Vec::new(),
         }
     }
 }
@@ -6150,6 +6153,9 @@ struct RuntimeState {
     /// another extension's failed load or unload never clears it.
     tool_search_catalog: Option<(u64, ToolSearchCatalogReader)>,
     next_catalog_owner_id: u64,
+    eval_bindings: crate::eval_bindings::EvalBindingRegistry,
+    /// The bound runner's session, which a binding call must name. Weak: the runner owns it.
+    session: Option<std::sync::Weak<dyn SessionManager>>,
 }
 pub type LiveCommandRegistrations = (
     Vec<RegisteredCommand>,
@@ -6197,6 +6203,7 @@ struct RegistrationPending {
     /// and a load that fails leaves no resolver behind because nothing was committed.
     secret_prefixes: std::collections::BTreeSet<String>,
     secret_resolvers: Vec<crate::secret_fill::SecretResolverRegistration>,
+    eval_bindings: Vec<crate::eval_bindings::EvalBinding>,
 }
 enum ProviderRegistrationChange {
     Register(ProviderRegistration, String),
@@ -6295,6 +6302,11 @@ impl ExtensionRuntime {
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.eval_bindings.validate(
+                    &pending.eval_bindings,
+                    &pending.tools.values().flatten(),
+                    &state.live_tools.values().flatten(),
+                )?;
                 // Validate and insert the whole secret-resolver batch under one state lock before
                 // applying any other staged state, so a concurrent conflict never half-commits (senpi#7945).
                 state
@@ -6333,6 +6345,11 @@ impl ExtensionRuntime {
                     }
                 }
             }
+            self.state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .eval_bindings
+                .publish(pending.eval_bindings);
         }
         Ok(())
     }
@@ -6555,6 +6572,111 @@ impl ExtensionRuntime {
             .secret_resolvers
             .register(registration)
     }
+    /// Stages a binding for the extension `registered` is loading; it enters the catalog when the load commits.
+    fn stage_eval_binding(
+        &self,
+        registered: &LoadedExtension,
+        binding: crate::eval_bindings::EvalBinding,
+    ) -> Result<(), ExtensionFailure> {
+        self.assert_active()?;
+        let mut pending = self
+            .registration_pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(pending) = pending.as_mut() else {
+            return Err(ExtensionFailure::new(
+                "Register eval bindings during extension load.",
+            ));
+        };
+        {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.eval_bindings.check_staged(
+                &binding,
+                &pending.eval_bindings,
+                state.live_tools.values().flatten().chain(&registered.tools),
+            )?;
+        }
+        pending.eval_bindings.push(binding);
+        Ok(())
+    }
+    /// Records the session a binding call must name. The runner binds it with every context it takes.
+    pub fn bind_session_manager(&self, session: &Arc<dyn SessionManager>) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .session = Some(Arc::downgrade(session));
+    }
+    /// Keeps only the bindings of the extensions a runner was built with (senpi `evalBindings.bind`). An
+    /// extension whose bindings collide loses them, and the returned errors name it.
+    pub fn bind_eval_bindings(
+        &self,
+        owners: Vec<crate::eval_bindings::EvalBindingOwner<'_>>,
+    ) -> Vec<ExtensionError> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let RuntimeState {
+            eval_bindings,
+            live_tools,
+            ..
+        } = &mut *state;
+        eval_bindings
+            .bind(owners, live_tools)
+            .into_iter()
+            .map(|(path, error)| ExtensionError::from_failure(path, "load", &error.into()))
+            .collect()
+    }
+    /// Bootstrap metadata only; dispatch callbacks never enter the kernel.
+    pub fn get_eval_bindings(
+        &self,
+    ) -> Result<Vec<crate::eval_bindings::EvalBindingInfo>, ExtensionFailure> {
+        self.assert_active()?;
+        Ok(self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .eval_bindings
+            .list())
+    }
+    /// Host bridge only: supply a live, host-validated cell scope.
+    ///
+    /// # Errors
+    /// Refuses a retired runtime, a scope from another session and an unregistered name; an aborted scope or
+    /// a runtime that retires during the call fails with the abort reason, whatever the callback answers.
+    pub async fn dispatch_eval_binding(
+        &self,
+        name: &str,
+        input: JsonValue,
+        scope: crate::eval_bindings::EvalBindingScope,
+    ) -> Result<JsonValue, ExtensionFailure> {
+        use crate::eval_bindings::{EvalBindingError, EvalBindingErrorCode};
+        self.assert_active()?;
+        let session = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .session
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .ok_or_else(|| {
+                ExtensionFailure::new("Extension runtime is not bound to a session yet.")
+            })?;
+        if scope.session_id != session.session_id() {
+            return Err(EvalBindingError::new(name, EvalBindingErrorCode::WrongSession).into());
+        }
+        drop(session);
+        let call = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .eval_bindings
+            .call(name)?;
+        call.run(input, scope).await
+    }
     pub fn provide_eval_handle_host(
         &self,
         host: SharedEvalHandleHost,
@@ -6637,6 +6759,8 @@ impl ExtensionRuntime {
         state.live_erased_tool_renderers.clear();
         state.extension_tool_executors.clear();
         state.tool_generation += 1;
+        let eval_bindings = std::mem::take(&mut state.eval_bindings);
+        state.session = None;
         state.eval_handle_host = None;
         // A reload rebinds the runner, so resolvers registered by the retired generation leave with it.
         state.secret_resolvers = crate::secret_fill::SecretResolvers::new();
@@ -6649,6 +6773,8 @@ impl ExtensionRuntime {
         if state.registered_providers.is_empty() {
             state.provider_actions = None;
         }
+        drop(state);
+        eval_bindings.retire();
     }
     pub fn weak_state_alive(&self) -> impl Fn() -> bool + Send + Sync + 'static {
         let weak = Arc::downgrade(&self.state);
@@ -7254,6 +7380,40 @@ impl ExtensionApi {
         self.runtime
             .register_secret_resolver(&self.registered.identity.path, registration)
     }
+    /// Registers one standalone kernel global during factory load, without publishing a tool (senpi#9082).
+    /// A refused binding fails the load, as the upstream throw does.
+    pub fn register_eval_binding(&mut self, binding: crate::eval_bindings::EvalBinding) {
+        if let Err(error) = self.try_register_eval_binding(binding) {
+            std::panic::panic_any(error);
+        }
+    }
+    /// # Errors
+    /// Refuses a name that is not a bare identifier, a reserved kernel global, a name another binding or a tool
+    /// (or its declared kernel exports) owns, and a registration after the extension loaded.
+    pub fn try_register_eval_binding(
+        &mut self,
+        binding: crate::eval_bindings::EvalBinding,
+    ) -> Result<(), ExtensionFailure> {
+        self.runtime
+            .stage_eval_binding(&self.registered, binding.clone())?;
+        self.registered.eval_bindings.push(binding);
+        Ok(())
+    }
+    /// See [`ExtensionRuntime::get_eval_bindings`].
+    pub fn get_eval_bindings(
+        &self,
+    ) -> Result<Vec<crate::eval_bindings::EvalBindingInfo>, ExtensionFailure> {
+        self.runtime.get_eval_bindings()
+    }
+    /// See [`ExtensionRuntime::dispatch_eval_binding`].
+    pub async fn dispatch_eval_binding(
+        &self,
+        name: &str,
+        input: JsonValue,
+        scope: crate::eval_bindings::EvalBindingScope,
+    ) -> Result<JsonValue, ExtensionFailure> {
+        self.runtime.dispatch_eval_binding(name, input, scope).await
+    }
     /// Adds figures read only when a memory report is requested.
     ///
     /// # Errors
@@ -7762,6 +7922,12 @@ impl ExtensionApi {
                 definition.name, self.registered.identity.path
             )));
         }
+        self.runtime
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .eval_bindings
+            .check_tool(&self.registered.eval_bindings, &definition)?;
         let mut source_info = self.registered.source_info.clone();
         if source_info.path.is_empty() {
             source_info.path = self.registered.identity.path.clone();
