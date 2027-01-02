@@ -822,6 +822,18 @@ mod shared_poll_tests {
         })
     }
 
+    /// The shared poll table is process-global; each test checks only its own runtime's entries.
+    fn polls_here() -> Vec<(u64, usize)> {
+        let runtime = tokio::runtime::Handle::current().id();
+        shared_polls()
+            .lock()
+            .expect("polls")
+            .iter()
+            .filter(|(key, _)| key.0 == runtime)
+            .map(|(key, poll)| (key.1, poll.ticks.len()))
+            .collect()
+    }
+
     async fn wait_for_ticks(seen: &Arc<Mutex<Vec<u64>>>, expected: usize) {
         for _ in 0..10_000 {
             if seen.lock().expect("ticks").len() >= expected {
@@ -847,9 +859,9 @@ mod shared_poll_tests {
             recording_tick(seen.clone()),
         );
         {
-            let polls = shared_polls().lock().expect("polls");
+            let polls = polls_here();
             assert_eq!(polls.len(), 1, "one process timer for every session");
-            assert_eq!(polls.values().next().expect("poll").ticks.len(), 2);
+            assert_eq!(polls[0].1, 2);
         }
         tokio::time::advance(std::time::Duration::from_secs(4)).await;
         wait_for_ticks(&seen, 2).await;
@@ -865,7 +877,7 @@ mod shared_poll_tests {
         );
         second.unregister().await;
         assert!(
-            shared_polls().lock().expect("polls").is_empty(),
+            polls_here().is_empty(),
             "the timer ends with the last session"
         );
         tokio::time::advance(std::time::Duration::from_secs(8)).await;
@@ -892,13 +904,13 @@ mod shared_poll_tests {
         );
         drop(first);
         {
-            let polls = shared_polls().lock().expect("polls");
+            let polls = polls_here();
             assert_eq!(polls.len(), 1);
-            assert_eq!(polls.values().next().expect("poll").ticks.len(), 1);
+            assert_eq!(polls[0].1, 1);
         }
         drop(second);
         assert!(
-            shared_polls().lock().expect("polls").is_empty(),
+            polls_here().is_empty(),
             "dropping the last registration ends its poll"
         );
         tokio::time::advance(std::time::Duration::from_secs(4)).await;
@@ -953,7 +965,7 @@ mod shared_poll_tests {
             completed.load(Ordering::SeqCst),
             "the running tick completed instead of being aborted"
         );
-        assert!(shared_polls().lock().expect("polls").is_empty());
+        assert!(polls_here().is_empty());
     }
 
     #[tokio::test(start_paused = true)]
@@ -971,9 +983,9 @@ mod shared_poll_tests {
         );
         drop(old);
         {
-            let polls = shared_polls().lock().expect("polls");
+            let polls = polls_here();
             assert_eq!(polls.len(), 1);
-            assert_eq!(polls.values().next().expect("poll").ticks.len(), 1);
+            assert_eq!(polls[0].1, 1);
         }
         tokio::time::advance(std::time::Duration::from_secs(4)).await;
         wait_for_ticks(&second_seen, 1).await;
