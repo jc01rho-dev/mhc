@@ -219,21 +219,26 @@ pub fn migrate_auth_to_auth_json(agent: &Path) -> std::io::Result<Vec<String>> {
     // Finish a move an interrupted start noted down before reading the sources again.
     let mut recovered = Vec::new();
     if moving.try_exists()? {
-        recovered = move_credentials(agent, Vec::new(), &|| Ok(()))?.added;
+        let outcome = move_credentials(agent, Vec::new(), &|| Ok(()))?;
+        recovered = outcome.added;
+        if !outcome.displaced.is_empty() {
+            maho_core::output_guard::maho_write_stderr(&format!(
+                "Warning: {} already has a credential for {}. The older one is kept in {} and is not used.\n",
+                auth.display(),
+                outcome.displaced.join(", "),
+                agent.join(DISPLACED).display()
+            ));
+        }
     }
     let mut legacy = read_legacy_credentials(agent)?;
     let persisted = persisted || auth.try_exists()?;
-    let half_finished = persisted
-        && pending.try_exists()?
-        && read_source(&auth)?
-            .as_ref()
-            .and_then(Value::as_object)
-            .is_some_and(|data| {
-                legacy
-                    .migrated
-                    .iter()
-                    .all(|(provider, value)| data.get(provider) == Some(value))
-            });
+    // A pending marker over an empty auth.json is a half-finished start that never wrote a credential:
+    // leave it to the persisted path below so the credentials are actually written instead of retired.
+    let auth_is_empty = read_source(&auth)?
+        .as_ref()
+        .and_then(Value::as_object)
+        .is_some_and(|data| data.is_empty());
+    let half_finished = persisted && pending.try_exists()? && !auth_is_empty;
     if half_finished {
         let existing = read_source(&auth)?;
         if !existing
@@ -252,6 +257,40 @@ pub fn migrate_auth_to_auth_json(agent: &Path) -> std::io::Result<Vec<String>> {
                 pending.display()
             )));
         }
+        // Back up credentials that lost the conflict (e.g. an API key for a provider that also has OAuth),
+        // mirroring move_credentials, so they are not silently deleted.
+        let mut displaced = Vec::new();
+        for l in &legacy.all {
+            if let Some(winner) = legacy.migrated.get(&l.provider) {
+                if *winner != l.credential
+                    && !displaced
+                        .iter()
+                        .any(|d: &Legacy| d.provider == l.provider && d.credential == l.credential)
+                {
+                    displaced.push(l.clone());
+                }
+            }
+        }
+        if !displaced.is_empty() {
+            let displaced_path = agent.join(DISPLACED);
+            let mut kept = read_legacy(&displaced_path).unwrap_or_default();
+            for d in &displaced {
+                if !kept.contains(d) {
+                    kept.push(d.clone());
+                }
+            }
+            let _ = write_legacy(&displaced_path, &kept);
+            maho_core::output_guard::maho_write_stderr(&format!(
+                "Warning: {} already has a credential for {}. The older one is kept in {} and is not used.\n",
+                auth.display(),
+                displaced
+                    .iter()
+                    .map(|d| d.provider.clone())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                displaced_path.display()
+            ));
+        }
         recovered.extend(std::mem::take(&mut legacy.providers));
         retire_legacy_credentials(agent, legacy)?;
         fs::remove_file(pending)?;
@@ -260,7 +299,7 @@ pub fn migrate_auth_to_auth_json(agent: &Path) -> std::io::Result<Vec<String>> {
     }
     if persisted {
         let found = std::mem::take(&mut legacy.all);
-        if found.is_empty() && !legacy.archive_oauth {
+        if found.is_empty() && !legacy.archive_oauth && legacy.settings_keys.is_none() {
             remove_if_present(&skipped)?;
             return Ok(recovered);
         }
