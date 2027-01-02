@@ -798,7 +798,8 @@ mod tests {
         // Stand-in for the supervisor's witness writer: an inherited descriptor without
         // CLOEXEC. The spawned daemon must close it before exec so the witness sees EOF.
         let (read, write) = std::io::pipe().expect("pipe");
-        let raw = write.into_raw_fd();
+        let owned: std::os::fd::OwnedFd = write.into();
+        let raw = owned.into_raw_fd();
         #[allow(unsafe_code)]
         // SAFETY: clears CLOEXEC on this test's own descriptor so a child would inherit it.
         unsafe { nix::libc::fcntl(raw, nix::libc::F_SETFD, 0) };
@@ -809,9 +810,11 @@ mod tests {
         #[allow(unsafe_code)]
         // SAFETY: closes this test's copy; only an inherited copy in the child could remain.
         unsafe { nix::libc::close(raw) };
-        let mut file: std::fs::File = read;
-        let mut buf = [0_u8; 1];
-        let read = tokio::task::spawn_blocking(move || file.read(&mut buf));
+        let mut file = read;
+        let read = tokio::task::spawn_blocking(move || {
+            let mut buf = [0_u8; 1];
+            file.read(&mut buf)
+        });
         let result = tokio::time::timeout(std::time::Duration::from_secs(2), read).await;
         let _ = child.kill();
         let _ = child.wait();
