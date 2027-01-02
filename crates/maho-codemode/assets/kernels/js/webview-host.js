@@ -43,7 +43,7 @@ export function parseClientMessage(value) {
 	const { kind, id, viewId } = value;
 	if (kind === "close-all") return typeof id === "number" ? { kind, id } : undefined;
 	if (typeof viewId !== "string") return undefined;
-	if (kind === "close") return { kind, viewId };
+	if (kind === "close") return value.ownerStopped === true ? { kind, viewId, ownerStopped: true } : { kind, viewId };
 	if (kind === "listen") return typeof value.event === "string" ? { kind, viewId, event: value.event } : undefined;
 	if (typeof id !== "number") return undefined;
 	if (kind === "create") {
@@ -581,6 +581,7 @@ export class WebViewServiceClient {
 				const view = this.#views.get(message.viewId);
 				this.#views.delete(message.viewId);
 				if (view) closeQuietly(view);
+				if (message.ownerStopped === true) this.#host.retireChromeIfIdle();
 				return;
 			}
 			case "listen": {
@@ -713,6 +714,8 @@ export class WebViewService {
 			createView: (options, onConsole, adopt, wanted) => this.#createView(options, onConsole, adopt, wanted),
 			// A failed retirement was already reported by the chain; this path has no caller to hand it to.
 			onClientClosed: (closed) => void this.#drop(closed).catch(() => {}),
+			// An explicit close keeps Chrome warm for the next view; a stopped cell's close ends it once it is idle.
+			retireChromeIfIdle: () => void this.#retireIfIdle().catch(() => {}),
 		});
 		this.#clients.set(clientId, client);
 		return { clientId, port: channel.port2 };

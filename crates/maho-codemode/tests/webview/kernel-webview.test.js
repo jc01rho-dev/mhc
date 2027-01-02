@@ -1,7 +1,9 @@
 // Ports senpi test/js-kernel-webview.test.ts, js-kernel-webview-lifecycle.test.ts and
 // js-kernel-webview-resilience.test.ts onto the relay process that hosts an mhc kernel worker.
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
-import { connectWebViewService, KernelWebViewClients, mainThreadWebViewService } from "../../assets/kernels/js/webview-host.js";
+import { connectWebViewService, KernelWebViewClients, mainThreadWebViewService, WebViewService } from "../../assets/kernels/js/webview-host.js";
+import { releaseCell, runInCell } from "../../assets/kernels/js/cell-run-context.js";
+import { createKernelWebView, markKernelProcessMode } from "../../assets/kernels/js/worker-webview.js";
 import { alive, bunChromeChildren, bunWebViewAvailable, RelayKernel, serveFixturePage } from "./fixtures.js";
 
 const BUDGET = 60_000;
@@ -87,6 +89,222 @@ describe("KernelWebViewClients grant/release loop", () => {
 		quiet.consume({ type: "webview-connect", requestId: "r2" });
 		await quiet.release();
 		expect(retired).toEqual([]);
+	});
+});
+
+describe("a stopped owner's views and Bun's Chrome", () => {
+	class FakeView extends EventTarget {
+		url = "about:blank";
+		title = "";
+		loading = false;
+		onNavigated = null;
+		onNavigationFailed = null;
+		async navigate() {}
+		close() {}
+	}
+	const FakeViewClass = Object.assign(
+		class extends FakeView {
+			constructor() {
+				super();
+			}
+		},
+		{ closeAll: () => {} },
+	);
+
+	function serviceCountingRetirements() {
+		let retirements = 0;
+		const service = new WebViewService(FakeViewClass, {
+			attachDeadline: () => ({ reached: new Promise(() => {}), cancel: () => {} }),
+			retireChrome: async () => {
+				retirements += 1;
+			},
+		});
+		return { service, retirements: () => retirements };
+	}
+
+	function createView(port, viewId) {
+		return request(port, { kind: "create", id: 1, viewId, options: { backend: "chrome" }, captureConsole: false });
+	}
+
+	/** Posts the close, then answers once the service handled it: the port delivers in order. */
+	async function close(port, viewId, ownerStopped) {
+		port.postMessage(ownerStopped ? { kind: "close", viewId, ownerStopped: true } : { kind: "close", viewId });
+		const after = await request(port, { kind: "call", id: 2, viewId, method: "navigate", args: ["about:blank"] });
+		expect(after.ok).toBe(false);
+	}
+
+	it("keeps Chrome warm after an explicit close, and ends it once a stopped owner's close leaves it idle", async () => {
+		const { service, retirements } = serviceCountingRetirements();
+		const { port } = service.connect({});
+		expect(await createView(port, "explicit")).toMatchObject({ ok: true });
+		await close(port, "explicit", false);
+		expect(retirements()).toBe(0);
+
+		expect(await createView(port, "stopped")).toMatchObject({ ok: true });
+		await close(port, "stopped", true);
+
+		expect(service.viewCount).toBe(0);
+		expect(retirements()).toBe(1);
+		port.close();
+	});
+
+	it("leaves Chrome up while another kernel's view is open, and ends it after that one's owner stops too", async () => {
+		const { service, retirements } = serviceCountingRetirements();
+		const stopped = service.connect({});
+		const other = service.connect({});
+		expect(await createView(stopped.port, "a")).toMatchObject({ ok: true });
+		expect(await createView(other.port, "b")).toMatchObject({ ok: true });
+
+		await close(stopped.port, "a", true);
+
+		expect(retirements()).toBe(0);
+		expect(
+			await request(other.port, { kind: "call", id: 3, viewId: "b", method: "navigate", args: ["about:blank"] }),
+		).toMatchObject({ ok: true });
+		await close(other.port, "b", true);
+		expect(retirements()).toBe(1);
+		stopped.port.close();
+		other.port.close();
+	});
+});
+
+describe("a cell's views through the kernel WebView bridge", () => {
+	class FakeView extends EventTarget {
+		url = "about:blank";
+		title = "";
+		loading = false;
+		onNavigated = null;
+		onNavigationFailed = null;
+		async navigate() {}
+		close() {}
+	}
+	const FakeViewClass = Object.assign(class extends FakeView {}, { closeAll: () => {} });
+
+	function recordingPort() {
+		const listeners = new Map();
+		const posted = [];
+		const reply = (id) => ({ kind: "reply", id, ok: true, value: undefined, state: { url: "about:blank", title: "", loading: false } });
+		return {
+			posted,
+			on(event, handler) {
+				listeners.set(event, handler);
+			},
+			postMessage(message) {
+				posted.push(message);
+				if (message.kind === "create" || message.kind === "call") listeners.get("message")?.(reply(message.id));
+			},
+		};
+	}
+	const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+	it("marks a stopped cell's close as ownerStopped and leaves an explicit close warm", async () => {
+		const port = recordingPort();
+		const WebView = createKernelWebView(FakeViewClass, async () => port);
+		const explicit = { cellId: "explicit", interruption: null };
+		const view = runInCell(explicit, () => new WebView({ backend: "chrome" }));
+		await view.navigate("about:blank");
+		view.close();
+		await tick();
+		expect(port.posted.filter((message) => message.kind === "close")).toHaveLength(1);
+		expect(port.posted.find((message) => message.kind === "close").ownerStopped).toBeUndefined();
+		releaseCell(explicit);
+		await tick();
+		expect(port.posted.filter((message) => message.kind === "close")).toHaveLength(1);
+
+		const stopped = { cellId: "stopped", interruption: null };
+		const stoppedView = runInCell(stopped, () => new WebView({ backend: "chrome" }));
+		await stoppedView.navigate("about:blank");
+		releaseCell(stopped);
+		await tick();
+		const closes = port.posted.filter((message) => message.kind === "close");
+		expect(closes).toHaveLength(2);
+		expect(closes[1].ownerStopped).toBe(true);
+	});
+
+	it("starts no Chrome for a view stopped before its port connects", async () => {
+		const port = recordingPort();
+		let connect;
+		const WebView = createKernelWebView(
+			FakeViewClass,
+			() =>
+				new Promise((resolve) => {
+					connect = resolve;
+				}),
+		);
+		const cell = { cellId: "early", interruption: null };
+		const view = runInCell(cell, () => new WebView({ backend: "chrome" }));
+		view.close();
+		connect(port);
+		await tick();
+		expect(port.posted).toEqual([]);
+	});
+
+	describe("a process kernel's native views", () => {
+		it("tracks open views, keeps Chrome on explicit close and ends it after a stopped cell's last view", () => {
+			const closed = [];
+			let closeAllCalls = 0;
+			class NativeView extends EventTarget {
+				url = "about:blank";
+				title = "";
+				loading = false;
+				close() {
+					closed.push(this);
+				}
+				static closeAll() {
+					closeAllCalls += 1;
+				}
+			}
+			markKernelProcessMode();
+			try {
+				const WebView = createKernelWebView(NativeView, async () => {
+					throw new Error("no port in process mode");
+				});
+				const explicit = { cellId: "explicit", interruption: null };
+				const view = runInCell(explicit, () => new WebView({}));
+				expect(view).toBeInstanceOf(NativeView);
+				view.close();
+				expect(closed).toEqual([view]);
+				expect(closeAllCalls).toBe(0);
+				releaseCell(explicit);
+				expect(closed).toEqual([view]);
+				expect(closeAllCalls).toBe(0);
+
+				const stopped = { cellId: "stopped", interruption: null };
+				const stoppedView = runInCell(stopped, () => new WebView({}));
+				releaseCell(stopped);
+				expect(closed).toContain(stoppedView);
+				expect(closeAllCalls).toBe(1);
+			} finally {
+				delete globalThis[Symbol.for("senpi.kernel.processMode")];
+			}
+		});
+
+		it("still ends Chrome when a stopped view's close throws", () => {
+			let closeAllCalls = 0;
+			class ThrowingView extends EventTarget {
+				url = "about:blank";
+				title = "";
+				loading = false;
+				close() {
+					throw new Error("view already closed");
+				}
+				static closeAll() {
+					closeAllCalls += 1;
+				}
+			}
+			markKernelProcessMode();
+			try {
+				const WebView = createKernelWebView(ThrowingView, async () => {
+					throw new Error("no port in process mode");
+				});
+				const cell = { cellId: "throwing", interruption: null };
+				runInCell(cell, () => new WebView({}));
+				expect(releaseCell(cell)).toEqual([]);
+				expect(closeAllCalls).toBe(1);
+			} finally {
+				delete globalThis[Symbol.for("senpi.kernel.processMode")];
+			}
+		});
 	});
 });
 

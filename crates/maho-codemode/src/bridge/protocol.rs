@@ -300,6 +300,8 @@ fn valid_host_message(value: &Value) -> bool {
         }
         Some("interrupt") => optional(value, "reason", Value::is_string),
         Some("close") => true,
+        Some("retire-offer") => true,
+        Some("retire-cancel") => true,
         Some("webview-port") => {
             nonempty(value, "requestId")
                 && match value.get("ok").and_then(Value::as_bool) {
@@ -345,6 +347,7 @@ pub fn is_kernel_to_host_message(value: &Value) -> bool {
     match value.get("type").and_then(Value::as_str) {
         Some("ready") => optional(value, "memoryGlobals", Value::is_boolean),
         Some("closed") => true,
+        Some("retire-declined") => true,
         Some("init-failed") => value.get("error").is_some_and(error),
         Some("text") => {
             matches!(

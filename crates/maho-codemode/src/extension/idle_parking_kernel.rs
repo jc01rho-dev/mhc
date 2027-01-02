@@ -1,10 +1,11 @@
-//! Port of `extension/idle-parking-kernel.ts` (senpi 903b8336).
+//! Port of `extension/idle-parking-kernel.ts` (senpi 903b8336, 02fdeb2ac).
 //!
-//! Opt-in (`memory.idleParkMinutes` > 0): once no cell has been running or queued on the session's
-//! kernel for the configured time, closes it to give its memory back, and starts a fresh one when the
-//! next cell arrives. That cell's result says the kernel was restarted and every global is gone. A cell
-//! submitted while the kernel is being parked or restarted waits for the fresh kernel; a restart that
-//! fails settles that cell with the reason, and the next cell tries again.
+//! Once no cell has been running or queued on the session's kernel for the idle window, gives its memory
+//! back and starts a fresh one when the next cell arrives; that cell's result says the kernel was restarted
+//! and every global is gone. A kernel with `retire_if_idle` is only offered retirement: one that something a
+//! cell left still keeps alive declines, stays as it is, and the window starts over. Any other kernel is
+//! closed. A cell submitted while the kernel is being offered, parked or restarted waits for the outcome; a
+//! restart that fails settles that cell with the reason, and the next cell tries again.
 
 use crate::kernels::js::kernel_tools_types::KERNEL_TOOLS_INVOKE_SCOPE;
 use crate::kernels::shared::kernel_death::{
@@ -24,6 +25,10 @@ pub type RestartParkedKernel =
 pub type OnParked = Arc<dyn Fn() + Send + Sync>;
 
 const CLOSED: &str = "Kernel closed";
+
+/// The idle window for a kernel that can tell whether anything is alive in it, when `memory.idleParkMinutes` is unset
+/// (senpi#7770).
+const DEFAULT_RETIRE_IDLE_MINUTES: f64 = 30.0;
 
 type Restarted = Option<Result<Arc<dyn EvalKernel>, String>>;
 
@@ -63,6 +68,8 @@ struct Inner {
     on_parked: OnParked,
     /// Present only when the wrapped kernel has kernel tools, so a probe for them sees what it saw before.
     has_kernel_tools: bool,
+    /// Whether the wrapped kernel can be offered retirement instead of being closed outright.
+    retire_offers: bool,
     state: Mutex<State>,
     me: Weak<Inner>,
 }
@@ -81,12 +88,14 @@ impl IdleParkingKernel {
         on_parked: Option<OnParked>,
     ) -> Self {
         let has_kernel_tools = first.clone().kernel_tools().is_some();
+        let retire_offers = first.supports_retire_if_idle();
         let inner = Arc::new_cyclic(|me| Inner {
             language,
             idle_minutes,
             restart,
             on_parked: on_parked.unwrap_or_else(|| Arc::new(|| {})),
             has_kernel_tools,
+            retire_offers,
             state: Mutex::new(State {
                 kernel: Some(first),
                 ..Default::default()
@@ -98,21 +107,23 @@ impl IdleParkingKernel {
     }
 }
 
-/// `idleMinutes` > 0 wraps the kernel; otherwise the same kernel comes back and no timer is armed.
+/// `idle_minutes` is `memory.idleParkMinutes`: unset wraps only a kernel that can tell whether anything is alive in
+/// it, with the default window; 0 wraps nothing; N wraps every kernel with window N.
 pub fn park_when_idle(
     language: EvalLanguage,
-    idle_minutes: f64,
+    idle_minutes: Option<f64>,
     kernel: Arc<dyn EvalKernel>,
     restart: RestartParkedKernel,
     on_parked: Option<OnParked>,
 ) -> Arc<dyn EvalKernel> {
-    if idle_minutes > 0.0 {
+    let minutes = idle_minutes.unwrap_or(if kernel.supports_retire_if_idle() {
+        DEFAULT_RETIRE_IDLE_MINUTES
+    } else {
+        0.0
+    });
+    if minutes > 0.0 {
         Arc::new(IdleParkingKernel::new(
-            language,
-            idle_minutes,
-            kernel,
-            restart,
-            on_parked,
+            language, minutes, kernel, restart, on_parked,
         ))
     } else {
         kernel
@@ -197,6 +208,61 @@ impl Inner {
             self.arm(&mut state);
             return;
         }
+        // The kernel stays current until it is gone: a declined offer keeps it, and cells wait for the outcome.
+        let (done, parking) = watch::channel(false);
+        state.parking = Some(parking);
+        drop(state);
+        let me = self.me.clone();
+        let language = language_name(self.language);
+        tokio::spawn(async move {
+            let outcome = match kernel.retire_if_idle() {
+                Some(retire) => retire.await,
+                None => kernel
+                    .close()
+                    .await
+                    .map(|()| true)
+                    .map_err(|error| error.to_string()),
+            };
+            if let Some(inner) = me.upgrade() {
+                let mut state = inner.lock();
+                // The wrapper may have been closed or its kernel replaced while the offer was in flight: a closed
+                // wrapper parks and announces nothing, and close() takes the kernel itself once parking settles.
+                let current = !state.closed
+                    && state
+                        .kernel
+                        .as_ref()
+                        .is_some_and(|held| Arc::ptr_eq(held, &kernel));
+                let mut parked = false;
+                if current {
+                    match &outcome {
+                        Ok(true) => {
+                            inner.mark_parked(&mut state);
+                            parked = true;
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            inner.mark_parked(&mut state);
+                            parked = true;
+                            state.park_failure = Some(format!(
+                                "the idle {language} kernel could not be stopped: {error}; run the cell again to start a fresh kernel"
+                            ));
+                        }
+                    }
+                }
+                state.parking = None;
+                if current {
+                    inner.arm(&mut state);
+                }
+                drop(state);
+                if parked {
+                    (inner.on_parked)();
+                }
+            }
+            let _ = done.send(true);
+        });
+    }
+
+    fn mark_parked(&self, state: &mut State) {
         state.kernel = None;
         let globals = state.last_globals.take();
         let loaded_paths = std::mem::take(&mut state.last_loaded_paths);
@@ -208,33 +274,16 @@ impl Inner {
                 loaded_paths,
             }
         });
-        let (done, parking) = watch::channel(false);
-        state.parking = Some(parking);
-        drop(state);
-        (self.on_parked)();
-        let me = self.me.clone();
-        let language = language_name(self.language);
-        tokio::spawn(async move {
-            let outcome = kernel.close().await;
-            if let Some(inner) = me.upgrade() {
-                let mut state = inner.lock();
-                if let Err(error) = outcome {
-                    state.park_failure = Some(format!(
-                        "the idle {language} kernel could not be stopped: {error}; run the cell again to start a fresh kernel"
-                    ));
-                }
-                state.parking = None;
-            }
-            let _ = done.send(true);
-        });
     }
 
     fn park_reason(&self) -> String {
         let minutes = self.idle_minutes;
-        format!(
-            "idling for {minutes} minute{} (memory.idleParkMinutes)",
-            if minutes == 1.0 { "" } else { "s" }
-        )
+        let window = format!("{minutes} minute{}", if minutes == 1.0 { "" } else { "s" });
+        if self.retire_offers {
+            format!("being idle for {window} with nothing running in it (memory.idleParkMinutes)")
+        } else {
+            format!("being idle for {window} (memory.idleParkMinutes)")
+        }
     }
 
     fn restart_failure(&self, error: &str) -> String {
