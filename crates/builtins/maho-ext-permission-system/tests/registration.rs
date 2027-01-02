@@ -86,7 +86,6 @@ impl ModelRegistry for TestModels {
     }
 }
 
-#[derive(Default)]
 /// The hook `TestUi::select_hook` awaits in place of `answer`.
 type SelectHook = Arc<
     dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send>>
@@ -94,6 +93,7 @@ type SelectHook = Arc<
         + Sync,
 >;
 
+#[derive(Default)]
 struct TestUi {
     /// Every notification, in order.
     notices: Mutex<Vec<(String, NotificationType)>>,
