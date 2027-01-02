@@ -10,18 +10,28 @@
 //! Inside the worktree it also keeps existing notes (#16207): `write` only creates files, a note marked
 //! `read_only: true` stays as it is, and only a dream changes `notes/facts/`. `revert_file` takes an edit
 //! back to the run's launch commit and `delete_file` deletes, so neither needs an empty `write`.
+//!
+//! `apply_patch` writes without asking the filesystem policy, and a policy request could not tell its
+//! deletes and moves from edits, so the same rules judge its patch before the call runs.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use maho_ext_api::{ExtensionApi, FilesystemPolicy, ToolDefinition, ToolError, ToolResult};
+use maho_ext_api::{
+    EventKind, EventResult, ExtensionApi, ExtensionEvent, FilesystemPolicy, ToolCallEventResult,
+    ToolDefinition, ToolError, ToolResult,
+};
 use maho_tools::FilesystemPolicyDecision;
-use maho_tools::filesystem_policy::FilesystemOperation;
+use maho_tools::filesystem_policy::{
+    FilesystemOperation, canonicalize_filesystem_path, lexical_walk_path,
+};
+use maho_tools::path_utils::{expand_shell_path, home_variable};
+use memory_core::reflection::completion_protected::NEVER_DELETED;
 
 pub const CHILD_CONFINEMENT_LOADED_FILENAME: &str = "confinement-loaded";
 
 const FACTS_DIR: &str = "notes/facts/";
-const NEVER_DELETED: [&str; 2] = ["system/agreements.md", "system/boundaries.md"];
+const APPLY_PATCH_TOOL_NAME: &str = "apply_patch";
 const REVERT_FILE_TOOL_NAME: &str = "revert_file";
 const DELETE_FILE_TOOL_NAME: &str = "delete_file";
 
@@ -68,6 +78,19 @@ impl Roots {
             .strip_prefix(&self.root)
             .ok()
             .map(|relative| relative.to_string_lossy().replace('\\', "/"))
+    }
+
+    /// Why this run may not do that to that file, or `None`.
+    fn write_refusal(
+        &self,
+        memory_dir: &str,
+        action: ProtectionAction,
+        target: &Path,
+    ) -> Option<String> {
+        if !self.allows_write(target) {
+            return Some(refusal_message(memory_dir, target));
+        }
+        self.protection(action, target)
     }
 
     /// Why this run may not do that to a file it can reach, or `None`.
@@ -188,20 +211,14 @@ fn policy_for_roots(roots: Option<Arc<Roots>>, memory_dir: String) -> Filesystem
                         reason: refusal_message(&memory_dir, &request.canonical_path),
                     },
                     Some(roots) => {
-                        if !roots.allows_write(&request.canonical_path) {
-                            FilesystemPolicyDecision::Deny {
-                                reason: refusal_message(&memory_dir, &request.canonical_path),
-                            }
+                        let action = if request.tool_name == "write" {
+                            ProtectionAction::Create
                         } else {
-                            let action = if request.tool_name == "write" {
-                                ProtectionAction::Create
-                            } else {
-                                ProtectionAction::Change
-                            };
-                            match roots.protection(action, &request.canonical_path) {
-                                Some(reason) => FilesystemPolicyDecision::Deny { reason },
-                                None => FilesystemPolicyDecision::Allow,
-                            }
+                            ProtectionAction::Change
+                        };
+                        match roots.write_refusal(&memory_dir, action, &request.canonical_path) {
+                            Some(reason) => FilesystemPolicyDecision::Deny { reason },
+                            None => FilesystemPolicyDecision::Allow,
                         }
                     }
                 },
@@ -237,6 +254,85 @@ fn policy_for_roots(roots: Option<Arc<Roots>>, memory_dir: String) -> Filesystem
     }
 }
 
+/// What each header of an `apply_patch` patch does to the file it names; a move deletes its source.
+fn patch_writes(patch: &str) -> Vec<(ProtectionAction, String)> {
+    let patch = patch.replace("\r\n", "\n").replace('\r', "\n");
+    let mut writes: Vec<(ProtectionAction, String)> = Vec::new();
+    for line in patch.split('\n') {
+        if let Some(path) = line.strip_prefix("*** Add File: ") {
+            writes.push((ProtectionAction::Create, path.to_owned()));
+        } else if let Some(path) = line.strip_prefix("*** Update File: ") {
+            writes.push((ProtectionAction::Change, path.to_owned()));
+        } else if let Some(path) = line.strip_prefix("*** Delete File: ") {
+            writes.push((ProtectionAction::Delete, path.to_owned()));
+        } else if let Some(path) = line.strip_prefix("*** Move to: ")
+            && !path.is_empty()
+        {
+            if let Some((source, _)) = writes.last_mut() {
+                *source = ProtectionAction::Delete;
+            }
+            writes.push((ProtectionAction::Create, path.to_owned()));
+        }
+    }
+    writes
+}
+
+/// Why this run may not apply that patch, or `None`. Paths resolve as `apply_patch` resolves them.
+async fn patch_refusal(
+    roots: Option<&Roots>,
+    memory_dir: &str,
+    cwd: &Path,
+    patch: &str,
+) -> Option<String> {
+    for (action, path) in patch_writes(patch) {
+        let path = lexical_walk_path(&cwd.join(expand_shell_path(&path, home_variable)));
+        let target = match canonicalize_filesystem_path(&path).await {
+            Ok(target) => target,
+            Err(error) => return Some(error.to_string()),
+        };
+        let reason = match roots {
+            Some(roots) => roots.write_refusal(memory_dir, action, &target),
+            None => Some(refusal_message(memory_dir, &target)),
+        };
+        if reason.is_some() {
+            return reason;
+        }
+    }
+    None
+}
+
+fn register_patch_guard(api: &mut ExtensionApi, roots: Option<Arc<Roots>>, memory_dir: String) {
+    api.on(
+        EventKind::ToolCall,
+        Arc::new(move |event, context| {
+            let patch = match event {
+                ExtensionEvent::ToolCall(call) if call.tool_name == APPLY_PATCH_TOOL_NAME => call
+                    .input
+                    .as_str()
+                    .or_else(|| call.input.get("input").and_then(serde_json::Value::as_str))
+                    .map(str::to_owned),
+                _ => None,
+            };
+            let roots = roots.clone();
+            let memory_dir = memory_dir.clone();
+            let cwd = context.cwd.clone();
+            Box::pin(async move {
+                let Some(patch) = patch else {
+                    return Ok(EventResult::None);
+                };
+                let reason = patch_refusal(roots.as_deref(), &memory_dir, &cwd, &patch).await;
+                Ok(reason.map_or(EventResult::None, |reason| {
+                    EventResult::ToolCall(ToolCallEventResult {
+                        block: Some(true),
+                        reason: Some(reason),
+                        terminate: None,
+                    })
+                }))
+            })
+        }),
+    );
+}
+
 /// The write policy of a reflection child, `None` in every other process. A child whose `MEMORY_DIR`
 /// cannot be resolved may write nothing.
 #[cfg(test)]
@@ -250,12 +346,8 @@ fn child_write_policy(read: impl Fn(&str) -> Option<String>) -> Option<Filesyste
 }
 
 fn real_target(root: &Path, path: &str) -> PathBuf {
-    let requested = Path::new(path);
-    let absolute = if requested.is_absolute() {
-        requested.to_path_buf()
-    } else {
-        root.join(requested)
-    };
+    // `..` is applied before the lookup, so it cannot climb out through a directory that is missing.
+    let absolute = lexical_walk_path(&root.join(path));
     let mut missing: Vec<std::ffi::OsString> = Vec::new();
     let mut existing = absolute.as_path();
     loop {
@@ -309,10 +401,11 @@ fn launch_content(roots: &Roots, relative: &str) -> Result<Option<Vec<u8>>, Stri
         .unwrap_or(listed.len());
     let header = String::from_utf8_lossy(&listed[..header_end]).into_owned();
     let mut parts = header.split(' ');
-    let _mode = parts.next();
+    let mode = parts.next().unwrap_or_default();
     let kind = parts.next().unwrap_or_default();
     let id = parts.next().unwrap_or_default();
-    if kind != "blob" {
+    // A symlink is a blob too (mode 120000), and its content is the path it points to.
+    if !mode.starts_with("100") || kind != "blob" {
         return Err(format!("{relative} is not a file."));
     }
     git_output(roots, &["cat-file", "blob", id]).map(Some)
@@ -325,6 +418,10 @@ fn revert_file(roots: &Roots, target: &Path) -> Result<String, String> {
     let Some(relative) = roots.repository_path(target) else {
         return Err(refusal_message(&roots.root.to_string_lossy(), target));
     };
+    let current = std::fs::symlink_metadata(target).ok();
+    if current.as_ref().is_some_and(|metadata| !metadata.is_file()) {
+        return Err(format!("{relative} is not a file."));
+    }
     if let Some(content) = launch_content(roots, &relative)? {
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
@@ -334,7 +431,7 @@ fn revert_file(roots: &Roots, target: &Path) -> Result<String, String> {
             "Restored {relative} to what it was when this run started."
         ));
     }
-    if std::fs::symlink_metadata(target).is_err() {
+    if current.is_none() {
         return Err(format!(
             "{relative} did not exist when this run started, and does not now."
         ));
@@ -418,7 +515,8 @@ pub fn register_child_write_confinement(
     }
     let memory_dir = read("MEMORY_DIR").unwrap_or_default();
     let roots = child_write_roots(&read);
-    api.register_filesystem_policy(policy_for_roots(roots.clone(), memory_dir));
+    api.register_filesystem_policy(policy_for_roots(roots.clone(), memory_dir.clone()));
+    register_patch_guard(api, roots.clone(), memory_dir);
     if let Some(roots) = roots {
         api.register_tool(file_tool(
             REVERT_FILE_TOOL_NAME,
@@ -452,7 +550,7 @@ pub fn register_child_write_confinement(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use maho_tools::filesystem_policy::{canonicalize_filesystem_path, check_filesystem_policy};
+    use maho_tools::filesystem_policy::check_filesystem_policy;
 
     async fn refused(policy: &FilesystemPolicy, path: &Path) -> bool {
         check_filesystem_policy(
@@ -769,53 +867,46 @@ mod tests {
         assert!(!worktree.join("notes/facts/2026-12.md").exists());
     }
 
-    #[test]
-    fn revert_file_restores_a_changed_note_and_removes_a_new_one() {
-        let root = tempfile::tempdir().unwrap();
-        let raw_repo = root.path().join("worktree");
-        let session = root.path().join("session");
+    /// A repository whose launch commit holds what `seed` writes, and the roots of a run started there.
+    fn launched_repo(root: &Path, seed: impl FnOnce(&Path)) -> (PathBuf, Arc<Roots>) {
+        let raw_repo = root.join("worktree");
+        let session = root.join("session");
         std::fs::create_dir_all(&raw_repo).unwrap();
         std::fs::create_dir_all(&session).unwrap();
         let repo = std::fs::canonicalize(&raw_repo).expect("canonical repo");
-        let status = std::process::Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&repo)
-            .status()
-            .expect("git init");
-        assert!(status.success());
-        std::fs::write(repo.join("notes.md"), "before\n").unwrap();
-        for args in [
-            vec!["add", "-A"],
-            vec![
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@example.com",
-                "commit",
-                "-qm",
-                "seed",
-            ],
-        ] {
-            let status = std::process::Command::new("git")
-                .args(&args)
-                .current_dir(&repo)
-                .status()
-                .expect("git");
-            assert!(status.success());
-        }
-        let base = String::from_utf8_lossy(
-            &std::process::Command::new("git")
-                .args(["rev-parse", "HEAD"])
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
                 .current_dir(&repo)
                 .output()
-                .expect("git rev-parse")
-                .stdout,
-        )
-        .trim()
-        .to_owned();
+                .expect("git");
+            assert!(output.status.success(), "git {args:?}: {output:?}");
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        seed(&repo);
+        git(&["add", "-A"]);
+        git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-qm",
+            "seed",
+        ]);
         let roots = Arc::new(Roots {
-            base_sha: Some(base),
+            base_sha: Some(git(&["rev-parse", "HEAD"])),
             ..(*roots_for(&repo, &session.join("commit-message.txt"))).clone()
+        });
+        (repo, roots)
+    }
+
+    #[test]
+    fn revert_file_restores_a_changed_note_and_removes_a_new_one() {
+        let root = tempfile::tempdir().unwrap();
+        let (repo, roots) = launched_repo(root.path(), |repo| {
+            std::fs::write(repo.join("notes.md"), "before\n").unwrap();
         });
         std::fs::write(repo.join("notes.md"), "after\n").unwrap();
         std::fs::write(repo.join("fresh.md"), "new\n").unwrap();
@@ -834,5 +925,182 @@ mod tests {
         );
         assert!(!repo.join("fresh.md").exists());
         assert!(revert_file(&roots, &repo.join("fresh.md")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn revert_file_never_writes_through_or_restores_a_symlink_or_a_directory() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let (repo, roots) = launched_repo(root.path(), |repo| {
+            std::fs::write(repo.join("notes.md"), "before\n").unwrap();
+            symlink("notes.md", repo.join("link.md")).unwrap();
+        });
+        let note = repo.join("notes.md");
+        let outside = root.path().join("outside.md");
+
+        std::fs::remove_file(repo.join("link.md")).unwrap();
+        let reason = revert_file(&roots, &repo.join("link.md"))
+            .expect_err("a symlink of the launch commit is not a file");
+        assert!(reason.contains("is not a file"), "{reason}");
+        assert!(!repo.join("link.md").exists());
+
+        std::fs::remove_file(&note).unwrap();
+        symlink(&outside, &note).unwrap();
+        assert_eq!(
+            real_target(&repo, "notes.md"),
+            note,
+            "a dangling link resolves to itself"
+        );
+        let reason = revert_file(&roots, &note).expect_err("a symlink is not written through");
+        assert!(reason.contains("is not a file"), "{reason}");
+        assert!(!outside.exists());
+
+        std::fs::remove_file(&note).unwrap();
+        std::fs::create_dir(&note).unwrap();
+        let reason = revert_file(&roots, &note).expect_err("a directory is not replaced");
+        assert!(reason.contains("is not a file"), "{reason}");
+        assert!(note.is_dir());
+    }
+
+    #[tokio::test]
+    async fn a_file_tool_applies_parent_segments_before_it_judges_the_path() {
+        let root = tempfile::tempdir().unwrap();
+        let raw_worktree = root.path().join("worktree");
+        let session = root.path().join("session");
+        for dir in [
+            &raw_worktree.join("notes/facts"),
+            &raw_worktree.join(".git"),
+            &session,
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let worktree = std::fs::canonicalize(&raw_worktree).expect("canonical worktree");
+        std::fs::write(worktree.join("notes/topic.md"), "topic\n").unwrap();
+        std::fs::write(worktree.join("notes/facts/2026-12.md"), "- fact\n").unwrap();
+        std::fs::write(worktree.join(".git/config"), "config\n").unwrap();
+        std::fs::write(root.path().join("outside.md"), "outside\n").unwrap();
+        let roots = roots_for(&worktree, &session.join("commit-message.txt"));
+        assert_eq!(
+            real_target(&roots.root, "missing/./../notes/topic.md"),
+            worktree.join("notes/topic.md")
+        );
+        assert_eq!(real_target(&roots.root, "missing/.."), worktree);
+
+        let tool = file_tool(DELETE_FILE_TOOL_NAME, "", roots, delete_file);
+        for (path, deleted) in [
+            ("missing/../notes/facts/2026-12.md", false),
+            ("missing/../.git/config", false),
+            ("missing/../../outside.md", false),
+            ("missing/../notes/topic.md", true),
+        ] {
+            let result = (tool.execute)(maho_tools::definition::ToolCall {
+                id: "call",
+                params: serde_json::json!({"path": path}),
+                signal: Default::default(),
+                on_update: None,
+                context: None,
+            })
+            .await;
+            assert_eq!(result.is_ok(), deleted, "{path}");
+        }
+        assert!(worktree.join("notes/facts/2026-12.md").exists());
+        assert!(worktree.join(".git/config").exists());
+        assert!(root.path().join("outside.md").exists());
+        assert!(!worktree.join("notes/topic.md").exists());
+    }
+
+    #[tokio::test]
+    async fn apply_patch_deletes_and_moves_are_judged_as_deletions() {
+        let root = tempfile::tempdir().unwrap();
+        let raw_worktree = root.path().join("worktree");
+        let session = root.path().join("session");
+        for dir in [
+            &raw_worktree.join("notes"),
+            &raw_worktree.join("system"),
+            &session,
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let worktree = std::fs::canonicalize(&raw_worktree).expect("canonical worktree");
+        for note in ["system/agreements.md", "system/boundaries.md", "notes/a.md"] {
+            std::fs::write(worktree.join(note), "text\n").unwrap();
+        }
+        let message = session.join("commit-message.txt");
+        std::fs::write(&message, "message\n").unwrap();
+        let message = message.to_string_lossy().into_owned();
+        let mut api = ExtensionApi::new(
+            maho_ext_api::LoadedExtension::new("memory", worktree.clone(), Default::default()),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        );
+        register_child_write_confinement(&mut api, |name| match name {
+            "SENPI_MEMORY_REFLECTION" | "SENPI_MEMORY_DREAM" => Some("1".to_owned()),
+            "MEMORY_DIR" => Some(worktree.to_string_lossy().into_owned()),
+            "COMMIT_MESSAGE_PATH" => Some(message.clone()),
+            _ => None,
+        });
+        let handler = api.registered.handlers[&EventKind::ToolCall][0].clone();
+        let mut context = crate::commands::test_support::extension_context(Default::default());
+        context.cwd = worktree.clone();
+        let update = "@@\n-text\n+changed";
+        let message_reason = "commit message file cannot be deleted or moved";
+        for (body, refusal) in [
+            (
+                "*** Delete File: system/agreements.md".to_owned(),
+                Some("system/agreements.md may not be deleted or moved"),
+            ),
+            (
+                "*** Update File: missing/../system/boundaries.md\n*** Move to: notes/b.md"
+                    .to_owned(),
+                Some("system/boundaries.md may not be deleted or moved"),
+            ),
+            (format!("*** Delete File: {message}"), Some(message_reason)),
+            (
+                format!("*** Update File: {message}\n*** Move to: notes/b.md"),
+                Some(message_reason),
+            ),
+            (
+                "*** Add File: notes/a.md\n+new".to_owned(),
+                Some("already exists"),
+            ),
+            (
+                "*** Add File: ../outside.md\n+new".to_owned(),
+                Some("Writes outside"),
+            ),
+            (
+                format!("*** Update File: system/agreements.md\n{update}"),
+                None,
+            ),
+            (
+                format!("*** Update File: notes/a.md\n*** Move to: notes/b.md\n{update}"),
+                None,
+            ),
+            ("*** Delete File: notes/a.md".to_owned(), None),
+            (format!("*** Add File: {message}\n+new"), None),
+        ] {
+            let patch = format!("*** Begin Patch\n{body}\n*** End Patch");
+            let mut event = ExtensionEvent::ToolCall(maho_ext_api::ToolCallEvent {
+                tool_call_id: "call".into(),
+                tool_name: APPLY_PATCH_TOOL_NAME.into(),
+                input: serde_json::json!({"input": patch}),
+                parent_tool_call_id: None,
+            });
+            let reason = match handler(&mut event, &context).await.unwrap() {
+                EventResult::ToolCall(result) => {
+                    assert_eq!(result.block, Some(true), "{body}");
+                    result.reason
+                }
+                _ => None,
+            };
+            match refusal {
+                Some(expected) => {
+                    let reason = reason.unwrap_or_else(|| panic!("{body} is refused"));
+                    assert!(reason.contains(expected), "{body}: {reason}");
+                }
+                None => assert!(reason.is_none(), "{body}: {reason:?}"),
+            }
+        }
     }
 }

@@ -10,6 +10,8 @@ use crate::memfs::split_frontmatter;
 use super::completion_repair::Run;
 
 const FACTS_DIR: &str = "notes/facts/";
+/// Notes no run may delete or move, in lower case.
+pub const NEVER_DELETED: [&str; 2] = ["system/agreements.md", "system/boundaries.md"];
 
 /// Regular files and symlinks. Anything else, or an absent side, has no text.
 fn is_blob_mode(mode: &str) -> bool {
@@ -18,7 +20,7 @@ fn is_blob_mode(mode: &str) -> bool {
 
 /// Existing notes a run may not change the way it did, with the reason (#16207). The child's own
 /// guard refuses these changes first; this holds for every other way they can reach the branch.
-/// A dream may archive facts and empty a note; a reflection may not.
+/// A dream may archive facts; a reflection may not. Neither may empty a note.
 pub fn find_protected_notes(
     exec: &dyn GitExec,
     dir: &Path,
@@ -52,14 +54,22 @@ pub fn find_protected_notes(
         else {
             continue;
         };
-        if !dream && path.starts_with(FACTS_DIR) {
+        let lowercase = path.to_ascii_lowercase();
+        if !dream && lowercase.starts_with(FACTS_DIR) {
             found.insert(
                 path.to_string(),
                 format!("only the facts writer and dreams change {FACTS_DIR}"),
             );
             continue;
         }
-        if !is_blob_mode(old_mode) || !path.ends_with(".md") {
+        if !is_blob_mode(old_mode) || !lowercase.ends_with(".md") {
+            continue;
+        }
+        if !is_blob_mode(new_mode) && NEVER_DELETED.contains(&lowercase.as_str()) {
+            found.insert(
+                path.to_string(),
+                "the note may not be deleted or moved".to_string(),
+            );
             continue;
         }
         let before = run.must(&["cat-file", "blob", old_id])?;

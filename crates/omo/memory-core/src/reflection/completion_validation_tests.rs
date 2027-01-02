@@ -1519,3 +1519,57 @@ fn given_a_dream_when_it_archives_facts_and_touches_a_read_only_note_then_only_t
         seed_locked
     );
 }
+
+#[test]
+fn given_a_dream_that_moved_the_boundaries_and_changed_an_upper_case_locked_note_when_validated_then_both_are_restored()
+ {
+    const BOUNDARIES: &str = "system/boundaries.md";
+    const UPPER_LOCKED: &str = "notes/LOCKED.MD";
+    let seed_boundaries = protected_note("boundary", "");
+    let seed_locked = protected_note("locked", "read_only: true\n");
+    let fixture = fixture(
+        &[
+            (BOUNDARIES, seed_boundaries.as_str()),
+            (UPPER_LOCKED, seed_locked.as_str()),
+        ],
+        "run-protected-boundaries",
+    );
+    let changed_locked = protected_note("changed", "read_only: true\n");
+    commit_changes(
+        fixture.exec.as_ref(),
+        &fixture.worktree.dir,
+        &[
+            ("notes/moved.md", seed_boundaries.as_str()),
+            (UPPER_LOCKED, changed_locked.as_str()),
+        ],
+        &[BOUNDARIES],
+        "dream",
+    );
+
+    let validation = validate_shrink(&fixture, true);
+
+    match &validation {
+        CompletionValidation::Valid {
+            changed_paths,
+            dropped,
+            ..
+        } => {
+            assert_eq!(changed_paths, &vec!["notes/moved.md".to_string()]);
+            let reasons: BTreeMap<&str, &str> = dropped
+                .iter()
+                .map(|entry| (entry.path.as_str(), entry.reason.as_str()))
+                .collect();
+            assert_eq!(reasons.len(), 2, "{reasons:?}");
+            assert!(
+                reasons[BOUNDARIES].contains("may not be deleted or moved"),
+                "{reasons:?}"
+            );
+            assert!(reasons[UPPER_LOCKED].contains("read_only"), "{reasons:?}");
+        }
+        other => panic!("expected Valid completion, got {other:?}"),
+    }
+    assert_eq!(
+        std::fs::read_to_string(fixture.worktree.dir.join(BOUNDARIES)).expect("boundaries"),
+        seed_boundaries
+    );
+}

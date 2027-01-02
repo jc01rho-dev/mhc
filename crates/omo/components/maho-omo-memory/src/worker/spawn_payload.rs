@@ -811,6 +811,8 @@ mod tests {
             first.env["COMMIT_MESSAGE_PATH"].as_str(),
             first.paths.commit_message.to_string_lossy().as_ref()
         );
+        assert_eq!(first.env["MEMORY_BASE_SHA"], worktree.base_commit_sha);
+        assert!(!first.env.contains_key("SENPI_MEMORY_DREAM"));
         assert!(!first.args.iter().any(|arg| arg == "--fork"));
         let value: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&first.paths.transcript).unwrap()).unwrap();
@@ -947,6 +949,8 @@ mod tests {
         );
         assert_eq!(args.origin.as_deref(), Some("idle"));
         assert_eq!(args.env["SENPI_MEMORY_REFLECTION"], "1");
+        assert_eq!(args.env["SENPI_MEMORY_DREAM"], "1");
+        assert_eq!(args.env["MEMORY_BASE_SHA"], worktree.base_commit_sha);
         assert_eq!(args.env["SYSTEM_TOKEN_BUDGET"], "1000");
         let audit: serde_json::Value =
             serde_json::from_slice(&std::fs::read(args.paths.audit.unwrap()).unwrap()).unwrap();

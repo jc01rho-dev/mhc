@@ -325,13 +325,12 @@ impl RpcChildHandle {
             task_id: options.task_id.clone(),
             store: options.input_store,
             send: Arc::new(move |command: &IdentifiedInput| {
-                let mut wire = command.wire();
-                if command.kind == InputCommandType::Steer {
-                    // A steer to a child that runs no turn starts one (omo fa3820adfe).
-                    wire["whenIdle"] = serde_json::json!("start");
-                }
-                write_command(send_client.as_ref(), wire, command.kind.wire())
-                    .map_err(input_write_error)
+                write_command(
+                    send_client.as_ref(),
+                    input_wire(command),
+                    command.kind.wire(),
+                )
+                .map_err(input_write_error)
             }),
             read: Some(Arc::new(move |ids: &[String]| {
                 read_stdio_admissions(read_client.as_ref(), ids)
@@ -456,12 +455,12 @@ impl RpcChildHandle {
         };
         self.input_effects
             .send_with(command, |identified| {
-                let mut wire = identified.wire();
-                if identified.kind == InputCommandType::Steer {
-                    // A steer to a child that runs no turn starts one (omo fa3820adfe).
-                    wire["whenIdle"] = serde_json::json!("start");
-                }
-                write_command(self.client.as_ref(), wire, identified.kind.wire()).map_err(|error| {
+                write_command(
+                    self.client.as_ref(),
+                    input_wire(identified),
+                    identified.kind.wire(),
+                )
+                .map_err(|error| {
                     let classified = input_write_error(error.clone());
                     *refused.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
                     classified
@@ -969,6 +968,15 @@ impl ManagedChildHandle for RpcChildHandle {
         state.aborted_by_user = true;
         self.shared.cancel_held(&mut state);
     }
+}
+
+/// The wire command of an input. A `steer` to a child that runs no turn starts one (omo fa3820adfe).
+fn input_wire(input: &IdentifiedInput) -> Value {
+    let mut wire = input.wire();
+    if wire["type"] == "steer" {
+        wire["whenIdle"] = json!("start");
+    }
+    wire
 }
 
 /// `writeCommand` + `assertOk`: the refused response's typed fields travel with the error.

@@ -446,6 +446,7 @@ fn a_plain_steer_carries_when_idle_start_and_other_inputs_keep_their_defaults() 
     handle.start_initial_prompt("first").expect("initial");
     handle.steer_turn("plain steer").expect("steer");
     handle.follow_up_turn("plain follow up").expect("follow up");
+    handle.steer_turn("/goal pause").expect("slash steer");
     let commands = client.commands.lock().expect("commands");
     let inputs: Vec<&Value> = commands
         .iter()
@@ -456,13 +457,17 @@ fn a_plain_steer_carries_when_idle_start_and_other_inputs_keep_their_defaults() 
             )
         })
         .collect();
-    assert_eq!(inputs.len(), 3, "{commands:?}");
+    assert_eq!(inputs.len(), 4, "{commands:?}");
     assert_eq!(inputs[0]["type"], "prompt");
     assert!(inputs[0].get("whenIdle").is_none());
     assert_eq!(inputs[1]["type"], "steer");
     assert_eq!(inputs[1]["whenIdle"], "start");
     assert_eq!(inputs[2]["type"], "prompt");
     assert!(inputs[2].get("whenIdle").is_none());
+    // A slash steer goes out as a prompt that steers, which has no `whenIdle`.
+    assert_eq!(inputs[3]["type"], "prompt");
+    assert_eq!(inputs[3]["streamingBehavior"], "steer");
+    assert!(inputs[3].get("whenIdle").is_none());
 }
 
 /// omo fa3820adfe: once the turn settled, its outcome stays until the new run's agent_start.
