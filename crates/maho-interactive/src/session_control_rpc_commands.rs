@@ -777,7 +777,8 @@ fn admit_input(
             && let Some(payload) = payload.as_object_mut()
         {
             payload.extend(terminal_position(session, &delivery_id));
-            // The place it took at admission: a turn may have consumed it since.
+            // As upstream, the first receipt names the place the admission gave it, since a turn may have consumed it
+            // by now; only a replay reads where it waits at that moment.
             payload.insert("queuePosition".to_owned(), result["queue_position"].clone());
         }
         if let Some(holds) = holds.as_ref().filter(|v| v.is_array()) {

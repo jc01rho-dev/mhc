@@ -37643,6 +37643,42 @@ async fn a_replaced_session_starts_its_own_record_of_typed_input() {
     session.dispose().await;
 }
 
+/// Typed input that reaches the record of a session `/new` already replaced is refused, not reported queued: nothing
+/// would save it, and the queue belongs to the next session.
+#[tokio::test]
+async fn a_replaced_sessions_record_refuses_typed_input() {
+    let session = test_session_with_manager(SessionManager::in_memory("/tmp", None, None));
+    let id = crate::pending_input_session::tui_input_id(&session.session_id());
+    let replaced = session.pending_inputs.get().expect("installed record");
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), session.new_session(None))
+            .await
+            .expect("bounded replacement")
+            .expect("new session")
+    );
+    let enqueued = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = enqueued.clone();
+    let refused = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        replaced.admit(
+            crate::pending_input_session::IdentifiedInput {
+                client_message_id: id,
+                text: "typed too late".to_owned(),
+                images: Vec::new(),
+                content: Vec::new(),
+                mode: crate::pending_input_types::PendingInputMode::FollowUp,
+            },
+            move |_| flag.store(true, std::sync::atomic::Ordering::SeqCst),
+        ),
+    )
+    .await
+    .expect("bounded admission");
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(!enqueued.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(recorded_inputs(&session).await.is_empty());
+    session.dispose().await;
+}
+
 #[tokio::test]
 async fn a_usage_hold_refuses_queued_input_with_its_code_and_empties_the_queue() {
     let (session, _provider) = spent_account_session(&[], serde_json::json!({})).await;

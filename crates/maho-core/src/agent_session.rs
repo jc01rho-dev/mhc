@@ -5990,8 +5990,8 @@ impl PendingInputsSlot {
         lock(&self.0).clone()
     }
 
-    fn set(&self, pending: Option<Arc<crate::pending_input_session::SessionPendingInputs>>) {
-        *lock(&self.0) = pending;
+    fn set(&self, pending: Arc<crate::pending_input_session::SessionPendingInputs>) {
+        *lock(&self.0) = Some(pending);
     }
 }
 
@@ -6032,12 +6032,18 @@ impl SessionJournal {
 
 #[async_trait::async_trait]
 impl crate::pending_input_journal::JournalSession for SessionJournal {
-    fn append_custom_entry(&self, custom_type: &str, data: Value) {
-        if let Some(session) = self.session() {
-            session.with_session_manager_mut(|manager| {
+    fn append_custom_entry(&self, custom_type: &str, data: Value) -> bool {
+        let Some(inner) = self.inner.upgrade() else {
+            return false;
+        };
+        // Compared under the lock that appends, so a replacement cannot land in between.
+        AgentSession { inner }.with_session_manager_mut(|manager| {
+            let attached = manager.session_id() == self.session_id;
+            if attached {
                 manager.append_custom(custom_type, Some(data));
-            });
-        }
+            }
+            attached
+        })
     }
     async fn persist_header_now(&self) -> Result<(), String> {
         match self.session() {
@@ -12905,10 +12911,15 @@ impl AgentSession {
                 .clone()
                 .filter(|id| id.starts_with(crate::pending_input_session::TUI_INPUT_ID_PREFIX))
                 .filter(|_| !input.client_ledger);
-            let (Some(client_message_id), Some(pending)) = (typed_id, session.pending_inputs.get())
-            else {
+            let Some(client_message_id) = typed_id else {
                 session.enqueue_user_input(input, None);
                 return Ok(());
+            };
+            let Some(pending) = session.pending_inputs.get() else {
+                return Err(
+                    "The session cannot save queued input yet, so this message was not queued; send it again."
+                        .to_owned(),
+                );
             };
             let identified = crate::pending_input_session::IdentifiedInput {
                 client_message_id,
@@ -19494,11 +19505,6 @@ impl AgentSession {
         // The outgoing identity as it was before the switch: an in-memory fork already reads the new one here, and a
         // replacement announcement names both so a client can match it to the session it was bound to (senpi#6505).
         let previous_file = previous.clone();
-        // What still waited in the replaced session stays in its own journal and is queued when that one reopens, so
-        // emptying the queue here records nothing.
-        self.pending_inputs.set(None);
-        self.clear_queue(false);
-        self.install_pending_inputs();
         *lock(&self.work_obligations) = Some(self.restored_work_obligations());
         *lock(&self.transcript_write_failures) = Default::default();
         // They were looked for in the replaced session's file.
@@ -26140,6 +26146,21 @@ impl AgentSession {
         if let Some(hook) = hook {
             hook();
         }
+        self.replace_pending_inputs();
+    }
+
+    /// Gives the incoming session its own queue and record of it, with nothing awaited since the files were swapped, so
+    /// a replacement that fails later still leaves a record typed input can be saved to.
+    ///
+    /// What still waited in the replaced session stays in its own journal and is queued when that one reopens, so
+    /// emptying the queue here records nothing. The retired store keeps its place until the next one takes it: typed
+    /// input it can no longer save is refused, never queued without a record.
+    fn replace_pending_inputs(&self) {
+        if let Some(replaced) = self.pending_inputs.get() {
+            replaced.retire();
+        }
+        self.clear_queue(false);
+        self.install_pending_inputs();
     }
 
     /// senpi `setBeforeSessionInvalidate`.
@@ -31133,13 +31154,18 @@ impl AgentSession {
         );
         self.agent
             .set_queued_input_port(Some(pending.queued_input_port()));
-        self.pending_inputs.set(Some(pending));
+        self.pending_inputs.set(pending);
     }
 
     /// Records a `clear_queue` of `cleared` in the pending-input journal, so a reopen never queues it again.
-    /// `clear_queue` stays synchronous; [`Self::when_queue_clear_recorded`] waits for the record.
+    /// `clear_queue` stays synchronous; [`Self::when_queue_clear_recorded`] waits for the record. A replaced
+    /// session's store is retired: what it held is still queued there, so nothing is recorded.
     fn record_queue_clear(&self, cleared: &[QueuedInput]) {
-        let Some(pending) = self.pending_inputs.get() else {
+        let Some(pending) = self
+            .pending_inputs
+            .get()
+            .filter(|pending| !pending.is_retired())
+        else {
             return;
         };
         pending.note_cleared();
