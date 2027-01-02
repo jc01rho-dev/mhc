@@ -59,6 +59,9 @@ pub enum AgentStreamError {
     /// `StreamRuleAbortError`: a stream rule cut the output off to correct it.
     #[error("{}", stream_rule_abort_message(rule))]
     StreamRuleAbort { rule: String },
+    /// `ResponseEndedError` (senpi#10148): a stream rule ended one response as a completed reply; its run goes on.
+    #[error("{}", RESPONSE_ENDED_ERROR_MESSAGE)]
+    ResponseEnded,
     #[error("{message}")]
     ProviderFailure {
         message: String,
@@ -85,6 +88,7 @@ impl AgentStreamError {
             }
             AgentStreamError::CompactionAbort => "Paused to compact the conversation".to_owned(),
             AgentStreamError::StreamRuleAbort { rule } => stream_rule_abort_message(rule),
+            AgentStreamError::ResponseEnded => RESPONSE_ENDED_ERROR_MESSAGE.to_owned(),
             AgentStreamError::TransportSilent { timeout_ms } => format!(
                 "Provider transport went silent and timed out after {timeout_ms}ms (raise transportSilenceTimeoutMs: retry.provider.transportSilenceTimeoutMs in senpi settings; 0 disables)"
             ),
@@ -181,6 +185,28 @@ impl StreamRuleAbortError {
         maho_ai::utils::abort::AbortReason::new(
             "StreamRuleAbortError",
             stream_rule_abort_message(&self.rule),
+        )
+        .with_payload(self)
+    }
+}
+
+/// The text of a reply a stream rule ended as a completed reply (senpi#10148).
+pub const RESPONSE_ENDED_ERROR_MESSAGE: &str = "The response was ended by a stream rule";
+
+/// The \`name\` a \`ResponseEndedError\` carries as an abort-signal reason.
+pub const RESPONSE_ENDED_ERROR_NAME: &str = "ResponseEndedError";
+
+/// `ResponseEndedError` (senpi#10148): ends one provider response as a completed reply; the run it belongs to
+/// goes on, unlike \`abort\`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResponseEndedError;
+
+impl ResponseEndedError {
+    /// The reason passed to the request controller when a stream rule ends the response.
+    pub fn into_abort_reason(self) -> maho_ai::utils::abort::AbortReason {
+        maho_ai::utils::abort::AbortReason::new(
+            RESPONSE_ENDED_ERROR_NAME,
+            RESPONSE_ENDED_ERROR_MESSAGE,
         )
         .with_payload(self)
     }

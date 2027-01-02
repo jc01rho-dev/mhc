@@ -14,7 +14,9 @@ use memory_core::{
         recovery_mutation::FactsMutationTransaction,
         recovery_ownership::capture_owned_facts_state,
     },
-    git::{GitCommitAuthor, GitLogOptions, GitMemoryRepo, errors::GitError},
+    git::{
+        GitCommitAuthor, GitLogOptions, GitMemoryRepo, StrandedWorktreeSwapError, errors::GitError,
+    },
 };
 use std::path::Path;
 #[derive(Debug)]
@@ -29,11 +31,32 @@ pub enum FactsApplyError {
 }
 /// Prefix that carries a secret rejection (upstream `MemorySecretError`) through string-typed apply errors.
 pub const SECRET_REJECTION_PREFIX: &str = "memory secret rejected: ";
+/// Prefix that carries a stranded worktree swap still waiting on another process through string-typed errors.
+pub const STRANDED_WAITING_PREFIX: &str =
+    "another process is still working in the memory repository: ";
 pub fn secret_rejection_reason(error: &str) -> Option<&str> {
     error.strip_prefix(SECRET_REJECTION_PREFIX)
 }
+pub fn is_stranded_waiting(error: &str) -> bool {
+    error.starts_with(STRANDED_WAITING_PREFIX)
+}
 impl FactsApplyError {
+    fn stranded_waiting(&self) -> Option<&StrandedWorktreeSwapError> {
+        let error = match self {
+            Self::Git(error) => error,
+            Self::Plan(MutationPlanError::Git(error)) => error,
+            Self::Recovery(memory_core::facts::recovery::FactsRecoveryError::Git(error)) => error,
+            _ => return None,
+        };
+        match error {
+            GitError::StrandedWorktreeSwap(stranded) if stranded.waiting => Some(stranded),
+            _ => None,
+        }
+    }
     pub fn message(&self) -> String {
+        if let Some(stranded) = self.stranded_waiting() {
+            return format!("{STRANDED_WAITING_PREFIX}{stranded}");
+        }
         match self {
             Self::Secret(reason) => format!("{SECRET_REJECTION_PREFIX}{reason}"),
             other => format!("{other:?}"),
@@ -760,5 +783,32 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(foreign).unwrap(), "user change");
         assert!(!root.path().join("ledger.json").exists());
+    }
+    #[test]
+    fn a_stranded_swap_still_waiting_on_a_process_keeps_its_marker_in_the_error_text() {
+        let stranded = memory_core::git::StrandedWorktreeSwapError::from_kept(vec![
+            memory_core::git::KeptWorktreeSwapArtifact {
+                path: ".note.md.omo-moved-1-x".into(),
+                reason: memory_core::git::KeptWorktreeSwapReason::OwnerAlive,
+                pids: vec![1],
+            },
+        ]);
+        let error =
+            FactsApplyError::Recovery(memory_core::facts::recovery::FactsRecoveryError::Git(
+                memory_core::git::errors::GitError::StrandedWorktreeSwap(stranded),
+            ));
+        let message = error.message();
+        assert!(is_stranded_waiting(&message), "{message}");
+        let manual = memory_core::git::StrandedWorktreeSwapError::from_kept(vec![
+            memory_core::git::KeptWorktreeSwapArtifact {
+                path: ".note.md.omo-moved-1-x".into(),
+                reason: memory_core::git::KeptWorktreeSwapReason::ContentNotInGit,
+                pids: vec![],
+            },
+        ]);
+        let error = FactsApplyError::Git(memory_core::git::errors::GitError::StrandedWorktreeSwap(
+            manual,
+        ));
+        assert!(!is_stranded_waiting(&error.message()));
     }
 }

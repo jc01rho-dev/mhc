@@ -14,6 +14,7 @@ pub mod memory_hook_cli;
 pub mod memory_hook_git;
 pub mod normalize;
 pub mod paths;
+pub mod quote_description;
 
 pub use expiry::{is_memory_expired, memory_expires_at_ms};
 pub use frontmatter::{
@@ -59,3 +60,4 @@ pub use paths::{
     MemoryPathError, ValidateMemoryPathOptions, is_memory_content_path, validate_memory_path,
     validate_repository_path, validate_repository_path_with_field,
 };
+pub use quote_description::quote_unsafe_description;

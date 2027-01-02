@@ -144,11 +144,72 @@ impl CommandResponse {
     }
 }
 
-/// Keep a stored field on one line without collapsing indentation in formatted rows.
+const DROPPED: &str = "\u{200b}";
+const BLANK: &str = "\u{2060}";
+
+fn strip_colour_code(piece: &str) -> &str {
+    let Some(rest) = piece.strip_prefix('[') else {
+        return piece;
+    };
+    let mut end = None;
+    for (index, ch) in rest.char_indices() {
+        if ch == 'm' {
+            end = Some(index + 1);
+            break;
+        }
+        if !(ch.is_ascii_digit() || ch == ';' || ch == ':') {
+            break;
+        }
+    }
+    end.map_or(piece, |length| &piece[1 + length..])
+}
+
+fn plain_part(part: &str) -> String {
+    let mut pieces = part.split('\u{1b}');
+    let mut joined = String::from(pieces.next().unwrap_or_default());
+    for piece in pieces {
+        joined.push_str(DROPPED);
+        joined.push_str(strip_colour_code(piece));
+    }
+    memory_core::display_text::strip_display_controls(&joined, DROPPED)
+}
+
+/// Mask secrets while display-dropped controls and odd blanks stand as format characters, so
+/// neither can split a secret unseen; tabs and line breaks stay white space.
+pub fn plain_text(text: &str) -> String {
+    let mut marked = String::new();
+    let mut current = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' if chars.peek() == Some(&'\n') => {
+                marked.push_str(&plain_part(&current));
+                current.clear();
+                marked.push('\n');
+                chars.next();
+            }
+            '\t' | '\n' => {
+                marked.push_str(&plain_part(&current));
+                current.clear();
+                marked.push(ch);
+            }
+            '\u{000b}' | '\u{000c}' | '\r' => {
+                marked.push_str(&plain_part(&current));
+                current.clear();
+                marked.push_str(BLANK);
+            }
+            _ => current.push(ch),
+        }
+    }
+    marked.push_str(&plain_part(&current));
+    memory_core::sync::redact::redact_secret_like_material(&marked)
+        .replace(DROPPED, "")
+        .replace(BLANK, " ")
+}
+
+/// A stored field as plain text on one line.
 pub fn display_line(line: &str) -> String {
-    memory_core::display_text::strip_display_controls(
-        &senpi_task::renderer_text::strip_terminal_controls(line),
-    )
+    plain_text(line).replace(['\t', '\n'], " ")
 }
 
 /// Notify (when a UI is present) and return the same text for headless consumers.
@@ -157,16 +218,9 @@ pub fn respond(
     text: impl Into<String>,
     level: NotifyLevel,
 ) -> CommandResponse {
-    let text = memory_core::sync::redact::redact_secret_like_material(
-        &text
-            .into()
-            .split('\n')
-            .map(display_line)
-            .collect::<Vec<_>>()
-            .join("\n"),
-    );
-    ctx.ui.notify(&text, level);
-    CommandResponse { text, level }
+    let safe = plain_text(&text.into());
+    ctx.ui.notify(&safe, level);
+    CommandResponse { text: safe, level }
 }
 
 /// Build the command context slice from the live extension context.
@@ -373,6 +427,10 @@ impl MemoryCommandDeps {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "types_tests.rs"]
+mod tests;
 
 pub fn default_is_process_alive(pid: u32) -> bool {
     #[cfg(unix)]

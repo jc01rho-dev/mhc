@@ -4638,6 +4638,62 @@ async fn a_refused_command_is_rejected_instead_of_queued_while_streaming() {
     assert_eq!(native_queued_texts(&session), ["/agreement"]);
 }
 
+/// senpi#9594: `expandPromptTemplates: false` queues a registered command as text instead of refusing it.
+#[tokio::test]
+async fn steer_as_text_queues_a_registered_command_without_refusing_it() {
+    let session = test_session();
+    let factory = maho_ext_host::loader::NativeAsyncExtensionFactory {
+        path: "steer-as-text".into(),
+        source_info: empty_source_info(),
+        factory: Arc::new(move |api| {
+            api.register_command(
+                "note",
+                Some("record a note".into()),
+                None,
+                Arc::new(|_, _| Box::pin(async { Ok(()) })),
+            );
+            Box::pin(async { Ok(()) })
+        }),
+    };
+    let runner = ExtensionRunner::from_async_factories(
+        vec![factory],
+        test_extension_context(&session),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    session.set_extension_runner(runner).await;
+
+    let refused = session
+        .follow_up(
+            "/note hi",
+            None,
+            QueuedInputOptions {
+                from_prompt: true,
+                submitted_text: Some("/note hi".to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("a registered command cannot be queued by default");
+    assert!(refused.contains("cannot be queued"));
+
+    session
+        .follow_up(
+            "/note hi",
+            None,
+            QueuedInputOptions {
+                from_prompt: true,
+                submitted_text: Some("/note hi".to_owned()),
+                expand_prompt_templates: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("expandPromptTemplates: false queues the message as text");
+    assert_eq!(native_queued_texts(&session), ["/note hi"]);
+}
+
 /// A direct `steer()`/`follow_up()` caller sends text rather than a prompt the session may refuse.
 #[tokio::test]
 async fn a_direct_steer_caller_is_never_refused() {
@@ -22345,6 +22401,252 @@ async fn prompt_retries_transient_failure_and_preserves_durable_history() {
     )));
 }
 
+// senpi#9994: an extension writing its state when a turn ends leaves the failed answer in the
+// active branch, so the retry kept it in the context. The state stays; the failed part goes.
+#[tokio::test]
+async fn a_failed_answer_is_retired_behind_extension_state_that_stays_on_the_branch() {
+    let session = retry_session(
+        vec![
+            maho_ai::providers::faux::faux_assistant_message(
+                "",
+                maho_ai::providers::faux::FauxAssistantMessageOptions {
+                    stop_reason: Some(StopReason::Error),
+                    error_message: Some("overloaded_error".to_owned()),
+                    ..Default::default()
+                },
+            ),
+            maho_ai::providers::faux::faux_assistant_message("recovered", Default::default()),
+        ],
+        2,
+    );
+    let once = Arc::new(AtomicBool::new(false));
+    let writer = session.clone();
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if matches!(event, AgentSessionEvent::AutoRetryStart { .. })
+            && !once.swap(true, Ordering::SeqCst)
+        {
+            // An extension's state written at the end of the failed turn.
+            writer.with_session_manager_mut(|manager| {
+                manager.append_custom_marked("extension-state", Some(json!({"step": 1})), false)
+            });
+        }
+    }));
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.prompt("input", Default::default()),
+    )
+    .await
+    .expect("bounded prompt")
+    .expect("prompt");
+    assert_eq!(
+        session.get_last_assistant_text().as_deref(),
+        Some("recovered")
+    );
+    let context = session.with_session_manager(|manager| manager.current_context().messages);
+    assert!(
+        context.iter().all(|message| {
+            message.get("role").and_then(serde_json::Value::as_str) != Some("assistant")
+                || message
+                    .get("stopReason")
+                    .and_then(serde_json::Value::as_str)
+                    != Some("error")
+        }),
+        "the failed answer is not in the conversation: {context:?}"
+    );
+    assert!(context.iter().any(|message| {
+        message.get("role").and_then(serde_json::Value::as_str) == Some("assistant")
+            && message
+                .get("stopReason")
+                .and_then(serde_json::Value::as_str)
+                == Some("stop")
+    }));
+    let branch = session.with_session_manager(|manager| manager.current_branch());
+    let states: Vec<_> = branch
+        .iter()
+        .filter(|entry| {
+            entry.get("type").and_then(serde_json::Value::as_str) == Some("custom")
+                && entry.get("customType").and_then(serde_json::Value::as_str)
+                    == Some("extension-state")
+        })
+        .collect();
+    assert_eq!(states.len(), 1, "the extension state stays on the branch");
+    assert_eq!(states[0]["data"]["step"], 1);
+}
+
+// senpi#9994: the failed answer is retired only while it is the branch's last conversation entry.
+// A message that follows it keeps the failed answer on the branch, so the runtime transcript keeps
+// it too: retiring it there alone would split memory from the persisted session.
+#[tokio::test]
+async fn a_failed_answer_followed_by_a_later_message_is_retired_nowhere() {
+    let failed = maho_ai::providers::faux::faux_assistant_message(
+        "",
+        maho_ai::providers::faux::FauxAssistantMessageOptions {
+            stop_reason: Some(StopReason::Error),
+            error_message: Some("overloaded_error".to_owned()),
+            ..Default::default()
+        },
+    );
+    let session = retry_session(vec![], 0);
+    let failed_json = serde_json::to_value(&failed).expect("failed JSON");
+    session.with_session_manager_mut(|manager| {
+        manager.append_message(json!({"role": "user", "content": "input", "timestamp": 0}));
+        manager.append_message(failed_json.clone());
+        manager.append_message(json!({"role": "user", "content": "later", "timestamp": 1}));
+    });
+    // The runtime transcript still ends on the failed answer, so the branch's later message is what
+    // refuses the retirement.
+    session.agent.set_messages(vec![
+        make_user_message("input", None, None, None),
+        AgentMessage::from(maho_ai::types::Message::Assistant(std::sync::Arc::new(
+            failed.clone(),
+        ))),
+    ]);
+    let revision = session.message_revision();
+    session
+        .retire_failed_retry_assistant(&failed)
+        .expect("a refused retirement is not an error");
+    assert_eq!(
+        session.message_revision(),
+        revision,
+        "a refused retirement revises nothing"
+    );
+    assert!(
+        session.state().retired_failure_generation.is_none(),
+        "a refused retirement retires no failure generation"
+    );
+    assert!(
+        session
+            .messages()
+            .iter()
+            .any(|message| message.as_assistant() == Some(&failed)),
+        "the runtime transcript keeps the failed answer"
+    );
+    let branch = session.with_session_manager(|manager| manager.current_branch());
+    assert_eq!(branch.len(), 3, "the branch is untouched: {branch:?}");
+    assert!(
+        branch
+            .iter()
+            .any(|entry| entry.get("message") == Some(&failed_json))
+    );
+}
+
+// A newer runtime message that is not persisted yet keeps the failed answer in memory too, even
+// when the branch would allow the retirement: neither side moves alone.
+#[tokio::test]
+async fn a_failed_answer_with_a_newer_runtime_message_is_retired_nowhere() {
+    let failed = maho_ai::providers::faux::faux_assistant_message(
+        "",
+        maho_ai::providers::faux::FauxAssistantMessageOptions {
+            stop_reason: Some(StopReason::Error),
+            error_message: Some("overloaded_error".to_owned()),
+            ..Default::default()
+        },
+    );
+    let session = retry_session(vec![], 0);
+    let failed_json = serde_json::to_value(&failed).expect("failed JSON");
+    session.with_session_manager_mut(|manager| {
+        manager.append_message(json!({"role": "user", "content": "input", "timestamp": 0}));
+        manager.append_message(failed_json.clone());
+        manager.append_custom_marked("extension-state", Some(json!({"step": 1})), false);
+    });
+    session.agent.set_messages(vec![
+        make_user_message("input", None, None, None),
+        AgentMessage::from(maho_ai::types::Message::Assistant(std::sync::Arc::new(
+            failed.clone(),
+        ))),
+        make_user_message("later", None, None, None),
+    ]);
+    let revision = session.message_revision();
+    session
+        .retire_failed_retry_assistant(&failed)
+        .expect("a refused retirement is not an error");
+    assert_eq!(
+        session.message_revision(),
+        revision,
+        "the runtime tail guard revises nothing"
+    );
+    assert!(
+        session
+            .messages()
+            .iter()
+            .any(|message| message.as_assistant() == Some(&failed)),
+        "the runtime transcript keeps the failed answer"
+    );
+    let branch = session.with_session_manager(|manager| manager.current_branch());
+    assert_eq!(branch.len(), 3, "the branch is untouched: {branch:?}");
+    assert!(
+        branch
+            .iter()
+            .any(|entry| entry["customType"] == "extension-state"),
+        "the extension state stays on the branch"
+    );
+}
+
+// senpi#9994: a summary call's usage row is no conversation, so the failed answer in front of it
+// is still retired while the usage row stays in the transcript.
+#[tokio::test]
+async fn a_failed_answer_is_retired_behind_a_summary_usage_row() {
+    let failed = maho_ai::providers::faux::faux_assistant_message(
+        "",
+        maho_ai::providers::faux::FauxAssistantMessageOptions {
+            stop_reason: Some(StopReason::Error),
+            error_message: Some("overloaded_error".to_owned()),
+            ..Default::default()
+        },
+    );
+    let session = retry_session(vec![], 0);
+    let failed_json = serde_json::to_value(&failed).expect("failed JSON");
+    let input_id = session.with_session_manager_mut(|manager| {
+        let input =
+            manager.append_message(json!({"role": "user", "content": "input", "timestamp": 0}));
+        manager.append_message(failed_json.clone());
+        let leaf = manager.leaf_id().expect("leaf").to_owned();
+        manager.append_entry_raw(json!({
+            "type": "usage",
+            "id": "summary-usage",
+            "parentId": leaf,
+            "timestamp": "2026-01-01T00:00:00.000Z",
+            "usage": {"input": 10, "output": 5, "cacheRead": 0, "cacheWrite": 0,
+                "totalTokens": 15,
+                "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0}}
+        }));
+        input["id"].as_str().expect("input id").to_owned()
+    });
+    session.agent.set_messages(vec![
+        make_user_message("input", None, None, None),
+        AgentMessage::from(maho_ai::types::Message::Assistant(std::sync::Arc::new(
+            failed.clone(),
+        ))),
+    ]);
+    session
+        .retire_failed_retry_assistant(&failed)
+        .expect("a trailing usage row does not refuse the retirement");
+    assert!(
+        !session
+            .messages()
+            .iter()
+            .any(|message| message.as_assistant() == Some(&failed)),
+        "the runtime transcript drops the failed answer"
+    );
+    let branch = session.with_session_manager(|manager| manager.current_branch());
+    assert_eq!(
+        branch.len(),
+        1,
+        "the branch ends on the user input: {branch:?}"
+    );
+    assert_eq!(
+        session.with_session_manager(|manager| manager.leaf_id().map(str::to_owned)),
+        Some(input_id)
+    );
+    assert!(
+        session
+            .with_session_manager(|manager| manager.entries())
+            .iter()
+            .any(|entry| entry["type"] == "usage" && entry["id"] == "summary-usage"),
+        "the usage row stays in the recorded transcript"
+    );
+}
+
 #[tokio::test]
 async fn rate_limit_body_hint_drives_tier_delay_without_marker() {
     let session = retry_session(
@@ -24110,6 +24412,7 @@ fn a_typed_assistant_stream_keeps_one_recovery_carrier() {
                 reason: maho_ai::types::DoneReason::Stop,
                 message: partial,
             },
+            response_id: None,
         })
         .expect("update carries the start carrier");
     let end = session
@@ -26862,6 +27165,7 @@ async fn fallback_reduction_retains_selected_branch_not_abandoned_tail() {
                 live_context_tokens: measured,
                 token_scale: None,
             },
+            true,
         )
         .expect("fallback reduction");
     session
@@ -26971,6 +27275,7 @@ async fn fallback_reduction_cuts_at_the_earliest_user_turn_when_the_oldest_turn_
                 live_context_tokens: measured,
                 token_scale: None,
             },
+            true,
         )
         .expect("fallback reduction")
         .live_context_tokens;
@@ -27025,6 +27330,7 @@ async fn fallback_reduction_refuses_a_slice_that_keeps_only_the_failed_request()
                 live_context_tokens: measured,
                 token_scale: None,
             },
+            true,
         )
         .expect("a refused reduction is not an error")
         .live_context_tokens;
@@ -27035,6 +27341,336 @@ async fn fallback_reduction_refuses_a_slice_that_keeps_only_the_failed_request()
             .with_session_manager(|manager| manager.entries())
             .iter()
             .any(|entry| entry["type"] == "compaction")
+    );
+}
+
+#[tokio::test]
+async fn switch_reduction_names_the_target_and_a_restore_names_the_restore() {
+    let turns = || {
+        vec![
+            reply_message("stop", 2),
+            json!({"role":"user","content":estimated_tokens_text(40),"timestamp":3}),
+            reply_message("stop", 4),
+        ]
+    };
+    let (session, rung, _) = oversized_oldest_turn_session(turns());
+    let switched = Arc::new(Mutex::new(Vec::<String>::new()));
+    let observed = switched.clone();
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if let AgentSessionEvent::ResumeContextReduced { notice, .. } = event {
+            lock(&observed).push(notice.clone());
+        }
+    }));
+    let measured = session_context_tokens(&session);
+    session
+        .reduce_for_switch_target(
+            &rung,
+            crate::agent_session::SwitchFitCharge {
+                downswitch: true,
+                live_context_tokens: measured,
+                token_scale: None,
+            },
+            true,
+        )
+        .expect("switch reduction");
+    let notices = lock(&switched).clone();
+    assert_eq!(
+        notices.len(),
+        1,
+        "the switch reduction was announced: {notices:?}"
+    );
+    assert!(
+        notices[0].starts_with(&format!("Switching to {}:", rung.id)),
+        "{notices:?}"
+    );
+    assert!(!notices[0].contains("Restored context"), "{notices:?}");
+
+    let (restored_session, restored_rung, _) = oversized_oldest_turn_session(turns());
+    let restored = Arc::new(Mutex::new(Vec::<String>::new()));
+    let observed = restored.clone();
+    let _subscription = restored_session.subscribe(Arc::new(move |event| {
+        if let AgentSessionEvent::ResumeContextReduced { notice, .. } = event {
+            lock(&observed).push(notice.clone());
+        }
+    }));
+    let restored_measured = session_context_tokens(&restored_session);
+    restored_session
+        .reduce_for_switch_target(
+            &restored_rung,
+            crate::agent_session::SwitchFitCharge {
+                downswitch: true,
+                live_context_tokens: restored_measured,
+                token_scale: None,
+            },
+            false,
+        )
+        .expect("restore reduction");
+    let notices = lock(&restored).clone();
+    assert_eq!(
+        notices.len(),
+        1,
+        "the restore reduction was announced: {notices:?}"
+    );
+    assert!(notices[0].starts_with("Restored context of"), "{notices:?}");
+}
+
+/// Twenty Korean turns: the estimate counts each at about 1500 tokens while the cut counts it at
+/// about 3500, and a provider that charges five times the estimate reports about 7500 tokens for it.
+fn korean_transcript_session(turns: usize) -> (AgentSession, Model) {
+    let session = test_session_with_stream_function(false);
+    let mut primary = test_model();
+    primary.context_window = 1_000_000;
+    session.agent.set_model(primary);
+    let mut rung = test_model();
+    rung.id = "fallback-small".to_owned();
+    rung.context_window = 70_000;
+    session.with_session_manager_mut(|manager| {
+        for turn in 0..turns {
+            manager.append_message(json!({
+                "role": "user",
+                "content": format!("{turn} {}", "작업 기록 ".repeat(1_000)),
+                "timestamp": (turn * 2) as i64
+            }));
+            manager.append_message(reply_message("stop", (turn * 2 + 1) as i64));
+        }
+    });
+    session.rebuild_session_context().expect("context");
+    (session, rung)
+}
+
+#[tokio::test]
+async fn a_reported_scale_slices_a_korean_transcript_to_its_charged_budget() {
+    let (reported, rung) = korean_transcript_session(20);
+    let measured = session_context_tokens(&reported);
+    let reduced = reported
+        .reduce_for_switch_target(
+            &rung,
+            crate::agent_session::SwitchFitCharge {
+                downswitch: true,
+                live_context_tokens: measured,
+                token_scale: Some(5.0),
+            },
+            true,
+        )
+        .expect("reported-scale reduction");
+    assert!(
+        reduced.live_context_tokens < measured,
+        "the slice reduced the context"
+    );
+    let kept_reported = reported
+        .messages()
+        .iter()
+        .filter(|message| message.role() == "user")
+        .count();
+    assert_eq!(
+        kept_reported, 3,
+        "the charged budget keeps the pinned brief and two Korean turns"
+    );
+
+    let (unreported, rung) = korean_transcript_session(20);
+    let measured = session_context_tokens(&unreported);
+    let reduced = unreported
+        .reduce_for_switch_target(
+            &rung,
+            crate::agent_session::SwitchFitCharge {
+                downswitch: true,
+                live_context_tokens: measured,
+                token_scale: None,
+            },
+            true,
+        )
+        .expect("unreported-scale reduction");
+    assert!(
+        reduced.live_context_tokens < measured,
+        "the slice reduced the context"
+    );
+    let kept_unreported = unreported
+        .messages()
+        .iter()
+        .filter(|message| message.role() == "user")
+        .count();
+    assert_eq!(
+        kept_unreported, 9,
+        "without a reported scale the budget plan stands (the pinned brief plus eight turns)"
+    );
+    assert!(
+        kept_reported < kept_unreported,
+        "a reported scale fits the charged budget, not the guess"
+    );
+}
+
+// senpi#3447/#9737: a held switch admitted without a provider-reported usage stores no scale, so
+// its fallback reduction does not open the search above the budget on a default 1.0.
+#[tokio::test]
+async fn an_unreported_held_switch_does_not_open_the_scale_search() {
+    let session = keyed_test_session();
+    let mut primary = test_model();
+    primary.context_window = 1_000_000;
+    session.agent.set_model(primary);
+    session.with_session_manager_mut(|manager| {
+        for turn in 0..20 {
+            manager.append_message(json!({
+                "role": "user",
+                "content": format!("{turn} {}", "작업 기록 ".repeat(1_000)),
+                "timestamp": (turn * 2) as i64
+            }));
+            manager.append_message(reply_message("stop", (turn * 2 + 1) as i64));
+        }
+    });
+    session.rebuild_session_context().expect("context");
+    let mut target = test_model();
+    target.id = "small".to_owned();
+    target.context_window = 70_000;
+    session
+        .set_model(target.clone())
+        .await
+        .expect("held switch");
+    let pending = session.pending_model_switch().expect("pending");
+    assert_eq!(pending.model.id, "small");
+    assert!(
+        pending.switch_token_scale.is_none(),
+        "no provider usage reported a scale"
+    );
+    let measured = session_context_tokens(&session);
+    session
+        .reduce_for_switch_target(
+            &target,
+            crate::agent_session::SwitchFitCharge {
+                downswitch: true,
+                live_context_tokens: measured,
+                token_scale: pending.switch_token_scale,
+            },
+            true,
+        )
+        .expect("switch reduction");
+    let kept = session
+        .messages()
+        .iter()
+        .filter(|message| message.role() == "user")
+        .count();
+    assert_eq!(
+        kept, 9,
+        "the unreported budget plan stands instead of searching above it"
+    );
+}
+
+// senpi#9737: a dense transcript on a roomy model held on a switch to a smaller one must be
+// summarized against the target's keep budget in the cut's own unit; in the reported unit the
+// whole transcript looks too small to compact and the switch strands.
+#[tokio::test]
+async fn a_dense_transcript_held_switch_summarizes_in_the_cuts_unit() {
+    use maho_ai::providers::faux::{
+        FauxModelDefinition, RegisterFauxProviderOptions, faux_assistant_message, faux_provider,
+    };
+    let provider = faux_provider(RegisterFauxProviderOptions {
+        tokens_per_second: Some(0.0),
+        models: Some(vec![
+            FauxModelDefinition {
+                id: "roomy".to_owned(),
+                context_window: Some(1_000_000),
+                max_tokens: Some(32_000),
+                ..Default::default()
+            },
+            FauxModelDefinition {
+                id: "small".to_owned(),
+                context_window: Some(155_000),
+                max_tokens: Some(65_536),
+                ..Default::default()
+            },
+        ]),
+        ..Default::default()
+    })
+    .expect("valid faux provider");
+    provider.set_responses(vec![
+        faux_assistant_message("summary of the earlier work", Default::default()).into(),
+        faux_assistant_message("answered", Default::default()).into(),
+    ]);
+    let session = test_session_with_stream_function(false);
+    route_agent_stream_to_model_runtime(&session);
+    let mut runtime = session.model_runtime().clone();
+    runtime.register_native_provider(provider.provider.clone());
+    runtime
+        .register_provider(
+            "faux",
+            crate::provider_composer::ProviderConfigInput {
+                config: crate::model_config_schema::ModelsJsonProvider {
+                    api_key: Some("faux-test".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .expect("faux auth");
+    let roomy = provider.get_model(Some("roomy")).expect("roomy model");
+    session.agent.set_model(roomy.clone());
+    const TURNS: usize = 12;
+    const REPORTED_TOKENS: u64 = 78_771;
+    let dense = "{\"a\":1},".repeat(750);
+    for turn in 0..TURNS {
+        let input = (REPORTED_TOKENS * (turn as u64 + 1)) / TURNS as u64 - 100;
+        let mut answer = faux_assistant_message(format!("answer {turn}"), Default::default());
+        answer.api = roomy.api.clone();
+        answer.provider = roomy.provider.clone();
+        answer.model = roomy.id.clone();
+        answer.usage.input = input;
+        answer.usage.output = 100;
+        answer.usage.total_tokens = input + 100;
+        session.with_session_manager_mut(|manager| {
+            manager.append_message(json!({
+                "role": "user",
+                "content": [{"type": "text", "text": format!("question {turn} {dense}")}],
+                "timestamp": (turn * 2) as i64
+            }));
+            manager.append_message(serde_json::to_value(&answer).expect("assistant answer"));
+        });
+    }
+    session.rebuild_session_context().expect("context");
+    let small = provider.get_model(Some("small")).expect("small model");
+    session.set_model(small).await.expect("held switch");
+    assert_eq!(
+        session.pending_model_switch().expect("pending").model.id,
+        "small"
+    );
+    let reduced = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed = reduced.clone();
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if matches!(event, AgentSessionEvent::ResumeContextReduced { .. }) {
+            observed.fetch_add(1, Ordering::SeqCst);
+        }
+    }));
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        session.prompt("continue", Default::default()),
+    )
+    .await
+    .expect("bounded held-switch turn")
+    .expect("held-switch turn");
+    assert_eq!(session.model().id, "small", "the held switch landed");
+    assert!(session.pending_model_switch().is_none());
+    assert_eq!(
+        reduced.load(Ordering::SeqCst),
+        0,
+        "the transcript was summarized, not cut"
+    );
+    let compactions: Vec<_> = session
+        .with_session_manager(|manager| manager.entries())
+        .into_iter()
+        .filter(|entry| entry["type"] == "compaction")
+        .collect();
+    assert_eq!(
+        compactions.len(),
+        1,
+        "one summary compaction: {compactions:?}"
+    );
+    assert!(
+        compactions[0]["summary"]
+            .as_str()
+            .is_some_and(|summary| summary.contains("summary of the earlier work")),
+        "the summary came from the held target's compaction"
+    );
+    assert_eq!(
+        session.get_last_assistant_text().as_deref(),
+        Some("answered")
     );
 }
 
@@ -41490,4 +42126,202 @@ async fn another_sessions_prompt_preparation_does_not_bypass_this_sessions_admis
             .iter()
             .all(|entry| entry["type"] != "compaction")
     );
+}
+
+/// senpi#10148: `ctx.end_response()` ends the streamed reply from its `message_update` handler;
+/// other events, a spawned task and a nested non-`AgentEvent` hook answer `false`.
+#[tokio::test]
+async fn extension_end_response_ends_the_streamed_reply_from_message_update() {
+    use maho_ai::types::{AssistantMessageEvent, ContentBlock, StopReason};
+    use maho_ext_api::{EventKind, EventResult};
+    let session = retry_session(Vec::new(), 0);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let call_count = calls.clone();
+    session.agent.set_stream_function(Arc::new(move |_, _, _| {
+        let stream = maho_ai::utils::event_stream::create_assistant_message_event_stream();
+        if call_count.fetch_add(1, Ordering::SeqCst) > 0 {
+            stream.push(AssistantMessageEvent::Done {
+                reason: maho_ai::types::DoneReason::Stop,
+                message: maho_ai::providers::faux::faux_assistant_message(
+                    "second answer",
+                    Default::default(),
+                ),
+            });
+            return stream;
+        }
+        let mut partial = maho_ai::providers::faux::faux_assistant_message("", Default::default());
+        partial.stop_reason = StopReason::Pending;
+        stream.push(AssistantMessageEvent::Start {
+            partial: partial.clone(),
+        });
+        if let Some(ContentBlock::Text(text)) = partial.content.first_mut() {
+            text.text = "answer".into();
+        }
+        stream.push(AssistantMessageEvent::TextDelta {
+            content_index: 0,
+            delta: "answer".into(),
+            partial: partial.clone(),
+        });
+        if let Some(ContentBlock::Text(text)) = partial.content.first_mut() {
+            text.text = "answer leak".into();
+        }
+        stream.push(AssistantMessageEvent::TextDelta {
+            content_index: 0,
+            delta: " leak".into(),
+            partial: partial.clone(),
+        });
+        stream.push(AssistantMessageEvent::Done {
+            reason: maho_ai::types::DoneReason::Stop,
+            message: maho_ai::providers::faux::faux_assistant_message(
+                "answer leak",
+                Default::default(),
+            ),
+        });
+        stream
+    }));
+    let agent = session.agent.clone();
+    type SeenResponseEnd = (&'static str, bool);
+    let results: Arc<Mutex<Vec<SeenResponseEnd>>> = Arc::new(Mutex::new(Vec::new()));
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:end-response>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    let seen = results.clone();
+    extension.handlers.insert(
+        EventKind::MessageStart,
+        vec![Arc::new(move |_, ctx| {
+            let seen = seen.clone();
+            let ctx = ctx.clone();
+            Box::pin(async move {
+                let ended = ctx.end_response().expect("end_response");
+                seen.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(("message_start", ended));
+                Ok(EventResult::None)
+            })
+        })],
+    );
+    let seen = results.clone();
+    let update_agent = agent.clone();
+    extension.handlers.insert(
+        EventKind::MessageUpdate,
+        vec![Arc::new(move |_, ctx| {
+            let seen = seen.clone();
+            let ctx = ctx.clone();
+            let update_agent = update_agent.clone();
+            Box::pin(async move {
+                let spawned_ctx = ctx.clone();
+                let spawned = tokio::spawn(async move { spawned_ctx.end_response() })
+                    .await
+                    .expect("spawned end_response")
+                    .expect("end_response");
+                seen.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(("spawned", spawned));
+                ctx.check_reload_veto().await.expect("reload veto");
+                let ended = ctx.end_response().expect("end_response");
+                if ended {
+                    update_agent.follow_up(AgentMessage::Llm(maho_ai::types::Message::User(
+                        maho_ai::types::UserMessage {
+                            client_message_id: None,
+                            client_turn_id: None,
+                            content: maho_ai::types::UserContent::Text("next".into()),
+                            timestamp: 1,
+                            details: None,
+                            prompt_cache_breakpoint: None,
+                        },
+                    )));
+                }
+                seen.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(("message_update", ended));
+                Ok(EventResult::None)
+            })
+        })],
+    );
+    let seen = results.clone();
+    extension.handlers.insert(
+        EventKind::SessionBeforeReload,
+        vec![Arc::new(move |_, ctx| {
+            let seen = seen.clone();
+            let ctx = ctx.clone();
+            Box::pin(async move {
+                let ended = ctx.end_response().expect("end_response");
+                seen.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(("nested_reload_veto", ended));
+                Ok(EventResult::None)
+            })
+        })],
+    );
+    let seen = results.clone();
+    extension.handlers.insert(
+        EventKind::AgentEnd,
+        vec![Arc::new(move |_, ctx| {
+            let seen = seen.clone();
+            let ctx = ctx.clone();
+            Box::pin(async move {
+                let ended = ctx.end_response().expect("end_response");
+                seen.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(("agent_end", ended));
+                Ok(EventResult::None)
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    session
+        .prompt(
+            "hello",
+            PromptOptions {
+                session_title_prompt: Some(SessionTitlePrompt::Disabled),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("prompt");
+    let results = results
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let ended = |label: &str| {
+        results
+            .iter()
+            .find(|(name, _)| *name == label)
+            .map(|(_, ended)| *ended)
+    };
+    assert_eq!(ended("message_start"), Some(false), "{results:?}");
+    assert_eq!(ended("spawned"), Some(false), "{results:?}");
+    assert_eq!(ended("nested_reload_veto"), Some(false), "{results:?}");
+    assert_eq!(ended("message_update"), Some(true), "{results:?}");
+    assert_eq!(ended("agent_end"), Some(false), "{results:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "the follow-up runs");
+    let replies: Vec<(StopReason, String)> = session
+        .messages()
+        .iter()
+        .filter_map(AgentMessage::as_assistant)
+        .map(|message| {
+            (
+                message.stop_reason,
+                maho_ai::utils::text::content_text(&message.content, ""),
+            )
+        })
+        .collect();
+    assert_eq!(
+        replies,
+        vec![
+            (StopReason::Stop, "answer".to_owned()),
+            (StopReason::Stop, "second answer".to_owned()),
+        ],
+        "the buffered leak delta is cut and the run continues with the follow-up"
+    );
+    session.dispose().await;
 }

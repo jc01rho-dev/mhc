@@ -333,6 +333,13 @@ impl PtySession {
         self.stop_doubt.reason()
     }
 
+    /// A live view of the stop doubt, for a reader that outlives the borrow of the session
+    /// (a monitor's exit task reads it after the session settled).
+    pub fn programs_doubt_handle(&self) -> Arc<dyn Fn() -> Option<String> + Send + Sync> {
+        let doubt = Arc::clone(&self.stop_doubt);
+        Arc::new(move || doubt.reason())
+    }
+
     /// Records a stop's doubt by hand, for the callers' reporting tests.
     #[doc(hidden)]
     pub fn doubt_stop_for_test(&self, reason: &str) {

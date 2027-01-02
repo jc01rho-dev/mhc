@@ -48,6 +48,7 @@ fn recover_unpublished_worktree_tip(
             run_dir,
             &context.identity.id,
             kind,
+            ledger.value()["targetDoc"].as_str(),
         )?
     {
         return Ok(false);

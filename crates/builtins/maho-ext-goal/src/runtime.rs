@@ -1919,4 +1919,93 @@ mod tests {
             .unwrap();
         assert!(runtime.store_changed("s").await.unwrap().is_none());
     }
+    /// senpi#10098: a continuation whose session was closed or replaced meanwhile ends quietly.
+    #[tokio::test]
+    async fn a_continuation_of_a_closed_session_ends_quietly() {
+        use maho_ext_api::*;
+        let dir = tempfile::tempdir().unwrap();
+        let reference = GoalStoreRef {
+            base_dir: dir.path().into(),
+            thread_id: "s".into(),
+        };
+        let runtime = Arc::new(GoalRuntime::new(
+            Arc::new(move |_| reference.clone()),
+            Arc::new(|| 0.0),
+        ));
+        let mut api = ExtensionApi::new(
+            LoadedExtension::new("goal", "/tmp".into(), Default::default()),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        );
+        runtime.register_command(
+            &mut api,
+            Arc::new(move |_, _| {
+                Box::pin(async {
+                    Err::<(), _>(ExtensionFailure::new(format!(
+                        "{} retired",
+                        crate::stale_context::STALE_EXTENSION_CONTEXT_ERROR_PREFIX
+                    )))
+                })
+            }),
+        );
+        let ui = Arc::new(crate::test_context::Ui::default());
+        let mut context = crate::test_context::context();
+        context.ui = ui.clone();
+        api.registered.commands[0].handler.as_ref()("work", &context)
+            .await
+            .unwrap();
+        assert!(
+            ui.notice_types
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|kind| *kind != NotificationType::Error),
+            "{:?}",
+            ui.notices.lock().unwrap()
+        );
+    }
+    /// senpi#10098: only a stale session error ends quietly; any other continuation error is still
+    /// reported to the user as an error notice.
+    #[tokio::test]
+    async fn a_continuation_error_that_is_not_stale_is_reported() {
+        use maho_ext_api::*;
+        let dir = tempfile::tempdir().unwrap();
+        let reference = GoalStoreRef {
+            base_dir: dir.path().into(),
+            thread_id: "s".into(),
+        };
+        let runtime = Arc::new(GoalRuntime::new(
+            Arc::new(move |_| reference.clone()),
+            Arc::new(|| 0.0),
+        ));
+        let mut api = ExtensionApi::new(
+            LoadedExtension::new("goal", "/tmp".into(), Default::default()),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        );
+        runtime.register_command(
+            &mut api,
+            Arc::new(move |_, _| {
+                Box::pin(async { Err::<(), _>(ExtensionFailure::new("queue failed")) })
+            }),
+        );
+        let ui = Arc::new(crate::test_context::Ui::default());
+        let mut context = crate::test_context::context();
+        context.ui = ui.clone();
+        api.registered.commands[0].handler.as_ref()("work", &context)
+            .await
+            .unwrap();
+        let notices = ui.notices.lock().unwrap();
+        let kinds = ui.notice_types.lock().unwrap();
+        let errors: Vec<&String> = notices
+            .iter()
+            .zip(kinds.iter())
+            .filter(|(_, kind)| **kind == NotificationType::Error)
+            .map(|(message, _)| message)
+            .collect();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].as_str(), "queue failed");
+    }
 }

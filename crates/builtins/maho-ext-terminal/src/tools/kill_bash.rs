@@ -7,7 +7,7 @@ fn pid_text(pid: Option<u32>) -> String {
 
 /// kill-bash.ts `programsMayRemainText`: what the model needs to look for the programs itself; which ones they are is
 /// not known (senpi#9454).
-fn programs_may_remain_text(doubt: &ProgramsMayRemain, shell: &str) -> String {
+pub(crate) fn programs_may_remain_text(doubt: &ProgramsMayRemain, shell: &str) -> String {
     format!(
         "Programs it started may still be running: its shell (process id {}) {shell}, but senpi could not look for the programs that shell started, or could not end them ({}). The command was: {}",
         pid_text(doubt.pid),

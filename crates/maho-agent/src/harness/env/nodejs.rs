@@ -22,8 +22,9 @@ use super::super::types::{
 };
 use super::super::utils::output_capture::{OutputCapture, OutputCaptureHandlers};
 use crate::shell_lookup::{
-    SYSTEM_SHELL, configured_bash, find_system_unix_bash, find_system_windows_bash,
-    shell_behind_git_launcher,
+    RUN_COMMAND_FROM_ENV, SYSTEM_SHELL, configured_bash, find_system_unix_bash,
+    find_system_windows_bash, is_cygwin_shell, put_shell_command_env, shell_behind_git_launcher,
+    shell_invocation,
 };
 
 const MAX_TIMEOUT_MS: u64 = 2_147_483_647;
@@ -291,19 +292,11 @@ fn path_exists(path: &str) -> bool {
     std::fs::metadata(path).is_ok() || std::fs::symlink_metadata(path).is_ok()
 }
 
-/// `isLegacyWslBashPath(path)`.
+/// `isWslLauncherPath(path)`: Windows' own launcher (`System32`, `Sysnative`) or the Store WSL app
+/// execution alias (`Microsoft\WindowsApps`), which runs the same legacy entry point. Delegates to
+/// the one implementation in [`crate::shell_lookup::is_wsl_launcher`].
 pub fn is_legacy_wsl_bash_path(path: &str) -> bool {
-    let normalized = path.replace('/', "\\").to_lowercase();
-    let bytes = normalized.as_bytes();
-    if bytes.len() < 4 || bytes[1] != b':' || bytes[2] != b'\\' {
-        return false;
-    }
-    if !(bytes[0].is_ascii_alphabetic()) {
-        return false;
-    }
-    let rest = &normalized[3..];
-    let rest = rest.strip_prefix("windows\\").unwrap_or(rest);
-    rest == "system32\\bash.exe" || rest == "sysnative\\bash.exe"
+    crate::shell_lookup::is_wsl_launcher(path)
 }
 
 /// `ShellConfig`.
@@ -321,6 +314,14 @@ pub fn get_bash_shell_config(shell: &str) -> ShellConfig {
             shell: shell.to_string(),
             args: vec!["-s".to_string()],
             command_transport: Some("stdin"),
+        }
+    } else if is_cygwin_shell(shell) {
+        // Git Bash and MSYS2 parse the command line again; the command rides in the environment
+        // and is unset before it runs (senpi#9822).
+        ShellConfig {
+            shell: shell.to_string(),
+            args: vec!["-c".to_string(), RUN_COMMAND_FROM_ENV.to_string()],
+            command_transport: Some("env"),
         }
     } else {
         ShellConfig {
@@ -771,6 +772,7 @@ fn random_uuid() -> String {
 pub struct NodeExecutionEnv {
     cwd: String,
     shell_path: Option<String>,
+    shell_config_override: Option<ShellConfig>,
     shell_env: Option<std::collections::BTreeMap<String, String>>,
     active_child_pids: Arc<Mutex<Vec<u32>>>,
     create_temp_file_hook: Option<CreateTempFileHook>,
@@ -786,6 +788,7 @@ impl NodeExecutionEnv {
         Self {
             cwd: cwd.into(),
             shell_path: None,
+            shell_config_override: None,
             shell_env: None,
             active_child_pids: Arc::new(Mutex::new(Vec::new())),
             create_temp_file_hook: None,
@@ -794,6 +797,12 @@ impl NodeExecutionEnv {
 
     pub fn with_shell_path(mut self, shell_path: Option<String>) -> Self {
         self.shell_path = shell_path;
+        self
+    }
+
+    /// Use a resolved shell configuration instead of looking one up for `shell_path`.
+    pub fn with_shell_config(mut self, shell_config: Option<ShellConfig>) -> Self {
+        self.shell_config_override = shell_config;
         self
     }
 
@@ -1326,9 +1335,12 @@ impl NodeExecutionEnv {
             Some(cwd) => resolve_path(&self.cwd, &cwd),
             None => self.cwd.clone(),
         };
-        let shell_config = match get_shell_config(self.shell_path.as_deref()) {
-            Ok(shell_config) => shell_config,
-            Err(error) => return err(error),
+        let shell_config = match self.shell_config_override.clone() {
+            Some(shell_config) => shell_config,
+            None => match get_shell_config(self.shell_path.as_deref()) {
+                Ok(shell_config) => shell_config,
+                Err(error) => return err(error),
+            },
         };
         if !Path::new(&cwd).exists() {
             return err(ExecutionError::new(
@@ -1364,27 +1376,26 @@ impl NodeExecutionEnv {
             .and_then(|options| options.spill)
             .unwrap_or(false);
 
-        let command_from_stdin = shell_config.command_transport == Some("stdin");
-        let mut process = Command::new(&shell_config.shell);
-        if !command_from_stdin {
-            process.arg(&shell_config.args[0]);
-            process.arg(command);
-        } else {
-            for arg in &shell_config.args {
-                process.arg(arg);
-            }
+        let invocation =
+            shell_invocation(&shell_config.args, shell_config.command_transport, command);
+        let command_from_stdin = invocation.stdin.is_some();
+        let mut shell_env = get_shell_env(
+            self.shell_env.as_ref(),
+            options.as_ref().and_then(|options| options.env.as_ref()),
+            options
+                .as_ref()
+                .and_then(|options| options.inherit_env)
+                .unwrap_or(true),
+        );
+        if let Some((name, value)) = &invocation.env {
+            put_shell_command_env(&mut shell_env, name, value);
         }
+        let mut process = Command::new(&shell_config.shell);
+        process.args(&invocation.args);
         process
             .current_dir(&cwd)
             .env_clear()
-            .envs(get_shell_env(
-                self.shell_env.as_ref(),
-                options.as_ref().and_then(|options| options.env.as_ref()),
-                options
-                    .as_ref()
-                    .and_then(|options| options.inherit_env)
-                    .unwrap_or(true),
-            ))
+            .envs(&shell_env)
             .stdin(if command_from_stdin {
                 Stdio::piped()
             } else {
@@ -1411,8 +1422,10 @@ impl NodeExecutionEnv {
             .expect("active pids poisoned")
             .push(pid);
 
-        if command_from_stdin && let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(command.as_bytes());
+        if let Some(input) = invocation.stdin
+            && let Some(mut stdin) = child.stdin.take()
+        {
+            let _ = stdin.write_all(input.as_bytes());
         }
 
         let (chunk_tx, mut chunk_rx) =

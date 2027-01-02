@@ -1,3 +1,4 @@
+pub use maho_omo_memory::child_write_confinement;
 pub use maho_omo_memory::worker::{
     memory_run_supervisor, run_artifacts, run_sentinel, supervisor_process_identity,
     supervisor_test_signals,

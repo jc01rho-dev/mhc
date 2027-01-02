@@ -228,6 +228,7 @@ pub mod protocol_identity;
 pub mod provider_native_rendering;
 pub mod read_rpc_diagnostic;
 pub mod realtime;
+pub mod remembered_permissions;
 mod remote_origin_records;
 pub mod retire_session;
 pub mod rpc_auth_proof;

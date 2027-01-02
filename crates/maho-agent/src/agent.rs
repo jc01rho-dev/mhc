@@ -381,9 +381,18 @@ fn is_background_notice(message: &AgentMessage) -> bool {
 /// senpi `listenerTimeoutMs` default (senpi#4054).
 const DEFAULT_LISTENER_TIMEOUT_MS: u64 = 60_000;
 
+/// The next response id (senpi#10148). Process-wide, so two agents running in one task never share an id.
+static NEXT_RESPONSE_ID: AtomicU64 = AtomicU64::new(0);
+
 /// The rest of a run's events for a subscriber the run stopped waiting on.
 type RetiredQueue = tokio::sync::mpsc::UnboundedSender<(AgentEvent, AbortSignal)>;
 type RetiredListeners = Arc<Mutex<HashMap<u64, RetiredQueue>>>;
+
+/// The response being streamed and how to end it (senpi#10148).
+struct OpenResponse {
+    id: u64,
+    end: crate::internal_events::ResponseEndFn,
+}
 
 struct ActiveRun {
     completion: tokio::sync::watch::Sender<bool>,
@@ -490,6 +499,9 @@ struct AgentInner {
     steering_queue: Mutex<PendingMessageQueue>,
     follow_up_queue: Mutex<PendingMessageQueue>,
     active_run: Mutex<Option<ActiveRun>>,
+    /// The response being streamed (senpi#10148). Its id tells a late verdict about it from one about the
+    /// response after it.
+    open_response: Mutex<Option<OpenResponse>>,
     settings: Mutex<AgentSettings>,
 }
 
@@ -618,6 +630,7 @@ impl Agent {
                     options.follow_up_mode.unwrap_or(QueueMode::OneAtATime),
                 )),
                 active_run: Mutex::new(None),
+                open_response: Mutex::new(None),
                 settings: Mutex::new(settings),
             }),
         }
@@ -1028,6 +1041,22 @@ impl Agent {
         if let Some(run) = lock(&self.inner.active_run).as_ref() {
             run.abort_controller.abort(reason);
         }
+    }
+
+    /// Identifies the response being streamed, for [`Self::end_response`] (senpi#10148).
+    pub fn response_id(&self) -> Option<u64> {
+        lock(&self.inner.open_response).as_ref().map(|open| open.id)
+    }
+
+    /// Ends one streaming response as a completed reply; its run goes on, so queued input, hooks and settlement
+    /// behave as after any reply (senpi#10148). `false` when that response is over, was aborted or holds a tool
+    /// call.
+    pub fn end_response(&self, id: u64) -> bool {
+        let end = lock(&self.inner.open_response)
+            .as_ref()
+            .filter(|open| open.id == id)
+            .map(|open| Arc::clone(&open.end));
+        end.is_some_and(|end| end())
     }
 
     /// Maximum time to await each raw subscriber (senpi#4054).
@@ -1444,6 +1473,25 @@ impl Agent {
         // A run gets a progress sink only if an internal listener exists at run start.
         config.internal_progress_sink =
             crate::internal_events::internal_loop_sink(self.inner.internal_channel.as_ref());
+        {
+            // Weak: the loop config must not keep the agent alive through its own callback.
+            let agent = Arc::downgrade(&self.inner);
+            config.on_response_open = Some(Arc::new(move |end| {
+                let inner = agent.upgrade()?;
+                let mut open = lock(&inner.open_response);
+                match end {
+                    Some(end) => {
+                        let id = NEXT_RESPONSE_ID.fetch_add(1, Ordering::SeqCst) + 1;
+                        *open = Some(OpenResponse { id, end });
+                        Some(id)
+                    }
+                    None => {
+                        *open = None;
+                        None
+                    }
+                }
+            }));
+        }
         if config.internal_progress_sink.is_some() {
             let agent = self.clone();
             let run_signal = run_signal.clone();

@@ -365,6 +365,25 @@ async fn reinstall_restores_a_missing_launcher() {
     reinstall_repairs(|fx| std::fs::remove_file(launcher(fx)).expect("remove the launcher")).await;
 }
 
+/// An update killed between its two renames on Windows: the old launcher stands aside, the new one waits and
+/// there is no `mhc.exe`. Running the installer again is the recovery.
+#[tokio::test]
+async fn reinstall_recovers_from_a_launcher_swap_that_was_killed() {
+    let fx = fixture();
+    let work = scratch_dir();
+    let package = built(work.path(), "package", probe(NEW_VERSION));
+    expect_ok(&run(installer(&fx, &package)).await, "first install");
+    std::fs::rename(launcher(&fx), fx.root.join(exe(".mhc.old-killed"))).expect("old launcher");
+    std::fs::copy(
+        package.join(exe("mhc-launcher")),
+        fx.root.join(exe(".mhc.new-killed")),
+    )
+    .expect("staged launcher");
+    expect_ok(&run(installer(&fx, &package)).await, "reinstall");
+    assert_eq!(launcher_version(&fx).await, NEW_VERSION);
+    assert_eq!(pointer(&fx), (NEW_VERSION.to_owned(), None));
+}
+
 /// Another user's files in an old damaged package may be impossible to delete; the new version works without that.
 #[cfg(unix)]
 #[tokio::test]

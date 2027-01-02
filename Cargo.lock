@@ -3762,6 +3762,7 @@ dependencies = [
  "ulw-loop-core",
  "url",
  "uuid",
+ "windows-sys 0.61.2",
  "winsafe",
  "zip",
 ]

@@ -20,7 +20,7 @@ Skills are not the default. A one-off task, a fact, or a preference belongs in m
 
 ## Tools and Paths
 
-Your memory repo root is `$MEMORY_DIR`. The transcript payload to review is at `$TRANSCRIPT_PATH`. Your tools are `read`, `grep`, `find`, `ls`, `edit`, `write`, and `apply_patch`; there is no shell, so you run no git, CLI, or script. Keep every write under the memory repo and never touch `.git`. The harness commits your edits after you finish (see Phase 5).
+Your memory repo root is `$MEMORY_DIR`. The transcript payload to review is at `$TRANSCRIPT_PATH`. Your tools are `read`, `grep`, `find`, `ls`, `edit`, `write`, and `apply_patch`; there is no shell, so you run no git, CLI, or script. Keep every write under the memory repo and never touch `.git`. You can read only the memory repo and the files named here: for an absolute path of the memory repo in the transcript, read the same repository-relative path under `$MEMORY_DIR`. The harness commits your edits after you finish (see Phase 5).
 
 - Inspect transcripts with bounded reads: a small file can be read whole; for a large one use `grep` to locate the relevant part, then `read` with an offset and limit.
 - Inspect memory with concise lookups: `find`, `grep`, and targeted `read`s.
@@ -92,7 +92,7 @@ For each learning that survived Phase 2, make surgical, well-placed changes.
 
 **Archiving retired context**: use the single non-system root file `ARCHIVE.md` when content should no longer be load-bearing but may still be useful as historical context. Shrink or remove the active source, then append a concise dated entry to `ARCHIVE.md`. Delete (don't archive) content the user asked to forget, sensitive or wrong content, or junk with no future-reference value.
 
-**Discovery paths**: when adding or moving content, update `[[path]]` cross-references so related files stay connected. A `description` is one line of at most 1024 characters saying what the note is and when to read it. Keep history, changelogs, and topic lists in the body, never append them to the description.
+**Discovery paths**: when adding or moving content, update `[[path]]` cross-references so related files stay connected. A `description` is one line of at most 1024 characters saying what the note is and when to read it; put it in double quotes when it contains `: ` or ` #`. Keep history, changelogs, and topic lists in the body, never append them to the description.
 Never write or copy a `provenance:` frontmatter line; only the memory tool writes one, and the commit hook refuses a hand-written one. When you move or merge a note, leave that line out of the new file. When you edit a note whose `provenance:` line starts with `user said`, delete that line (it is a legacy header that no longer means anything) and add the trailer `Omo-Provenance-Stripped: <path>` to your commit message, one per note.
 
 

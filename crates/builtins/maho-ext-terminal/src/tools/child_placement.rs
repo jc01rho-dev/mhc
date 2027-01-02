@@ -72,6 +72,7 @@ pub enum TerminalBackgroundWake {
         id: String,
         exit: Option<PtyExit>,
         output: String,
+        programs_warning: Option<String>,
     },
 }
 
@@ -120,14 +121,24 @@ pub(crate) fn parse_background_wake(value: &Value) -> Option<TerminalBackgroundW
                 id: id.to_owned(),
                 exit,
                 output: output.to_owned(),
+                programs_warning: object
+                    .get("programsWarning")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
             })
         }
         _ => None,
     }
 }
 
-fn exit_view(exit: Option<PtyExit>, output: &str) -> TerminalExitView {
-    TerminalExitView::new(exit, output.to_owned())
+fn exit_view(
+    exit: Option<PtyExit>,
+    output: &str,
+    programs_warning: Option<String>,
+) -> TerminalExitView {
+    let mut view = TerminalExitView::new(exit, output.to_owned());
+    view.programs_warning = programs_warning;
+    view
 }
 
 fn bash_id_of(value: &Value) -> Option<&str> {
@@ -283,13 +294,18 @@ fn background_relay(ctx: &TerminalToolContext) -> (Wake, ChildExited) {
                     on_start(&id, &description, started_at_ms, auto_detached);
                 }
             }
-            TerminalBackgroundWake::BackgroundExit { id, exit, output } => {
+            TerminalBackgroundWake::BackgroundExit {
+                id,
+                exit,
+                output,
+                programs_warning,
+            } => {
                 wake_running
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .shift_remove(&id);
                 if let Some(on_exit) = &wake_ctx.on_background_exit {
-                    on_exit(&id, exit_view(exit, &output));
+                    on_exit(&id, exit_view(exit, &output, programs_warning));
                 }
             }
         }
@@ -322,6 +338,7 @@ fn background_relay(ctx: &TerminalToolContext) -> (Wake, ChildExited) {
                         &format!(
                             "The session's tool child (generation {generation}) exited, which ended this session and every process it started."
                         ),
+                        None,
                     ),
                 );
             }

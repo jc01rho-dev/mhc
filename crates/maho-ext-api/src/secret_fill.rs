@@ -777,6 +777,7 @@ impl FilledSecretScrub {
             AgentEvent::MessageUpdate {
                 message,
                 assistant_message_event,
+                ..
             } => {
                 self.scrub_message(message);
                 self.scrub_assistant_message_event(assistant_message_event);

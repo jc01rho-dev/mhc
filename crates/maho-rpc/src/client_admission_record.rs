@@ -253,6 +253,17 @@ pub fn client_input_fingerprint(command: &serde_json::Value) -> String {
             "unknownCommandAsText".into(),
             field("unknownCommandAsText").unwrap_or(serde_json::Value::Bool(false)),
         );
+    } else {
+        // senpi#9594: only when they change something, so the records of older hosts keep their fingerprints.
+        if field("expandPromptTemplates") == Some(serde_json::Value::Bool(false)) {
+            payload.insert(
+                "expandPromptTemplates".into(),
+                serde_json::Value::Bool(false),
+            );
+        }
+        if field("unknownCommandAsText") == Some(serde_json::Value::Bool(true)) {
+            payload.insert("unknownCommandAsText".into(), serde_json::Value::Bool(true));
+        }
     }
     hex::encode(Sha256::digest(
         serde_json::Value::Object(payload).to_string().as_bytes(),
@@ -309,6 +320,30 @@ mod tests {
             client_input_fingerprint(&json!({"type":"steer","message":"m"}))
         );
     }
+    #[test]
+    fn fingerprint_of_steer_covers_only_the_text_only_flags_that_change_something() {
+        let plain = client_input_fingerprint(&json!({"type":"steer","message":"m"}));
+        assert_eq!(
+            plain,
+            client_input_fingerprint(&json!({
+                "type":"steer","message":"m",
+                "expandPromptTemplates":true,"unknownCommandAsText":false
+            }))
+        );
+        assert_ne!(
+            plain,
+            client_input_fingerprint(&json!({
+                "type":"steer","message":"m","expandPromptTemplates":false
+            }))
+        );
+        assert_ne!(
+            plain,
+            client_input_fingerprint(&json!({
+                "type":"steer","message":"m","unknownCommandAsText":true
+            }))
+        );
+    }
+
     #[test]
     fn fingerprint_covers_prompt_media_and_ignores_an_empty_list() {
         let plain = client_input_fingerprint(&json!({"type":"prompt","message":"m"}));

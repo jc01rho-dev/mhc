@@ -72,6 +72,8 @@ pub mod nearest_parent_config;
 pub mod output_guard;
 pub mod package_manager;
 pub mod paths;
+pub mod permission_rules;
+pub mod permission_storage;
 pub mod prompt_size_inventory;
 pub mod prompt_templates;
 pub mod provider_api_key_auth;

@@ -111,6 +111,8 @@ pub const METHOD_EFFECTS: &[(&str, MethodEffect)] = &[
     ("check_reload_veto", Other),
     ("resolve_path", Read),
     ("find_session", Other),
+    ("list_remembered_permissions", Read),
+    ("remove_remembered_permission", Other),
     ("login_start", Other),
     ("login_cancel", Other),
     ("login_api_key", Other),

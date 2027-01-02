@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use maho_ai::auth::types::{Credential, CredentialStore, OAuthCredential};
+use serde::Serialize;
 use serde_json::Value;
 use sha2::Digest;
 use unicode_normalization::UnicodeNormalization;
@@ -64,15 +65,22 @@ fn is_valid_account_dir_id(dir_id: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+/// Upstream `if (slot.signInRequired)` is JS truthiness: `false`, `""` and `null` do not mean a sign-in is needed.
+fn sign_in_required(slot: &Value) -> bool {
+    match slot.get("signInRequired") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::String(text)) => !text.is_empty(),
+        Some(Value::Number(number)) => number.as_f64().is_some_and(|value| value != 0.0),
+        Some(_) => true,
+    }
+}
+
 /// A claude CLI slot's account dir, or `None` when it cannot be polled: no agent dir, a sign-in it must redo, or a
 /// dir id that names no directory.
 fn cli_account_dir(slot: &Value, agent_dir: Option<&Path>) -> Option<PathBuf> {
     let dir_id = text(slot, "dirId");
-    if slot
-        .get("signInRequired")
-        .is_some_and(|reason| !reason.is_null())
-        || !is_valid_account_dir_id(&dir_id)
-    {
+    if sign_in_required(slot) || !is_valid_account_dir_id(&dir_id) {
         return None;
     }
     Some(crate::config::claude_cli_account_root(agent_dir?).join(dir_id))
@@ -151,6 +159,93 @@ pub async fn list_poll_accounts(sources: &AccountSources) -> Vec<PollAccount> {
     accounts
 }
 
+/// Why a signed-in account has no reading to show (senpi `UnreadReason`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnreadReason {
+    Reading,
+    TokenExpired,
+    KeychainUnreadable,
+    SignInRequired,
+    NoToken,
+}
+
+/// A stored account that no poll can ask about (senpi `UnaskableAccount`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UnaskableAccount {
+    pub provider: UsageProvider,
+    pub account: String,
+    pub reason: UnreadReason,
+}
+
+/// The stored accounts `list_poll_accounts` leaves out, each with the reason (senpi `listUnaskableAccounts`).
+/// A store that cannot be read is an error, not an empty list, so the readings report `accounts_unreadable`
+/// instead of claiming every account is finished.
+pub async fn list_unaskable_accounts(
+    sources: &AccountSources,
+) -> Result<Vec<UnaskableAccount>, String> {
+    let claude = sources
+        .store
+        .read("anthropic-subscription", None)
+        .await
+        .map_err(|error| error.to_string())?;
+    let chatgpt = sources
+        .store
+        .read("chatgpt-subscription", None)
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut unaskable = Vec::new();
+    if let Some(Credential::OAuth(credential)) = &claude
+        && let Some(accounts) = credential.extra.get("accounts").and_then(Value::as_array)
+    {
+        for slot in accounts {
+            let name = text(slot, "name");
+            if name.trim().is_empty()
+                || slot.get("store").and_then(Value::as_str) != Some("claude-cli")
+            {
+                continue;
+            }
+            if sign_in_required(slot) {
+                unaskable.push(UnaskableAccount {
+                    provider: UsageProvider::AnthropicSubscription,
+                    account: name,
+                    reason: UnreadReason::SignInRequired,
+                });
+                continue;
+            }
+            let dir_id = text(slot, "dirId");
+            if sources.agent_dir.is_none() || !is_valid_account_dir_id(&dir_id) {
+                unaskable.push(UnaskableAccount {
+                    provider: UsageProvider::AnthropicSubscription,
+                    account: name,
+                    reason: UnreadReason::NoToken,
+                });
+            }
+        }
+    }
+    if let Some(Credential::OAuth(credential)) = &chatgpt {
+        let pooled: Vec<(String, String)> =
+            match credential.extra.get("accounts").and_then(Value::as_array) {
+                Some(accounts) if !accounts.is_empty() => accounts
+                    .iter()
+                    .filter(|slot| !text(slot, "name").is_empty())
+                    .map(|slot| (text(slot, "name"), text(slot, "access")))
+                    .collect(),
+                _ => vec![("default".to_owned(), credential.access.clone())],
+            };
+        for (name, access) in pooled {
+            if access.is_empty() {
+                unaskable.push(UnaskableAccount {
+                    provider: UsageProvider::ChatgptSubscription,
+                    account: name,
+                    reason: UnreadReason::NoToken,
+                });
+            }
+        }
+    }
+    Ok(unaskable)
+}
+
 fn claude_accounts(stored: Option<Credential>, sources: &AccountSources) -> Vec<PollAccount> {
     let mut slots = match &stored {
         Some(Credential::OAuth(credential)) => {
@@ -167,6 +262,7 @@ fn claude_accounts(stored: Option<Credential>, sources: &AccountSources) -> Vec<
                 provider: UsageProvider::AnthropicSubscription,
                 account: slot.name.clone(),
                 from_env: slot.is_env,
+                expired: None,
                 access: Arc::new(move |_signal| {
                     let sources = sources.clone();
                     let slot = slot.clone();
@@ -525,15 +621,17 @@ fn chatgpt_accounts(
         .filter(|(_, access, _)| !access.is_empty())
         .map(|(name, access, expires)| {
             let now = Arc::clone(&now);
+            // An expired token is not renewed here; a turn renews it.
+            let expired: Arc<dyn Fn() -> bool + Send + Sync> =
+                Arc::new(move || expires.is_some_and(|expires| ((now)() as f64) >= expires));
             PollAccount {
                 provider: UsageProvider::ChatgptSubscription,
                 account: name,
                 from_env: false,
+                expired: Some(Arc::clone(&expired)),
                 access: Arc::new(move |_signal| {
-                    // An expired token is not renewed here; a turn renews it.
-                    let usable = expires.is_none_or(|expires| ((now)() as f64) < expires);
                     let result: AccessResult =
-                        usable.then(|| AccessOutcome::Access(access.clone()));
+                        (!expired()).then(|| AccessOutcome::Access(access.clone()));
                     Box::pin(async move { result })
                 }),
             }
@@ -603,6 +701,7 @@ mod tests {
                         .push((account.to_owned(), report));
                 }),
                 cache_path: temp.path().join("subscription-usage.json"),
+                list_unaskable: None,
                 list_accounts: Arc::new(move || {
                     let sources = sources.clone();
                     Box::pin(async move { list_poll_accounts(&sources).await })
@@ -848,6 +947,206 @@ mod tests {
         assert_eq!(
             read_claude_cli_keychain_with(dir, 100, Some("owner"), false, &locked).await,
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn unaskable_accounts_name_slots_without_a_token_and_chatgpt_accounts_report_expiry() {
+        use serde_json::json;
+        let store = Arc::new(maho_ai::auth::credential_store::InMemoryCredentialStore::new());
+        let claude = Credential::OAuth(OAuthCredential::new("", "", 0.0).with_extra(
+            "accounts",
+            json!([
+                {"name": "signed-out", "store": "claude-cli", "signInRequired": "expired"},
+                {"name": "no-dir", "store": "claude-cli", "dirId": "not-a-dir"},
+                {"name": "ok", "store": "claude-cli", "dirId": "0123456789abcdef0123456789abcdef"}
+            ]),
+        ));
+        store
+            .modify(
+                "anthropic-subscription",
+                Box::new(move |_| {
+                    let claude = claude.clone();
+                    Box::pin(async move { Ok(Some(claude)) })
+                }),
+                None,
+            )
+            .await
+            .expect("store claude");
+        let chatgpt = Credential::OAuth(OAuthCredential::new("tok", "ref", 1_000.0).with_extra(
+            "accounts",
+            json!([
+                {"name": "empty", "access": ""},
+                {"name": "live", "access": "a", "expires": 9_999.0}
+            ]),
+        ));
+        store
+            .modify(
+                "chatgpt-subscription",
+                Box::new(move |_| {
+                    let chatgpt = chatgpt.clone();
+                    Box::pin(async move { Ok(Some(chatgpt)) })
+                }),
+                None,
+            )
+            .await
+            .expect("store chatgpt");
+        let sources = AccountSources {
+            store,
+            env: Arc::new(|_| None),
+            now: Arc::new(|| 5_000),
+            agent_dir: Some(std::path::PathBuf::from("/tmp/agent")),
+            read_claude_cli_keychain: None,
+        };
+        assert_eq!(
+            list_unaskable_accounts(&sources).await.expect("list"),
+            vec![
+                UnaskableAccount {
+                    provider: UsageProvider::AnthropicSubscription,
+                    account: "signed-out".into(),
+                    reason: UnreadReason::SignInRequired,
+                },
+                UnaskableAccount {
+                    provider: UsageProvider::AnthropicSubscription,
+                    account: "no-dir".into(),
+                    reason: UnreadReason::NoToken,
+                },
+                UnaskableAccount {
+                    provider: UsageProvider::ChatgptSubscription,
+                    account: "empty".into(),
+                    reason: UnreadReason::NoToken,
+                },
+            ]
+        );
+        let accounts = chatgpt_accounts(
+            Some(Credential::OAuth(OAuthCredential::new(
+                "tok", "ref", 1_000.0,
+            ))),
+            Arc::new(|| 5_000),
+        );
+        assert!(
+            accounts[0].expired.as_ref().expect("expired check")(),
+            "a token past its expiry reports expired"
+        );
+    }
+
+    struct UnreadableStore;
+
+    #[async_trait::async_trait]
+    impl CredentialStore for UnreadableStore {
+        async fn read(
+            &self,
+            _provider_id: &str,
+            _options: Option<maho_ai::auth::types::AuthOperationOptions>,
+        ) -> anyhow::Result<Option<Credential>> {
+            Err(anyhow::anyhow!("auth.json unreadable"))
+        }
+
+        async fn list(
+            &self,
+            _options: Option<maho_ai::auth::types::AuthOperationOptions>,
+        ) -> anyhow::Result<Vec<maho_ai::auth::types::CredentialInfo>> {
+            Err(anyhow::anyhow!("auth.json unreadable"))
+        }
+
+        async fn modify(
+            &self,
+            _provider_id: &str,
+            _f: Box<
+                dyn FnOnce(
+                        Option<Credential>,
+                    ) -> Pin<
+                        Box<
+                            dyn std::future::Future<Output = anyhow::Result<Option<Credential>>>
+                                + Send,
+                        >,
+                    > + Send,
+            >,
+            _options: Option<maho_ai::auth::types::AuthOperationOptions>,
+        ) -> anyhow::Result<Option<Credential>> {
+            Err(anyhow::anyhow!("auth.json unreadable"))
+        }
+
+        async fn modify_or_delete(
+            &self,
+            _provider_id: &str,
+            _f: Box<
+                dyn FnOnce(
+                        Option<Credential>,
+                    ) -> Pin<
+                        Box<
+                            dyn std::future::Future<Output = anyhow::Result<Option<Credential>>>
+                                + Send,
+                        >,
+                    > + Send,
+            >,
+            _options: Option<maho_ai::auth::types::AuthOperationOptions>,
+        ) -> anyhow::Result<Option<Credential>> {
+            Err(anyhow::anyhow!("auth.json unreadable"))
+        }
+
+        async fn delete(
+            &self,
+            _provider_id: &str,
+            _options: Option<maho_ai::auth::types::AuthOperationOptions>,
+        ) -> anyhow::Result<()> {
+            Err(anyhow::anyhow!("auth.json unreadable"))
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_credential_store_is_an_error_not_an_empty_list() {
+        let sources = AccountSources {
+            store: Arc::new(UnreadableStore),
+            env: Arc::new(|_| None),
+            now: Arc::new(|| 5_000),
+            agent_dir: None,
+            read_claude_cli_keychain: None,
+        };
+        let error = list_unaskable_accounts(&sources)
+            .await
+            .expect_err("a store read error propagates");
+        assert!(error.contains("auth.json unreadable"));
+    }
+
+    #[tokio::test]
+    async fn falsy_sign_in_required_marks_are_not_signed_out() {
+        use serde_json::json;
+        let store = Arc::new(maho_ai::auth::credential_store::InMemoryCredentialStore::new());
+        let claude = Credential::OAuth(OAuthCredential::new("", "", 0.0).with_extra(
+            "accounts",
+            json!([
+                {"name": "false-flag", "store": "claude-cli", "signInRequired": false, "dirId": "0123456789abcdef0123456789abcdef"},
+                {"name": "empty-reason", "store": "claude-cli", "signInRequired": "", "dirId": "0123456789abcdef0123456789abcdef"},
+                {"name": "null-reason", "store": "claude-cli", "signInRequired": null, "dirId": "0123456789abcdef0123456789abcdef"},
+                {"name": "signed-out", "store": "claude-cli", "signInRequired": "login_expired"}
+            ]),
+        ));
+        store
+            .modify(
+                "anthropic-subscription",
+                Box::new(move |_| {
+                    let claude = claude.clone();
+                    Box::pin(async move { Ok(Some(claude)) })
+                }),
+                None,
+            )
+            .await
+            .expect("store claude");
+        let sources = AccountSources {
+            store,
+            env: Arc::new(|_| None),
+            now: Arc::new(|| 5_000),
+            agent_dir: Some(std::path::PathBuf::from("/tmp/agent")),
+            read_claude_cli_keychain: None,
+        };
+        assert_eq!(
+            list_unaskable_accounts(&sources).await.expect("list"),
+            vec![UnaskableAccount {
+                provider: UsageProvider::AnthropicSubscription,
+                account: "signed-out".into(),
+                reason: UnreadReason::SignInRequired,
+            }]
         );
     }
 }

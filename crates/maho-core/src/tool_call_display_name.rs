@@ -76,6 +76,7 @@ mod tests {
         AgentEvent::MessageUpdate {
             message: message(),
             assistant_message_event,
+            response_id: None,
         }
     }
 

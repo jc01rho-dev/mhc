@@ -664,6 +664,7 @@ fn finalize(
                 run_dir,
                 &identity.id,
                 kind,
+                ledger.value()["targetDoc"].as_str(),
             )?
         {
             let result = decision("failed", Some("completion_validation"), Some(detail), None);
@@ -1012,6 +1013,11 @@ mod tests {
         let value = serde_json::json!({"version":1,"runId":"run","kind":"reflection","trigger":"manual","startedAt":"now","hardDeadlineAt":100,"terminationGraceMs":5,"deadlineAt":105,"mergePolicy":"auto","worktreeDir":worktree.dir,"worktreeBranch":worktree.branch,"baseSha":worktree.base_commit_sha,"gitFilePath":worktree.git_file_path,"gitFileSnapshot":worktree.git_file_snapshot,"commonConfigPath":worktree.common_config_path,"commonConfigSnapshot":worktree.common_config_snapshot});
         let dir = root.join("run");
         std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(crate::child_write_confinement::CHILD_CONFINEMENT_LOADED_FILENAME),
+            "",
+        )
+        .unwrap();
         write_run_json_atomic(&dir.join("ledger.json"), &value, 0o600).unwrap();
         (
             identity,
