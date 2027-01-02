@@ -11,11 +11,22 @@ use senpi_desktop_core::error::{CoreResult, DesktopError};
 use senpi_desktop_core::intervention::check_press;
 use senpi_desktop_core::keys::KeyName;
 
-use super::cgevent::keyboard_event;
+use super::cgevent::{keyboard_event, layout_char};
 use super::held::{Held, HeldKey, KeyRoute};
 
-/// The key code for a chord key, as the fixed macOS virtual-key table gives it.
-pub(crate) fn key_code(key: KeyName) -> CoreResult<u16> {
+/// The character a layout puts on a key code, with Command held or with no
+/// modifier.
+pub(crate) type LayoutChar<'a> = &'a dyn Fn(u16, bool) -> Option<char>;
+
+/// The keyboard layout active when a key is looked up.
+pub(crate) fn active_layout(source: &CGEventSource) -> impl Fn(u16, bool) -> Option<char> + '_ {
+    move |code, command| layout_char(source, code, command)
+}
+
+/// The key code for a chord key. A character is looked up in `layout` first and
+/// in the US table when the layout has no key for it: macOS shortcuts of
+/// Hangul or Cyrillic layouts use the Latin positions.
+pub(crate) fn key_code(key: KeyName, command: bool, layout: LayoutChar<'_>) -> CoreResult<u16> {
     let code = match key {
         KeyName::Ctrl => 59,
         KeyName::Alt => 58,
@@ -63,12 +74,32 @@ pub(crate) fn key_code(key: KeyName) -> CoreResult<u16> {
         KeyName::F22 => 111,
         KeyName::F23 => 112,
         KeyName::F24 => 113,
-        KeyName::Char(character) => char_key_code(character)?,
+        KeyName::Char(character) => match layout_key_code(character, command, layout) {
+            Some(code) => code,
+            None => us_key_code(character)?,
+        },
     };
     Ok(code)
 }
 
-fn char_key_code(character: char) -> CoreResult<u16> {
+/// The main-block key that gives `character` in `layout`. With Command held the
+/// layout's Command layer decides first: Cyrillic layouts and
+/// Dvorak-QWERTY put other characters there.
+fn layout_key_code(character: char, command: bool, layout: LayoutChar<'_>) -> Option<u16> {
+    // Codes above 50 are the keypad, whose digits are not shortcut keys.
+    let find = |command| {
+        (0..=50).find(|&code| {
+            layout(code, command)
+                .is_some_and(|found| found.to_lowercase().eq(character.to_lowercase()))
+        })
+    };
+    command
+        .then(|| find(true))
+        .flatten()
+        .or_else(|| find(false))
+}
+
+fn us_key_code(character: char) -> CoreResult<u16> {
     let code = match character.to_ascii_lowercase() {
         'a' => 0,
         's' => 1,
@@ -135,6 +166,18 @@ pub(crate) const fn update_modifier(modifiers: &mut Modifiers, key: KeyName, dow
         KeyName::Meta => modifiers.meta = down,
         _ => {}
     }
+}
+
+/// Every key of a chord with its code, resolved once so that each release names
+/// the key that was pressed even if the layout changes in between.
+pub(super) fn chord_codes(
+    keys: &[KeyName],
+    layout: LayoutChar<'_>,
+) -> CoreResult<Vec<(KeyName, u16)>> {
+    let command = keys.contains(&KeyName::Meta);
+    keys.iter()
+        .map(|&key| Ok((key, key_code(key, command, layout)?)))
+        .collect()
 }
 
 /// Builds, routes, and records one key event. A down post runs the press check

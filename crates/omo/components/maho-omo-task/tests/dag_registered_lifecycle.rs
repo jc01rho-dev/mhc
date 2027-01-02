@@ -781,6 +781,116 @@ fn turn_event() -> ExtensionEvent {
     })
 }
 
+/// The runs of the attached session are known: a goal that waited for one before the restart hears
+/// that it is still there (`DagWakeSource::on_attached` through the registered attach path).
+#[tokio::test]
+async fn registered_attach_republishes_live_dag_runs_to_the_wake_source() {
+    let root = tempfile::tempdir().expect("root");
+    let (created, _children) = mpsc::channel();
+    let runner = Arc::new(Runner(created));
+    let engine = compose_task_engine(ComposeTaskEngineDeps {
+        cwd: root.path().into(),
+        config: json!({}),
+        runners: ManagedRunners {
+            in_process: runner.clone(),
+            process: runner,
+        },
+        actions: Arc::new(Actions),
+        coordinator: None,
+        resolve_registry: support::fake_resolve_registry(),
+        host_transport: None,
+    });
+    let mut api = support::api();
+    let component = TaskComponent::register_with_dag_timers(
+        &mut api,
+        engine,
+        Default::default(),
+        senpi_task::team::liveness_ownership::TeamMemberOwnershipDeps {
+            state_dir: senpi_task::store::StateDirConfig {
+                project_dir: root.path().into(),
+                task_state_dir: None,
+            },
+            team_bounds: senpi_task::team::runtime_config::TeamTaskBounds {
+                max_members: 4,
+                max_parallel_members: 2,
+                max_wall_clock_minutes: 10,
+            },
+            load_runtime_state: None,
+        },
+        false,
+        (
+            Arc::new(Timers::default()),
+            Arc::new(Timers::default()),
+            Arc::new(Timers::default()),
+        ),
+    )
+    .expect("register")
+    .expect("component");
+    let dag = component
+        .dag_engine()
+        .expect("component owns the dag engine");
+    let mut ctx = support::context();
+    ctx.cwd = root.path().into();
+    dispatch(&api, EventKind::SessionStart, &mut start_event(), &ctx).await;
+    settle_start(&component, &dag).await;
+    let definition = senpi_task::dag::graph::DagDefinition {
+        key: "wake".into(),
+        name: "wake".into(),
+        nodes: vec![senpi_task::dag::graph::DagNodeInput {
+            id: "one".into(),
+            prompt: "work".into(),
+            target: senpi_task::dag::types::DagNodeTarget::SubagentType {
+                subagent_type: "explore".into(),
+                model: Some("faux/native".into()),
+            },
+            label: None,
+            depends_on: None,
+            task_summary: None,
+            description: None,
+            load_skills: None,
+        }],
+    };
+    let run = dag
+        .manager
+        .start(senpi_task::dag::manager::DagStartParams {
+            definition,
+            parent_session_id: "session".into(),
+            root_session_id: "session".into(),
+            parent_model: None,
+        })
+        .expect("start")
+        .snapshot
+        .run_id;
+    let wake = Arc::new(Mutex::new(Vec::<JsonValue>::new()));
+    let sink = wake.clone();
+    let subscription = api.events.on(
+        maho_omo_task::dag_wake_source::DAG_WAKE_SOURCE_STATE_EVENT,
+        Arc::new(move |event| sink.lock().expect("wake").push(event.clone())),
+    );
+    dispatch(&api, EventKind::SessionStart, &mut start_event(), &ctx).await;
+    settle_start(&component, &dag).await;
+    {
+        let events = wake.lock().expect("wake");
+        assert!(
+            events.iter().any(|event| event["source"] == "omo-dag"
+                && event["activeCount"] == 1
+                && event["channels"][0]["id"] == run.as_str()),
+            "{events:?}"
+        );
+    }
+    drop(subscription);
+    component.dispose();
+    drop(api);
+    // The attach started the run's scheduler and its node's child never settles; cancel the run so the
+    // scheduler thread ends, then drain it before the fixture directory is removed (its writes turn
+    // `root.close()` into DirectoryNotEmpty).
+    let _ = dag.cancel(&run, Some("fixture cleanup"));
+    dag.dispose();
+    drop(dag);
+    drop(component);
+    root.close().expect("cleanup");
+}
+
 /// #12122 (#12113): a real turn waits for the session's DAG attach, so the attach's
 /// `omo.dag.updated` snapshot is on the wire before the turn runs, and a client reattaching to the
 /// retained session (`session_resumed`) gets that snapshot restated.

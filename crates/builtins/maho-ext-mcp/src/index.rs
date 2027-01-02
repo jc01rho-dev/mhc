@@ -628,8 +628,9 @@ pub fn register_mcp_lifecycle_with_tool_search(
                             .collect::<Vec<_>>();
                         // Upstream `skillReveal.startTurn(contextKey(ctx), skills)`: this scope's turn now lists
                         // these skills, so a later read of one of their files can recognize it.
-                        let declarations =
-                            reveal.start_turn(ctx.session_manager.session_id(), &skills);
+                        let declarations = reveal
+                            .start_turn(ctx.session_manager.session_id(), &skills)
+                            .await;
                         let mut warnings = declarations.warnings.clone();
                         if !declarations.servers.is_empty() {
                             warnings.extend(

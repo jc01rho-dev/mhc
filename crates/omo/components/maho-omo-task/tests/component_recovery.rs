@@ -978,7 +978,7 @@ async fn recovery(case: Case) {
     assert_eq!(
         wake.lock().expect("wake").as_slice(),
         &[
-            serde_json::json!({"source":"senpi-task","kind":"children","activeCount":0,"items":[],"channels":[]})
+            serde_json::json!({"source":"senpi-task","kind":"children","activeCount":0,"items":[],"channels":[],"stalled":[],"silent":[]})
         ],
         "registered startup awaits its owned resumption snapshot"
     );
@@ -1080,7 +1080,7 @@ async fn recovery(case: Case) {
     assert_eq!(
         wake.lock().expect("wake").last(),
         Some(
-            &serde_json::json!({"source":"senpi-task","kind":"children","activeCount":0,"items":[],"channels":[]})
+            &serde_json::json!({"source":"senpi-task","kind":"children","activeCount":0,"items":[],"channels":[],"stalled":[],"silent":[]})
         ),
         "component disposal joins final clear emission"
     );

@@ -4,9 +4,20 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-pub fn content_to_text(content: &[Value], custom: &BTreeMap<String, String>) -> String {
+pub fn content_to_text(
+    content: &[Value],
+    model: Option<&maho_ai::types::Model>,
+    message: &Value,
+    custom: &BTreeMap<String, String>,
+) -> String {
+    let same_model = model.is_some_and(|model| {
+        message["provider"].as_str() == Some(model.provider.as_str())
+            && message["api"].as_str() == Some(model.api.as_str())
+            && message["model"].as_str() == Some(model.id.as_str())
+    });
     content
         .iter()
+        .filter(|block| block["type"] != "thinking" || same_model)
         .map(|block| match block["type"].as_str() {
             Some("text") => block["text"].as_str().unwrap_or_default().into(),
             Some("thinking") => block["thinking"].as_str().unwrap_or_default().into(),
@@ -40,7 +51,7 @@ pub fn build_prompt_blocks(
     custom: &BTreeMap<String, String>,
     tool_watch_note: Option<&str>,
 ) -> Vec<Value> {
-    build_prompt_blocks_with(messages, custom, tool_watch_note, None)
+    build_prompt_blocks_with(messages, custom, tool_watch_note, None, None)
 }
 /// senpi `markCacheBreakpoint`: Claude Code drops a breakpoint set on an image, so the last text block of the history
 /// carries it.
@@ -74,11 +85,14 @@ fn join_text_blocks(blocks: &mut Vec<Value>, from: usize) {
 /// [`build_prompt_blocks`] with senpi `PromptBlockOptions.cacheBreakpoint`: the last history text block becomes a
 /// prompt-cache breakpoint with the lifetime Claude Code is pinned to. History only grows by appending, so the next
 /// rebuilt prompt reads it from cache (senpi#2982). Only for one-shot queries.
+/// `model` is senpi `PromptBlockOptions.model`: flat history bypasses the native message transform, so only
+/// thinking replayed from this model is kept (senpi cbd02d435f).
 pub fn build_prompt_blocks_with(
     messages: &[Value],
     custom: &BTreeMap<String, String>,
     tool_watch_note: Option<&str>,
     cache_breakpoint: Option<crate::prompt_cache_ttl::PromptCacheTtl>,
+    model: Option<&maho_ai::types::Model>,
 ) -> Vec<Value> {
     let mut blocks = Vec::new();
     let (history, new_turn) = messages.split_at(crate::new_turn::history_length(
@@ -102,9 +116,28 @@ pub fn build_prompt_blocks_with(
             if role == "configurationUpdate" || role == "system" {
                 continue;
             }
+            if role == "assistant" {
+                let text = content_to_text(
+                    message["content"].as_array().expect("assistant content"),
+                    model,
+                    message,
+                    custom,
+                );
+                // An assistant turn with nothing left to show (for example only another model's
+                // thinking) leaves no empty label in the history (senpi#8914).
+                if text.is_empty() {
+                    continue;
+                }
+                push_text(
+                    &mut blocks,
+                    format!("{}ASSISTANT:\n", if previous { "\n\n" } else { "" }),
+                );
+                previous = true;
+                push_text(&mut blocks, text);
+                continue;
+            }
             let label = match role {
                 "user" => "USER:".into(),
-                "assistant" => "ASSISTANT:".into(),
                 _ => format!(
                     "TOOL RESULT (historical {}, id={}):",
                     map_pi_tool_name(message["toolName"].as_str().expect("tool name"), custom),
@@ -116,15 +149,7 @@ pub fn build_prompt_blocks_with(
                 format!("{}{label}\n", if previous { "\n\n" } else { "" }),
             );
             previous = true;
-            if role == "assistant" {
-                let text = content_to_text(
-                    message["content"].as_array().expect("assistant content"),
-                    custom,
-                );
-                if !text.is_empty() {
-                    push_text(&mut blocks, text);
-                }
-            } else {
+            {
                 let content_start = blocks.len();
                 if !append_sdk_content_blocks(
                     &mut blocks,
@@ -194,6 +219,7 @@ mod tests {
             &BTreeMap::new(),
             None,
             Some(crate::prompt_cache_ttl::PromptCacheTtl::OneHour),
+            None,
         );
         let closer = blocks
             .iter()
@@ -342,7 +368,7 @@ mod tests {
     fn a_wide_tool_turn_stays_within_the_cache_lookback_issue_2988() {
         let one_hour = Some(crate::prompt_cache_ttl::PromptCacheTtl::OneHour);
         let build = |messages: &[Value]| {
-            build_prompt_blocks_with(messages, &BTreeMap::new(), None, one_hour)
+            build_prompt_blocks_with(messages, &BTreeMap::new(), None, one_hour, None)
         };
         let breakpoint = |blocks: &[Value]| {
             blocks
@@ -410,7 +436,7 @@ mod tests {
         for (n, data) in SHOTS.iter().take(screenshots).enumerate() {
             transcript.extend(shot_call(&format!("shot-{}", n + 1), data));
         }
-        let last = build_prompt_blocks_with(&transcript, &BTreeMap::new(), None, one_hour);
+        let last = build_prompt_blocks_with(&transcript, &BTreeMap::new(), None, one_hour, None);
         let breakpoint = last
             .iter()
             .rposition(|block| block.get("cache_control").is_some())
@@ -418,7 +444,7 @@ mod tests {
         let mut closed = transcript;
         closed.push(json!({"role":"assistant","content":[{"type":"text","text":"QA done: every screen matches."}]}));
         closed.push(json!({"role":"user","content":"Background task finished: build succeeded."}));
-        let next = build_prompt_blocks_with(&closed, &BTreeMap::new(), None, one_hour);
+        let next = build_prompt_blocks_with(&closed, &BTreeMap::new(), None, one_hour, None);
         assert!(first_divergence(&last, &next) > breakpoint);
     }
 
@@ -456,5 +482,117 @@ mod tests {
                 .iter()
                 .all(|block| block["type"] != "image")
         );
+    }
+
+    #[test]
+    fn excludes_foreign_thinking_from_the_flat_fallback() {
+        let model: maho_ai::types::Model = serde_json::from_value(json!({
+            "id": "claude-sonnet-4-5",
+            "name": "Claude Sonnet 4.5",
+            "api": "anthropic-messages",
+            "provider": "anthropic",
+            "baseUrl": "",
+            "reasoning": true,
+            "input": ["text"],
+            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+            "contextWindow": 200000,
+            "maxTokens": 8192
+        }))
+        .expect("model");
+        let messages = [
+            json!({"role":"user","content":"draw"}),
+            json!({"role":"assistant","provider":"openai","api":"openai-completions","model":"other",
+                "content":[{"type":"thinking","thinking":"Plan from another model."},{"type":"text","text":"I will read it."}]}),
+            json!({"role":"assistant","provider":"anthropic","api":"anthropic-messages","model":"claude-sonnet-4-5",
+                "content":[{"type":"thinking","thinking":"Own plan."},{"type":"text","text":"The screenshot shows a login form."}]}),
+            json!({"role":"user","content":"next"}),
+        ];
+        let blocks =
+            build_prompt_blocks_with(&messages, &BTreeMap::new(), None, None, Some(&model));
+        let text: String = blocks
+            .iter()
+            .filter_map(|block| block["text"].as_str())
+            .collect();
+        assert!(!text.contains("Plan from another model."));
+        assert!(text.contains("I will read it."));
+        assert!(text.contains("Own plan."));
+        assert!(text.contains("The screenshot shows a login form."));
+    }
+
+    #[test]
+    fn keeps_thinking_only_when_the_model_and_route_match() {
+        let model: maho_ai::types::Model = serde_json::from_value(json!({
+            "id": "claude-sonnet-4-5",
+            "name": "Claude Sonnet 4.5",
+            "api": "anthropic-messages",
+            "provider": "anthropic",
+            "baseUrl": "",
+            "reasoning": true,
+            "input": ["text"],
+            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+            "contextWindow": 200000,
+            "maxTokens": 8192
+        }))
+        .expect("model");
+        let history = |provider: &str, api: &str| {
+            [
+                json!({"role":"user","content":"go"}),
+                json!({"role":"assistant","provider":provider,"api":api,"model":"claude-sonnet-4-5",
+                    "content":[{"type":"thinking","thinking":"Own plan."},{"type":"text","text":"answer"}]}),
+                json!({"role":"user","content":"next"}),
+            ]
+        };
+        let flat_text = |messages: &[Value], model: Option<&maho_ai::types::Model>| -> String {
+            build_prompt_blocks_with(messages, &BTreeMap::new(), None, None, model)
+                .iter()
+                .filter_map(|block| block["text"].as_str())
+                .collect()
+        };
+        let matching = history("anthropic", "anthropic-messages");
+        assert!(flat_text(&matching, Some(&model)).contains("Own plan."));
+        assert!(!flat_text(&matching, None).contains("Own plan."));
+        assert!(flat_text(&matching, None).contains("answer"));
+        let other_provider = history("other", "anthropic-messages");
+        assert!(!flat_text(&other_provider, Some(&model)).contains("Own plan."));
+        let other_api = history("anthropic", "anthropic-other");
+        assert!(!flat_text(&other_api, Some(&model)).contains("Own plan."));
+    }
+
+    #[test]
+    fn a_turn_with_nothing_left_to_show_leaves_no_empty_assistant_label() {
+        let model: maho_ai::types::Model = serde_json::from_value(json!({
+            "id": "claude-sonnet-4-5",
+            "name": "Claude Sonnet 4.5",
+            "api": "anthropic-messages",
+            "provider": "anthropic",
+            "baseUrl": "",
+            "reasoning": true,
+            "input": ["text"],
+            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+            "contextWindow": 200000,
+            "maxTokens": 8192
+        }))
+        .expect("model");
+        let messages = [
+            json!({"role":"user","content":"go"}),
+            json!({"role":"assistant","provider":"openai","api":"openai-completions","model":"other",
+                "content":[{"type":"thinking","thinking":"Plan from another model."}]}),
+            json!({"role":"assistant","provider":"anthropic","api":"anthropic-messages","model":"claude-sonnet-4-5",
+                "content":[{"type":"text","text":"answer"}]}),
+            json!({"role":"user","content":"next"}),
+        ];
+        let blocks =
+            build_prompt_blocks_with(&messages, &BTreeMap::new(), None, None, Some(&model));
+        let text: String = blocks
+            .iter()
+            .filter_map(|block| block["text"].as_str())
+            .collect();
+        assert!(!text.contains("Plan from another model."));
+        assert_eq!(
+            text.lines().filter(|line| *line == "ASSISTANT:").count(),
+            1,
+            "{text}"
+        );
+        assert!(text.contains("ASSISTANT:\nanswer"));
     }
 }

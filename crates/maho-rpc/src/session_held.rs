@@ -66,7 +66,7 @@ pub fn requires_session_held_check(command_type: &str) -> bool {
 /// `session-router*.ts`), so upstream never runs the held guard for them. A connection that serves one
 /// session in-process (the classic binding) still answers them, and must not refuse them either: they
 /// address the host or open a session, not the bound session's transcript.
-pub const SESSION_ROUTER_COMMANDS: [&str; 21] = [
+pub const SESSION_ROUTER_COMMANDS: [&str; 23] = [
     "get_protocol_info",
     "get_subscription_limits",
     "list_sessions",
@@ -83,6 +83,8 @@ pub const SESSION_ROUTER_COMMANDS: [&str; 21] = [
     "release_attachment",
     "reclaim_session",
     "find_session",
+    "list_remembered_permissions",
+    "remove_remembered_permission",
     "park_session",
     "claim_session",
     "get_recovery_page",

@@ -520,8 +520,14 @@ impl ChatGptSubscriptionOAuth {
             instructions: Some(if server.is_some() { "A browser window should open. Complete login to finish." } else { "The login ports of this computer are taken by another program or reserved by the system, so the browser cannot hand the result back here. After you sign in, copy the address from the browser and paste it below." }.into()),
         });
         let outcome = async {
-            let result = super::callback_server::wait_for_callback_or_manual_input(interaction, server.as_ref(),
-                "Complete login in your browser, or paste the authorization code / redirect URL here:", redirect_uri).await?;
+            let result = super::callback_server::wait_for_callback_or_manual_input(
+                interaction,
+                server.as_ref(),
+                "Complete login in your browser, or paste the authorization code / redirect URL here:",
+                redirect_uri,
+                Some(&|input: &str| manual_input_refusal(input, &state)),
+            )
+            .await?;
             let code = match result {
                 super::callback_server::CallbackOrManual::Callback(code) => Some(code),
                 super::callback_server::CallbackOrManual::Manual(input) => apply_manual_input(&input, &state)?,
@@ -532,6 +538,21 @@ impl ChatGptSubscriptionOAuth {
             server.close();
         }
         outcome
+    }
+}
+
+/// Why a paste is no answer to this sign-in, so the prompt asks again (senpi#9574).
+fn manual_input_refusal(input: &str, state: &str) -> Option<String> {
+    let parsed = parse_authorization_input(input);
+    if let Some(parsed_state) = parsed.state.as_deref().filter(|state| !state.is_empty())
+        && parsed_state != state
+    {
+        return Some(super::callback_server::FOREIGN_SIGN_IN_PASTE.to_owned());
+    }
+    if parsed.code.as_deref().is_some_and(|code| !code.is_empty()) {
+        None
+    } else {
+        Some("Paste the authorization code or the full redirect URL from the browser".into())
     }
 }
 
@@ -1294,6 +1315,50 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "ChatGPT Subscription device auth failed with status 500: {\"error\":\"server_error\",\"error_description\":\"try again later\"}"
+        );
+    }
+
+    #[test]
+    fn a_paste_from_another_sign_in_is_asked_again() {
+        let foreign = super::manual_input_refusal(
+            "http://localhost:53692/auth/callback?code=stale&state=earlier-attempt",
+            "own-state",
+        );
+        assert_eq!(
+            foreign.as_deref(),
+            Some(super::super::callback_server::FOREIGN_SIGN_IN_PASTE)
+        );
+        assert_eq!(
+            super::manual_input_refusal("stale#earlier-attempt", "own-state").as_deref(),
+            Some(super::super::callback_server::FOREIGN_SIGN_IN_PASTE)
+        );
+        assert_eq!(
+            super::manual_input_refusal("http://localhost/auth/callback", "own-state").as_deref(),
+            Some("Paste the authorization code or the full redirect URL from the browser")
+        );
+        assert_eq!(
+            super::manual_input_refusal("", "own-state").as_deref(),
+            Some("Paste the authorization code or the full redirect URL from the browser")
+        );
+        assert_eq!(super::manual_input_refusal("the-code", "own-state"), None);
+        for missing_code in [
+            "https://auth.openai.com/oauth/authorize?response_type=code&client_id=app&state=own-state",
+            "http://localhost:53692/auth/callback?state=own-state",
+            "?state=own-state",
+            "#own-state",
+        ] {
+            assert_eq!(
+                super::manual_input_refusal(missing_code, "own-state").as_deref(),
+                Some("Paste the authorization code or the full redirect URL from the browser"),
+                "{missing_code}"
+            );
+        }
+        assert_eq!(
+            super::manual_input_refusal(
+                "http://localhost:53692/auth/callback?code=own&state=own-state",
+                "own-state"
+            ),
+            None
         );
     }
 

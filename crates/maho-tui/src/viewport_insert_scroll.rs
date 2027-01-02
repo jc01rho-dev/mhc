@@ -51,6 +51,13 @@ pub fn plan_viewport_insert_scroll(
     if viewport_top <= prev_viewport_top {
         return None;
     }
+    // The scroll moves the region by line_count_delta rows into the terminal's history, so the viewport top must advance
+    // by the same amount. When the previous frame was shorter than the screen (or its top was kept after a shrink),
+    // the screen advances by less and scrolling by line_count_delta would push the old live area (editor, footer) into
+    // the scrollback below its own footer.
+    if viewport_top - prev_viewport_top != line_count_delta {
+        return None;
+    }
 
     let previous_visible = viewport_rows(previous_lines, prev_viewport_top, height);
     let next_visible = viewport_rows(new_lines, viewport_top, height);
@@ -86,7 +93,8 @@ pub fn plan_viewport_insert_scroll(
     }
 
     let region_height = height - stable_suffix_rows;
-    if region_height == 0 || region_height < line_count_delta {
+    // Inserting rows only scrolls when the scrolled region is taller than the rows that arrive.
+    if region_height <= line_count_delta {
         return None;
     }
 
@@ -136,6 +144,31 @@ mod tests {
         let next = lines(&["a", "X", "b", "c", "d", "footer"]);
         assert_eq!(
             plan_viewport_insert_scroll(&previous, &next, 2, 3, 1, 1),
+            None
+        );
+    }
+
+    #[test]
+    fn refuses_a_frame_whose_viewport_advances_less_than_the_inserted_rows() {
+        // A frame shorter than the screen (with its footer) grows by two rows: the viewport top can
+        // only advance one, so scrolling by two would push the old live area into the scrollback
+        // below its own footer (#9985).
+        let previous = lines(&["a", "b", "footer"]);
+        let next = lines(&["a", "b", "c", "d", "footer"]);
+        assert_eq!(
+            plan_viewport_insert_scroll(&previous, &next, 0, 4, 2, 3),
+            None
+        );
+    }
+
+    #[test]
+    fn refuses_when_the_inserted_rows_fill_the_whole_scrolled_region() {
+        // height 2, one stable footer row: the region is one row tall and one row arrives, so there is
+        // nothing to scroll (senpi#9898).
+        let previous = lines(&["a", "footer"]);
+        let next = lines(&["a", "b", "footer"]);
+        assert_eq!(
+            plan_viewport_insert_scroll(&previous, &next, 0, 2, 1, 2),
             None
         );
     }

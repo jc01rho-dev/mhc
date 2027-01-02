@@ -29,6 +29,8 @@ const UNAPPLIED_FLAGS: &[UnappliedFlag] = &[
         !user_extension_arguments(parsed).is_empty()
     }),
     ("--no-extensions", |parsed| parsed.no_extensions),
+    ("--no-memory", |parsed| parsed.no_memory),
+    ("--no-mcp", |parsed| parsed.no_mcp),
     ("--skill", |parsed| !parsed.skills.is_empty()),
     ("--no-skills", |parsed| parsed.no_skills),
     ("--prompt-template", |parsed| {
@@ -424,5 +426,21 @@ mod tests {
         }
         // and with no injected profile nothing is the distribution's own
         assert_eq!(extensions_except(&branded, &[]), vec![&branded_path]);
+    }
+
+    /// A held session keeps the memory engine and MCP servers it started with, so both switches are
+    /// refused rather than ignored.
+    #[tokio::test]
+    async fn refuses_the_memory_and_mcp_switches_for_a_held_session() {
+        let args = Args {
+            no_memory: true,
+            no_mcp: true,
+            ..Default::default()
+        };
+        let refused = held_session_attach_plan(&args, Path::new("."), Some(false))
+            .await
+            .expect("refused");
+        assert!(matches!(refused, HeldSessionAttachPlan::Refusal(ref msg)
+                if msg.contains("--no-memory") && msg.contains("--no-mcp")));
     }
 }

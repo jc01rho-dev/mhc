@@ -27,6 +27,26 @@ impl std::fmt::Display for AccountHttpError {
 }
 impl std::error::Error for AccountHttpError {}
 
+/// Why a device blocks a new recovery-phrase key (#16125).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhraseKeyBlockerReason {
+    OlderClient,
+    NeverSynced,
+    DuplicateRecord,
+}
+
+impl PhraseKeyBlockerReason {
+    fn parse(value: &Value) -> Option<Self> {
+        match value.as_str()? {
+            "older_client" => Some(Self::OlderClient),
+            "never_synced" => Some(Self::NeverSynced),
+            "duplicate_record" => Some(Self::DuplicateRecord),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PhraseKeyBlocker {
@@ -34,6 +54,8 @@ pub struct PhraseKeyBlocker {
     pub kind: String,
     pub platform: String,
     pub last_sync_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<PhraseKeyBlockerReason>,
 }
 
 fn safe_blocker_text(value: &Value) -> String {
@@ -90,6 +112,7 @@ pub fn phrase_key_blockers_of(value: &Value) -> Vec<PhraseKeyBlocker> {
                 } else {
                     last_sync_at
                 },
+                reason: PhraseKeyBlockerReason::parse(&row["reason"]),
             })
         })
         .take(20)

@@ -17,6 +17,8 @@ pub const DEVICE_SERVICE_SYSTEMD_UNIT: &str = "mhc-relayd.service";
 pub const DEVICE_SERVICE_LAUNCHD_LABEL: &str = "ai.mhc.relayd";
 /// The agent dir the host serves, named for the launched process.
 pub const AGENT_DIR_ENV: &str = "MAHO_CODING_AGENT_DIR";
+/// The omo home the host serves, when it is not the default one (omo#12978).
+pub const OMO_HOME_ENV: &str = "OMO_HOME";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ColdWakeUnitError(pub String);
@@ -42,6 +44,9 @@ pub struct UnitLaunchOptions {
     pub exec_path: String,
     /// `SENPI_RUNTIME` upstream: which runtime a compiled caller prefers for a `.js` launcher.
     pub preferred_runtime: Option<String>,
+    /// The omo home, when it is not the default one: the host's sign-in and account files are
+    /// that home's (#12978).
+    pub omo_home: Option<String>,
     /// When given, the runtime lookup a compiled caller uses instead of the unit PATH.
     pub find_runtime: Option<RuntimeFinder>,
 }
@@ -53,6 +58,7 @@ impl PartialEq for UnitLaunchOptions {
             && self.path == other.path
             && self.exec_path == other.exec_path
             && self.preferred_runtime == other.preferred_runtime
+            && self.omo_home == other.omo_home
             && self.find_runtime.is_some() == other.find_runtime.is_some()
     }
 }
@@ -68,6 +74,7 @@ impl std::fmt::Debug for UnitLaunchOptions {
             .field("path", &self.path)
             .field("exec_path", &self.exec_path)
             .field("preferred_runtime", &self.preferred_runtime)
+            .field("omo_home", &self.omo_home)
             .field("find_runtime", &self.find_runtime.is_some())
             .finish()
     }
@@ -195,6 +202,12 @@ impl SessionHostLaunch {
         )];
         if let Some(path) = options.path.as_deref().filter(|path| !path.is_empty()) {
             env.push(("PATH".to_owned(), checked("PATH", path, false)?));
+        }
+        if let Some(omo_home) = options.omo_home.as_deref() {
+            env.push((
+                OMO_HOME_ENV.to_owned(),
+                checked("omo home", omo_home, true)?,
+            ));
         }
         let argv_program = if program.ends_with(".js") {
             launcher_runtime(options)?

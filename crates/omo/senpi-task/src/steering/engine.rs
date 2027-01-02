@@ -226,6 +226,27 @@ impl SteeringEngine {
         if let Some(one_shot) = one_shot_policy_denial(&record) {
             return Ok(one_shot);
         }
+        let settling = self
+            .port
+            .is_settling_isolation
+            .as_ref()
+            .is_some_and(|settling| settling(&record.task_id));
+        // Read `settling` before judging the record: a settle that starts and finishes between
+        // two reads would otherwise look like an open checkout with no merge_result. When the
+        // first read saw no merge_result and settling is already clear, reload the latest record.
+        let record = if !settling
+            && record
+                .isolation
+                .as_ref()
+                .is_some_and(|isolation| isolation.merge_result.is_none())
+        {
+            self.try_load(&record.task_id).unwrap_or(record)
+        } else {
+            record
+        };
+        if let Some(closed) = closed_isolation_denial(&record, settling) {
+            return Ok(closed);
+        }
         if let Some(outcome) = self
             .port
             .send_while_run_held
@@ -1230,6 +1251,27 @@ fn one_shot_policy_denial(record: &TaskRecord) -> Option<SendOutcome> {
         task_id: record.task_id.clone(),
         agent: agent_type.to_string(),
         message: policy.send_denial_reminder.to_string(),
+    })
+}
+
+/// An isolated child's checkout is captured, merged and removed when its run ends. A child that worked on after that
+/// would write where nobody looks, under a record that says its changes were applied (#17825).
+pub(crate) fn closed_isolation_denial(record: &TaskRecord, settling: bool) -> Option<SendOutcome> {
+    let isolation = record.isolation.as_ref()?;
+    let open = matches!(
+        record.status,
+        TaskStatus::Pending | TaskStatus::Running | TaskStatus::Paused
+    );
+    if open && !settling && isolation.merge_result.is_none() {
+        return None;
+    }
+    Some(SendOutcome::NotContinuable {
+        task_id: record.task_id.clone(),
+        reason: format!(
+            "isolated_not_revivable: Task {} worked in a separate checkout that was closed when the task ended, so nothing was sent. Read its result with task_output and start a new task for further work.",
+            record.task_id
+        ),
+        suggestion: TASK_OUTPUT_SUGGESTION.to_string(),
     })
 }
 

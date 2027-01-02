@@ -1,9 +1,10 @@
 use super::{
+    failure_detail::{FAILURE_CAUSE_MAX_CHARS, supervisor_failure_cause},
     ledger_deadline_reader::create_ledger_deadline_reader,
     memory_model_attempts::ReflectionChildResult,
     run_artifacts::{
-        RunAttempt, RunKind, RunLaunchManifest, RunOutcome, read_run_json,
-        run_outcome_matches_ledger, write_run_json_atomic,
+        RunAttempt, RunKind, RunLaunchManifest, RunOutcome, read_run_json, read_run_text_tail,
+        run_outcome_matches_ledger, write_run_json_atomic, write_run_text_atomic,
     },
     run_sentinel::{SentinelWaitResult, wait_for_run_completion},
     spawn_supervisor_support::{is_node_signal, read_tail},
@@ -14,6 +15,31 @@ use std::{collections::BTreeMap, path::Path};
 pub const SUPERVISOR_EXIT_PREFIX: &str = "memory run supervisor exited with";
 /// Publication can still be waiting for the terminal gate after the child deadline expires.
 const OUTCOME_PUBLICATION_MARGIN_MS: f64 = 5_000.0;
+/// Read before sealing: a bounded tail can start in the middle of the retained error line.
+/// UTF-8 can use four bytes per character. The lookback remains bounded even for noisy output.
+const SUPERVISOR_CAUSE_READ_SLACK_BYTES: usize = FAILURE_CAUSE_MAX_CHARS * 4 + 16;
+
+fn supervisor_failure_message(message: String, path: &Path, max_bytes: usize) -> String {
+    let Ok(stderr) = read_run_text_tail(
+        path,
+        max_bytes.saturating_add(SUPERVISOR_CAUSE_READ_SLACK_BYTES),
+    ) else {
+        // Diagnostic I/O must not replace the supervisor status used by worktree recovery.
+        return message;
+    };
+    match supervisor_failure_cause(Some(&stderr)) {
+        Some(cause) => format!("{message}: {cause}"),
+        None => message,
+    }
+}
+
+fn bound_supervisor_stderr(path: &Path, max_bytes: usize) {
+    let Ok(tail) = read_run_text_tail(path, max_bytes) else {
+        // Preserve the primary failure even if the diagnostic artifact cannot be sealed.
+        return;
+    };
+    let _ = write_run_text_atomic(path, &tail, 0o600);
+}
 
 pub struct SupervisedChildInput<'a> {
     pub run_dir: &'a Path,
@@ -311,6 +337,7 @@ pub async fn run_supervised_child(
         .map_err(|error| error.to_string())?;
     let stdout = input.run_dir.join("child-stdout.log");
     let stderr = input.run_dir.join("child-stderr.log");
+    let supervisor_stderr = input.run_dir.join("supervisor-stderr.log");
     let launch = input.run_dir.join("launch.json");
     let outcome_path = input.run_dir.join("outcome.json");
     let manifest = RunLaunchManifest {
@@ -361,13 +388,32 @@ pub async fn run_supervised_child(
         .args(input.supervisor_args)
         .arg(input.run_dir)
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+        .stdout(std::process::Stdio::null());
+    let mut stderr_options = std::fs::OpenOptions::new();
+    stderr_options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        stderr_options.mode(0o600);
+    }
+    let supervisor_stderr_file = stderr_options
+        .open(&supervisor_stderr)
+        .map_err(|error| error.to_string())?;
+    command.stderr(std::process::Stdio::from(supervisor_stderr_file));
     #[cfg(unix)]
     {
         command.process_group(0);
     }
-    let mut supervisor = command.spawn().map_err(|error| error.to_string())?;
+    let mut supervisor = match command.spawn() {
+        Ok(supervisor) => supervisor,
+        Err(error) => {
+            return Err(supervisor_failure_message(
+                error.to_string(),
+                &supervisor_stderr,
+                input.max_output_bytes,
+            ));
+        }
+    };
     let matching = || {
         read_run_json::<RunOutcome>(&outcome_path)
             .is_ok_and(|outcome| run_outcome_matches_ledger(Some(input.attempt), &outcome))
@@ -386,9 +432,22 @@ pub async fn run_supervised_child(
     tokio::pin!(wait);
     tokio::select! {
         result=supervisor.wait()=> {
-            if !complete() {return Err(match result {Ok(status)=>format!("{SUPERVISOR_EXIT_PREFIX} {}",status.code().map_or_else(||"unknown status".into(),|code|code.to_string())),Err(error)=>error.to_string()});}
+            if !complete() {
+                return Err(match result {
+                    Ok(status)=>{
+                        // Read the cause before sealing the log: the bounded tail can slice the error line's prefix.
+                        let message=supervisor_failure_message(format!("{SUPERVISOR_EXIT_PREFIX} {}",status.code().map_or_else(||"unknown status".into(),|code|code.to_string())),&supervisor_stderr,input.max_output_bytes);
+                        bound_supervisor_stderr(&supervisor_stderr,input.max_output_bytes);
+                        message
+                    },
+                    Err(error)=>supervisor_failure_message(error.to_string(),&supervisor_stderr,input.max_output_bytes),
+                });
+            }
         },
-        result=&mut wait=>if result==SentinelWaitResult::Timeout {return Err("memory run supervisor did not publish an outcome before its deadline".into());},
+        result=&mut wait=>if result==SentinelWaitResult::Timeout {
+            // The detached supervisor may still be writing. Do not replace its open stderr inode.
+            return Err(supervisor_failure_message("memory run supervisor did not publish an outcome before its deadline".into(),&supervisor_stderr,input.max_output_bytes));
+        },
     };
     let outcome: RunOutcome = read_run_json(&outcome_path).map_err(|error| error.to_string())?;
     if !run_outcome_matches_ledger(Some(input.attempt), &outcome) {
@@ -484,5 +543,60 @@ mod tests {
                 .unwrap_err(),
             "memory run supervisor exited with 0"
         );
+    }
+    #[tokio::test]
+    async fn supervisor_stderr_is_retained_and_its_structured_error_names_the_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let args = vec![
+            "-c".into(),
+            "printf 'Warning: noise\\nError: intentional supervisor pre-child failure\\n' >&2; exit 1"
+                .into(),
+        ];
+        let env = BTreeMap::new();
+
+        let error = run_supervised_child(input(root.path(), &args, &env))
+            .await
+            .unwrap_err();
+
+        assert!(
+            error.starts_with(
+                "memory run supervisor exited with 1: Error: intentional supervisor pre-child failure"
+            ),
+            "{error}"
+        );
+        let stderr = std::fs::read_to_string(root.path().join("supervisor-stderr.log"))
+            .expect("supervisor stderr");
+        assert!(stderr.contains("intentional supervisor pre-child failure"));
+    }
+    #[tokio::test]
+    async fn supervisor_stderr_larger_than_budget_is_sealed_to_a_bounded_tail() {
+        let root = tempfile::tempdir().unwrap();
+        let noise = "x".repeat(2048);
+        let args = vec![
+            "-c".into(),
+            format!(
+                "printf 'diagnostic-noise:{noise}\\nError: intentional supervisor pre-child failure\\n' >&2; exit 1"
+            ),
+        ];
+        let env = BTreeMap::new();
+        let mut input = input(root.path(), &args, &env);
+        input.max_output_bytes = 256;
+
+        let error = run_supervised_child(input).await.unwrap_err();
+
+        assert!(
+            error.contains("intentional supervisor pre-child failure"),
+            "{error}"
+        );
+        assert!(!error.contains("diagnostic-noise"), "{error}");
+        let stderr = std::fs::read_to_string(root.path().join("supervisor-stderr.log"))
+            .expect("supervisor stderr");
+        assert!(
+            stderr.starts_with("[truncated to last 256 bytes]"),
+            "{stderr}"
+        );
+        assert!(stderr.len() <= 320, "{}", stderr.len());
+        assert!(stderr.contains("intentional supervisor pre-child failure"));
+        assert!(!stderr.contains("diagnostic-noise"));
     }
 }

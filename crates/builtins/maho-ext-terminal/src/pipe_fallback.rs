@@ -69,6 +69,9 @@ struct ChildTree {
     /// `None` when Windows refused it.
     #[cfg(windows)]
     job: Option<Arc<ChildJob>>,
+    /// What refused a kill so far, for the next one: its parents may have ended since (mhc 184efaadc).
+    #[cfg(windows)]
+    refused: Arc<Mutex<Vec<(u32, u64)>>>,
 }
 
 /// Closing it ends nothing: what a command started on purpose outlives a normal end.
@@ -100,7 +103,11 @@ impl ChildJob {
 
 /// Ends the child's tree. `Ok(Some(reason))` when programs it started may still be running (senpi#9454).
 #[cfg(unix)]
-fn stop_child_tree(tree: &ChildTree, signal: &str) -> PtyResult<Option<String>> {
+fn stop_child_tree(
+    tree: &ChildTree,
+    signal: &str,
+    _doubt: Option<&Mutex<Option<String>>>,
+) -> PtyResult<Option<String>> {
     terminate_child_tree(tree.pid, signal).map(|_| None)
 }
 
@@ -112,35 +119,78 @@ fn stop_child_tree(tree: &ChildTree, signal: &str) -> PtyResult<Option<String>> 
 /// The job comes first: nothing can leave it, so it also ends what the walk from parent to child cannot find, a program
 /// whose own parent has ended.
 #[cfg(windows)]
-fn stop_child_tree(tree: &ChildTree, _signal: &str) -> PtyResult<Option<String>> {
+fn stop_child_tree(
+    tree: &ChildTree,
+    _signal: &str,
+    doubt: Option<&Mutex<Option<String>>>,
+) -> PtyResult<Option<String>> {
     let missing = match &tree.job {
         Some(job) => match job.0.terminate(1) {
             Ok(()) => return Ok(None),
-            Err(error) => format!("Windows did not end the job of the command: {error}"),
+            Err(error) => {
+                let reason = format!("Windows did not end the job of the command: {error}");
+                // Recorded before the walk so a waiter that settles meanwhile cannot miss it.
+                if let Some(doubt) = doubt {
+                    note_stop_doubt(doubt, reason.clone());
+                }
+                reason
+            }
         },
-        None => "the command runs without a job object, so a program whose parent has ended is not found"
-            .to_owned(),
+        None => {
+            let missing = "the command runs without a job object, so a program whose parent has ended is not found"
+                .to_owned();
+            // Recorded before the walk so a waiter that settles meanwhile cannot miss it.
+            if let Some(doubt) = doubt {
+                note_stop_doubt(doubt, missing.clone());
+            }
+            missing
+        }
     };
-    Ok(Some(match maho_pty::terminate_process_tree(tree.pid) {
+    let mut refused = tree
+        .refused
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let reason = match maho_pty::terminate_process_tree(tree.pid, &mut refused) {
         Some(reason) => format!("{missing}; {reason}"),
-        None => missing,
-    }))
+        None => missing.clone(),
+    };
+    if let Some(doubt) = doubt {
+        widen_stop_doubt(doubt, &missing, reason.clone());
+    }
+    Ok(Some(reason))
 }
 
 /// No signal reaches another process here, so a stop fails the way the upstream `taskkill.exe`
 /// fallback did when it could not be spawned.
 #[cfg(not(any(unix, windows)))]
-fn stop_child_tree(_tree: &ChildTree, _signal: &str) -> PtyResult<Option<String>> {
+fn stop_child_tree(
+    _tree: &ChildTree,
+    _signal: &str,
+    _doubt: Option<&Mutex<Option<String>>>,
+) -> PtyResult<Option<String>> {
     Err(PtyError::from(std::io::Error::other(
         "process signals are unsupported on this platform",
     )))
 }
 
 /// The first doubt stays: a later signal is no proof that what an earlier one missed has ended.
+#[cfg(any(windows, test))]
 fn note_stop_doubt(slot: &Mutex<Option<String>>, reason: String) {
     slot.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get_or_insert(reason);
+}
+
+/// Replaces the doubt this stop recorded before its walk with the walk's fuller reason; a doubt
+/// from another stop stays.
+#[cfg(windows)]
+fn widen_stop_doubt(slot: &Mutex<Option<String>>, from: &str, to: String) {
+    let mut guard = slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.as_deref() == Some(from) {
+        *guard = Some(to);
+    }
 }
 
 #[cfg(windows)]
@@ -187,6 +237,7 @@ impl PipeFallbackSession {
         }
         command
             .args(&options.args)
+            .envs(options.non_utf8_env.iter().cloned())
             .envs(options.env.iter().cloned())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -235,11 +286,15 @@ impl PipeFallbackSession {
             pid,
             #[cfg(windows)]
             job: ChildJob::holding(pid),
+            #[cfg(windows)]
+            refused: Arc::default(),
         };
         #[cfg(windows)]
         if let Err(error) = resume_process(pid) {
             // Closing the job would leave it suspended for good.
-            if let Err(stuck) = stop_child_tree(&tree, "SIGKILL").and_then(|_| Ok(child.kill()?)) {
+            if let Err(stuck) =
+                stop_child_tree(&tree, "SIGKILL", None).and_then(|_| Ok(child.kill()?))
+            {
                 maho_ext_api::diagnostic(&format!(
                     "pipe fallback: process {pid} could not be started or ended: {stuck}"
                 ));
@@ -295,9 +350,10 @@ impl PipeFallbackSession {
                             )
                         })
                         .flatten();
-                    match stop_child_tree(&tree, "SIGTERM") {
-                        Ok(None) => {}
-                        Ok(Some(reason)) => note_stop_doubt(&stop_doubt, reason),
+                    // Record the doubt before the stop: the waiter can settle as soon as the shell ends,
+                    // and a reader of the summary must not miss what the timeout could not look for.
+                    match stop_child_tree(&tree, "SIGTERM", Some(&stop_doubt)) {
+                        Ok(_) => {}
                         Err(error) => maho_ext_api::diagnostic(&format!(
                             "pipe fallback timeout kill failed: {error}"
                         )),
@@ -367,9 +423,8 @@ impl PipeFallbackSession {
             return Ok(());
         }
         self.kill_requested.store(true, Ordering::SeqCst);
-        if let Some(reason) = stop_child_tree(&self.tree, signal)? {
-            note_stop_doubt(&self.stop_doubt, reason);
-        }
+        // The stop records its doubt before the walk, so a waiter that settles during it cannot miss it.
+        let _ = stop_child_tree(&self.tree, signal, Some(&self.stop_doubt))?;
         Ok(())
     }
 
@@ -384,6 +439,17 @@ impl PipeFallbackSession {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// A live view of the stop doubt, for a monitor's exit task.
+    pub fn programs_doubt_handle(&self) -> Arc<dyn Fn() -> Option<String> + Send + Sync> {
+        let doubt = Arc::clone(&self.stop_doubt);
+        Arc::new(move || {
+            doubt
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        })
     }
 
     #[cfg(test)]
@@ -526,7 +592,7 @@ mod windows_tests {
             output.recv_timeout(LIMIT).expect("ping prints on");
         }
         for pid in left {
-            maho_pty::terminate_process_tree(u32::try_from(pid).expect("a pid"));
+            maho_pty::terminate_process_tree(u32::try_from(pid).expect("a pid"), &mut Vec::new());
         }
         Ok(())
     }
@@ -655,6 +721,37 @@ mod tests {
             .map_err(|_| PtyError::from(std::io::Error::other("waiter panicked")))??;
         let output: Vec<u8> = receiver.try_iter().flatten().collect();
         assert_eq!(String::from_utf8_lossy(&output), "yes|unset");
+        Ok(())
+    }
+
+    #[test]
+    fn a_value_that_is_not_utf8_reaches_a_pipe_session_unless_its_name_is_scrubbed()
+    -> std::io::Result<()> {
+        use maho_support::test_env::{has_not_utf8_variables, report_command};
+        if !has_not_utf8_variables(concat!(
+            module_path!(),
+            "::a_value_that_is_not_utf8_reaches_a_pipe_session_unless_its_name_is_scrubbed"
+        )) {
+            return Ok(());
+        }
+        let launch = crate::tools::spawn::command_options(
+            &report_command("DATA", "DB_PASSWORD"),
+            None,
+            &crate::settings::ShellPolicy::default(),
+        )?;
+        let (sender, receiver) = std::sync::mpsc::channel::<Vec<u8>>();
+        let mut session = PipeFallbackSession::start(&launch.options, move |chunk| {
+            let _ = sender.send(chunk.to_vec());
+        })
+        .map_err(std::io::Error::other)?;
+        session
+            .wait_in_background()
+            .map_err(std::io::Error::other)?
+            .join()
+            .map_err(|_| std::io::Error::other("waiter panicked"))?
+            .map_err(std::io::Error::other)?;
+        let output: Vec<u8> = receiver.try_iter().flatten().collect();
+        assert_eq!(String::from_utf8_lossy(&output), "data|none");
         Ok(())
     }
 }

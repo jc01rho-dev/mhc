@@ -296,6 +296,11 @@ fn model_from_json(
             }
         }),
         supports_assistant_prefill: definition.supports_assistant_prefill,
+        release_date: definition.release_date.clone().or_else(|| {
+            defaults
+                .filter(|m| m.id == definition.id)
+                .and_then(|m| m.release_date.clone())
+        }),
     })
 }
 
@@ -422,6 +427,9 @@ pub fn compose_models(
         };
         if let Some(name) = &overlay.name {
             model.name.clone_from(name);
+        }
+        if let Some(release_date) = &overlay.release_date {
+            model.release_date = Some(release_date.clone());
         }
         if let Some(value) = overlay.reasoning {
             model.reasoning = value;
@@ -1523,6 +1531,50 @@ mod tests {
             }
             assert_eq!(serde_json::to_value(&compat.0).expect("json"), expected);
         }
+    }
+
+    #[test]
+    fn release_date_flows_from_definition_and_catalog_default_into_overrides() {
+        let base = Model {
+            release_date: Some("2026-06-07".into()),
+            ..test_model()
+        };
+        let config = ModelConfig::parse(
+            r#"{"providers":{"proxy":{"models":[{"id":"sol"}],"modelOverrides":{"sol":{"releaseDate":"2026-10-07"}}}}}"#,
+            "memory",
+        );
+        let models = compose_models(
+            "proxy",
+            std::slice::from_ref(&base),
+            config.get_provider("proxy"),
+            None,
+        )
+        .expect("compose");
+        assert_eq!(models[0].release_date.as_deref(), Some("2026-10-07"));
+        let config = ModelConfig::parse(
+            r#"{"providers":{"proxy":{"models":[{"id":"sol","releaseDate":"2026-12-14"}]}}}"#,
+            "memory",
+        );
+        let models = compose_models(
+            "proxy",
+            std::slice::from_ref(&base),
+            config.get_provider("proxy"),
+            None,
+        )
+        .expect("compose");
+        assert_eq!(models[0].release_date.as_deref(), Some("2026-12-14"));
+        let config = ModelConfig::parse(
+            r#"{"providers":{"proxy":{"modelOverrides":{"sol":{"name":"Sol"}}}}}"#,
+            "memory",
+        );
+        let models = compose_models(
+            "proxy",
+            std::slice::from_ref(&base),
+            config.get_provider("proxy"),
+            None,
+        )
+        .expect("compose");
+        assert_eq!(models[0].release_date.as_deref(), Some("2026-06-07"));
     }
 
     #[test]

@@ -1,5 +1,7 @@
 //! Port of senpi `websearch/websearch/providers/google-html.ts` (pin 903b8336).
-use crate::websearch::html_document::{closest, parse_html_document, query_selector, text_content};
+use crate::websearch::html_document::{
+    Document, closest, parse_html_document, query_selector, text_content,
+};
 use crate::websearch::providers::shared::{
     BuildContext, BuiltSearchRequest, FetchedPage, SearchResultItem, append_domain_filters,
     browser_headers, clamp, clean_text, collect, external_result_url, result, unique_by_url,
@@ -49,7 +51,11 @@ fn unwrap_google_url(href: Option<&str>) -> Option<String> {
 }
 
 pub fn normalize_html(html: &str) -> Vec<SearchResultItem> {
-    let document = parse_html_document(html);
+    normalize_document(&parse_html_document(html))
+}
+
+/// Normalizes a results document the caller already parsed.
+pub fn normalize_document(document: &Document) -> Vec<SearchResultItem> {
     let headings = document.select("a h3");
     unique_by_url(collect(headings.nodes().iter().map(|heading| {
         let container = closest(heading, ".tF2Cxc, .MjjYud, .Gx5Zad");

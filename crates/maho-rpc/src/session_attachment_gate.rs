@@ -79,6 +79,11 @@ pub fn attachment_gate(
     let Some(session_id) = session_id else {
         return AttachmentGate::Pass;
     };
+    // senpi#9805: `move_session` names the session it works on by its file. Its one `sessionId` is the id a `copy`
+    // is to be made under: no session has it yet, so nobody can be attached to it.
+    if command == "move_session" {
+        return AttachmentGate::Pass;
+    }
     if matches!(
         command,
         "close_session" | "set_session_context" | "release_attachment"
@@ -107,6 +112,23 @@ pub fn not_attached_detail() -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // senpi#9805: move_session names its session by file and its sessionId is the id a copy is made under, so a
+    // connected client asking for a copy is not refused as unattached.
+    #[test]
+    fn a_connected_client_asking_for_move_session_passes_even_with_require_attach() {
+        let env = HashMap::from([("SENPI_RPC_REQUIRE_ATTACH".to_owned(), "1".to_owned())]);
+        assert_eq!(
+            attachment_gate(
+                Some("client"),
+                "move_session",
+                Some("new-session-id"),
+                false,
+                || env.clone()
+            ),
+            AttachmentGate::Pass
+        );
+    }
+
     #[test]
     fn reads_stdio_and_attached_pass_and_others_warn_or_refuse() {
         let env = HashMap::new();

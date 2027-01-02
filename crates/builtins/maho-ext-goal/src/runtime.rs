@@ -19,6 +19,8 @@ pub struct GoalRuntime {
     owner: std::sync::Mutex<Option<std::sync::Weak<GoalRuntime>>>,
     state: tokio::sync::Mutex<State>,
     pub monitor: Arc<Mutex<MonitorAwareGoalContinuation>>,
+    /// Whether this generation actually showed the `/goal-wake lanes` footer.
+    wake_footer: Arc<Mutex<crate::ui::GoalWakeFooterState>>,
     reference: GoalStoreReference,
     now: Arc<dyn Fn() -> f64 + Send + Sync>,
 }
@@ -39,9 +41,56 @@ impl GoalRuntime {
                 subscriptions: Vec::new(),
             }),
             monitor: Arc::new(Mutex::new(Default::default())),
+            wake_footer: Arc::new(Mutex::new(Default::default())),
             reference,
             now,
         }
+    }
+    /// Shows or clears the `/goal-wake lanes` footer for the monitor's current state (senpi d5c7a6d8b).
+    pub fn render_goal_wake_ui(&self, context: &ExtensionContext) {
+        let state = match self.monitor.lock() {
+            Ok(monitor) => monitor.goal_wake_state(),
+            Err(error) => error.into_inner().goal_wake_state(),
+        };
+        let mut footer = self
+            .wake_footer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::ui::update_goal_wake_ui(context, &state, &mut footer);
+    }
+    pub fn clear_goal_wake_footer(&self, context: &ExtensionContext) {
+        let mut footer = self
+            .wake_footer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::ui::clear_goal_wake_ui(context, &mut footer);
+    }
+    /// Re-reads the session's `/goal-wake` mode from its history (a reload, resume or fork restores it).
+    pub async fn sync_goal_wake_mode(
+        &self,
+        context: &ExtensionContext,
+    ) -> Result<crate::goal_wake::GoalWakeMode, ExtensionFailure> {
+        let mode = crate::goal_wake::read_goal_wake_mode(context.session_manager.as_ref());
+        self.monitor
+            .lock()
+            .map_err(|error| ExtensionFailure::new(error.to_string()))?
+            .set_goal_wake_mode(mode, false);
+        self.render_goal_wake_ui(context);
+        Ok(mode)
+    }
+    /// `/goal-wake status`: the live wake state of the goal the store holds now.
+    pub async fn goal_wake_snapshot(
+        &self,
+        context: &ExtensionContext,
+    ) -> Result<crate::goal_wake::GoalWakeState, ExtensionFailure> {
+        let reference = (self.reference)(context);
+        let goal = crate::store::read_goal(&reference).map_err(failure)?;
+        let mut monitor = self
+            .monitor
+            .lock()
+            .map_err(|error| ExtensionFailure::new(error.to_string()))?;
+        monitor.sync_goal(goal.as_ref());
+        Ok(monitor.goal_wake_state())
     }
     pub async fn start_channels(
         &self,
@@ -60,27 +109,18 @@ impl GoalRuntime {
         let hold_monitor = self.monitor.clone();
         let wake_now = self.now.clone();
         let hold_now = self.now.clone();
+        let wake_footer = self.wake_footer.clone();
+        let wake_context = context.clone();
         state.subscriptions = crate::channel_state_subscriptions::subscribe_goal_channel_state(
             events,
             Arc::new(move |source, count, event| {
-                let deadlines = event
-                    .and_then(|data| data.get("items"))
-                    .and_then(serde_json::Value::as_array)
-                    .map_or_else(Vec::new, |items| {
-                        items
-                            .iter()
-                            .filter_map(|item| {
-                                item.get("deadlineAtMs").and_then(serde_json::Value::as_f64)
-                            })
-                            .collect::<Vec<_>>()
-                    });
                 let mut monitor = wake_monitor
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let change = monitor.set_wake_source_count(
+                let change = monitor.set_wake_source_report(
                     source,
                     count,
-                    &deadlines,
+                    event,
                     wake_now(),
                     question_idle_ms,
                 );
@@ -88,6 +128,11 @@ impl GoalRuntime {
                     // senpi#5160: a wake-source drain resets the idle count.
                     monitor.note_wake_drain();
                 }
+                let state = monitor.goal_wake_state();
+                let mut footer = wake_footer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                crate::ui::update_goal_wake_ui(&wake_context, &state, &mut footer);
             }),
             Arc::new(move |source, active| {
                 let mut monitor = hold_monitor
@@ -117,7 +162,9 @@ impl GoalRuntime {
         state
             .accounting
             .refresh_ui(&mut state.ticker, context, goal)
-            .await
+            .await?;
+        self.render_goal_wake_ui(context);
+        Ok(())
     }
     pub async fn create(
         &self,
@@ -265,6 +312,8 @@ impl GoalRuntime {
         };
         match event {
             ExtensionEvent::SessionStart(_) => {
+                // A reset or session switch replaces the UI surface; clear a footer this generation showed.
+                self.clear_goal_wake_footer(context);
                 state.accounting.clear();
                 state.input.reset();
                 state.subscriptions.clear();
@@ -294,8 +343,20 @@ impl GoalRuntime {
                 {
                     state.accounting.begin(goal, now);
                 }
+                self.sync_goal_wake_mode(context).await?;
             }
-            ExtensionEvent::AgentStart => state.accounting.agent_start(goal.as_ref(), now),
+            ExtensionEvent::SessionTree { .. } | ExtensionEvent::SessionCompact(_) => {
+                self.sync_goal_wake_mode(context).await?;
+                // A tree or compact repaints no goal footer: this event never refreshed the UI before.
+                return Ok(goal);
+            }
+            ExtensionEvent::AgentStart => {
+                state.accounting.agent_start(goal.as_ref(), now);
+                self.monitor
+                    .lock()
+                    .map_err(|error| ExtensionFailure::new(error.to_string()))?
+                    .note_turn_started();
+            }
             ExtensionEvent::MessageStart {
                 message:
                     maho_agent::types::AgentMessage::Custom(
@@ -334,6 +395,10 @@ impl GoalRuntime {
                 abort_source,
                 will_retry,
             } => {
+                self.monitor
+                    .lock()
+                    .map_err(|error| ExtensionFailure::new(error.to_string()))?
+                    .note_turn_ended();
                 goal = state
                     .accounting
                     .agent_end(
@@ -402,9 +467,22 @@ impl GoalRuntime {
                         let used_tools =
                             crate::continuation::continuation_turn_used_tools(messages)
                                 || human_input;
+                        let answered_monitor_wake = monitor.awaiting_monitor_wake_reply
+                            || messages
+                                .iter()
+                                .any(crate::continuation::is_monitor_notification);
+                        monitor.awaiting_monitor_wake_reply = false;
+                        let checked_after_ms = monitor.take_answering_wait_check_ms();
+                        // Only a turn that answered a monitor wake is a re-check of the wait.
+                        let checked_after_ms = if answered_monitor_wake {
+                            checked_after_ms
+                        } else {
+                            None
+                        };
                         monitor.record_assistant_output(
                             &crate::lifecycle_helpers::last_assistant_text(messages),
                             used_tools,
+                            answered_monitor_wake,
                         );
                         monitor.record_settled_continuation_turn(&goal.id, messages, used_tools);
                         let tool_effect = monitor.record_tool_effect(messages);
@@ -414,16 +492,20 @@ impl GoalRuntime {
                         }
                         monitor.last_turn_progress = (tool_effect.progress, human_input);
                         monitor.last_turn_new_tool_effect = tool_effect.new_effect;
-                        let answered_monitor_wake = monitor.awaiting_monitor_wake_reply
-                            || messages
-                                .iter()
-                                .any(crate::continuation::is_monitor_notification);
-                        monitor.awaiting_monitor_wake_reply = false;
                         monitor.record_idle_reply(
                             messages,
                             used_tools,
                             tool_effect.new_effect || human_input,
                             answered_monitor_wake,
+                        );
+                        // senpi dbe3480ea: the channels this turn heard about, the losses it explains and
+                        // the quiet wait step.
+                        monitor.note_channels_after_turn(
+                            messages,
+                            human_input,
+                            tool_effect.new_call,
+                            tool_effect.new_effect,
+                            checked_after_ms,
                         );
                     }
                 }
@@ -455,7 +537,7 @@ impl GoalRuntime {
                             },
                         )
                     } else {
-                        (0.0, 0.0)
+                        (None, 0.0)
                     };
                     self.monitor
                         .lock()
@@ -640,6 +722,7 @@ impl GoalRuntime {
                 if let Some(unsubscribe) = state.wait_interrupt_unsubscribe.take() {
                     unsubscribe();
                 }
+                self.clear_goal_wake_footer(context);
                 state.context = None;
                 state.subscriptions.clear();
                 self.monitor
@@ -984,7 +1067,7 @@ mod tests {
                 .monitor
                 .lock()
                 .unwrap()
-                .wake_sources
+                .wake_source_snapshot()
                 .contains_key("old")
         );
         second.emit(
@@ -1016,7 +1099,14 @@ mod tests {
             "wake_source_state",
             &serde_json::json!({"source":"task","activeCount":1}),
         );
-        assert!(runtime.monitor.lock().unwrap().wake_sources.is_empty());
+        assert!(
+            runtime
+                .monitor
+                .lock()
+                .unwrap()
+                .wake_source_snapshot()
+                .is_empty()
+        );
         session.dispose().await;
     }
     #[tokio::test]
@@ -1106,11 +1196,11 @@ mod tests {
             assert_eq!(
                 timer.due_at_ms,
                 2000.0
-                    + crate::cache_warm::resolve_goal_monitor_continuation_delay_ms(Some(
+                    + crate::cache_warm::resolve_goal_monitor_continuation_delay_ms(
                         context
                             .get_prompt_cache_goal_backstop_max_seconds()
                             .unwrap()
-                    ))
+                    )
             );
         }
         runtime
@@ -1918,5 +2008,94 @@ mod tests {
             .await
             .unwrap();
         assert!(runtime.store_changed("s").await.unwrap().is_none());
+    }
+    /// senpi#10098: a continuation whose session was closed or replaced meanwhile ends quietly.
+    #[tokio::test]
+    async fn a_continuation_of_a_closed_session_ends_quietly() {
+        use maho_ext_api::*;
+        let dir = tempfile::tempdir().unwrap();
+        let reference = GoalStoreRef {
+            base_dir: dir.path().into(),
+            thread_id: "s".into(),
+        };
+        let runtime = Arc::new(GoalRuntime::new(
+            Arc::new(move |_| reference.clone()),
+            Arc::new(|| 0.0),
+        ));
+        let mut api = ExtensionApi::new(
+            LoadedExtension::new("goal", "/tmp".into(), Default::default()),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        );
+        runtime.register_command(
+            &mut api,
+            Arc::new(move |_, _| {
+                Box::pin(async {
+                    Err::<(), _>(ExtensionFailure::new(format!(
+                        "{} retired",
+                        crate::stale_context::STALE_EXTENSION_CONTEXT_ERROR_PREFIX
+                    )))
+                })
+            }),
+        );
+        let ui = Arc::new(crate::test_context::Ui::default());
+        let mut context = crate::test_context::context();
+        context.ui = ui.clone();
+        api.registered.commands[0].handler.as_ref()("work", &context)
+            .await
+            .unwrap();
+        assert!(
+            ui.notice_types
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|kind| *kind != NotificationType::Error),
+            "{:?}",
+            ui.notices.lock().unwrap()
+        );
+    }
+    /// senpi#10098: only a stale session error ends quietly; any other continuation error is still
+    /// reported to the user as an error notice.
+    #[tokio::test]
+    async fn a_continuation_error_that_is_not_stale_is_reported() {
+        use maho_ext_api::*;
+        let dir = tempfile::tempdir().unwrap();
+        let reference = GoalStoreRef {
+            base_dir: dir.path().into(),
+            thread_id: "s".into(),
+        };
+        let runtime = Arc::new(GoalRuntime::new(
+            Arc::new(move |_| reference.clone()),
+            Arc::new(|| 0.0),
+        ));
+        let mut api = ExtensionApi::new(
+            LoadedExtension::new("goal", "/tmp".into(), Default::default()),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        );
+        runtime.register_command(
+            &mut api,
+            Arc::new(move |_, _| {
+                Box::pin(async { Err::<(), _>(ExtensionFailure::new("queue failed")) })
+            }),
+        );
+        let ui = Arc::new(crate::test_context::Ui::default());
+        let mut context = crate::test_context::context();
+        context.ui = ui.clone();
+        api.registered.commands[0].handler.as_ref()("work", &context)
+            .await
+            .unwrap();
+        let notices = ui.notices.lock().unwrap();
+        let kinds = ui.notice_types.lock().unwrap();
+        let errors: Vec<&String> = notices
+            .iter()
+            .zip(kinds.iter())
+            .filter(|(_, kind)| **kind == NotificationType::Error)
+            .map(|(message, _)| message)
+            .collect();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].as_str(), "queue failed");
     }
 }

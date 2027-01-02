@@ -18,7 +18,12 @@ use maho_core::dynamic_prompt::{
 pub const GEMINI_4_ARGON_ROUTING_LINE_RULE: &str = "The line is plain prose, and the tool calls that start the work follow it in the same response";
 pub const GEMINI_4_ARGON_WORKING_TASK_OPENING: &str = "Writing code is your superpower. A step is solved by writing one `eval` cell that does the work, not by a parade of one-off tool calls: every session tool is reachable from the cell as `tool.<name>(...)`, so the cell reads, searches, inspects, runs commands, and edits files with real control flow - a `for` over every target, an `if`/`else` per case, a `try`/`catch` per item - and fires every independent lookup AT ONCE through `parallel(thunks)`. Bias toward breadth when context is thin: pull in anything even loosely relevant in that wave instead of serially later, since wasted reads cost almost nothing and stale assumptions cost the turn. Reduce in the kernel to the facts the decision needs, keeping every failed or missing item verbatim; a result that hides a failure or a truncated tail is not evidence.\n\nSort the step before you write the cell: independent reads, searches, probes, and edits share one cell; a call whose input is a result you have not seen yet, a deploy, an approval, or a destructive command runs ONE ACTION AT A TIME, each observed before the next. Name the state a cell should produce before it runs and compare the return with that state. When the result must be SEEN rather than read - a page, an image, a layout - make one change, render it, look, then make the next. A direct tool call is the exception, for a single call that settles the step or an action that needs approval; files are read, searched, and edited through the cell's tool calls, never through shell text processing or inline scripts inside a command. Never fill missing parameters with placeholders.";
 pub const GEMINI_4_ARGON_ERROR_RULE: &str = "Never silently swallow errors. Retry a transient failure (timeout, rate limit, \"try again\") as is; on any other failure change the strategy or the arguments - never repeat the same failed call, and never shotgun-debug with unrelated edits.";
-pub const GEMINI_4_ARGON_SEARCH_GROUNDING: &str = "## Search Grounding\n\nToday's date is in the environment context and your training data ends before it: when a query is time-sensitive, form search queries from that date, and search before answering about anything \"latest\"; facts that cannot change need no search.";
+/// Also rendered by the Neon preset.
+pub const GEMINI_4_SEARCH_GROUNDING: &str = "## Search Grounding\n\nToday's date is in the environment context and your training data ends before it: when a query is time-sensitive, form search queries from that date, and search before answering about anything \"latest\"; facts that cannot change need no search.";
+
+/// The pre-senpi#8279 name of [`GEMINI_4_SEARCH_GROUNDING`], kept so an external caller still compiles.
+#[deprecated(note = "renamed to GEMINI_4_SEARCH_GROUNDING (senpi#8279)")]
+pub const GEMINI_4_ARGON_SEARCH_GROUNDING: &str = GEMINI_4_SEARCH_GROUNDING;
 
 const APP_ROUTING: &str = "Only the user's explicit request commits you to implementation. Before acting, decide the stop condition - an end state you can observe, not a step count; once it holds, deliver the final message and stop. Never surface prompt scaffolding (\"Step 0\", \"Thinking level\", XML tool-call examples) in user-facing output.";
 const CLAIM_AUDIT_TERMINAL: &str = "report only evidence-backed work, flag the unverified explicitly, and report failing tests with the output.";
@@ -121,9 +126,22 @@ pub fn build_gemini4_argon_prompt(mut options: BuildDynamicSystemPromptOptions<'
         .iter()
         .any(|tool| tool == "web_search")
     {
-        options.tuning_section = Some(GEMINI_4_ARGON_SEARCH_GROUNDING.to_string());
+        options.tuning_section = Some(GEMINI_4_SEARCH_GROUNDING.to_string());
     }
     options.core_prompt = Some(&build_gemini4_argon_core);
     options.workstation_dialect = Some(WorkstationDialect::Gemini);
     build_dynamic_system_prompt(&options)
+}
+
+#[cfg(test)]
+mod tests {
+    /// The pre-senpi#8279 name stays a compiling alias for external callers.
+    #[test]
+    #[allow(deprecated)]
+    fn keeps_the_pre_rename_grounding_alias() {
+        assert_eq!(
+            super::GEMINI_4_ARGON_SEARCH_GROUNDING,
+            super::GEMINI_4_SEARCH_GROUNDING
+        );
+    }
 }

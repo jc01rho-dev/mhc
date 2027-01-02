@@ -205,7 +205,13 @@ impl ModelRegistry for Registry {
     }
 }
 
+thread_local! {
+    /// The messages and UI notices the extension sent; every test has its own thread.
+    static SENT: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 struct Actions {
+    requested: Mutex<Vec<CompactOptions>>,
     settings: ResolvedCompactionSettings,
     usage: Mutex<(u64, u64)>,
     begin_signal: bool,
@@ -222,6 +228,7 @@ impl Actions {
         order: Arc<Mutex<Vec<String>>>,
     ) -> Self {
         Self {
+            requested: Mutex::default(),
             settings,
             usage: Mutex::new((tokens, context_window)),
             begin_signal: false,
@@ -322,8 +329,8 @@ impl ExtensionContextActions for Actions {
     fn get_prompt_cache_safe_wait_seconds(&self) -> Option<f64> {
         None
     }
-    fn get_prompt_cache_goal_backstop_max_seconds(&self) -> f64 {
-        0.
+    fn get_prompt_cache_goal_backstop_max_seconds(&self) -> Option<f64> {
+        None
     }
     fn get_prompt_cache_keep_alive_settings(&self) -> PromptCacheKeepAliveSettings {
         PromptCacheKeepAliveSettings {
@@ -355,7 +362,8 @@ impl ExtensionContextActions for Actions {
     fn session_settings(&self) -> &dyn ExtensionSessionSettings {
         self
     }
-    fn compact(&self, _: CompactOptions) {
+    fn compact(&self, options: CompactOptions) {
+        lock(&self.requested).push(options);
         self.compacts.fetch_add(1, Ordering::SeqCst);
     }
     fn prepare_provider_request(
@@ -462,9 +470,10 @@ struct Tools {
 impl ExtensionActions for Tools {
     fn send_message(
         &self,
-        _: CustomMessage,
+        message: CustomMessage,
         _: SendMessageOptions,
     ) -> Result<(), ExtensionFailure> {
+        SENT.with_borrow_mut(|sent| sent.push(message.custom_type));
         Ok(())
     }
     fn send_user_message(
@@ -590,7 +599,9 @@ impl ExtensionUi for TestUi {
     ) -> UiFuture<'a, Option<String>> {
         Box::pin(async { None })
     }
-    fn notify(&self, _: &str, _: NotificationType) {}
+    fn notify(&self, message: &str, _: NotificationType) {
+        SENT.with_borrow_mut(|sent| sent.push(message.to_owned()));
+    }
     fn set_status(&self, _: &str, _: Option<&str>) {}
     fn set_widget(&self, _: &str, _: Option<WidgetContent>, _: ExtensionWidgetOptions) {}
     fn set_header(&self, _: Option<ComponentFactory>) {}
@@ -988,4 +999,225 @@ async fn drops_speculative_compaction_when_a_model_switch_happens_before_a_block
 async fn drops_speculative_compaction_when_an_assistant_message_is_aborted_before_a_blocking_compaction_route()
  {
     expect_speculative_compaction_invalidated_by(Invalidation::AbortedAssistantMessage).await;
+}
+
+/// STALL regression: a compaction that fails leaves the turn it paused aborted, and nothing went on
+/// with the task. It is resumed after 2, 10 and 30 seconds; then the user is told that it stopped. A
+/// compaction the user cancelled resumes nothing.
+#[tokio::test(start_paused = true)]
+async fn a_failed_handoff_resumes_the_task_and_finally_says_it_stopped() {
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let actions = Arc::new(Actions::new(default_settings(), 1, 2, Arc::clone(&order)));
+    let session = Arc::new(Session {
+        actions: Arc::clone(&actions),
+        branch: Vec::new(),
+    });
+    let ctx = context(session, Arc::new(Registry::new(order, Vec::new())), None);
+    let handoff = maho_ext_compaction::context_reduction_handoff::create_reduction_handoff(
+        Arc::new(register(no_tools())),
+        "",
+    );
+    let fail = |code: Option<&str>| {
+        handoff.request(&ctx).expect("request");
+        let options = lock(&actions.requested).pop().expect("compaction");
+        let mut failure = ExtensionFailure::new("503");
+        failure.code = code.map(str::to_owned);
+        options.on_error.expect("error callback")(failure);
+        assert!(!handoff.is_pending());
+    };
+    let sent = || SENT.with_borrow_mut(std::mem::take);
+    // Time is paused: it moves only while every task waits.
+    let wait =
+        |seconds: u64| tokio::time::sleep(std::time::Duration::from_millis(seconds * 1000 + 1));
+
+    fail(Some(COMPACTION_USER_ABORT_CODE));
+    wait(60).await;
+    assert!(sent().is_empty(), "the user stopped the task");
+
+    for delay in [2, 10, 30] {
+        fail(None);
+        wait(delay - 1).await;
+        assert!(sent().is_empty());
+        wait(1).await;
+        assert_eq!(sent(), ["senpi.context-reduction.resume"]);
+    }
+    fail(None);
+    let told = sent();
+    assert!(told.len() == 1 && told[0].contains("503"), "{told:?}");
+    wait(60).await;
+    assert!(sent().is_empty());
+
+    fail(None);
+    handoff.reset();
+    wait(60).await;
+    assert!(sent().is_empty(), "the session moved on");
+}
+
+/// A turn or compaction that runs while a retry waits cancels the retry and resets the failure
+/// streak, and a late callback from a replaced request no longer owns the active handoff.
+#[tokio::test(start_paused = true)]
+async fn a_turn_during_a_retry_wait_cancels_it_and_a_stale_callback_is_ignored() {
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let actions = Arc::new(Actions::new(default_settings(), 1, 2, Arc::clone(&order)));
+    let session = Arc::new(Session {
+        actions: Arc::clone(&actions),
+        branch: Vec::new(),
+    });
+    let ctx = context(session, Arc::new(Registry::new(order, Vec::new())), None);
+    let handoff = maho_ext_compaction::context_reduction_handoff::create_reduction_handoff(
+        Arc::new(register(no_tools())),
+        "",
+    );
+    let sent = || SENT.with_borrow_mut(std::mem::take);
+    let wait =
+        |seconds: u64| tokio::time::sleep(std::time::Duration::from_millis(seconds * 1000 + 1));
+
+    // A failed handoff waits 2s; another turn starts during that wait.
+    handoff.request(&ctx).expect("request");
+    let failed = lock(&actions.requested).pop().expect("compaction");
+    failed.on_error.expect("error callback")(ExtensionFailure::new("503"));
+    assert!(!handoff.is_pending());
+    handoff.note_turn_activity();
+    wait(60).await;
+    assert!(sent().is_empty(), "another turn already went on");
+
+    // The failure streak was reset, so the next failure waits 2s again.
+    handoff.request(&ctx).expect("request");
+    let failed = lock(&actions.requested).pop().expect("compaction");
+    failed.on_error.expect("error callback")(ExtensionFailure::new("503"));
+    wait(1).await;
+    assert!(sent().is_empty());
+    wait(1).await;
+    assert_eq!(sent(), ["senpi.context-reduction.resume"]);
+
+    // A late callback from the replaced request must not clear the newer request.
+    handoff.request(&ctx).expect("request");
+    let first = lock(&actions.requested).pop().expect("first compaction");
+    handoff.reset();
+    handoff.request(&ctx).expect("second request");
+    let second = lock(&actions.requested).pop().expect("second compaction");
+    first.on_error.expect("first error callback")(ExtensionFailure::new("late"));
+    assert!(
+        handoff.is_pending(),
+        "the late callback released the newer request"
+    );
+    assert!(sent().is_empty());
+    second.on_error.expect("second error callback")(ExtensionFailure::new("503"));
+    assert!(!handoff.is_pending());
+    handoff.reset();
+    wait(60).await;
+    assert!(sent().is_empty());
+}
+
+/// The lifecycle handlers drive the handoff through real events: a turn starting while the
+/// compaction is pending must not suppress its retries or stop notice, a turn during the wait
+/// cancels it, and only an accepted compaction cancels a waiting retry.
+#[tokio::test(start_paused = true)]
+async fn lifecycle_turn_and_compaction_events_drive_handoff_retries() {
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let settings = ResolvedCompactionSettings {
+        enabled: true,
+        tool_admission_enabled: false,
+        ..default_settings()
+    };
+    let actions = Arc::new(Actions::new(settings, 2_001, 2_000, Arc::clone(&order)));
+    let session = Arc::new(Session {
+        actions: Arc::clone(&actions),
+        branch: Vec::new(),
+    });
+    let registry = Arc::new(Registry::new(order, Vec::new()));
+    let model: Model = serde_json::from_value(serde_json::json!({"id":"claude-sonnet-4-5","name":"claude-sonnet-4-5","api":"anthropic-messages","provider":"anthropic","baseUrl":"https://api.anthropic.com","reasoning":false,"input":["text"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":2000,"maxTokens":2000})).expect("small-window model");
+    let ctx = context(session, registry, Some(model));
+    let api = register(no_tools());
+    let sent = || SENT.with_borrow_mut(std::mem::take);
+    let wait =
+        |seconds: u64| tokio::time::sleep(std::time::Duration::from_millis(seconds * 1000 + 1));
+    let user = |text: &str, timestamp: u64| serde_json::json!({"role":"user","content":[{"type":"text","text":text}],"timestamp":timestamp});
+    let hard_limit_event = || {
+        let messages: Vec<AgentMessage> = [
+            user("Run a command", 1),
+            serde_json::json!({"role":"assistant","content":[{"type":"toolCall","id":"call-1","name":"bash","arguments":{"command":"produce output"}}],"api":"anthropic-messages","provider":"anthropic","model":"claude-sonnet-4-5","usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"toolUse","timestamp":2}),
+            serde_json::json!({"role":"toolResult","toolCallId":"call-1","toolName":"bash","content":[{"type":"text","text":"A".repeat(20_000)}],"isError":false,"timestamp":3}),
+            user("Continue from this result", 4),
+        ]
+        .into_iter()
+        .map(|message| serde_json::from_value::<AgentMessage>(message).expect("context message"))
+        .collect();
+        ExtensionEvent::Context {
+            messages,
+            entry_ids: ContextEntryIds::default(),
+            source: ContextEventSource::Agent,
+        }
+    };
+
+    // A turn starting while the compaction is pending must not suppress retries or the stop notice.
+    for delay in [2, 10, 30] {
+        dispatch(&api, hard_limit_event(), &ctx).await;
+        let request = lock(&actions.requested).pop().expect("compaction request");
+        dispatch(&api, ExtensionEvent::AgentStart, &ctx).await;
+        request.on_error.expect("error callback")(ExtensionFailure::new("503"));
+        wait(delay - 1).await;
+        assert!(sent().is_empty());
+        wait(1).await;
+        assert_eq!(sent(), ["senpi.context-reduction.resume"]);
+    }
+    dispatch(&api, hard_limit_event(), &ctx).await;
+    let request = lock(&actions.requested).pop().expect("compaction request");
+    dispatch(&api, ExtensionEvent::AgentStart, &ctx).await;
+    request.on_error.expect("error callback")(ExtensionFailure::new("503"));
+    let told = sent();
+    assert!(told.len() == 1 && told[0].contains("503"), "{told:?}");
+    wait(60).await;
+    assert!(sent().is_empty());
+
+    // A turn during the retry wait cancels it and resets the failure streak.
+    dispatch(&api, hard_limit_event(), &ctx).await;
+    let request = lock(&actions.requested).pop().expect("compaction request");
+    request.on_error.expect("error callback")(ExtensionFailure::new("503"));
+    dispatch(&api, ExtensionEvent::AgentStart, &ctx).await;
+    wait(60).await;
+    assert!(sent().is_empty(), "the new turn went on");
+
+    // A rejected compaction does not cancel a waiting retry; an accepted one does.
+    dispatch(&api, hard_limit_event(), &ctx).await;
+    let request = lock(&actions.requested).pop().expect("compaction request");
+    request.on_error.expect("error callback")(ExtensionFailure::new("503"));
+    dispatch(
+        &api,
+        ExtensionEvent::SessionCompact(SessionCompactEvent::Rejected {
+            reason: CompactionReason::Manual,
+            request_id: "rejected".into(),
+            rejection_cause: CompactionRejectionCause::ExternalOwner,
+        }),
+        &ctx,
+    )
+    .await;
+    wait(1).await;
+    assert!(sent().is_empty());
+    wait(1).await;
+    assert_eq!(sent(), ["senpi.context-reduction.resume"]);
+
+    dispatch(&api, hard_limit_event(), &ctx).await;
+    let request = lock(&actions.requested).pop().expect("compaction request");
+    request.on_error.expect("error callback")(ExtensionFailure::new("503"));
+    dispatch(
+        &api,
+        ExtensionEvent::SessionCompact(SessionCompactEvent::Accepted {
+            reason: CompactionReason::Manual,
+            request_id: "accepted".into(),
+            compaction_entry: SessionEntry {
+                id: "compact".into(),
+                parent_id: None,
+                timestamp: String::new(),
+                kind: "compaction".into(),
+                data: serde_json::json!({"firstKeptEntryId": "keep"}),
+            },
+            from_extension: true,
+            will_retry: false,
+        }),
+        &ctx,
+    )
+    .await;
+    wait(60).await;
+    assert!(sent().is_empty(), "the compaction already went on");
 }

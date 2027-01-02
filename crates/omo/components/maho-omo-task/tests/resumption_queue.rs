@@ -271,7 +271,7 @@ async fn owned_worker_disposal_cancels_pending_resolution_and_joins_before_clear
     assert_eq!(
         values.lock().expect("events").as_slice(),
         &[
-            serde_json::json!({"source":"senpi-task","kind":"children","activeCount":0,"items":[],"channels":[]})
+            serde_json::json!({"source":"senpi-task","kind":"children","activeCount":0,"items":[],"channels":[],"stalled":[],"silent":[]})
         ]
     );
     std::future::poll_fn(|context| {
@@ -616,7 +616,7 @@ async fn mutation_during_an_in_flight_refresh_schedules_one_trailing_snapshot() 
     assert_eq!(
         *values.lock().expect("events"),
         vec![
-            serde_json::json!({"source":"senpi-task","kind":"children","activeCount":0,"items":[],"channels":[]})
+            serde_json::json!({"source":"senpi-task","kind":"children","activeCount":0,"items":[],"channels":[],"stalled":[],"silent":[]})
         ]
     );
     drop(subscription);
@@ -671,7 +671,7 @@ async fn queued_refresh_publishes_nothing_when_shutdown_is_emitted_first() {
     assert_eq!(
         *values.lock().expect("events"),
         vec![
-            serde_json::json!({"source":"senpi-task","kind":"children","activeCount":0,"items":[],"channels":[]})
+            serde_json::json!({"source":"senpi-task","kind":"children","activeCount":0,"items":[],"channels":[],"stalled":[],"silent":[]})
         ]
     );
     drop(subscription);

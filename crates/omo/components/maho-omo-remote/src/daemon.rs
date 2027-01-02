@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use device_service_core::cold_wake::installed_unit::read_installed_session_host_unit;
 use device_service_core::cold_wake::{
-    ColdWakeOutcome, ManagedUnit, ServicePlatform, SessionHostLaunch, UnitLaunchOptions,
-    install_unit, unit_path,
+    ColdWakeHost, ColdWakeOutcome, ManagedUnit, ServicePlatform, SessionHostLaunch,
+    UnitLaunchOptions, install_unit, served_omo_home, unit_path,
 };
 use mhc_relayd::config::CONFIG_FILE;
 use mhc_relayd::daemon::service_answers;
@@ -108,6 +108,9 @@ fn outcome_json(outcome: &ColdWakeOutcome) -> Value {
         }
         ColdWakeOutcome::Removed => json!({ "kind": "removed" }),
         ColdWakeOutcome::Unsupported => json!({ "kind": "unsupported" }),
+        ColdWakeOutcome::OtherHome { unit, omo_home } => {
+            json!({ "kind": "other_home", "unit": unit, "omo_home": omo_home })
+        }
         ColdWakeOutcome::Failed { step, detail } => {
             json!({ "kind": "failed", "step": step, "detail": detail })
         }
@@ -124,7 +127,29 @@ fn outcome_line(name: &str, outcome: &ColdWakeOutcome) -> String {
         } => format!("{name}: already installed; started."),
         ColdWakeOutcome::Removed => format!("{name}: removed."),
         ColdWakeOutcome::Unsupported => format!("{name}: not supported on this platform."),
+        ColdWakeOutcome::OtherHome { unit, omo_home } => {
+            format!("{name}: left alone; {unit} belongs to the omo home {omo_home}.")
+        }
         ColdWakeOutcome::Failed { step, detail } => format!("{name}: failed at {step}: {detail}"),
+    }
+}
+
+/// The launch both bootstrap units get: this agent dir, the PATH an installed session host unit
+/// already names, and the omo home only when that agent dir lies in it (omo#12978: a unit for the
+/// default agent dir must never name another home).
+fn bootstrap_options(
+    ctx: &RemoteContext,
+    host: &ColdWakeHost,
+    mhc_bin: &str,
+    installed_path: Option<String>,
+    env_get: &dyn Fn(&str) -> Option<String>,
+) -> UnitLaunchOptions {
+    UnitLaunchOptions {
+        mhc_bin: mhc_bin.to_owned(),
+        agent_dir: ctx.agent_dir.to_string_lossy().into_owned(),
+        path: installed_path.or_else(|| env_get("PATH")),
+        omo_home: served_omo_home(&ctx.agent_dir, env_get, &host.home),
+        ..UnitLaunchOptions::default()
     }
 }
 
@@ -184,12 +209,9 @@ pub async fn run_bootstrap(ctx: &RemoteContext, json_output: bool) -> i32 {
                 .ok()
                 .and_then(|text| read_installed_session_host_unit(&text, darwin))
                 .and_then(|unit| unit.env.get("PATH").cloned());
-            let options = UnitLaunchOptions {
-                mhc_bin: mhc_bin.clone(),
-                agent_dir: ctx.agent_dir.to_string_lossy().into_owned(),
-                path: installed_path.or_else(|| std::env::var("PATH").ok()),
-                ..UnitLaunchOptions::default()
-            };
+            let options = bootstrap_options(ctx, host, mhc_bin, installed_path, &|key| {
+                std::env::var(key).ok()
+            });
             for (unit, name, launch) in [
                 (
                     ManagedUnit::DeviceService,
@@ -253,5 +275,223 @@ pub async fn run_bootstrap(ctx: &RemoteContext, json_output: bool) -> i32 {
         RemoteExit::Failed.code()
     } else {
         RemoteExit::Ok.code()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, PoisonError};
+    use std::time::Duration;
+
+    use device_service_core::cold_wake::{CommandOutput, CommandRunner};
+
+    use super::*;
+
+    struct RecordingRunner {
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl CommandRunner for RecordingRunner {
+        fn run(&self, argv: &[&str]) -> CommandOutput {
+            self.calls
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(argv.join(" "));
+            CommandOutput {
+                exit_code: 0,
+                output: String::new(),
+            }
+        }
+    }
+
+    fn host_at(platform: ServicePlatform, home: &Path) -> ColdWakeHost {
+        ColdWakeHost {
+            platform,
+            home: home.to_path_buf(),
+            uid: 1000,
+            runner: Arc::new(RecordingRunner {
+                calls: Mutex::new(Vec::new()),
+            }),
+            pause: Arc::new(|_| {}),
+        }
+    }
+
+    fn context_at(
+        dir: &Path,
+        agent_dir: PathBuf,
+        host: ColdWakeHost,
+        printed: &Arc<Mutex<Vec<String>>>,
+    ) -> RemoteContext {
+        let sink = Arc::clone(printed);
+        RemoteContext {
+            state_dir: dir.join("ds"),
+            agent_dir,
+            version: "1.0.0".into(),
+            mhc_bin: Some("/opt/mhc/bin/mhc".into()),
+            output: Arc::new(move |line: &str| {
+                sink.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(line.to_owned());
+            }),
+            error: Arc::new(|_: &str| {}),
+            now: Arc::new(|| 0),
+            cold_wake: Some(host),
+            request_timeout: Duration::from_millis(1),
+        }
+    }
+
+    fn printed_lines(printed: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
+        printed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn bundled_launch() -> SessionHostLaunch {
+        SessionHostLaunch::session_host(&UnitLaunchOptions {
+            mhc_bin: "/opt/mhc/bin/mhc".into(),
+            agent_dir: format!("{BUNDLED}/agent"),
+            omo_home: Some(BUNDLED.into()),
+            ..UnitLaunchOptions::default()
+        })
+        .expect("bundled launch")
+    }
+
+    const BUNDLED: &str = "/srv/bundled";
+
+    #[test]
+    fn another_homes_unit_is_reported_with_its_home() {
+        let outcome = ColdWakeOutcome::OtherHome {
+            unit: "/home/me/.config/systemd/user/mhc-session-host.service".into(),
+            omo_home: BUNDLED.into(),
+        };
+        assert_eq!(
+            outcome_json(&outcome),
+            json!({
+                "kind": "other_home",
+                "unit": "/home/me/.config/systemd/user/mhc-session-host.service",
+                "omo_home": BUNDLED,
+            })
+        );
+        assert_eq!(
+            outcome_line("session host", &outcome),
+            "session host: left alone; /home/me/.config/systemd/user/mhc-session-host.service belongs to the omo home /srv/bundled."
+        );
+    }
+
+    #[test]
+    fn bootstrap_names_the_omo_home_only_when_the_agent_dir_lies_in_it() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let home = dir.path();
+        let bundled = home.join("profile-b");
+        let bundled_text = bundled.to_string_lossy().into_owned();
+        let host = host_at(ServicePlatform::Linux, home);
+        let env = |key: &str| match key {
+            "OMO_HOME" => Some(bundled_text.clone()),
+            "PATH" => Some("/usr/local/bin:/usr/bin".to_owned()),
+            _ => None,
+        };
+        let printed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let agent_dir = bundled.join("agent");
+        let served = context_at(dir.path(), agent_dir.clone(), host.clone(), &printed);
+        let options = bootstrap_options(&served, &host, "/opt/mhc/bin/mhc", None, &env);
+        assert_eq!(options.mhc_bin, "/opt/mhc/bin/mhc");
+        assert_eq!(options.agent_dir, agent_dir.to_string_lossy().into_owned());
+        assert_eq!(options.omo_home.as_deref(), Some(bundled_text.as_str()));
+        assert_eq!(options.path.as_deref(), Some("/usr/local/bin:/usr/bin"));
+
+        let elsewhere = context_at(
+            dir.path(),
+            home.join(".omo").join("agent"),
+            host.clone(),
+            &printed,
+        );
+        let options = bootstrap_options(&elsewhere, &host, "/opt/mhc/bin/mhc", None, &env);
+        assert_eq!(options.omo_home, None);
+        let carried = bootstrap_options(
+            &elsewhere,
+            &host,
+            "/opt/mhc/bin/mhc",
+            Some("/opt/bin".into()),
+            &env,
+        );
+        assert_eq!(carried.path.as_deref(), Some("/opt/bin"));
+    }
+
+    #[tokio::test]
+    async fn bootstrap_leaves_another_homes_session_host_alone() {
+        for platform in [ServicePlatform::Linux, ServicePlatform::Darwin] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let home = dir.path().join("home");
+            std::fs::create_dir_all(&home).expect("home");
+            let host = host_at(platform, &home);
+            assert!(matches!(
+                install_unit(&host, ManagedUnit::SessionHost, &bundled_launch()),
+                ColdWakeOutcome::Installed { .. }
+            ));
+            let session_host = unit_path(&host, ManagedUnit::SessionHost);
+            let before = std::fs::read_to_string(&session_host).expect("session host unit");
+            let printed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let ctx = context_at(
+                dir.path(),
+                home.join(".omo").join("agent"),
+                host.clone(),
+                &printed,
+            );
+            assert_eq!(run_bootstrap(&ctx, false).await, RemoteExit::Ok.code());
+            let lines = printed_lines(&printed);
+            assert!(
+                lines.contains(&format!(
+                    "session host: left alone; {} belongs to the omo home {BUNDLED}.",
+                    session_host.to_string_lossy()
+                )),
+                "{lines:?}"
+            );
+            assert!(
+                lines.contains(&"device service: installed and started.".to_owned()),
+                "{lines:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&session_host).expect("session host unit"),
+                before
+            );
+            assert!(unit_path(&host, ManagedUnit::DeviceService).exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn bootstrap_reports_the_refusal_as_json() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).expect("home");
+        let host = host_at(ServicePlatform::Linux, &home);
+        assert!(matches!(
+            install_unit(&host, ManagedUnit::SessionHost, &bundled_launch()),
+            ColdWakeOutcome::Installed { .. }
+        ));
+        let session_host = unit_path(&host, ManagedUnit::SessionHost);
+        let printed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let ctx = context_at(
+            dir.path(),
+            home.join(".omo").join("agent"),
+            host.clone(),
+            &printed,
+        );
+        assert_eq!(run_bootstrap(&ctx, true).await, RemoteExit::Ok.code());
+        let lines = printed_lines(&printed);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let report: Value = serde_json::from_str(&lines[0]).expect("bootstrap json");
+        let unit = session_host.to_string_lossy().into_owned();
+        assert_eq!(
+            report["units"]["session_host"],
+            json!({
+                "kind": "other_home",
+                "unit": unit,
+                "omo_home": BUNDLED,
+            })
+        );
+        assert_eq!(report["units"]["device_service"]["kind"], "installed");
     }
 }

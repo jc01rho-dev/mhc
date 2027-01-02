@@ -601,10 +601,9 @@ impl ResidentStringStore {
         let dir = self.resolved_blobs_dir()?;
         let file = Path::new(&dir).join(format!("{id}.blob"));
         if let Ok(content) = std::fs::read_to_string(&file)
-            && let Ok(parsed) = serde_json::from_str::<Value>(&content)
-            && let Some(text) = parsed.get("text").and_then(Value::as_str)
+            && let Some(text) = blob_text(&content)
         {
-            return Some(text.to_owned());
+            return Some(text);
         }
         let _ = std::fs::remove_file(&file);
         // The next spill of this id must write it again.
@@ -639,17 +638,58 @@ fn write_blob_file(dir: &str, id: &str, text: &str) -> bool {
     }
     let sequence = BLOB_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let temp_path = Path::new(dir).join(format!("{id}.{sequence}.blob.tmp"));
-    let envelope = serde_json::json!({ "v": 1, "text": text });
-    let Ok(serialized) = serde_json::to_string(&envelope) else {
-        return false;
-    };
-    if std::fs::write(&temp_path, serialized).is_err()
-        || std::fs::rename(&temp_path, &final_path).is_err()
-    {
+    if !write_blob_envelope(&temp_path, text) || std::fs::rename(&temp_path, &final_path).is_err() {
         let _ = std::fs::remove_file(&temp_path);
         return false;
     }
     true
+}
+
+const BLOB_HEAD: &str = "{\"v\":1,\"text\":\"";
+const BLOB_TAIL: &str = "\"}";
+
+/// Text that JSON writes between quotes as it is: base64, which is what megabyte-sized blobs hold.
+fn needs_no_escape(text: &str) -> bool {
+    text.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'+' | b'/' | b'=' | b'-')
+    })
+}
+
+/// The pieces of a blob's envelope, `JSON.stringify({ v: 1, text })`. A text that needs no escaping is written between
+/// the envelope's two ends as it is: serializing it first copied every screenshot once more on its way to disk
+/// (senpi#9702).
+fn write_blob_envelope(path: &Path, text: &str) -> bool {
+    use std::io::Write;
+    let Ok(mut file) = std::fs::File::create(path) else {
+        return false;
+    };
+    if needs_no_escape(text) {
+        // One file handle writes the pieces: the session path takes no further blocking call (senpi#9713).
+        return file.write_all(BLOB_HEAD.as_bytes()).is_ok()
+            && file.write_all(text.as_bytes()).is_ok()
+            && file.write_all(BLOB_TAIL.as_bytes()).is_ok();
+    }
+    let envelope = serde_json::json!({ "v": 1, "text": text });
+    let Ok(serialized) = serde_json::to_string(&envelope) else {
+        return false;
+    };
+    file.write_all(serialized.as_bytes()).is_ok()
+}
+
+/// The text of an envelope; `None` when it holds none. Fails on a file that is not an envelope (senpi#9702).
+fn blob_text(content: &str) -> Option<String> {
+    if let Some(inner) = content
+        .strip_prefix(BLOB_HEAD)
+        .and_then(|rest| rest.strip_suffix(BLOB_TAIL))
+        && needs_no_escape(inner)
+    {
+        return Some(inner.to_owned());
+    }
+    let parsed: Value = serde_json::from_str(content).ok()?;
+    parsed
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
 }
 
 #[cfg(test)]
@@ -1095,6 +1135,44 @@ mod tests {
         assert_eq!(store.stats().blob_bytes, 0);
         assert_eq!(store.materialize(&token), Value::from(text));
         assert_eq!(blob_files(&dir).len(), 1);
+    }
+
+    // senpi#9702: a text that needs no escaping is written between the envelope's two ends as it is, and read back
+    // as the slice between them; the file is still the JSON envelope a reader of either shape accepts.
+    #[test]
+    fn a_blob_without_escapes_is_its_envelope_and_reads_back_without_parsing_it() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_path_buf();
+        let provider_dir = dir.to_string_lossy().into_owned();
+        let store = ResidentStringStore::new(ResidentStringStoreOptions {
+            max_bytes: Some(usize::MAX),
+            blobs_dir: Some(Arc::new(move || Some(provider_dir.clone()))),
+        });
+        let base64 = "QUJD".repeat(10 * KB);
+        let token = store.externalize_string(&base64);
+        store.spill_resident();
+        let id = token.trim_start_matches(RESIDENT_STRING_PREFIX).to_owned();
+        let blob = dir.join(format!("{id}.blob"));
+        let content = std::fs::read_to_string(&blob).expect("blob");
+        assert_eq!(content, format!("{BLOB_HEAD}{base64}{BLOB_TAIL}"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&content).expect("the blob is JSON"),
+            serde_json::json!({ "v": 1, "text": &base64 })
+        );
+        assert_eq!(store.materialize_string(&token, None), base64);
+
+        let quoted = format!("say \"hi\" \\ {}\n", "x".repeat(40 * KB));
+        let token = store.externalize_string(&quoted);
+        store.spill_resident();
+        let id = token.trim_start_matches(RESIDENT_STRING_PREFIX).to_owned();
+        let content = std::fs::read_to_string(dir.join(format!("{id}.blob"))).expect("blob");
+        assert_eq!(
+            serde_json::from_str::<Value>(&content).expect("the blob is JSON"),
+            serde_json::json!({ "v": 1, "text": &quoted })
+        );
+        assert_eq!(store.materialize_string(&token, None), quoted);
+        assert_eq!(blob_text("garbage"), None);
+        assert_eq!(blob_text("{}"), None);
     }
 
     #[test]

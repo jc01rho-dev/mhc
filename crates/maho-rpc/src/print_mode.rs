@@ -79,6 +79,7 @@ pub async fn run_print_session(
             maho_ext_api::AgentSessionEvent::Agent(maho_ext_api::AgentEvent::MessageUpdate {
                 message,
                 assistant_message_event,
+                ..
             }) => stripped_message_update(message, assistant_message_event)
                 .unwrap_or_else(|| crate::session_binding::session_event_record(event)),
             _ => crate::session_binding::session_event_record(event),
@@ -623,6 +624,7 @@ mod tests {
                 maho_ext_api::AgentSessionEvent::Agent(maho_ext_api::AgentEvent::MessageUpdate {
                     message: agent_message.clone(),
                     assistant_message_event: assistant_message_event.clone(),
+                    response_id: None,
                 });
             let full = crate::session_binding::session_event_record(&event).unwrap();
             let stripped = stripped_message_update(&agent_message, &assistant_message_event)

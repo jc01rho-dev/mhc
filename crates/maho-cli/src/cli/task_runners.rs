@@ -438,15 +438,15 @@ pub fn native_child_settings_with_project_trust(
 pub fn task_child_settings(
     retry: &senpi_task::runners::in_process::runtime_fallback_settings::RetryFallbackSettings,
     caller: Option<&maho_core::agent_session::AgentSession>,
+    child_cwd: &str,
 ) -> maho_core::settings_manager::SettingsManager {
     use maho_core::settings_manager::{
         InMemorySettingsStorage, SettingsManager, SettingsScope, SettingsStorage,
     };
     let storage = InMemorySettingsStorage::default();
-    let mut project_trusted = false;
+    let project_trusted = child_project_trusted(caller, child_cwd);
     if let Some(caller) = caller {
         let (global, project) = caller.with_settings_manager(|manager| {
-            project_trusted = manager.is_project_trusted();
             (
                 without_child_owned_retry(manager.get_global(), retry),
                 without_child_owned_retry(manager.get_project(), retry),
@@ -471,6 +471,42 @@ pub fn task_child_settings(
         serde_json::json!({"idleCompactionEnabled": false}),
     )]));
     settings
+}
+
+/// The parent's project-trust decision for a child's folder. A yes was given for the parent's folder and goes
+/// along to the same real folder only; for any other one, the decision saved for that folder counts
+/// (omo 7269147a51).
+fn child_project_trusted(
+    caller: Option<&maho_core::agent_session::AgentSession>,
+    child_cwd: &str,
+) -> bool {
+    let Some(caller) = caller else {
+        return false;
+    };
+    if !caller.with_settings_manager(|manager| manager.is_project_trusted()) {
+        return false;
+    }
+    if is_same_folder(&caller.cwd(), child_cwd) {
+        return true;
+    }
+    let agent_dir = caller.agent_dir();
+    match maho_core::trust_manager::ProjectTrustStore::new(&agent_dir).get(child_cwd) {
+        Ok(decision) => decision == Some(true),
+        Err(error) => {
+            maho_ext_api::diagnostic(&format!(
+                "senpi-task could not read the saved project trust; the child's folder is not trusted: {error}"
+            ));
+            false
+        }
+    }
+}
+
+/// `realpathSync.native(left) === realpathSync.native(right)`: a folder that is gone or unreadable is nobody's.
+fn is_same_folder(left: &str, right: &str) -> bool {
+    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
 }
 
 /// `withoutChildOwnedRetry`: a project layer merges over global, so a key the child owns that stayed in either

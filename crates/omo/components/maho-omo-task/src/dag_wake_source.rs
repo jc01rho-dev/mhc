@@ -82,6 +82,10 @@ fn collect_channels(
 }
 
 impl DagWakeSource {
+    /// The runs of the attached session are known: a goal that waited for one before the restart hears that it is still there.
+    pub fn on_attached(&self) {
+        self.publish_live();
+    }
     pub fn on_run_start(&self, _run_id: &str) {
         self.publish_live();
     }

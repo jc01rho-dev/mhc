@@ -736,6 +736,7 @@ mod tests {
                 source: None,
                 score: Some(0.),
                 published_at: Some("2026-10-02".into()),
+                filter_host: None,
             }],
             duration_ms: 2.,
             truncated: false,

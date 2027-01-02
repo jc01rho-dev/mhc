@@ -1401,8 +1401,8 @@ mod tui_render_and_overlays {
     use maho_tui::alt_screen_search::{AltScreenSearchIndex, find_alt_screen_search_matches};
     use maho_tui::process_env::with_overrides;
     use maho_tui::tui::{
-        OverlayAnchor, OverlayHandle, OverlayMargin, OverlayOptions, OverlayUnfocusOptions,
-        SizeValue, TuiBase,
+        CURSOR_MARKER, OverlayAnchor, OverlayHandle, OverlayMargin, OverlayOptions,
+        OverlayUnfocusOptions, SizeValue, TuiBase,
     };
 
     /// senpi's test `VirtualTerminal`, logging writes like its `LoggingVirtualTerminal`.
@@ -1729,6 +1729,122 @@ mod tui_render_and_overlays {
             assert_eq!(writes.matches(ROW_CLEAR).count(), 7, "{writes:?}");
             assert!(!writes.contains(SCREEN_CLEAR), "{writes:?}");
             assert!(!writes.contains(SCROLLBACK_CLEAR), "{writes:?}");
+            tui.stop();
+        });
+    }
+
+    /// senpi#9898: rows that arrive in the same frame as a smaller window are written on their
+    /// way up, so the pane's scrollback keeps them.
+    #[test]
+    fn keeps_the_rows_that_arrive_in_the_same_frame_as_a_smaller_window() {
+        with_overrides(&[("TERMUX_VERSION", None)], || {
+            let (mut tui, lines) = with_lines(40, 10, &[]);
+            *lines.borrow_mut() = numbered("row", 20);
+            tui.base().set_mux_detector(Box::new(|| true));
+            tui.start();
+            tui.terminal.writes.clear();
+
+            *lines.borrow_mut() = numbered("row", 22);
+            tui.resize(40, 7);
+
+            assert_eq!(tui.full_redraws(), 1);
+            assert_eq!(tui.base().mux_viewport_repaints(), 1);
+            let writes = &tui.terminal.writes;
+            assert!(
+                writes.contains("row 13") && writes.contains("row 14"),
+                "the rows above the new viewport top are written on their way up: {writes:?}"
+            );
+            assert!(
+                !writes.contains("row 12"),
+                "row 12 already scrolled into the pane's history is not written again: {writes:?}"
+            );
+            assert_eq!(
+                trimmed_viewport(&tui).last().map(String::as_str),
+                Some("row 21")
+            );
+            tui.stop();
+        });
+    }
+
+    /// senpi#9898: a smaller window whose cursor is above the bottom keeps the previous viewport
+    /// top as its first written row instead of starting at the cursor-derived row.
+    #[test]
+    fn keeps_the_previous_top_when_a_smaller_window_has_the_cursor_above_the_bottom() {
+        with_overrides(&[("TERMUX_VERSION", None)], || {
+            let (mut tui, lines) = with_lines(40, 10, &[]);
+            let mut initial = numbered("row", 20);
+            initial[12].push_str(CURSOR_MARKER);
+            *lines.borrow_mut() = initial;
+            tui.base().set_mux_detector(Box::new(|| true));
+            tui.start();
+            tui.terminal.writes.clear();
+
+            *lines.borrow_mut() = numbered("row", 22);
+            tui.resize(40, 7);
+
+            assert_eq!(tui.full_redraws(), 1);
+            assert_eq!(tui.base().mux_viewport_repaints(), 1);
+            let writes = &tui.terminal.writes;
+            assert!(
+                writes.contains("row 10") && writes.contains("row 14"),
+                "the repaint starts at the previous viewport top and writes arriving rows on the way up: {writes:?}"
+            );
+            assert!(
+                !writes.contains("row 9") && !writes.contains("row 6"),
+                "rows already in history and the cursor-derived top are not written: {writes:?}"
+            );
+            assert_eq!(writes.matches(ROW_CLEAR).count(), 12, "{writes:?}");
+            assert_eq!(
+                trimmed_viewport(&tui).last().map(String::as_str),
+                Some("row 21")
+            );
+            tui.stop();
+        });
+    }
+
+    /// A diagonal shrink (width and height together) re-wraps the rows: only the new viewport is
+    /// repainted, so rows already in the pane's history are not written a second time.
+    #[test]
+    fn a_diagonal_shrink_repaints_only_the_wrapped_new_viewport() {
+        with_overrides(&[("TERMUX_VERSION", None)], || {
+            let text = (0..12)
+                .map(|index| format!("line{index:02}{}", "x".repeat(14)))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut tui = Harness::new(20, 8);
+            tui.base()
+                .add_child(Rc::new(RefCell::new(Text::with_padding(text, 0, 0))));
+            tui.base().set_mux_detector(Box::new(|| true));
+            tui.start();
+            tui.terminal.writes.clear();
+
+            tui.resize(10, 6);
+
+            assert_eq!(tui.full_redraws(), 1);
+            assert_eq!(tui.base().mux_viewport_repaints(), 1);
+            let writes = &tui.terminal.writes;
+            assert!(!writes.contains(SCREEN_CLEAR), "{writes:?}");
+            assert!(!writes.contains(SCROLLBACK_CLEAR), "{writes:?}");
+            assert_eq!(writes.matches(ROW_CLEAR).count(), 6, "{writes:?}");
+            assert!(
+                writes.contains("line09xxxx") && writes.contains("line11xxxx"),
+                "the wrapped rows of the new viewport are written: {writes:?}"
+            );
+            assert!(
+                !writes.contains("line08"),
+                "rows already in the pane's history are not written again: {writes:?}"
+            );
+            assert_eq!(
+                trimmed_viewport(&tui),
+                [
+                    "line09xxxx",
+                    "xxxxxxxxxx",
+                    "line10xxxx",
+                    "xxxxxxxxxx",
+                    "line11xxxx",
+                    "xxxxxxxxxx",
+                ]
+            );
             tui.stop();
         });
     }
@@ -4091,6 +4207,229 @@ mod alt_screen_viewport {
     }
 
     #[test]
+    fn lets_the_terminal_scroll_only_the_transcript_rows_above_a_fixed_dock() {
+        let mut alt = Alt::new(20, 4);
+        let transcript = scroll_view(
+            text(&numbered(12)),
+            ScrollViewFollow::End,
+            true,
+            ScrollViewScrollbar::Hidden,
+        );
+        alt.tui
+            .set_layout_root(Some(transcript_over_dock(transcript.clone(), text("dock"))));
+        alt.start();
+        let before = alt.terminal.writes.len();
+        alt.tui.scroll_by(-1);
+        alt.render();
+        let written = &alt.terminal.writes[before..];
+        assert!(
+            written.contains("\x1b[0m\x1b[1;3r\x1b[1T\x1b[r"),
+            "{written:?}"
+        );
+        assert!(!written.contains("\x1b[1;4r"), "{written:?}");
+        assert_eq!(alt.viewport(), ["line 9", "line 10", "line 11", "dock"]);
+    }
+
+    #[test]
+    fn discards_the_fitted_rows_when_the_width_changes() {
+        struct WideLines(Vec<String>);
+        impl Component for WideLines {
+            fn render(&mut self, _width: usize) -> Vec<String> {
+                self.0.clone()
+            }
+            fn invalidate(&mut self) {}
+        }
+
+        let mut alt = Alt::new(10, 3);
+        alt.tui.base.add_child(Rc::new(RefCell::new(WideLines(vec![
+            "abcdefghijklmnopqrst".to_owned(),
+            "short".to_owned(),
+            "abcdefghijklmnopqrst".to_owned(),
+        ]))));
+        alt.start();
+        assert_eq!(alt.viewport(), ["abcdefghij", "short", "abcdefghij"]);
+        alt.terminal.vt.resize(20, 3);
+        alt.render();
+        assert_eq!(
+            alt.viewport(),
+            ["abcdefghijklmnopqrst", "short", "abcdefghijklmnopqrst"]
+        );
+    }
+
+    #[test]
+    fn slices_a_row_that_fit_again_when_the_width_shrinks() {
+        struct WideLines(Vec<String>);
+        impl Component for WideLines {
+            fn render(&mut self, _width: usize) -> Vec<String> {
+                self.0.clone()
+            }
+            fn invalidate(&mut self) {}
+        }
+
+        let mut alt = Alt::new(20, 3);
+        alt.tui.base.add_child(Rc::new(RefCell::new(WideLines(vec![
+            "abcdefghijklmnopqrst".to_owned(),
+            "short".to_owned(),
+            "abcdefghijklmnopqrst".to_owned(),
+        ]))));
+        alt.start();
+        assert_eq!(
+            alt.viewport(),
+            ["abcdefghijklmnopqrst", "short", "abcdefghijklmnopqrst"]
+        );
+        alt.terminal.vt.resize(10, 3);
+        alt.render();
+        assert_eq!(alt.viewport(), ["abcdefghij", "short", "abcdefghij"]);
+    }
+
+    #[test]
+    fn does_not_move_rows_with_the_terminal_while_an_image_is_redrawn() {
+        use maho_tui::image_stub::ImageProtocol;
+        use maho_tui::terminal_image::{
+            KittyEncodeOptions, KittyImageMetadata, encode_kitty, register_kitty_image_metadata,
+        };
+
+        struct Lines(Vec<String>);
+        impl Component for Lines {
+            fn render(&mut self, _width: usize) -> Vec<String> {
+                self.0.clone()
+            }
+            fn invalidate(&mut self) {}
+        }
+
+        let mut alt = Alt::new(20, 3);
+        register_kitty_image_metadata(KittyImageMetadata {
+            image_id: 4242,
+            columns: 2,
+            rows: 2,
+            width_px: 100,
+            height_px: 100,
+        });
+        let image = encode_kitty(
+            "AAAA",
+            &KittyEncodeOptions {
+                columns: Some(2),
+                rows: Some(2),
+                image_id: Some(4242),
+                move_cursor: false,
+                virtual_placement: false,
+            },
+        );
+        alt.tui.base.add_child(Rc::new(RefCell::new(Lines(vec![
+            "before".to_owned(),
+            image,
+            String::new(),
+            "after".to_owned(),
+        ]))));
+        alt.tui.base.prepare_start();
+        alt.tui
+            .before_terminal_start(&mut alt.terminal, true, false);
+        alt.tui.set_image_protocol(ImageProtocol::Kitty);
+        alt.render();
+        let before = alt.terminal.writes.len();
+        alt.tui.scroll_by(-1);
+        alt.render();
+        let written = &alt.terminal.writes[before..];
+        assert!(!written.contains("\x1b[0m\x1b[1;3r"), "{written:?}");
+    }
+
+    #[test]
+    fn lets_the_terminal_move_the_rows_a_fullscreen_scroll_keeps() {
+        let mut alt = Alt::new(20, 4);
+        alt.tui.base.add_child(text(&numbered(12)));
+        alt.start();
+        assert_eq!(alt.tui.viewport_top(), 8);
+        let before = alt.terminal.writes.len();
+        alt.tui.scroll_by(-1);
+        alt.render();
+        let written = &alt.terminal.writes[before..];
+        assert!(written.contains("\x1b[1;4r\x1b[1T\x1b[r"), "{written:?}");
+        assert_eq!(alt.viewport(), ["line 8", "line 9", "line 10", "line 11"]);
+    }
+
+    #[test]
+    fn does_not_scroll_the_terminal_during_a_full_redraw() {
+        let mut alt = Alt::new(20, 4);
+        alt.tui.base.add_child(text(&numbered(12)));
+        alt.start();
+        assert_eq!(alt.tui.viewport_top(), 8);
+        alt.tui.scroll_by(-1);
+        alt.terminal.vt.resize(20, 5);
+        let before = alt.terminal.writes.len();
+        alt.render();
+        let written = &alt.terminal.writes[before..];
+        assert!(written.contains("\x1b[2J"), "{written:?}");
+        assert!(!written.contains("r\x1b["), "{written:?}");
+    }
+
+    #[test]
+    fn lets_the_terminal_move_the_rows_a_fullscreen_scroll_forward_keeps() {
+        let mut alt = Alt::new(20, 4);
+        alt.tui.base.add_child(text(&numbered(12)));
+        alt.start();
+        alt.tui.scroll_by(-1);
+        alt.render();
+        assert_eq!(alt.viewport(), ["line 8", "line 9", "line 10", "line 11"]);
+        let before = alt.terminal.writes.len();
+        alt.tui.scroll_by(1);
+        alt.render();
+        let written = &alt.terminal.writes[before..];
+        assert!(written.contains("\x1b[1;4r\x1b[1S\x1b[r"), "{written:?}");
+        assert_eq!(alt.viewport(), ["line 9", "line 10", "line 11", "line 12"]);
+    }
+
+    #[test]
+    fn keeps_the_dock_cursor_after_a_scroll_that_rewrites_no_content_rows() {
+        use maho_tui::tui::CURSOR_MARKER;
+
+        struct Lines(Vec<String>);
+        impl Component for Lines {
+            fn render(&mut self, _width: usize) -> Vec<String> {
+                self.0.clone()
+            }
+            fn invalidate(&mut self) {}
+        }
+
+        let mut alt = Alt::new(20, 4);
+        alt.tui.base.set_show_hardware_cursor(true);
+        let transcript = scroll_view(
+            Rc::new(RefCell::new(Lines(
+                [
+                    "line 1", "line 2", "line 3", "", "line 4", "line 5", "line 6",
+                ]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            ))),
+            ScrollViewFollow::End,
+            true,
+            ScrollViewScrollbar::Hidden,
+        );
+        alt.tui.set_layout_root(Some(transcript_over_dock(
+            transcript,
+            text(&format!("{CURSOR_MARKER}dock")),
+        )));
+        alt.start();
+        assert_eq!(alt.viewport(), ["line 4", "line 5", "line 6", "dock"]);
+        let before = alt.terminal.writes.len();
+        alt.tui.scroll_by(-1);
+        alt.render();
+        let written = &alt.terminal.writes[before..];
+        assert!(
+            written.contains("\x1b[0m\x1b[1;3r\x1b[1T\x1b[r"),
+            "{written:?}"
+        );
+        // Only the exposed blank row is cleared; no content row is written again.
+        assert_eq!(written.matches("\x1b[2K").count(), 1, "{written:?}");
+        assert!(!written.contains("line 4"), "{written:?}");
+        assert!(!written.contains("dock"), "{written:?}");
+        assert!(written.contains("\x1b[4;1H"), "{written:?}");
+        assert_eq!(alt.viewport(), ["", "line 4", "line 5", "dock"]);
+        let cursor = alt.terminal.vt.cursor_position();
+        assert_eq!((cursor.x, cursor.y), (0, 3));
+    }
+
+    #[test]
     fn scrolls_faster_while_alt_is_held_during_wheel_input() {
         let mut alt = Alt::new(20, 4);
         alt.tui.base.add_child(text(&numbered(12)));
@@ -5645,7 +5984,7 @@ mod alt_screen_controls {
         header.borrow_mut().set_text("header\nsecond");
         alt.render();
         let redraw = alt.terminal.writes[before..].to_owned();
-        let placement = redraw.find("\x1b_Ga=p,q=2").expect("placement-only redraw");
+        let placement = redraw.find("\x1b_Ga=p,q=1").expect("placement-only redraw");
         assert!(redraw.contains("\x1b_Ga=d,d=a,q=2\x1b\\"));
         assert!(placement > redraw.find("changed").expect("sibling repainted"));
         assert!(!redraw.contains("\x1b_Ga=T"));
@@ -5671,9 +6010,102 @@ mod alt_screen_controls {
         alt.tui.scroll_by(-1);
         alt.render();
         let reentry = &alt.terminal.writes[before..];
-        assert!(reentry.contains("\x1b_Ga=p,q=2"));
+        assert!(reentry.contains("\x1b_Ga=p,q=1"));
         assert!(!reentry.contains("\x1b_Ga=T"));
         assert!(!reentry.contains("\x1b_Ga=d,d=I,i=321,q=2\x1b\\"));
+    }
+
+    /// senpi tui-alt-screen.test.ts "keeps uploaded Kitty image data through a resize: no ED 2, and a placement by id".
+    #[test]
+    fn keeps_uploaded_kitty_image_data_through_a_resize_without_ed_2_and_places_by_id() {
+        let mut alt = Alt::new(20, 3);
+        let image = kitty_line(654, 2, 1, 100, 50, "AAAA");
+        alt.tui
+            .set_layout_root(Some(primary(lines(vec![image, "after".into()]))));
+        start_with_images(&mut alt, ImageProtocol::Kitty);
+        let before = alt.terminal.writes.len();
+        alt.terminal.vt.resize(20, 5);
+        alt.render();
+        let resized = &alt.terminal.writes[before..];
+        assert!(!resized.contains("\x1b[2J"), "{resized:?}");
+        assert!(!resized.contains("\x1b_Ga=T"), "{resized:?}");
+        assert!(resized.contains("\x1b_Ga=p,q=1"), "{resized:?}");
+        for row in 1..=5 {
+            assert!(
+                resized.contains(&format!("\x1b[{row};1H\x1b[2K")),
+                "row {row}: {resized:?}"
+            );
+        }
+        assert_eq!(alt.viewport()[1], "after");
+    }
+
+    /// A 1-row pane that shows an image after scrolling away and back: the image is placed by id, from the cache.
+    fn placed_by_id() -> (Alt, Rc<RefCell<Vec<String>>>) {
+        let mut alt = Alt::new(20, 1);
+        let image = kitty_line(777, 2, 1, 100, 50, "AAAA");
+        alt.tui
+            .set_layout_root(Some(primary(lines(vec![image, "after".into()]))));
+        let (sink, inputs) = key_sink("focus");
+        alt.tui.base.set_focus(Some(sink));
+        start_with_images(&mut alt, ImageProtocol::Kitty);
+        alt.tui.scroll_by(1);
+        alt.render();
+        alt.tui.scroll_by(-1);
+        alt.render();
+        (alt, inputs)
+    }
+
+    /// senpi tui-alt-screen.test.ts "an image the terminal no longer holds".
+    #[test]
+    fn a_lost_kitty_image_is_asked_for_with_its_placement_and_sent_again_when_the_terminal_answers()
+    {
+        let (mut alt, inputs) = placed_by_id();
+        assert!(alt.terminal.writes.contains("\x1b_Ga=p,q=1,"));
+        let before = alt.terminal.writes.len();
+        alt.key("\x1b_Gi=777;ENOENT: image not found\x1b\\");
+        assert!(
+            alt.terminal.writes[before..].contains("\x1b_Ga=T"),
+            "{:?}",
+            &alt.terminal.writes[before..]
+        );
+        // A second answer to an earlier placement arrives after the image was sent again.
+        let before_second = alt.terminal.writes.len();
+        alt.key("\x1b_Gi=777;ENOENT: image not found\x1b\\");
+        assert!(
+            !alt.terminal.writes[before_second..].contains("\x1b_Ga=T"),
+            "a late answer does not send the image again: {:?}",
+            &alt.terminal.writes[before_second..]
+        );
+        assert!(inputs.borrow().is_empty(), "{:?}", inputs.borrow());
+    }
+
+    #[test]
+    fn a_lost_kitty_image_is_asked_for_again_when_the_terminal_gets_the_focus_back() {
+        let (mut alt, inputs) = placed_by_id();
+        let before = alt.terminal.writes.len();
+        alt.key("\x1b[I");
+        let frame = &alt.terminal.writes[before..];
+        assert!(frame.contains("\x1b_Ga=p,q=1,"), "{frame:?}");
+        assert!(!frame.contains("\x1b_Ga=T"), "{frame:?}");
+        assert!(inputs.borrow().is_empty(), "{:?}", inputs.borrow());
+    }
+
+    #[test]
+    fn a_kitty_image_the_terminal_never_keeps_is_not_sent_on_every_frame() {
+        let (mut alt, _inputs) = placed_by_id();
+        let mut transmissions = 0;
+        for _ in 0..6 {
+            let before = alt.terminal.writes.len();
+            alt.key("\x1b_Gi=777;ENOENT: image not found\x1b\\");
+            alt.tui.scroll_by(1);
+            alt.render();
+            alt.tui.scroll_by(-1);
+            alt.render();
+            if alt.terminal.writes[before..].contains("\x1b_Ga=T") {
+                transmissions += 1;
+            }
+        }
+        assert_eq!(transmissions, 3);
     }
 
     #[test]
@@ -5717,6 +6149,35 @@ mod alt_screen_controls {
             alt.terminal
                 .writes
                 .contains("\x1b_Ga=d,d=I,i=600,q=2\x1b\\")
+        );
+    }
+
+    /// The offscreen decoded-image quota is 16 MiB: two 8 MiB images stay, a third evicts the oldest.
+    #[test]
+    fn evicts_offscreen_kitty_images_at_the_sixteen_megabyte_decoded_quota() {
+        let mut alt = Alt::new(20, 1);
+        let images: Vec<String> = (0..4)
+            .map(|index| kitty_line(660 + index, 2, 1, 2048, 1024, "AAAA"))
+            .collect();
+        let count = images.len();
+        alt.tui.set_layout_root(Some(primary(lines(images))));
+        start_with_images(&mut alt, ImageProtocol::Kitty);
+        for step in 1..count {
+            alt.tui.scroll_by(1);
+            alt.render();
+            if step < 3 {
+                assert!(
+                    !alt.terminal
+                        .writes
+                        .contains("\x1b_Ga=d,d=I,i=660,q=2\x1b\\"),
+                    "two offscreen images fit the quota: step {step}"
+                );
+            }
+        }
+        assert!(
+            alt.terminal
+                .writes
+                .contains("\x1b_Ga=d,d=I,i=660,q=2\x1b\\")
         );
     }
 

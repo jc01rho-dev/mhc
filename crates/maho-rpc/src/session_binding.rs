@@ -25,6 +25,43 @@ pub fn queued_input_json(
     value.insert("revision".into(), revision.into());
     serde_json::Value::Object(value)
 }
+/// An update as it goes to clients (senpi `withoutRepeatedMessage`, oh-my-openagent#18035): its `message` already
+/// is the whole message so far, and `assistantMessageEvent.partial` repeats it. For text and thinking no client
+/// reads the copy, so it goes out null; a tool call keeps it, because the desktop app shows the growing call from
+/// there.
+fn without_repeated_partial(event: &mut serde_json::Value) {
+    let Some(event) = event.as_object_mut() else {
+        return;
+    };
+    let Some(kind) = event.get("type").and_then(serde_json::Value::as_str) else {
+        return;
+    };
+    if !matches!(
+        kind,
+        "text_start"
+            | "text_delta"
+            | "text_end"
+            | "thinking_start"
+            | "thinking_delta"
+            | "thinking_end"
+    ) || !event.contains_key("partial")
+    {
+        return;
+    }
+    event.insert("partial".into(), serde_json::Value::Null);
+}
+
+fn without_repeated_message(record: &mut serde_json::Value) {
+    if record.get("type").and_then(serde_json::Value::as_str) != Some("message_update")
+        || record.get("message").is_none_or(serde_json::Value::is_null)
+    {
+        return;
+    }
+    if let Some(event) = record.get_mut("assistantMessageEvent") {
+        without_repeated_partial(event);
+    }
+}
+
 pub fn session_event_record(
     event: &maho_ext_api::AgentSessionEvent,
 ) -> Result<serde_json::Value, serde_json::Error> {
@@ -76,7 +113,20 @@ pub fn session_event_record(
         } => {
             json!({"type":"session_notice","noticeIds":notice_ids,"noticeCount":notice_count,"disposition":disposition})
         }
-        E::Agent(event) => serde_json::to_value(event)?,
+        E::Agent(maho_ext_api::AgentEvent::MessageUpdate {
+            message,
+            assistant_message_event,
+            ..
+        }) => {
+            let mut assistant = serde_json::to_value(assistant_message_event)?;
+            without_repeated_partial(&mut assistant);
+            json!({"type":"message_update","message":message,"assistantMessageEvent":assistant})
+        }
+        E::Agent(event) => {
+            let mut record = serde_json::to_value(event)?;
+            without_repeated_message(&mut record);
+            record
+        }
         // senpi agent-session.ts: subscribers get `{ ...agent_end, willRetry }`; abort provenance is RPC enrichment.
         E::AgentEnd {
             messages,
@@ -1058,6 +1108,64 @@ impl RpcSessionBinding {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// senpi `withoutRepeatedMessage` (oh-my-openagent#18035): a text or thinking update carries its whole message
+    /// once; a tool call keeps the partial the desktop app reads.
+    #[test]
+    fn rpc_message_update_drops_the_repeated_partial_for_text_and_thinking_only() {
+        let message: maho_ext_api::AgentMessage = serde_json::from_value(serde_json::json!({
+            "role": "assistant",
+            "content": [{"type": "text", "text": "hi"}],
+            "api": "faux",
+            "provider": "faux",
+            "model": "faux",
+            "usage": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0, "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0}},
+            "stopReason": "stop",
+            "timestamp": 0,
+        }))
+        .expect("assistant message");
+        let partial = message.as_assistant().expect("assistant").clone();
+        for event in [
+            maho_ai::types::AssistantMessageEvent::TextDelta {
+                content_index: 0,
+                delta: "h".into(),
+                partial: partial.clone(),
+            },
+            maho_ai::types::AssistantMessageEvent::ThinkingStart {
+                content_index: 1,
+                partial: partial.clone(),
+            },
+        ] {
+            let record = session_event_record(&maho_ext_api::AgentSessionEvent::Agent(
+                maho_ext_api::AgentEvent::MessageUpdate {
+                    message: message.clone(),
+                    assistant_message_event: event,
+                    response_id: None,
+                },
+            ))
+            .expect("record");
+            assert_eq!(
+                record["assistantMessageEvent"]["partial"],
+                serde_json::Value::Null
+            );
+            assert_eq!(record["message"]["content"][0]["text"], "hi");
+        }
+        let record = session_event_record(&maho_ext_api::AgentSessionEvent::Agent(
+            maho_ext_api::AgentEvent::MessageUpdate {
+                message: message.clone(),
+                assistant_message_event: maho_ai::types::AssistantMessageEvent::ToolcallDelta {
+                    content_index: 0,
+                    delta: "{".into(),
+                    partial: partial.clone(),
+                },
+                response_id: None,
+            },
+        ))
+        .expect("record");
+        assert_eq!(
+            record["assistantMessageEvent"]["partial"]["content"][0]["text"], "hi",
+            "a tool call keeps its partial"
+        );
+    }
     /// senpi `carryRecovery`: a record the correlation stage writes keeps its own carrier, even when it is written
     /// during a later emit (a flushed turn prefix); outside a forwarded write no carrier is claimed.
     #[test]

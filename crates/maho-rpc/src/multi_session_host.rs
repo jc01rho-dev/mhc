@@ -1688,6 +1688,7 @@ impl HostCore {
             MEDIA_PLACEHOLDERS_CAPABILITY,
             ACCOUNT_RESET_CAPABILITY,
             crate::rpc_types::STEER_WHEN_IDLE_CAPABILITY,
+            crate::rpc_types::STEER_AS_TEXT_CAPABILITY,
             crate::rpc_types::QUEUED_MESSAGE_REVISION_CAPABILITY,
             crate::rpc_types::USER_ACTIVITY_CAPABILITY,
             crate::rpc_types::SESSION_MODEL_SCOPE_CAPABILITY,
@@ -1716,6 +1717,7 @@ impl HostCore {
             crate::host_capabilities::UNLOAD_SESSION_DRY_RUN_CAPABILITY,
             crate::host_capabilities::CLIENT_IDENTITY_CAPABILITY,
             crate::host_capabilities::FIND_SESSION_CAPABILITY,
+            crate::host_capabilities::REMEMBERED_PERMISSIONS_CAPABILITY,
             crate::host_capabilities::OPEN_SESSION_FORK_CAPABILITY,
             DETACH_CONNECTION_CAPABILITY,
             MEMORY_WRITE_DENY_CAPABILITY,
@@ -3135,6 +3137,49 @@ impl HostCore {
             self.respond_record(connection, "", answer);
             return Ok(());
         }
+        // senpi `remembered-permissions.ts` (senpi#8870): a project's remembered "Always allow" rules, listed or
+        // forgotten without an open session. Like `find_session` it is a session-less host command outside
+        // `RpcCommand`.
+        if matches!(
+            value["type"].as_str(),
+            Some("list_remembered_permissions" | "remove_remembered_permission")
+        ) {
+            let kind = value["type"].as_str().unwrap_or_default().to_owned();
+            let id = value["id"].clone();
+            let agent_dir = self.options.agent_dir.clone();
+            let command = value.clone();
+            let answer = match tokio::task::spawn_blocking(move || {
+                crate::remembered_permissions::answer_remembered_permissions(
+                    Some(agent_dir.as_path()),
+                    &command,
+                )
+            })
+            .await
+            {
+                Ok(answer) => answer,
+                Err(error) => {
+                    let mut response = serde_json::Map::new();
+                    if !id.is_null() {
+                        response.insert("id".into(), id);
+                    }
+                    response.insert("type".into(), "response".into());
+                    response.insert("command".into(), kind.into());
+                    response.insert("success".into(), false.into());
+                    response.insert(
+                        "error".into(),
+                        format!("remembered permissions task failed: {error}").into(),
+                    );
+                    response.insert(
+                        "errorCode".into(),
+                        crate::remembered_permissions::RPC_ERROR_REMEMBERED_PERMISSIONS_UNAVAILABLE
+                            .into(),
+                    );
+                    serde_json::Value::Object(response)
+                }
+            };
+            self.respond_record(connection, "", answer);
+            return Ok(());
+        }
         if let Some(error) = crate::rpc_input_validation::rpc_command_shape_error(&value) {
             self.error(
                 connection,
@@ -3588,15 +3633,19 @@ impl HostCore {
             }
             // senpi router: every subscription account's latest limit windows, answered without a session.
             crate::rpc_types::RpcCommandBody::GetSubscriptionLimits => {
-                let accounts = serde_json::to_value(
-                    maho_core::subscription_limits::limit_store::subscription_limits().snapshot(),
-                )
-                .unwrap_or_else(|_| serde_json::json!([]));
+                let snapshot =
+                    maho_core::subscription_limits::limit_store::subscription_limits().snapshot();
+                let accounts =
+                    serde_json::to_value(&snapshot).unwrap_or_else(|_| serde_json::json!([]));
+                let readings =
+                    maho_core::subscription_limits::usage_poller::subscription_usage_readings_for(
+                        &snapshot,
+                    );
                 self.success(
                     connection,
                     command.id.clone(),
                     "get_subscription_limits",
-                    Some(serde_json::json!({ "accounts": accounts })),
+                    Some(serde_json::json!({ "accounts": accounts, "readings": readings })),
                     None,
                 );
             }
@@ -11512,6 +11561,68 @@ mod handoff_tests {
             core.advertised_capabilities()
                 .iter()
                 .any(|capability| capability == "find_session")
+        );
+    }
+
+    // senpi `remembered-permissions.ts` (senpi#8870): the router lists and removes a project's remembered rules without
+    // opening a session, and answers a broken store with the unavailable code.
+    #[tokio::test]
+    async fn remembered_permissions_route_through_the_host_and_report_a_broken_store() {
+        use maho_core::permission_rules::{Action, Rule};
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _gate, _calls, _disposed) = gated_core(temp.path());
+        let mut client = peer(&core, "c");
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let cwd = project.to_string_lossy().into_owned();
+        let rule = |pattern: &str| Rule {
+            preset: false,
+            narrow_only: false,
+            permission: "bash".into(),
+            pattern: pattern.into(),
+            action: Action::Allow,
+        };
+        maho_core::permission_storage::append_approved(
+            temp.path(),
+            &project,
+            &[rule("git *"), rule("ls *")],
+        )
+        .expect("seed store");
+        core.handle(
+            Some("c"),
+            &serde_json::json!({"id":"l","type":"list_remembered_permissions","cwd":cwd})
+                .to_string(),
+        )
+        .await
+        .unwrap();
+        let listed = reply_to(&mut client, "l").await;
+        assert_eq!(listed["success"], true, "{listed}");
+        assert_eq!(listed["data"]["rules"].as_array().unwrap().len(), 2);
+        core.handle(
+            Some("c"),
+            &serde_json::json!({"id":"r","type":"remove_remembered_permission","cwd":cwd,"all":true})
+                .to_string(),
+        )
+        .await
+        .unwrap();
+        let removed = reply_to(&mut client, "r").await;
+        assert_eq!(removed["success"], true, "{removed}");
+        assert_eq!(removed["data"]["removed"], 2);
+        let store = maho_core::permission_storage::approved_store_path(temp.path(), &project);
+        std::fs::remove_file(&store).unwrap();
+        std::fs::create_dir(&store).unwrap();
+        core.handle(
+            Some("c"),
+            &serde_json::json!({"id":"b","type":"list_remembered_permissions","cwd":cwd})
+                .to_string(),
+        )
+        .await
+        .unwrap();
+        let broken = reply_to(&mut client, "b").await;
+        assert_eq!(broken["success"], false, "{broken}");
+        assert_eq!(
+            broken["errorCode"],
+            crate::remembered_permissions::RPC_ERROR_REMEMBERED_PERMISSIONS_UNAVAILABLE
         );
     }
     // omo #13031 (`open_session_fork`): `forkFrom` names a session of this host by its durable id; the open copies its file

@@ -397,11 +397,12 @@ impl ExternalAdmission {
         engine_turn_cap: Option<Value>,
         deliver: impl FnOnce(Value, &str) -> Result<(), String>,
     ) -> Result<Value, String> {
-        let Some(scope) = self
-            .scope
-            .as_ref()
-            .filter(|scope| scope.state() == maho_ai::node::provider_scope::ScopeState::Active)
-        else {
+        // SAFETY-DIVERGENCE(senpi packages/coding-agent/src/core/external-admission.ts): upstream `admit`
+        // runs in the caller's provider scope when its own scope is not active (`scope?.state !== "active"`
+        // → `admitHere`); mhc never falls back to the caller's scope, so a closed own scope refuses the
+        // delivery instead of starting a turn in another session's provider scope (docs/divergences.md
+        // SCOPE-CLOSED-DELIVERY).
+        let Some(scope) = self.scope.as_ref() else {
             return self.admit_with_position_here(
                 input,
                 editor,
@@ -2182,6 +2183,70 @@ mod id_space_tests {
                     assert!(
                         active_provider_scope().is_some_and(|scope| scope.ptr_eq(&own)),
                         "the turn runs in the scope the gateway opened"
+                    );
+                    Ok(())
+                },
+            )
+        })
+        .expect("gateway scope");
+        assert_eq!(answer.expect("admit")["kind"], "started");
+    }
+
+    /// senpi#10150: a closed own scope refuses the delivery instead of starting its turn in the provider
+    /// scope it arrived through (docs/divergences.md SCOPE-CLOSED-DELIVERY).
+    #[test]
+    fn a_delivery_whose_own_scope_closed_never_runs_in_the_callers_scope() {
+        use maho_ai::node::provider_scope::{
+            ProviderScope, active_provider_scope, run_with_provider_scope,
+        };
+        let own = ProviderScope::new();
+        let admission =
+            run_with_provider_scope(&own, ExternalAdmission::in_active_scope).expect("own scope");
+        own.close();
+        let gateway = ProviderScope::new();
+        let delivered = std::cell::Cell::new(false);
+        let answer = run_with_provider_scope(&gateway, || {
+            admission.admit(
+                &json!({"delivery_id":"peer-1","text":"hello"}),
+                &json!({}),
+                false,
+                |_message, _lane| {
+                    delivered.set(true);
+                    Ok(())
+                },
+            )
+        })
+        .expect("gateway scope");
+        assert_eq!(answer, Err("Provider scope is closed".to_owned()));
+        assert!(!delivered.get(), "the closed session's delivery never ran");
+        assert!(
+            active_provider_scope().is_none(),
+            "the gateway scope is not left behind"
+        );
+    }
+
+    /// senpi#10150: a gateway scope that closed as the delivery arrived does not keep an active own
+    /// scope from starting its turn, and the turn runs in the own scope (not the closed gateway's).
+    #[test]
+    fn an_active_own_scope_runs_when_the_gateway_scope_closed() {
+        use maho_ai::node::provider_scope::{
+            ProviderScope, active_provider_scope, run_with_provider_scope,
+        };
+        let own = ProviderScope::new();
+        let admission =
+            run_with_provider_scope(&own, ExternalAdmission::in_active_scope).expect("own scope");
+        let gateway = ProviderScope::new();
+        let answer = run_with_provider_scope(&gateway, || {
+            gateway.close();
+            admission.admit(
+                &json!({"delivery_id":"peer-2","text":"hello"}),
+                &json!({}),
+                false,
+                |_message, lane| {
+                    assert_eq!(lane, "start");
+                    assert!(
+                        active_provider_scope().is_some_and(|scope| scope.ptr_eq(&own)),
+                        "the turn runs in the session's own scope, not the closed gateway's"
                     );
                     Ok(())
                 },

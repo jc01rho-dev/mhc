@@ -22,6 +22,7 @@ pub mod parallel;
 pub mod perplexity;
 pub mod public;
 pub mod response_stream;
+pub mod searchapi;
 pub mod searxng;
 pub mod serpdive;
 pub mod serper;
@@ -33,6 +34,7 @@ pub mod tinyfish;
 pub mod xai;
 pub mod z_ai;
 use super::{
+    html_document::Document,
     provider_endpoints::SearchProvider,
     types::{SearchProviderConfig, SearchRequest},
 };
@@ -146,6 +148,7 @@ pub fn build_search_request(
         SearchProvider::Parallel => parallel::build_request(&ctx),
         SearchProvider::Synthetic => synthetic::build_request(&ctx),
         SearchProvider::Tinyfish => tinyfish::build_request(&ctx),
+        SearchProvider::Searchapi => searchapi::build_request(&ctx)?,
         SearchProvider::Public => {
             return Err(SearchBuildError::Message(
                 "Provider public has no endpoint of its own; it fans out to its engines.".into(),
@@ -168,6 +171,47 @@ pub fn parse_search_body(provider: SearchProvider, body_text: &str) -> Option<Va
         SearchProvider::ChatgptSubscription => Some(
             super::providers::response_stream::collect_response_stream(body_text),
         ),
+        SearchProvider::Searchapi => Some(searchapi::parse_body(body_text)),
+        _ => None,
+    }
+}
+/// `searchResponseFormat(provider) === "html"`: providers whose reply is a results page.
+pub fn search_response_is_html(provider: SearchProvider) -> bool {
+    matches!(
+        provider,
+        SearchProvider::DuckduckgoHtml
+            | SearchProvider::Startpage
+            | SearchProvider::Mojeek
+            | SearchProvider::Ecosia
+            | SearchProvider::GoogleHtml
+    )
+}
+/// `searchPaginates`: whether the executor follows a provider's pages.
+pub fn search_paginates(provider: SearchProvider) -> bool {
+    matches!(
+        provider,
+        SearchProvider::Tinyfish | SearchProvider::Searchapi
+    )
+}
+/// `searchResponseError`: an error the service returned inside a successful response.
+pub fn response_error(provider: SearchProvider, payload: &Value) -> Option<String> {
+    match provider {
+        SearchProvider::Searchapi => searchapi::response_error(payload),
+        _ => None,
+    }
+}
+/// `nextSearchPageRequest`: builds the next page's request for a paginating provider, or `None` to stop.
+pub fn next_page_request(
+    config: &SearchProviderConfig,
+    request: &SearchRequest,
+    filters: &DomainFilters,
+    payload: &Value,
+    page_index: usize,
+) -> Option<BuiltSearchRequest> {
+    let ctx = build_context(config, request, filters);
+    match config.provider {
+        SearchProvider::Tinyfish => tinyfish::next_page(&ctx, payload, page_index),
+        SearchProvider::Searchapi => searchapi::next_page(&ctx, payload, page_index),
         _ => None,
     }
 }
@@ -219,7 +263,22 @@ pub fn normalize_search_response(
         SearchProvider::Parallel => parallel::normalize_response(payload),
         SearchProvider::Synthetic => synthetic::normalize_response(payload),
         SearchProvider::Tinyfish => tinyfish::normalize_response(payload),
+        SearchProvider::Searchapi => searchapi::normalize_response(payload),
         SearchProvider::Public => Vec::new(),
+    }
+}
+/// Normalizes an HTML results document the caller already parsed and depth-checked.
+pub fn normalize_html_document(
+    provider: SearchProvider,
+    document: &Document,
+) -> Vec<SearchResultItem> {
+    match provider {
+        SearchProvider::DuckduckgoHtml => duckduckgo_html::normalize_document(document),
+        SearchProvider::Startpage => startpage::normalize_document(document),
+        SearchProvider::Mojeek => mojeek::normalize_document(document),
+        SearchProvider::Ecosia => ecosia::normalize_document(document),
+        SearchProvider::GoogleHtml => google_html::normalize_document(document),
+        _ => Vec::new(),
     }
 }
 #[cfg(test)]
@@ -278,6 +337,7 @@ mod tests {
             SearchProvider::Parallel,
             SearchProvider::Synthetic,
             SearchProvider::Tinyfish,
+            SearchProvider::Searchapi,
         ] {
             let config = SearchProviderConfig::new(provider);
             let request = SearchRequest {

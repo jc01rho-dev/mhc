@@ -56,6 +56,17 @@ pub fn reflection_remediation(reason: Option<&str>, detail: Option<&str>) -> &'s
         }
         return "no model for the memory reflection category could be admitted; the models that were tried are named in the failure detail";
     }
+    // A supervisor failure can happen before any child exists. Keep its diagnostics separate,
+    // including legacy timeout records classified as spawn_failed rather than supervisor_failed.
+    if reason == Some("supervisor_failed")
+        || combined.contains("memory run supervisor exited with")
+        || combined.contains("memory run supervisor did not publish an outcome")
+    {
+        if combined.contains("api key") || combined.contains("auth_missing") {
+            return "run /login <provider>";
+        }
+        return "inspect runtime/reflection/runs/<runId>/supervisor-stderr.log";
+    }
     if combined.contains("spawn") || combined.contains("enoent") {
         return "senpi executable not resolvable for the reflection child; set SENPI_BIN";
     }
@@ -181,5 +192,45 @@ mod tests {
             reflection_remediation(Some("spawn_failed"), Some("auth_missing:p; attempted:p/a")),
             "run /login <provider>"
         );
+    }
+    #[test]
+    fn supervisor_credentials_missing_selects_login_guidance() {
+        for detail in ["Error: No API key for provider", "auth_missing: provider"] {
+            assert!(
+                reflection_remediation(Some("supervisor_failed"), Some(detail)).contains("/login")
+            );
+        }
+    }
+    #[test]
+    fn supervisor_failures_point_at_the_supervisor_stderr_log() {
+        for (reason, detail) in [
+            (
+                "supervisor_failed",
+                "memory run supervisor exited with 1: Error: launcher failed",
+            ),
+            (
+                "supervisor_failed",
+                "ENOENT: supervisor resource is missing",
+            ),
+            (
+                "supervisor_failed",
+                "memory run supervisor exited with 1: execvp() failed",
+            ),
+            (
+                "spawn_failed",
+                "memory run supervisor did not publish an outcome before its deadline",
+            ),
+        ] {
+            let hint = reflection_remediation(Some(reason), Some(detail));
+            assert!(
+                hint.contains("runtime/reflection/runs/<runId>/supervisor-stderr.log"),
+                "{reason} {detail}: {hint}"
+            );
+            assert!(
+                !hint.contains("child-stderr.log"),
+                "{reason} {detail}: {hint}"
+            );
+            assert!(!hint.contains("SENPI_BIN"), "{reason} {detail}: {hint}");
+        }
     }
 }

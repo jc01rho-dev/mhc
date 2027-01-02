@@ -2,7 +2,9 @@ use super::shared::{
     BuildContext, BuiltSearchRequest, FetchedPage, SearchResultItem, append_domain_filters,
     browser_headers, clean_text, collect, external_result_url, result,
 };
-use crate::websearch::html_document::{parse_html_document, query_selector, text_content};
+use crate::websearch::html_document::{
+    Document, parse_html_document, query_selector, text_content,
+};
 use crate::websearch::provider_endpoints::{SearchProvider, provider_url};
 use std::collections::BTreeMap;
 const DUCKDUCKGO_HOME_URL: &str = "https://html.duckduckgo.com/";
@@ -54,7 +56,11 @@ fn result_url(href: Option<&str>) -> Option<String> {
 
 /// Each result is read from its own row: one without a snippet must not take the next one's.
 pub fn normalize_html(html: &str) -> Vec<SearchResultItem> {
-    let document = parse_html_document(html);
+    normalize_document(&parse_html_document(html))
+}
+
+/// Normalizes a results document the caller already parsed.
+pub fn normalize_document(document: &Document) -> Vec<SearchResultItem> {
     let rows = document.select(".result__body");
     collect(rows.nodes().iter().map(|row| {
         let link = query_selector(row, "a.result__a");

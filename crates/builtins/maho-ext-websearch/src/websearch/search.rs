@@ -1,7 +1,7 @@
 pub use super::keyless_admission::{ENGINE_COOLDOWN_BASE_MS, EngineCooldown};
 use super::keyless_admission::{KeylessAdmission, KeylessOutcome};
 use super::providers::{
-    DomainFilters, build_context, build_search_request, normalize_search_response,
+    DomainFilters, build_search_request, normalize_search_response,
     shared::{BuiltSearchRequest, FetchedPage, SearchResultItem, filter_result_domains},
 };
 pub use super::route_attempts::provider_entry_label;
@@ -349,13 +349,11 @@ async fn fetch_page(
         let status = response.status();
         let url = response.url().to_string();
         let headers = response.headers().clone();
-        const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+        const MAX_RESPONSE_BYTES: usize = 5 * 1024 * 1024;
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
             if chunk.len() > MAX_RESPONSE_BYTES - bytes.len() {
-                return Err(format!(
-                    "Search response exceeds {MAX_RESPONSE_BYTES} bytes"
-                ));
+                return Err("Search response is larger than 5 MB".into());
             }
             bytes.extend_from_slice(&chunk);
         }
@@ -400,14 +398,7 @@ fn interpret_page(
     let payload =
         if let Some(parsed) = super::providers::parse_search_body(config.provider, &page.body) {
             parsed
-        } else if matches!(
-            config.provider,
-            SearchProvider::DuckduckgoHtml
-                | SearchProvider::Startpage
-                | SearchProvider::Mojeek
-                | SearchProvider::Ecosia
-                | SearchProvider::GoogleHtml
-        ) {
+        } else if super::providers::search_response_is_html(config.provider) {
             json!({"html":page.body,"url":page.url})
         } else if page.body.is_empty() {
             json!({})
@@ -426,6 +417,32 @@ fn interpret_page(
             blocked: block_for_status(page.status),
             retry_after_seconds: retry_after_seconds(&headers, now_ms()),
         });
+    }
+    if let Some(service_error) = super::providers::response_error(config.provider, &payload) {
+        return Err(PageFailure {
+            message: service_error,
+            blocked: None,
+            retry_after_seconds: None,
+        });
+    }
+    if super::providers::search_response_is_html(config.provider) {
+        if let Err(message) = super::html_document::check_page_depth(&page.body) {
+            return Err(PageFailure {
+                message,
+                blocked: Some(SearchBlockReason::Network),
+                retry_after_seconds: None,
+            });
+        }
+        let document = super::html_document::parse_html_document(&page.body);
+        if let Err(message) = super::html_document::check_document_depth(&document) {
+            return Err(PageFailure {
+                message,
+                blocked: Some(SearchBlockReason::Network),
+                retry_after_seconds: None,
+            });
+        }
+        let results = super::providers::normalize_html_document(config.provider, &document);
+        return Ok(PageOutcome { payload, results });
     }
     let results = normalize_search_response(config.provider, &payload);
     Ok(PageOutcome { payload, results })
@@ -468,26 +485,15 @@ async fn provider_search(
         ..Default::default()
     };
     let limit = (request.max_results >= 0.).then(|| request.max_results.trunc() as usize);
-    let page_size = config.config.max_results.unwrap_or(request.max_results);
-    let paged = config.config.provider == SearchProvider::Tinyfish;
+    let paginates = super::providers::search_paginates(config.config.provider);
     let mut collected = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut overflowed = false;
     let mut returned = 0usize;
     let mut page_index = 0usize;
+    let mut built = build_search_request(&config.config, request)
+        .map_err(|error| ToolError::Message(error.to_string()))?;
     let error_suffix = loop {
-        let built = if page_index == 0 {
-            build_search_request(&config.config, request)
-                .map_err(|error| ToolError::Message(error.to_string()))?
-        } else {
-            let ctx = build_context(&config.config, request, &filters);
-            let mut page = super::providers::tinyfish::page_request(&ctx, page_index);
-            super::providers::shared::with_auth_headers(
-                config.config.headers.as_ref(),
-                &mut page.headers,
-            );
-            page
-        };
         let fetched = match fetch_page(&built, deadline, &signal).await {
             Ok(fetched) => fetched,
             Err(FetchFailure::Aborted) => return Err(ToolError::Aborted),
@@ -513,22 +519,28 @@ async fn provider_search(
             }
         };
         returned += outcome.results.len();
-        let accepted = if config.config.provider == SearchProvider::OpenRouter {
-            let from_config = filter_result_domains(
+        let accepted = match config.config.provider {
+            SearchProvider::OpenRouter => {
+                let from_config = filter_result_domains(
+                    outcome.results,
+                    config.config.allowed_domains.as_deref(),
+                    config.config.blocked_domains.as_deref(),
+                );
+                filter_result_domains(
+                    from_config,
+                    request.allowed_domains.as_deref(),
+                    request.blocked_domains.as_deref(),
+                )
+            }
+            SearchProvider::Searchapi => filter_result_domains(
                 outcome.results,
-                config.config.allowed_domains.as_deref(),
-                config.config.blocked_domains.as_deref(),
-            );
-            filter_result_domains(
-                from_config,
-                request.allowed_domains.as_deref(),
-                request.blocked_domains.as_deref(),
-            )
-        } else {
-            outcome.results
+                filters.allowed.as_deref(),
+                filters.blocked.as_deref(),
+            ),
+            _ => outcome.results,
         };
         for item in accepted {
-            if paged && !seen.insert(super::providers::public::public_dedupe_key(&item.url)) {
+            if paginates && !seen.insert(super::providers::public::public_dedupe_key(&item.url)) {
                 continue;
             }
             if limit.is_some_and(|limit| collected.len() >= limit) {
@@ -537,11 +549,28 @@ async fn provider_search(
             }
             collected.push(item);
         }
-        let more_pages = paged
-            && super::providers::tinyfish::has_next_page(&outcome.payload, page_size, page_index);
-        if !more_pages || overflowed || limit.is_some_and(|limit| collected.len() >= limit) {
+        let next = (paginates && !overflowed && limit.is_none_or(|limit| collected.len() < limit))
+            .then(|| {
+                super::providers::next_page_request(
+                    &config.config,
+                    request,
+                    &filters,
+                    &outcome.payload,
+                    page_index,
+                )
+            })
+            .flatten()
+            .map(|mut page| {
+                super::providers::shared::with_auth_headers(
+                    config.config.headers.as_ref(),
+                    &mut page.headers,
+                );
+                page
+            });
+        let Some(next) = next else {
             break payload_error(&outcome.payload);
-        }
+        };
+        built = next;
         page_index += 1;
     };
     let domain_restricted = [&filters.allowed, &filters.blocked]
@@ -1035,7 +1064,7 @@ mod tests {
                     }
                 }
             }
-            let body = vec![b'x'; 4 * 1024 * 1024 + 1];
+            let body = vec![b'x'; 5 * 1024 * 1024 + 1];
             socket
                 .write_all(
                     format!(
@@ -1077,7 +1106,7 @@ mod tests {
                     .error
                     .as_deref()
                     .unwrap()
-                    .contains("Search response exceeds")
+                    .contains("Search response is larger than 5 MB")
             );
         };
         tokio::time::timeout(Duration::from_secs(10), async {

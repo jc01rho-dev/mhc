@@ -110,7 +110,7 @@ fn help_cache_invalidates_when_discovery_inputs_appear() {
         cwd: home.path().join("project"),
         agent_dir: home.path().join("agent"),
         cli_extension_paths: Vec::new(),
-        no_extensions: false,
+        switches: Default::default(),
         project_trusted: false,
     };
     let flags = vec![serde_json::json!({"name":"native","type":"boolean"})];
@@ -120,6 +120,33 @@ fn help_cache_invalidates_when_discovery_inputs_appear() {
     std::fs::write(scope.agent_dir.join("settings.json"), "{}").unwrap();
     assert!(read_help_flags_cache(&scope, "1.0").is_none());
 }
+/// `--no-mcp` leaves the MCP extension's own flags out of `--help`, so its answer is cached apart.
+#[test]
+fn help_cache_keeps_each_extension_switch_apart() {
+    use maho_cli::cli::{default_extensions::ExtensionSwitches, help_flags_cache::*};
+    let home = tempfile::tempdir().unwrap();
+    let scope = |switches| HelpFlagsScope {
+        cwd: home.path().join("project"),
+        agent_dir: home.path().join("agent"),
+        cli_extension_paths: Vec::new(),
+        switches,
+        project_trusted: false,
+    };
+    let flags = vec![serde_json::json!({"name":"mcp-config","type":"string"})];
+    write_help_flags_cache(&scope(ExtensionSwitches::default()), &flags, &[], "1.0");
+    for switches in [
+        ExtensionSwitches {
+            no_mcp: true,
+            ..Default::default()
+        },
+        ExtensionSwitches {
+            no_memory: true,
+            ..Default::default()
+        },
+    ] {
+        assert!(read_help_flags_cache(&scope(switches), "1.0").is_none());
+    }
+}
 #[test]
 fn help_cache_records_the_running_binary_as_an_input() {
     use maho_cli::cli::help_flags_cache::*;
@@ -128,7 +155,7 @@ fn help_cache_records_the_running_binary_as_an_input() {
         cwd: home.path().join("project"),
         agent_dir: home.path().join("agent"),
         cli_extension_paths: Vec::new(),
-        no_extensions: false,
+        switches: Default::default(),
         project_trusted: true,
     };
     let flags = vec![serde_json::json!({"name":"native","type":"boolean"})];
@@ -164,7 +191,7 @@ fn help_cache_keeps_the_file_when_the_scope_entry_is_unchanged() {
         cwd: home.path().join("project"),
         agent_dir,
         cli_extension_paths: Vec::new(),
-        no_extensions: false,
+        switches: Default::default(),
         project_trusted: true,
     };
     let flags = vec![serde_json::json!({"name":"native","type":"boolean"})];
@@ -194,7 +221,7 @@ fn help_cache_keeps_more_than_eight_scopes() {
         cwd: home.path().join(format!("project-{index}")),
         agent_dir: agent_dir.clone(),
         cli_extension_paths: Vec::new(),
-        no_extensions: false,
+        switches: Default::default(),
         project_trusted: true,
     };
     let flags = vec![serde_json::json!({"name":"native","type":"boolean"})];
@@ -226,7 +253,7 @@ fn help_cache_rejects_same_tick_edits_on_a_coarse_clock() {
         cwd: project_dir,
         agent_dir,
         cli_extension_paths: Vec::new(),
-        no_extensions: false,
+        switches: Default::default(),
         project_trusted: true,
     };
     let flags = vec![serde_json::json!({"name":"probe","type":"boolean","default":false})];

@@ -354,14 +354,17 @@ async fn keeps_started_at_stable_across_thinking_updates() {
             AgentEvent::MessageUpdate {
                 message,
                 assistant_message_event: AssistantMessageEvent::ThinkingStart { .. },
+                ..
             }
             | AgentEvent::MessageUpdate {
                 message,
                 assistant_message_event: AssistantMessageEvent::ThinkingDelta { .. },
+                ..
             }
             | AgentEvent::MessageUpdate {
                 message,
                 assistant_message_event: AssistantMessageEvent::ThinkingEnd { .. },
+                ..
             } => thinking_block(message, 0).started_at,
             _ => None,
         })

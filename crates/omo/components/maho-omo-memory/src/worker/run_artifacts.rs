@@ -124,15 +124,9 @@ impl From<serde_json::Error> for ArtifactError {
 pub fn read_run_json<T: DeserializeOwned>(path: &Path) -> Result<T, ArtifactError> {
     Ok(serde_json::from_slice(&std::fs::read(path)?)?)
 }
-fn write_and_sync<T: Serialize>(file: &mut File, value: &T) -> Result<(), ArtifactError> {
-    file.write_all(serde_json::to_string_pretty(value)?.as_bytes())?;
-    file.write_all(b"\n")?;
-    file.sync_all()?;
-    Ok(())
-}
-pub fn write_run_json_atomic<T: Serialize>(
+fn write_run_text_atomic_with_mode(
     path: &Path,
-    value: &T,
+    content: &str,
     mode: u32,
 ) -> Result<(), ArtifactError> {
     let mut options = OpenOptions::new();
@@ -151,7 +145,10 @@ pub fn write_run_json_atomic<T: Serialize>(
         memory_core::support::random::random_uuid()
     ));
     let mut file = options.open(&temporary)?;
-    let written = write_and_sync(&mut file, value);
+    let written = file
+        .write_all(content.as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(ArtifactError::from);
     drop(file);
     let renamed =
         written.and_then(|()| std::fs::rename(&temporary, path).map_err(ArtifactError::from));
@@ -173,6 +170,43 @@ pub fn write_run_json_atomic<T: Serialize>(
     }
     Ok(())
 }
+pub fn write_run_text_atomic(path: &Path, content: &str, mode: u32) -> Result<(), ArtifactError> {
+    write_run_text_atomic_with_mode(path, content, mode)
+}
+pub fn write_run_json_atomic<T: Serialize>(
+    path: &Path,
+    value: &T,
+    mode: u32,
+) -> Result<(), ArtifactError> {
+    write_run_text_atomic_with_mode(
+        path,
+        &format!("{}\n", serde_json::to_string_pretty(value)?),
+        mode,
+    )
+}
+fn decode_text_tail(bytes: Vec<u8>, truncated: bool, max_bytes: usize) -> (String, bool) {
+    let mut bytes = bytes;
+    // Do not turn a sliced UTF-8 continuation byte into a larger replacement character.
+    if truncated {
+        let mut start = 0;
+        while start < bytes.len() && (bytes[start] & 0xc0) == 0x80 {
+            start += 1;
+        }
+        bytes.drain(..start);
+    }
+    let decoded = String::from_utf8_lossy(&bytes).into_owned();
+    // Invalid bytes elsewhere also expand when decoded. Keep the serialized diagnostic bounded.
+    let encoded = decoded.into_bytes();
+    let mut cut = 0;
+    if encoded.len() > max_bytes {
+        cut = encoded.len() - max_bytes;
+        while cut < encoded.len() && (encoded[cut] & 0xc0) == 0x80 {
+            cut += 1;
+        }
+    }
+    let text = String::from_utf8_lossy(&encoded[cut..]).into_owned();
+    (text, truncated || cut > 0)
+}
 pub fn read_run_text_tail(path: &Path, max_bytes: usize) -> Result<String, ArtifactError> {
     if max_bytes == 0 {
         return Err(ArtifactError::InvalidOutputLimit);
@@ -187,11 +221,11 @@ pub fn read_run_text_tail(path: &Path, max_bytes: usize) -> Result<String, Artif
     file.seek(SeekFrom::Start(size.saturating_sub(limit)))?;
     let mut buffer = Vec::new();
     file.take(size.min(limit)).read_to_end(&mut buffer)?;
-    let text = String::from_utf8_lossy(&buffer);
-    Ok(if size > limit {
+    let (text, truncated) = decode_text_tail(buffer, size > limit, max_bytes);
+    Ok(if truncated {
         format!("[truncated to last {max_bytes} bytes]\n{text}")
     } else {
-        text.into_owned()
+        text
     })
 }
 pub fn update_run_ledger(
@@ -342,5 +376,42 @@ mod tests {
         for key in ["queuedAt", "memoryRoot", "maxConcurrentRuns"] {
             assert!(value.get(key).is_none(), "{key}");
         }
+    }
+    fn tail_body(tail: &str) -> &str {
+        match tail.strip_prefix("[truncated to last ") {
+            Some(rest) => rest.split_once("]\n").map_or(tail, |(_, body)| body),
+            None => tail,
+        }
+    }
+    #[test]
+    fn bounded_run_text_tail_keeps_utf8_valid_within_every_budget() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("stderr.log");
+        std::fs::write(&path, "noise:界🙂é\nError:失敗🙂").unwrap();
+        for budget in 1..=32 {
+            let tail = read_run_text_tail(&path, budget).unwrap();
+            let body = tail_body(&tail);
+            assert!(body.len() <= budget, "{budget}: {body:?}");
+            assert!(!body.contains('\u{fffd}'), "{budget}: {body:?}");
+        }
+    }
+    #[test]
+    fn invalid_stderr_bytes_cannot_expand_past_the_budget() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("stderr.log");
+        std::fs::write(&path, [0xff, 0xff, 0xff, 0xff]).unwrap();
+        let tail = read_run_text_tail(&path, 2).unwrap();
+        assert!(tail_body(&tail).len() <= 2);
+    }
+    #[test]
+    fn write_run_text_atomic_keeps_content_without_temporary_siblings() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("stderr.log");
+        write_run_text_atomic(&path, "Error: startup failed\n", 0o600).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "Error: startup failed\n"
+        );
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
     }
 }

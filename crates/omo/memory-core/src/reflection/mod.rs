@@ -5,6 +5,7 @@ pub mod assets;
 pub mod completion_links;
 pub mod completion_repair;
 pub mod completion_secret_scan;
+pub mod completion_shrink;
 pub mod completion_validation;
 pub mod description_preflight;
 pub mod dirty_recovery;
@@ -44,9 +45,11 @@ pub use completion_repair::{
 pub use completion_secret_scan::{
     SecretLikeFailure, find_secret_like_failure, find_secret_like_failures,
 };
+pub use completion_shrink::find_shrunk_notes;
 pub use completion_validation::{
-    CompletionValidation, frontmatter_block, list_reflection_changed_paths, paths_outside_target,
-    read_dropped_trailers, validate_completion,
+    CompletionValidation, CompletionValidationOptions, frontmatter_block,
+    list_reflection_changed_paths, paths_outside_target, read_dropped_trailers,
+    validate_completion, validate_completion_with_options,
 };
 pub use description_preflight::{
     DescriptionPreflightWarn, TrimmedDescription, preflight_reflection_descriptions,

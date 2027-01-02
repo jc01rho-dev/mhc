@@ -432,6 +432,34 @@ pub fn register_context_reduction_lifecycle(
             }),
         );
     }
+    // Another turn, or a compaction the user ran, moves the task on while a failed handoff waits.
+    {
+        let handoff = handoff.clone();
+        api.on(
+            EventKind::AgentStart,
+            Arc::new(move |_, _| {
+                handoff.note_turn_activity();
+                Box::pin(async { Ok(EventResult::None) })
+            }),
+        );
+    }
+    {
+        let handoff = handoff.clone();
+        api.on(
+            EventKind::SessionCompact,
+            Arc::new(move |event, _| {
+                if matches!(
+                    event,
+                    ExtensionEvent::SessionCompact(
+                        maho_ext_api::SessionCompactEvent::Accepted { .. }
+                    )
+                ) {
+                    handoff.note_turn_activity();
+                }
+                Box::pin(async { Ok(EventResult::None) })
+            }),
+        );
+    }
     {
         let (live_api, inner) = (Arc::clone(&live_api), Arc::clone(&lifecycle.inner));
         api.on(

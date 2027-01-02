@@ -663,6 +663,7 @@ mod tests {
                 preset: Some("accept-edits".into()),
                 rules: Some("deny:write".into()),
                 exclude_tools: vec!["bash".into(), "mcp_*".into()],
+                ..ChildPermissions::default()
             }
         );
     }

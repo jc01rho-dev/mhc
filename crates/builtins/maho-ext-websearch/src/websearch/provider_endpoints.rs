@@ -34,6 +34,7 @@ pub enum SearchProvider {
     Public,
     Synthetic,
     Tinyfish,
+    Searchapi,
 }
 impl SearchProvider {
     pub const fn as_str(self) -> &'static str {
@@ -71,6 +72,7 @@ impl SearchProvider {
             Self::Public => "public",
             Self::Synthetic => "synthetic",
             Self::Tinyfish => "tinyfish",
+            Self::Searchapi => "searchapi",
         }
     }
 }
@@ -108,6 +110,7 @@ pub const fn default_provider_url(provider: SearchProvider) -> &'static str {
         SearchProvider::Public => "",
         SearchProvider::Synthetic => "https://api.synthetic.new/v2/search",
         SearchProvider::Tinyfish => "https://api.search.tinyfish.ai",
+        SearchProvider::Searchapi => "https://www.searchapi.io/api/v1/search",
     }
 }
 fn private_hostname(hostname: &str) -> bool {

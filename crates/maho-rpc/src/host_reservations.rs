@@ -68,11 +68,18 @@ pub fn process_is_running(pid: u32) -> bool {
 fn process_is_zombie(pid: u32) -> bool {
     fs::read_to_string(format!("/proc/{pid}/stat"))
         .ok()
-        .and_then(|stat| {
-            stat.rsplit_once(") ")
-                .and_then(|(_, rest)| rest.chars().next())
-        })
-        .is_some_and(|state| state == 'Z')
+        .and_then(|stat| linux_zombie_state(&stat))
+        .unwrap_or(false)
+}
+/// A killed process whose main thread has ended reads `Z` at once. Its other threads (field 20 of
+/// `/proc/<pid>/stat` counts them all) can hold its sockets some milliseconds longer, so it has ended only with the
+/// last of them (senpi#9868). `None` when the line names no state and thread count.
+#[cfg(any(target_os = "linux", test))]
+fn linux_zombie_state(stat: &str) -> Option<bool> {
+    let (_, rest) = stat.rsplit_once(") ")?;
+    let fields: Vec<&str> = rest.split(' ').collect();
+    let threads: u32 = fields.get(17)?.parse().ok()?;
+    Some(fields.first().is_some_and(|state| *state == "Z") && threads <= 1)
 }
 #[cfg(target_os = "macos")]
 fn process_is_zombie(pid: u32) -> bool {
@@ -853,6 +860,23 @@ mod tests {
                 .trim()
                 .is_empty()
         );
+    }
+
+    // senpi#9868: a killed process's main thread ends first; its other threads can hold its sockets a little longer.
+    #[test]
+    fn a_zombie_has_ended_only_with_its_last_thread() {
+        let stat = |state: &str, threads: u32| {
+            // Fields 4..=19 follow the state (field 3); field 20, the thread count, is index 17 after the state.
+            format!(
+                "1234 (node) {state} {} {threads} 0 0",
+                "S ".repeat(16).trim_end()
+            )
+        };
+        assert_eq!(linux_zombie_state(&stat("Z", 1)), Some(true));
+        assert_eq!(linux_zombie_state(&stat("Z", 4)), Some(false));
+        assert_eq!(linux_zombie_state(&stat("S", 1)), Some(false));
+        assert_eq!(linux_zombie_state("1234 (node) Z"), None);
+        assert_eq!(linux_zombie_state("no fields"), None);
     }
 
     #[cfg(target_os = "macos")]

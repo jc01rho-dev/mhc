@@ -110,12 +110,12 @@ fn model_turn(contents: &Value) -> Value {
 }
 
 fn function_call_parts(contents: &Value) -> Vec<Value> {
-    model_turn(contents)["parts"]
+    contents
         .as_array()
-        .expect("parts is an array")
+        .expect("contents is an array")
         .iter()
+        .flat_map(|content| content["parts"].as_array().cloned().unwrap_or_default())
         .filter(|part| part.get("functionCall").is_some())
-        .cloned()
         .collect()
 }
 
@@ -177,36 +177,18 @@ fn does_not_add_skip_thought_signature_validator_for_unsigned_google_gen_ai_tool
     other.id = "other-model".to_owned();
     let contents = convert(&model, &make_context(&other, None), None);
 
-    let calls = function_call_parts(&contents);
-    assert!(calls.is_empty());
+    assert!(function_call_parts(&contents).is_empty());
     assert!(function_response_parts(&contents).is_empty());
-    assert_eq!(contents.as_array().expect("contents").len(), 3);
-    assert_eq!(contents[2]["parts"].as_array().expect("results").len(), 2);
-    let turn = model_turn(&contents);
-    assert_eq!(turn["parts"].as_array().expect("parts").len(), 2);
     assert_eq!(
-        turn["parts"][0]["text"],
-        json!("Previously used bash (id: call_1) with input {\"command\":\"echo hi\"}.")
-    );
-    assert!(
-        turn["parts"][1]["text"]
-            .as_str()
-            .expect("text call")
-            .contains("Previously used bash (id: call_2)")
-    );
-    assert!(
-        turn["parts"][1]["text"]
-            .as_str()
-            .expect("text call")
-            .contains("\"command\":\"ls -la\"")
-    );
-    assert_eq!(
-        contents[2]["parts"][0]["text"],
-        json!("[Tool Result: bash (id: call_1)]\nhi")
-    );
-    assert_eq!(
-        contents[2]["parts"][1]["text"],
-        json!("[Tool Result: bash (id: call_2)]\nfiles")
+        contents,
+        json!([{
+            "role": "user",
+            "parts": [
+                { "text": "Hi" },
+                { "text": "[Tool Result: bash (id: call_1)]\nInput: {\"command\":\"echo hi\"}\nOutput:\nhi" },
+                { "text": "[Tool Result: bash (id: call_2)]\nInput: {\"command\":\"ls -la\"}\nOutput:\nfiles" },
+            ],
+        }])
     );
     assert!(
         !contents
@@ -220,36 +202,18 @@ fn does_not_add_skip_thought_signature_validator_for_unsigned_vertex_tool_calls(
     let model = text_model("google-vertex", "google-vertex", "gemini-3-pro-preview");
     let contents = convert(&model, &make_context(&model, None), None);
 
-    let calls = function_call_parts(&contents);
-    assert!(calls.is_empty());
+    assert!(function_call_parts(&contents).is_empty());
     assert!(function_response_parts(&contents).is_empty());
-    assert_eq!(contents.as_array().expect("contents").len(), 3);
-    assert_eq!(contents[2]["parts"].as_array().expect("results").len(), 2);
-    let turn = model_turn(&contents);
-    assert_eq!(turn["parts"].as_array().expect("parts").len(), 2);
     assert_eq!(
-        turn["parts"][0]["text"],
-        json!("Previously used bash (id: call_1) with input {\"command\":\"echo hi\"}.")
-    );
-    assert!(
-        turn["parts"][1]["text"]
-            .as_str()
-            .expect("text call")
-            .contains("Previously used bash (id: call_2)")
-    );
-    assert!(
-        turn["parts"][1]["text"]
-            .as_str()
-            .expect("text call")
-            .contains("\"command\":\"ls -la\"")
-    );
-    assert_eq!(
-        contents[2]["parts"][0]["text"],
-        json!("[Tool Result: bash (id: call_1)]\nhi")
-    );
-    assert_eq!(
-        contents[2]["parts"][1]["text"],
-        json!("[Tool Result: bash (id: call_2)]\nfiles")
+        contents,
+        json!([{
+            "role": "user",
+            "parts": [
+                { "text": "Hi" },
+                { "text": "[Tool Result: bash (id: call_1)]\nInput: {\"command\":\"echo hi\"}\nOutput:\nhi" },
+                { "text": "[Tool Result: bash (id: call_2)]\nInput: {\"command\":\"ls -la\"}\nOutput:\nfiles" },
+            ],
+        }])
     );
     assert!(
         !contents
@@ -363,33 +327,16 @@ fn replays_unsigned_tool_calls_and_their_results_as_text_for_vertex_gemini_3() {
     let model = text_model("google-vertex", "google-vertex", "gemini-3-pro-preview");
     let contents = convert(&model, &make_context(&foreign_model(), None), None);
 
-    let roles: Vec<&str> = contents
-        .as_array()
-        .expect("contents")
-        .iter()
-        .filter_map(|c| c["role"].as_str())
-        .collect();
-    assert_eq!(roles, vec!["user", "model", "user"]);
-    let calls = parts(&contents, 1);
-    assert_eq!(calls.len(), 2);
-    assert!(calls.iter().all(|part| part.get("functionCall").is_none()));
     assert_eq!(
-        calls[0]["text"],
-        json!("Previously used bash (id: call_1) with input {\"command\":\"echo hi\"}.")
-    );
-    let results = parts(&contents, 2);
-    assert!(
-        results
-            .iter()
-            .all(|part| part.get("functionResponse").is_none())
-    );
-    assert_eq!(
-        results[0]["text"],
-        json!("[Tool Result: bash (id: call_1)]\nhi")
-    );
-    assert_eq!(
-        results[1]["text"],
-        json!("[Tool Result: bash (id: call_2)]\nfiles")
+        contents,
+        json!([{
+            "role": "user",
+            "parts": [
+                { "text": "Hi" },
+                { "text": "[Tool Result: bash (id: call_1)]\nInput: {\"command\":\"echo hi\"}\nOutput:\nhi" },
+                { "text": "[Tool Result: bash (id: call_2)]\nInput: {\"command\":\"ls -la\"}\nOutput:\nfiles" },
+            ],
+        }])
     );
     assert!(
         !contents
@@ -402,6 +349,13 @@ fn replays_unsigned_tool_calls_and_their_results_as_text_for_vertex_gemini_3() {
 fn replays_same_model_unsigned_tool_calls_as_text_too() {
     let model = text_model("google-vertex", "google-vertex", "gemini-3-pro-preview");
     let contents = convert(&model, &make_context(&model, None), None);
+    assert!(
+        contents
+            .as_array()
+            .expect("contents")
+            .iter()
+            .all(|content| content["role"] == json!("user"))
+    );
     let parts = all_parts(&contents);
     assert!(
         parts.iter().all(
@@ -414,7 +368,6 @@ fn replays_same_model_unsigned_tool_calls_as_text_too() {
             .filter(|part| part["text"].as_str().is_some_and(|t| t.starts_with(prefix)))
             .count()
     };
-    assert_eq!(starts("Previously used bash (id: call_"), 2);
     assert_eq!(starts("[Tool Result: bash (id: call_"), 2);
 }
 
@@ -427,8 +380,10 @@ fn marks_an_errored_text_replayed_tool_result() {
         None,
     );
     assert_eq!(
-        parts(&contents, 2)[0]["text"],
-        json!("[Tool Result: bash (id: call_1)] (error)\nhi")
+        parts(&contents, 0)[1]["text"],
+        json!(
+            "[Tool Result: bash (id: call_1)] (error)\nInput: {\"command\":\"echo hi\"}\nOutput:\nhi"
+        )
     );
 }
 
@@ -455,26 +410,13 @@ fn downgrades_step_to_text_when_the_signature_is_only_on_a_later_call() {
     ]);
     let contents = convert(&model, &context, None);
     assert!(function_call_parts(&contents).is_empty());
-    let turn = model_turn(&contents);
-    assert!(
-        turn["parts"][0]["text"]
-            .as_str()
-            .expect("text")
-            .contains("Previously used bash (id: call_1)")
-    );
-    assert!(
-        turn["parts"][1]["text"]
-            .as_str()
-            .expect("text")
-            .contains("Previously used bash (id: call_2)")
-    );
     assert_eq!(
-        parts(&contents, 2)[0]["text"],
-        json!("[Tool Result: bash (id: call_1)]\nresult 1")
-    );
-    assert_eq!(
-        parts(&contents, 2)[1]["text"],
-        json!("[Tool Result: bash (id: call_2)]\nresult 2")
+        parts(&contents, 0),
+        vec![
+            json!({ "text": "run commands" }),
+            json!({ "text": "[Tool Result: bash (id: call_1)]\nInput: {\"command\":\"first\"}\nOutput:\nresult 1" }),
+            json!({ "text": "[Tool Result: bash (id: call_2)]\nInput: {\"command\":\"second\"}\nOutput:\nresult 2" }),
+        ]
     );
 }
 
@@ -546,6 +488,14 @@ fn replays_historical_and_current_unsigned_tool_calls_as_text() {
             tool_result("call_new", "bash", vec![text("new output")], false),
         ]);
         let contents = convert(&model, &context, None);
+        assert!(
+            contents
+                .as_array()
+                .expect("contents")
+                .iter()
+                .all(|content| content["role"] == json!("user")),
+            "{api} {id}"
+        );
         let all = all_parts(&contents);
         assert!(
             all.iter()
@@ -553,21 +503,19 @@ fn replays_historical_and_current_unsigned_tool_calls_as_text() {
                     && part.get("functionResponse").is_none()),
             "{api} {id}"
         );
+        let texts: Vec<&str> = all
+            .iter()
+            .filter_map(|part| part["text"].as_str())
+            .collect();
         assert_eq!(
-            contents[1]["parts"][0]["text"],
-            json!("Previously used bash (id: call_old) with input {\"command\":\"echo old\"}.")
-        );
-        assert_eq!(
-            contents[2]["parts"][0]["text"],
-            json!("[Tool Result: bash (id: call_old)]\nold output")
-        );
-        assert_eq!(
-            contents[3]["parts"][0]["text"],
-            json!("Previously used bash (id: call_new) with input {\"command\":\"echo new\"}.")
-        );
-        assert_eq!(
-            contents[4]["parts"][0]["text"],
-            json!("[Tool Result: bash (id: call_new)]\nnew output")
+            texts,
+            vec![
+                "turn 1 prompt",
+                "[Tool Result: bash (id: call_old)]\nInput: {\"command\":\"echo old\"}\nOutput:\nold output",
+                "turn 2 prompt",
+                "[Tool Result: bash (id: call_new)]\nInput: {\"command\":\"echo new\"}\nOutput:\nnew output",
+            ],
+            "{api} {id}"
         );
         assert!(
             !contents
@@ -578,29 +526,59 @@ fn replays_historical_and_current_unsigned_tool_calls_as_text() {
 }
 
 #[test]
+fn keeps_the_assistants_own_words_and_no_tool_call_in_the_model_turn() {
+    // senpi#10015: unsigned calls replay beside their results in the user turn.
+    let model = text_model("google-generative-ai", "google", "gemini-4-neon");
+    let context = context(vec![
+        user_text("check it"),
+        assistant(
+            &foreign_model(),
+            vec![
+                text("Checking now."),
+                tool_call("call_1", "bash", json!({ "command": "echo hi" })),
+            ],
+            StopReason::ToolUse,
+        ),
+        tool_result("call_1", "bash", vec![text("hi")], false),
+    ]);
+    let contents = convert(&model, &context, None);
+    assert_eq!(
+        contents,
+        json!([
+            { "role": "user", "parts": [{ "text": "check it" }] },
+            { "role": "model", "parts": [{ "text": "Checking now." }] },
+            {
+                "role": "user",
+                "parts": [{
+                    "text": "[Tool Result: bash (id: call_1)]\nInput: {\"command\":\"echo hi\"}\nOutput:\nhi"
+                }],
+            },
+        ])
+    );
+}
+
+#[test]
 fn treats_an_image_only_user_message_as_the_turn_boundary() {
     let model = image_model("google-vertex", "google-vertex", "gemini-3-pro-preview");
     let contents = two_turns(&model, user_blocks(vec![image(FAKE_PNG, "image/png")]));
     // Both sides of the image boundary are unsigned calls and replay as text.
     assert_eq!(
-        contents[1]["parts"][0]["text"],
-        json!("Previously used bash (id: call_old) with input {\"command\":\"echo old\"}.")
+        contents
+            .as_array()
+            .expect("contents")
+            .iter()
+            .map(|content| content["role"].clone())
+            .collect::<Vec<_>>(),
+        vec![json!("user")]
     );
-    assert!(contents[1]["parts"][0].get("functionCall").is_none());
-    // The image folds into the tool-result user turn right after the earlier step.
-    let current = 3;
-    assert_eq!(contents[current]["role"], json!("model"));
-    assert!(contents[current]["parts"][0].get("functionCall").is_none());
     assert_eq!(
-        contents[current]["parts"][0]["text"],
-        json!("Previously used bash (id: call_new) with input {\"command\":\"echo new\"}.")
-    );
-    let result = &contents[current + 1];
-    assert_eq!(result["role"], json!("user"));
-    assert!(result["parts"][0].get("functionResponse").is_none());
-    assert_eq!(
-        result["parts"][0]["text"],
-        json!("[Tool Result: bash (id: call_new)]\nnew output")
+        contents[0]["parts"],
+        json!([
+            { "text": "turn 1 prompt" },
+            { "text": "[Tool Result: bash (id: call_old)]\nInput: {\"command\":\"echo old\"}\nOutput:\nold output" },
+            { "inlineData": { "mimeType": "image/png", "data": FAKE_PNG } },
+            { "text": "[Tool Result: bash (id: call_new)]\nInput: {\"command\":\"echo new\"}\nOutput:\nnew output" },
+        ])
     );
 }
 
@@ -618,13 +596,18 @@ fn ignores_an_empty_user_message_when_locating_the_turn_boundary() {
         user_blocks(vec![text("   ")]),
     ]);
     let contents = convert(&model, &context, None);
-    let turn = model_turn(&contents);
-    assert!(turn["parts"][0].get("functionCall").is_none());
     assert!(
-        turn["parts"][0]["text"]
-            .as_str()
-            .expect("text")
-            .contains("Previously used bash (id: call_1)")
+        contents
+            .as_array()
+            .expect("contents")
+            .iter()
+            .all(|content| content["role"] == json!("user"))
+    );
+    assert_eq!(
+        parts(&contents, 0)[1]["text"],
+        json!(
+            "[Tool Result: bash (id: call_1)]\nInput: {\"command\":\"first\"}\nOutput:\nresult 1"
+        )
     );
 }
 
@@ -637,15 +620,15 @@ fn appends_inline_data_image_parts_for_image_only_tool_results_in_text_replay() 
         &single_step(call, vec![image(FAKE_PNG, "image/png")]),
         None,
     );
-    let result = parts(&contents, 2);
-    assert_eq!(contents[2]["role"], json!("user"));
-    assert_eq!(result.len(), 2);
+    let result = parts(&contents, 0);
+    assert_eq!(result.len(), 3);
+    assert_eq!(result[0]["text"], json!("read file"));
     assert_eq!(
-        result[0]["text"],
-        json!("[Tool Result: read (id: call_img)]")
+        result[1]["text"],
+        json!("[Tool Result: read (id: call_img)]\nInput: {\"path\":\"img.png\"}")
     );
     assert_eq!(
-        result[1]["inlineData"],
+        result[2]["inlineData"],
         json!({ "mimeType": "image/png", "data": FAKE_PNG })
     );
 }
@@ -656,14 +639,17 @@ fn appends_inline_data_image_parts_for_text_and_image_tool_results_in_text_repla
     let call = tool_call("call_img", "read", json!({ "path": "img.png" }));
     let content = vec![text("here is the image"), image(FAKE_PNG, "image/png")];
     let contents = convert(&model, &single_step(call, content), None);
-    let result = parts(&contents, 2);
-    assert_eq!(result.len(), 2);
+    let result = parts(&contents, 0);
+    assert_eq!(result.len(), 3);
+    assert_eq!(result[0]["text"], json!("read file"));
     assert_eq!(
-        result[0]["text"],
-        json!("[Tool Result: read (id: call_img)]\nhere is the image")
+        result[1]["text"],
+        json!(
+            "[Tool Result: read (id: call_img)]\nInput: {\"path\":\"img.png\"}\nOutput:\nhere is the image"
+        )
     );
     assert_eq!(
-        result[1]["inlineData"],
+        result[2]["inlineData"],
         json!({ "mimeType": "image/png", "data": FAKE_PNG })
     );
 }
@@ -677,13 +663,14 @@ fn keeps_the_transform_layer_tool_image_placeholder_for_non_vision_models() {
         &single_step(call, vec![image(FAKE_PNG, "image/png")]),
         None,
     );
-    let result = parts(&contents, 2);
-    assert_eq!(result.len(), 1);
+    let result = parts(&contents, 0);
+    assert_eq!(result.len(), 2);
+    assert_eq!(result[0]["text"], json!("read file"));
     assert_eq!(
-        result[0]["text"],
+        result[1]["text"],
         json!(
-            "[Tool Result: read (id: call_img)]\n(tool image omitted: model does not support images)"
+            "[Tool Result: read (id: call_img)]\nInput: {\"path\":\"img.png\"}\nOutput:\n(tool image omitted: model does not support images)"
         )
     );
-    assert!(result[0].get("inlineData").is_none());
+    assert!(result[1].get("inlineData").is_none());
 }

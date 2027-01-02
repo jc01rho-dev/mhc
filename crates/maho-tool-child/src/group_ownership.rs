@@ -295,11 +295,19 @@ pub fn process_is_running(pid: u32) -> bool {
 fn process_is_zombie(pid: u32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/stat"))
         .ok()
-        .and_then(|stat| {
-            stat.rsplit_once(") ")
-                .and_then(|(_, rest)| rest.chars().next())
-        })
-        .is_some_and(|state| state == 'Z')
+        .and_then(|stat| linux_zombie_state(&stat))
+        .unwrap_or(false)
+}
+
+/// A killed process whose main thread has ended reads `Z` at once. Its other threads (field 20 of
+/// `/proc/<pid>/stat` counts them all) can hold its sockets some milliseconds longer, so it has ended only with the
+/// last of them (senpi#9868). `None` when the line names no state and thread count.
+#[cfg(any(target_os = "linux", test))]
+fn linux_zombie_state(stat: &str) -> Option<bool> {
+    let (_, rest) = stat.rsplit_once(") ")?;
+    let fields: Vec<&str> = rest.split(' ').collect();
+    let threads: u32 = fields.get(17)?.parse().ok()?;
+    Some(fields.first().is_some_and(|state| *state == "Z") && threads <= 1)
 }
 
 /// `SZOMB` from `<sys/proc.h>`: the state of an exited, unreaped process. `SRUN` is the running state the self-check
@@ -442,20 +450,14 @@ pub async fn read_process_start_time(pid: u32) -> Option<String> {
 
 #[cfg(windows)]
 pub async fn read_process_start_time(pid: u32) -> Option<String> {
-    let command = format!(
-        "$process = Get-CimInstance Win32_Process -Filter \"ProcessId={pid}\" -ErrorAction Stop; if ($null -eq $process) {{ Write-Output '__SENPI_ABSENT__'; exit 0 }}; $process.CreationDate.ToFileTimeUtc().ToString(\"D\", [Globalization.CultureInfo]::InvariantCulture)"
-    );
-    let output = tokio::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &command])
-        .kill_on_drop(true)
-        .output();
-    let output = tokio::time::timeout(Duration::from_secs(1), output)
-        .await
-        .ok()?
-        .ok()?;
-    let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    (output.status.success() && !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()))
-        .then_some(text)
+    // In process, never a PowerShell/CIM probe: PATH may lack PowerShell (senpi#9446),
+    // Get-CimInstance took 22 to 37 s on Windows arm64 (senpi#9446), and the probe token keeps the
+    // whole-microsecond FILETIME text older records hold (senpi#3070).
+    match maho_support::process_probe::probe(pid) {
+        maho_support::process_probe::ProcessProbe::Alive { start, .. } => start,
+        maho_support::process_probe::ProcessProbe::Dead
+        | maho_support::process_probe::ProcessProbe::Unknown => None,
+    }
 }
 
 /// Local copy of `processStartTimeMs`, for the identity forms this crate records: an all-digit identity is clock
@@ -890,5 +892,35 @@ mod tests {
             assert_eq!(outcomes[0].verdict, GroupVerdict::Detached);
             assert!(still_there);
         }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_start_identity_comes_from_the_in_process_probe() {
+        let identity = read_process_start_time(std::process::id())
+            .await
+            .expect("own process start");
+        assert!(
+            identity.bytes().all(|byte| byte.is_ascii_digit()),
+            "{identity}"
+        );
+        assert!(process_start_time_ms(&identity).is_some());
+    }
+
+    // senpi#9868: a killed process's main thread ends first; its other threads can hold its sockets a little longer.
+    #[test]
+    fn a_zombie_has_ended_only_with_its_last_thread() {
+        let stat = |state: &str, threads: u32| {
+            // Fields 4..=19 follow the state (field 3); field 20, the thread count, is index 17 after the state.
+            format!(
+                "1234 (node) {state} {} {threads} 0 0",
+                "S ".repeat(16).trim_end()
+            )
+        };
+        assert_eq!(linux_zombie_state(&stat("Z", 1)), Some(true));
+        assert_eq!(linux_zombie_state(&stat("Z", 4)), Some(false));
+        assert_eq!(linux_zombie_state(&stat("S", 1)), Some(false));
+        assert_eq!(linux_zombie_state("1234 (node) Z"), None);
+        assert_eq!(linux_zombie_state("no fields"), None);
     }
 }

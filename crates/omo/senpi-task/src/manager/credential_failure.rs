@@ -40,6 +40,41 @@ const MODEL_NOT_FOUND: &str = r#"(?i)\bmodel_not_found\b|\bunknown provider for 
 pub fn is_model_not_found(message: &str) -> bool {
     matches(MODEL_NOT_FOUND, message)
 }
+
+// CLIProxyAPI answers "unknown provider for model <id>" when no credential in its pool can serve the model at that
+// moment (#10832), even though the route still lists it: the pool refills on its own, so one retry on the same rung
+// is worth it before the chain moves on. Every other model_not_found wording stays a refusal of that model.
+const PROXY_EMPTY_POOL: &str = r"(?i)\bunknown provider for model\b";
+/// Pause before the one same-rung retry after a proxy's empty-pool answer; default 2 s.
+pub const SAME_RUNG_RETRY_DELAY_MS: u64 = 2_000;
+
+pub fn is_proxy_empty_pool(message: &str) -> bool {
+    matches(PROXY_EMPTY_POOL, message)
+}
+
+fn same_rung(a: &ResolvedModelRecord, b: &ResolvedModelRecord) -> bool {
+    a.provider == b.provider && a.model_id == b.model_id
+}
+
+/// The failed rung once more, when the proxy's pool was empty and this rung has not been retried yet.
+fn proxy_retry_rung(record: &TaskRecord, failure_message: &str) -> Option<ResolvedModelRecord> {
+    let current = record.resolved_model.as_ref()?;
+    if !is_proxy_empty_pool(failure_message) {
+        return None;
+    }
+    let tries = match record.fallback_attempts.as_deref() {
+        Some(attempts) => attempts
+            .iter()
+            .filter(|attempt| same_rung(attempt, current))
+            .count(),
+        None => 1,
+    };
+    if tries < 2 {
+        Some(current.clone())
+    } else {
+        None
+    }
+}
 // A provider answer that no other model on the SAME provider can fix: the stored credential is
 // rejected (401, an invalid key, a lapsed subscription), has expired with only a fresh /login to renew
 // it ("Meta session expired (status 403). Run `/login meta` ..."), or can no longer be refreshed.
@@ -174,8 +209,13 @@ pub fn runtime_fallback_candidates(
     message: &str,
 ) -> RuntimeFallbackCandidates {
     if is_model_not_found(message) {
+        let fallbacks = record.fallback_models.clone().unwrap_or_default();
+        let remaining = match proxy_retry_rung(record, message) {
+            Some(retry) => [vec![retry], fallbacks].concat(),
+            None => fallbacks,
+        };
         return RuntimeFallbackCandidates {
-            remaining: record.fallback_models.clone().unwrap_or_default(),
+            remaining,
             ..Default::default()
         };
     }
@@ -408,5 +448,43 @@ mod tests {
         assert!(candidates.skipped.is_empty());
         assert!(candidates.retained.is_empty());
         assert_eq!(candidates.limit, None);
+    }
+
+    #[test]
+    fn proxy_empty_pool_retries_the_same_rung_once_then_moves_on() {
+        let mut record = record_on("openai", "gpt-5.6-sol");
+        record.fallback_models = Some(vec![ResolvedModelRecord::new(
+            ResolvedModelSource::Category,
+            "anthropic",
+            "claude-5",
+        )]);
+        let failure = r#"400 {"error":{"message":"unknown provider for model gpt-5.6-sol","type":"invalid_request_error"}}"#;
+        let first = runtime_fallback_candidates(&record, failure);
+        assert_eq!(
+            first
+                .remaining
+                .iter()
+                .map(|model| model.display.clone())
+                .collect::<Vec<_>>(),
+            vec!["openai/gpt-5.6-sol", "anthropic/claude-5"]
+        );
+        // After the retry ran, the same rung appears twice in its attempts: the chain moves on.
+        let current = record.resolved_model.clone().expect("current rung");
+        record.fallback_attempts = Some(vec![current.clone(), current]);
+        let second = runtime_fallback_candidates(&record, failure);
+        assert_eq!(
+            second
+                .remaining
+                .iter()
+                .map(|model| model.display.clone())
+                .collect::<Vec<_>>(),
+            vec!["anthropic/claude-5"]
+        );
+        // Any other model_not_found wording is not retried.
+        let other = runtime_fallback_candidates(
+            &record_on("openai", "gpt-5.6-sol"),
+            r#"401 {"code":"model_not_found","message":"The model `gpt-5.6-sol` does not exist"}"#,
+        );
+        assert!(other.remaining.is_empty());
     }
 }

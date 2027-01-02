@@ -44,9 +44,11 @@ struct SessionPolicy {
     service: service::PermissionService,
     registry: parsers::ParserRegistry,
     preset_bound: bool,
-    initial_approved: usize,
     /// The session's working directory: walked entries are also judged relative to it (senpi#7687).
     cwd: std::path::PathBuf,
+    /// The session this policy belongs to: a reload of the same session carries its answers, another
+    /// session's policy does not (senpi#8870).
+    session_id: String,
     /// Why the permission setup failed, if it did (senpi#2617, #2624, #6556): a settings file that does not
     /// load refuses every tool call until it does, deny rules included never silently dropped.
     setup_failure: Option<String>,
@@ -98,8 +100,8 @@ fn record_setup_failure(
             parsers::ShellKind::Bash,
         ),
         preset_bound: false,
-        initial_approved: 0,
         cwd: ctx.cwd.clone(),
+        session_id: ctx.session_manager.session_id().to_owned(),
         setup_failure: Some(failure.clone()),
     });
     // senpi registers the preset reader before loading, so a failed load reports no preset instead of an
@@ -125,7 +127,8 @@ fn record_setup_failure(
     }
     ExtensionFailure::new(failure)
 }
-/// Rejects a request whose prompt was abandoned before it was answered.
+/// Withdraws a request whose prompt was abandoned before it was answered. A stopped call ends only
+/// its own request, not the other waiting calls of the session (senpi#9963).
 struct PendingRequest<'a> {
     state: &'a PolicyState,
     id: Option<String>,
@@ -134,13 +137,7 @@ impl Drop for PendingRequest<'_> {
     fn drop(&mut self) {
         let Some(id) = self.id.take() else { return };
         if let Some(policy) = lock_state(self.state).as_mut() {
-            policy.service.reply(types::ReplyInput {
-                refusal: None,
-                request_id: id,
-                reply: types::Reply::Reject,
-                message: None,
-                always: None,
-            });
+            policy.service.withdraw(&id);
         }
     }
 }
@@ -257,7 +254,8 @@ async fn authorize_tool_call(
         if pending {
             opened.get_or_insert_with(|| path_identity::opened_files(&executed));
             // senpi passes the dispatch abort signal into the prompt; here dropping this future (a
-            // dispatch abort or retirement) rejects the pending request instead of leaving it open.
+            // dispatch abort or retirement) withdraws its own pending request instead of leaving it open
+            // or refusing the session's other requests.
             let mut unanswered = PendingRequest {
                 state,
                 id: Some(request.id.clone()),
@@ -341,7 +339,24 @@ async fn authorize_tool_call(
             if let Some(reply) = reply
                 && let Some(policy) = lock_state(state).as_mut()
             {
-                policy.service.reply(reply);
+                // An "Always" answer takes effect for other open sessions at once: it is appended to the
+                // approved store now, not at session shutdown (senpi#2465). Only the rules the service
+                // actually accepted are stored, so a late answer for a settled request writes nothing.
+                // The service then drops its own copies, so the shutdown append finds only answers the
+                // store did not take, and a rule a person removes from the store asks again here too
+                // (senpi#8870).
+                let rules = policy.service.reply(reply);
+                if !rules.is_empty() {
+                    match storage::append_approved(&ctx.agent_dir, &ctx.cwd, &rules) {
+                        Ok(stored) => policy.service.answers_stored(&stored),
+                        // A failed write (EACCES, ENOSPC, or another process is changing the store)
+                        // must not abort the tool call after the ask resolved; the service keeps the
+                        // rule, so the shutdown append retries it.
+                        Err(error) => maho_ext_api::diagnostic(&format!(
+                            "permission: failed to persist an Always answer; it will be retried at shutdown ({error})"
+                        )),
+                    }
+                }
             }
         }
         // The request's recorded decision, including one another call settled while this call waited
@@ -527,8 +542,10 @@ impl Extension for PermissionSystem {
                 let retire_preset=preset_registry::register_permission_preset_reader(ctx.session_manager.session_id(),Arc::new(move||Some(preset_in_force)));
                 let previous_preset=preset_retirement.lock().unwrap_or_else(std::sync::PoisonError::into_inner).replace(Box::new(retire_preset));
                 if let Some(previous)=previous_preset{previous();}
-                let approved=storage::load_approved(&ctx.agent_dir,&ctx.cwd);
-                let initial_approved=approved.len();let actions=runtime.session_actions()?;let active=actions.get_active_tools()?;
+                // The store's version from before `approved` is read, so a rule removed while the session
+                // starts is seen on the first decision (senpi#8870).
+                let (loaded_at,approved)=storage::load_approved_at(&ctx.agent_dir,&ctx.cwd);
+                let actions=runtime.session_actions()?;let active=actions.get_active_tools()?;
                 let disabled=config::disabled(&active,&rules);actions.set_active_tools(active.into_iter().filter(|name|!disabled.contains(name)).collect())?;
                 // The terminal tools take `shellPath` from a project only when it is trusted.
                 manager.set_project_trusted(project_trusted);
@@ -543,16 +560,27 @@ impl Extension for PermissionSystem {
                     events::PermissionEventEmitter { bus },
                     Some(active_preset),
                 )
-                .with_store_paths(&ctx.agent_dir, &ctx.cwd);
+                .with_store_paths_loaded_at(&ctx.agent_dir, &ctx.cwd, loaded_at);
                 service.set_refuse_approvals(opener_refuses_approvals);
-                *lock_state(&state) = Some(SessionPolicy {
-                    service,
-                    registry,
-                    preset_bound,
-                    initial_approved,
-                    cwd: ctx.cwd.clone(),
-                    setup_failure: None,
-                });
+                // The answers the service before this one still holds, those the store does not, carry
+                // over a reload of the same session; the read and the replacement share one critical
+                // section so no answer answered in between is lost (senpi#8870).
+                {
+                    let mut guard = lock_state(&state);
+                    if let Some(previous) = guard.as_ref()
+                        && previous.session_id.as_str() == ctx.session_manager.session_id()
+                    {
+                        service.carry_answers(&previous.service);
+                    }
+                    *guard = Some(SessionPolicy {
+                        service,
+                        registry,
+                        preset_bound,
+                        cwd: ctx.cwd.clone(),
+                        session_id: ctx.session_manager.session_id().to_owned(),
+                        setup_failure: None,
+                    });
+                }
                 let previous=retirement.lock().expect("dispatch retirement lock").replace(dispatch::register_dispatch_authorizer(&ctx.session_manager,authorizer));
                 if let Some(previous)=previous{previous.retire();}
                 if let Some(notice)=&resolved.notice{ctx.ui.notify(notice,maho_ext_api::NotificationType::Warning);}
@@ -642,15 +670,9 @@ impl Extension for PermissionSystem {
                     }
                     let mut guard = lock_state(&state);
                     if let Some(policy) = guard.as_mut() {
-                        let approved = policy.service.get_approved();
-                        // A reload can compact the store, moving this index past the end; the
-                        // storage layer dedupes, so re-offering known rules costs nothing.
-                        storage::append_approved(
-                            &ctx.agent_dir,
-                            &ctx.cwd,
-                            approved.get(policy.initial_approved..).unwrap_or_default(),
-                        )
-                        .map_err(|error| ExtensionFailure::new(error.to_string()))?;
+                        let approved = policy.service.session_approved();
+                        storage::append_approved(&ctx.agent_dir, &ctx.cwd, &approved)
+                            .map_err(|error| ExtensionFailure::new(error.to_string()))?;
                         for request in policy.service.list() {
                             policy.service.reply(types::ReplyInput {
                                 refusal: None,
@@ -763,6 +785,67 @@ mod tests {
         ) -> UiFuture<'a, Option<String>> {
             self.prompts.fetch_add(1, Ordering::Relaxed);
             Box::pin(async { Some("Allow once".to_owned()) })
+        }
+        fn confirm<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: ExtensionUiDialogOptions,
+        ) -> UiFuture<'a, bool> {
+            Box::pin(async { false })
+        }
+        fn input<'a>(
+            &'a self,
+            _: &'a str,
+            _: Option<&'a str>,
+            _: ExtensionUiDialogOptions,
+        ) -> UiFuture<'a, Option<String>> {
+            Box::pin(async { None })
+        }
+        fn notify(&self, _: &str, _: NotificationType) {}
+        fn set_status(&self, _: &str, _: Option<&str>) {}
+        fn set_widget(&self, _: &str, _: Option<WidgetContent>, _: ExtensionWidgetOptions) {}
+        fn set_header(&self, _: Option<ComponentFactory>) {}
+        fn set_footer(&self, _: Option<ComponentFactory>) {}
+        fn set_title(&self, _: &str) {}
+        fn paste_to_editor(&self, _: &str) {}
+        fn set_editor_text(&self, _: &str) {}
+        fn get_editor_text(&self) -> String {
+            String::new()
+        }
+        fn custom(
+            &self,
+            _: ComponentFactory,
+            _: CustomUiOptions,
+        ) -> maho_ext_api::ExtensionFuture<'_, maho_ext_api::JsonValue> {
+            Box::pin(async { Err(maho_ext_api::ExtensionFailure::new("no ui")) })
+        }
+        fn theme(&self) -> maho_ext_api::Theme {
+            maho_ext_api::Theme::default()
+        }
+    }
+    /// Holds every prompt open until the test answers it, so a call can be stopped while its prompt
+    /// waits and the test can see which calls asked.
+    type HeldPrompt = (String, tokio::sync::oneshot::Sender<Option<String>>);
+    struct HoldUi {
+        prompts: tokio::sync::mpsc::UnboundedSender<HeldPrompt>,
+    }
+    impl ExtensionUi for HoldUi {
+        fn select<'a>(
+            &'a self,
+            title: &'a str,
+            _: &'a [String],
+            _: ExtensionUiDialogOptions,
+        ) -> UiFuture<'a, Option<String>> {
+            let title = title.to_owned();
+            let prompts = self.prompts.clone();
+            Box::pin(async move {
+                let (answer, wait) = tokio::sync::oneshot::channel();
+                if prompts.send((title, answer)).is_err() {
+                    return None;
+                }
+                wait.await.unwrap_or(None)
+            })
         }
         fn confirm<'a>(
             &'a self,
@@ -960,8 +1043,8 @@ mod tests {
             .with_store_paths(agent_dir, project_dir),
             registry,
             preset_bound: false,
-            initial_approved: 0,
             cwd: project_dir.to_path_buf(),
+            session_id: "sess-267".into(),
             setup_failure: None,
         };
         Arc::new(Mutex::new(Some(policy)))
@@ -1242,6 +1325,74 @@ mod tests {
         assert!(
             result.is_none_or(|r| r.block != Some(true)),
             "answering Allow once must let the call through"
+        );
+    }
+
+    /// senpi#9963: stopping one call withdraws only its own request; the other calls of the session
+    /// still ask and run.
+    #[tokio::test]
+    async fn stopping_one_call_leaves_the_other_calls_asking() {
+        let agent_dir = tempfile::tempdir().expect("agent tempdir");
+        let project_dir = tempfile::tempdir().expect("project tempdir");
+        let state = setup_policy_with_ask_rule(agent_dir.path(), project_dir.path());
+        let counter = AtomicU64::new(0);
+        let (prompts, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = base_context_with_ui(Arc::new(HoldUi { prompts }));
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let (stopped_tx, stopped_rx) = tokio::sync::oneshot::channel::<()>();
+        let event = |command: &str, call: &str| ToolCallEvent {
+            tool_name: "bash".into(),
+            tool_call_id: call.into(),
+            parent_tool_call_id: None,
+            input: serde_json::json!({"command": command}),
+        };
+        let stopped_event = event("echo stopped", "call-1");
+        let kept_event = event("echo kept", "call-2");
+        let prompt_turn = tokio::sync::Mutex::new(());
+        let stopped = async {
+            tokio::select! {
+                biased;
+                _ = stop_rx => {}
+                _ = authorize_tool_call(&state, &counter, &prompt_turn, &stopped_event, &ctx, false) => {}
+            }
+            let _ = stopped_tx.send(());
+        };
+        let driver = async {
+            // The first call's prompt is open; start the second call only then and poll it once so
+            // its request is registered and it waits for the single-dialog turn, deterministically.
+            let (first_title, first_answer) = asked.recv().await.expect("first prompt");
+            assert!(first_title.contains("echo stopped"), "{first_title}");
+            let kept =
+                authorize_tool_call(&state, &counter, &prompt_turn, &kept_event, &ctx, false);
+            tokio::pin!(kept);
+            tokio::select! {
+                biased;
+                _ = &mut kept => panic!("the second call must wait for its turn"),
+                _ = std::future::ready(()) => {}
+            }
+            let pending = lock_state(&state).as_ref().expect("policy").service.list();
+            assert_eq!(pending.len(), 2, "both calls wait for an answer");
+            stop_tx.send(()).expect("stop the first call");
+            stopped_rx.await.expect("the first call dropped");
+            let pending = lock_state(&state).as_ref().expect("policy").service.list();
+            assert_eq!(pending.len(), 1, "the other call's request stays");
+            // Poll the second call together with the answer: it only asks once it takes the
+            // dialog turn, so awaiting the prompt before polling `kept` would deadlock.
+            let answer_second = async {
+                let (second_title, second_answer) = asked.recv().await.expect("second prompt");
+                assert!(second_title.contains("echo kept"), "{second_title}");
+                second_answer
+                    .send(Some("Allow once".into()))
+                    .expect("answer");
+            };
+            let (kept_result, ()) = tokio::join!(kept, answer_second);
+            drop(first_answer);
+            kept_result
+        };
+        let ((), kept_result) = tokio::join!(stopped, driver);
+        assert!(
+            kept_result.expect("no extension failure").is_none(),
+            "stopping one call must not refuse the other calls of the session"
         );
     }
 

@@ -981,7 +981,8 @@ fn create_native_child_session(
             })
         },
     );
-    let settings = super::task_runners::task_child_settings(&options.settings, caller.as_ref());
+    let settings =
+        super::task_runners::task_child_settings(&options.settings, caller.as_ref(), &options.cwd);
     // The child's builtins read "their" session through this accessor. While they register the child session
     // does not exist yet, so the settings read then come from the parent, whose rules the child follows.
     let child_session: Arc<std::sync::OnceLock<SessionAccessor>> = Arc::default();

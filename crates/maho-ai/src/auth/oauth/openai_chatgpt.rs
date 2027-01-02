@@ -7,9 +7,8 @@ use super::openai_id_token::{DISCOVERY_URL, OpenAIIdTokenVerifier, https_endpoin
 use super::pkce::generate_pkce;
 use super::transport::{HttpRequest, HttpResponse, OAuthTransport};
 use crate::auth::types::{
-    AuthCheck, AuthContext, AuthEvent, AuthPrompt, AuthPromptKind, AuthType, LoginOptions,
-    LogoutOptions, ModelAuth, OAuthAuth, OAuthCredential, OAuthRevocationResult,
-    ProviderAuthInteraction,
+    AuthCheck, AuthContext, AuthEvent, AuthType, LoginOptions, LogoutOptions, ModelAuth, OAuthAuth,
+    OAuthCredential, OAuthRevocationResult, ProviderAuthInteraction,
 };
 use crate::utils::abort::{AbortController, AbortSignal, operation_signal, race_with_abort_signal};
 use crate::utils::oauth_refresh_error::{OAuthRefreshFailureClass, classify_oauth_refresh_failure};
@@ -141,17 +140,56 @@ fn authorization_result_from_callback(
     })
 }
 
+const INCOMPLETE_PASTE: &str = "Paste the full callback URL from the browser";
+
+fn parse_pasted_url(input: &str) -> Option<Url> {
+    Url::parse(input.trim()).ok()
+}
+
+fn other_address_refusal(url: &Url, expected: &Url, redirect_uri: &str) -> Option<String> {
+    if url.origin() == expected.origin() && url.path() == expected.path() {
+        None
+    } else {
+        Some(format!(
+            "The pasted callback URL must start with {redirect_uri}"
+        ))
+    }
+}
+
+/// Why a paste is no callback of this sign-in, so the user is asked again; `None` once it carries this
+/// sign-in's own state, which settles it like the listener's. Another sign-in may have had another port,
+/// so its state is looked at before the address.
+pub fn manual_input_refusal(
+    input: &str,
+    expected_state: &str,
+    redirect_uri: &str,
+) -> Option<String> {
+    let url = parse_pasted_url(input);
+    let state = url.as_ref().and_then(|url| {
+        url.query_pairs()
+            .find(|(key, value)| key == "state" && !value.is_empty())
+            .map(|(_, value)| value.into_owned())
+    });
+    let (Some(url), Some(state)) = (url, state) else {
+        return Some(INCOMPLETE_PASTE.to_owned());
+    };
+    if state != expected_state {
+        return Some(super::callback_server::FOREIGN_SIGN_IN_PASTE.to_owned());
+    }
+    let expected = Url::parse(redirect_uri).ok()?;
+    other_address_refusal(&url, &expected, redirect_uri)
+}
+
 fn authorization_result_from_manual_input(
     input: &str,
     state: &str,
     redirect_uri: &str,
     known_client: Option<&KnownClient>,
 ) -> anyhow::Result<AuthorizationResult> {
-    let url = Url::parse(input.trim())
-        .map_err(|_| anyhow::anyhow!("Paste the full callback URL from the browser"))?;
+    let url = parse_pasted_url(input).ok_or_else(|| anyhow::anyhow!(INCOMPLETE_PASTE))?;
     let expected = Url::parse(redirect_uri)?;
-    if url.origin() != expected.origin() || url.path() != expected.path() {
-        anyhow::bail!("The pasted callback URL must start with {redirect_uri}");
+    if let Some(refusal) = other_address_refusal(&url, &expected, redirect_uri) {
+        anyhow::bail!("{refusal}");
     }
     authorization_result_from_callback(&url, state, known_client)
 }
@@ -632,18 +670,17 @@ impl OAuthAuth for OpenAIChatGPTOAuth {
         )?.into(),
             instructions: Some("Complete sign-in in your browser. If the callback does not complete, paste the final redirect URL here.".into()) });
         let manual_abort = ManualPromptCancellation(AbortController::new());
+        let listening = callback.is_some();
         let manual = async {
-            let input = interaction
-                .prompt(AuthPrompt {
-                    kind: AuthPromptKind::ManualCode {
-                        message:
-                            "Complete login in your browser, or paste the final redirect URL here:"
-                                .into(),
-                        placeholder: Some(redirect_uri.clone()),
-                    },
-                    signal: Some(manual_abort.0.signal()),
-                })
-                .await?;
+            let input = super::callback_server::prompt_for_paste(
+                interaction,
+                "Complete login in your browser, or paste the final redirect URL here:",
+                &redirect_uri,
+                &manual_abort.0.signal(),
+                listening,
+                Some(&|input: &str| manual_input_refusal(input, &state, &redirect_uri)),
+            )
+            .await?;
             authorization_result_from_manual_input(
                 &input,
                 &state,
@@ -993,6 +1030,51 @@ mod tests {
         assert!(agent_host_id(None).is_err());
         assert!(agent_host_id(Some("abcdef001234567890ababcdef123456")).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn a_paste_from_another_sign_in_is_asked_again() {
+        let foreign = super::super::callback_server::FOREIGN_SIGN_IN_PASTE;
+        for wrong in [
+            "http://127.0.0.1:1455/auth/callback?code=stale&state=earlier-attempt",
+            "http://127.0.0.1:1455/auth/callback?error=access_denied&state=earlier-attempt",
+            "http://127.0.0.1:1/auth/callback?code=stale&state=earlier-attempt",
+        ] {
+            assert_eq!(
+                manual_input_refusal(wrong, "own", REDIRECT_URI).as_deref(),
+                Some(foreign),
+                "{wrong}"
+            );
+        }
+        for incomplete in [
+            "http://127.0.0.1:1455/auth/callback?code=stale",
+            "authorization-code",
+            "",
+        ] {
+            assert_eq!(
+                manual_input_refusal(incomplete, "own", REDIRECT_URI).as_deref(),
+                Some("Paste the full callback URL from the browser"),
+                "{incomplete}"
+            );
+        }
+        assert_eq!(
+            manual_input_refusal(
+                "http://127.0.0.1:1455/auth/callback?code=own&state=own",
+                "own",
+                REDIRECT_URI
+            ),
+            None
+        );
+        assert_eq!(
+            manual_input_refusal(
+                "http://127.0.0.1:1/auth/callback?code=own&state=own",
+                "own",
+                REDIRECT_URI
+            ),
+            Some(format!(
+                "The pasted callback URL must start with {REDIRECT_URI}"
+            ))
+        );
     }
 
     #[test]

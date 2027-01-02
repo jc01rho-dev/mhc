@@ -48,6 +48,7 @@ fn recover_unpublished_worktree_tip(
             run_dir,
             &context.identity.id,
             kind,
+            ledger.value()["targetDoc"].as_str(),
         )?
     {
         return Ok(false);
@@ -58,7 +59,14 @@ fn recover_unpublished_worktree_tip(
     // The recovered tip is a completed run's branch: repair description overruns before the gate reads it.
     super::run_finalization_git::preflight_descriptions(&worktree, base_sha, context.warn);
     if !matches!(
-        memory_core::reflection::validate_completion(&worktree, base_sha, worktree.exec.as_ref()),
+        memory_core::reflection::validate_completion_with_options(
+            &worktree,
+            base_sha,
+            worktree.exec.as_ref(),
+            &memory_core::reflection::CompletionValidationOptions {
+                may_condense: kind == "dream",
+            },
+        ),
         memory_core::reflection::CompletionValidation::Valid { .. }
     ) {
         return Ok(false);

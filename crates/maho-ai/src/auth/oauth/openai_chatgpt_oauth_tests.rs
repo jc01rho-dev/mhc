@@ -3,7 +3,7 @@
 use super::*;
 use crate::auth::oauth::openai_id_token::test_support::{claims, discovery, jwks, signed_token};
 use crate::auth::oauth::transport::{ScriptedResponse, ScriptedTransport};
-use crate::auth::types::AuthInteraction;
+use crate::auth::types::{AuthInteraction, AuthPrompt, AuthPromptKind};
 use std::collections::HashMap;
 use std::sync::Mutex;
 

@@ -46,13 +46,11 @@ pub fn apply_runtime_fallback_event(
         let Some(original) = restored else {
             return;
         };
-        let restored = inherit_reasoning(
-            original.clone(),
-            record
-                .fallback_attempts
-                .as_deref()
-                .and_then(|attempts| attempts.iter().find(|model| same_model(model, &original))),
-        );
+        let attempt = record
+            .fallback_attempts
+            .as_deref()
+            .and_then(|attempts| attempts.iter().find(|model| same_model(model, &original)));
+        let restored = inherit_reasoning(at_reported_level(&original, &record), attempt);
         without_stale_parent_fallback(&mut record, &restored.provider, &restored.model_id);
         record.model = restored.display.clone();
         record.effective_model = Some(to_effective_record(
@@ -122,14 +120,14 @@ pub fn apply_runtime_fallback_event(
     let Some(applied) = parse_model_selector(selector, source) else {
         return;
     };
-    // The engine names the model without its level: that is the chain entry's own, else the one it kept running at.
+    // The event names the model without its level. Without a reported one it is the chain entry's own, else the running one.
     let entry = record
         .fallback_models
         .as_deref()
         .and_then(|models| models.iter().find(|model| same_model(model, &applied)))
         .cloned();
     let resolved_model = inherit_reasoning(
-        inherit_reasoning(applied, entry.as_ref()),
+        inherit_reasoning(at_reported_level(&applied, &record), entry.as_ref()),
         record.resolved_model.as_ref(),
     );
     let fallback_models = record
@@ -182,6 +180,24 @@ fn without_stale_parent_fallback(record: &mut TaskRecord, provider: &str, model_
 
 fn same_model(left: &ResolvedModelRecord, right: &ResolvedModelRecord) -> bool {
     left.provider == right.provider && left.model_id == right.model_id
+}
+
+/// `model` at the level the engine named for it in `model_changed` just before: only the engine knows what it lowered it to.
+fn at_reported_level(model: &ResolvedModelRecord, record: &TaskRecord) -> ResolvedModelRecord {
+    let running = record.effective_model.as_ref();
+    match running {
+        Some(running)
+            if running.reasoning.is_some()
+                && running.provider == model.provider
+                && running.model_id == model.model_id =>
+        {
+            let mut reported = model.clone();
+            reported.reasoning = running.reasoning.clone();
+            reported.reasoning_effort = running.reasoning.clone();
+            reported
+        }
+        _ => model.clone(),
+    }
 }
 
 fn parse_model_selector(
@@ -469,5 +485,152 @@ mod parity_tests {
             .expect("resolved");
         assert_eq!(resolved.reasoning.as_deref(), Some("low"));
         assert_eq!(resolved.reasoning_effort.as_deref(), Some("low"));
+    }
+
+    use crate::state::{TaskRecordInput, create_task_record};
+    use std::sync::Mutex;
+
+    struct MemStore {
+        record: Mutex<Option<TaskRecord>>,
+    }
+
+    impl MemStore {
+        fn new(record: TaskRecord) -> Self {
+            Self {
+                record: Mutex::new(Some(record)),
+            }
+        }
+        fn load(&self) -> TaskRecord {
+            self.record.lock().expect("record").clone().expect("record")
+        }
+        fn resolved(&self) -> (String, Option<String>) {
+            let record = self.load();
+            let resolved = record.resolved_model.expect("resolved model");
+            (resolved.model_id, resolved.reasoning)
+        }
+    }
+
+    impl RuntimeFallbackStore for MemStore {
+        fn load_record(&self, _task_id: &str) -> Option<TaskRecord> {
+            self.record.lock().expect("record").clone()
+        }
+        fn supports_replace(&self) -> bool {
+            true
+        }
+        fn replace_record(&self, record: &TaskRecord) {
+            *self.record.lock().expect("record") = Some(record.clone());
+        }
+    }
+
+    fn start_record(reasoning: Option<&str>) -> TaskRecord {
+        let mut resolved =
+            ResolvedModelRecord::new(ResolvedModelSource::Category, "omo-mock", "mock-1");
+        resolved.reasoning_effort = reasoning.map(str::to_string);
+        let mut record = create_task_record(TaskRecordInput::default(), Some(1)).expect("record");
+        record.model = resolved.display.clone();
+        record.resolved_model = Some(resolved);
+        record
+    }
+
+    fn changed(source: &str, model_id: &str, thinking_level: Option<&str>) -> ManagedChildEvent {
+        ManagedChildEvent {
+            event_type: "model_changed".to_string(),
+            source: Some(source.to_string()),
+            model: Some(serde_json::json!({"provider":"omo-mock","id":model_id})),
+            thinking_level: thinking_level.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    fn hopped(event_type: &str, model_id: &str) -> ManagedChildEvent {
+        ManagedChildEvent {
+            event_type: event_type.to_string(),
+            to: Some(format!("omo-mock/{model_id}")),
+            ..Default::default()
+        }
+    }
+
+    // #given the engine lowers the level for the next model #when the child moves on by itself and back #then the record names what it runs at
+    #[test]
+    fn engine_reported_level_is_recorded_across_self_moves_and_revert() {
+        let store = MemStore::new(start_record(None));
+        apply_runtime_fallback_event(
+            &store,
+            "st_1",
+            &changed("fallback", "mock-2", Some("medium")),
+        );
+        apply_runtime_fallback_event(&store, "st_1", &hopped("retry_fallback_applied", "mock-2"));
+        assert_eq!(
+            store.resolved(),
+            ("mock-2".to_string(), Some("medium".to_string()))
+        );
+        apply_runtime_fallback_event(&store, "st_1", &changed("fallback", "mock-1", Some("low")));
+        apply_runtime_fallback_event(&store, "st_1", &hopped("retry_fallback_applied", "mock-1"));
+        assert_eq!(
+            store.resolved(),
+            ("mock-1".to_string(), Some("low".to_string()))
+        );
+        apply_runtime_fallback_event(
+            &store,
+            "st_1",
+            &changed("fallback-revert", "mock-1", Some("high")),
+        );
+        apply_runtime_fallback_event(&store, "st_1", &hopped("retry_fallback_reverted", "mock-1"));
+        assert_eq!(
+            store.resolved(),
+            ("mock-1".to_string(), Some("high".to_string()))
+        );
+    }
+
+    // #given the engine last named another model #when the child moves on by itself #then the record takes the chain's level
+    #[test]
+    fn another_models_reported_level_is_not_used_for_the_hop() {
+        let store = MemStore::new(start_record(Some("low")));
+        apply_runtime_fallback_event(&store, "st_1", &changed("set", "mock-3", Some("minimal")));
+        apply_runtime_fallback_event(&store, "st_1", &hopped("retry_fallback_applied", "mock-2"));
+        assert_eq!(
+            store.resolved(),
+            ("mock-2".to_string(), Some("low".to_string()))
+        );
+    }
+
+    // #given the engine last named the next model without its level #when the child moves on by itself #then the record takes the chain's level
+    #[test]
+    fn a_hop_without_a_reported_level_takes_the_chain_level() {
+        let store = MemStore::new(start_record(Some("low")));
+        apply_runtime_fallback_event(&store, "st_1", &changed("fallback", "mock-2", None));
+        apply_runtime_fallback_event(&store, "st_1", &hopped("retry_fallback_applied", "mock-2"));
+        assert_eq!(
+            store.resolved(),
+            ("mock-2".to_string(), Some("low".to_string()))
+        );
+        let resolved = store.load().resolved_model.expect("resolved model");
+        assert_eq!(resolved.reasoning_effort.as_deref(), Some("low"));
+    }
+
+    // #given the original model's legacy effort field names a higher level #when the engine reports a lower one before a revert #then both fields carry the reported level
+    #[test]
+    fn revert_syncs_both_reasoning_fields_to_the_reported_level() {
+        let mut record = start_record(Some("high"));
+        let original = record.resolved_model.clone();
+        record.fallback_attempts = original.map(|model| vec![model]);
+        let store = MemStore::new(record);
+        apply_runtime_fallback_event(
+            &store,
+            "st_1",
+            &changed("fallback-revert", "mock-1", Some("medium")),
+        );
+        apply_runtime_fallback_event(
+            &store,
+            "st_1",
+            &ManagedChildEvent {
+                event_type: "retry_fallback_reverted".to_string(),
+                ..Default::default()
+            },
+        );
+        let record = store.load();
+        let resolved = record.resolved_model.expect("resolved model");
+        assert_eq!(resolved.reasoning.as_deref(), Some("medium"));
+        assert_eq!(resolved.reasoning_effort.as_deref(), Some("medium"));
     }
 }

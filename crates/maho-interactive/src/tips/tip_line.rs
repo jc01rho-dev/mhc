@@ -25,3 +25,27 @@ pub fn append_tip_line(container: &mut Container, tip_line: &str) -> TipVisibili
         });
     })
 }
+
+// The default dock needs a gap, three editor rows and up to two footer rows. Keep the last
+// two reply lines editable: a Markdown header needs its next line to become a table (senpi#10036).
+const DOCK_ROWS: usize = 1 + 3 + 2;
+const REPLY_ROWS: usize = 2;
+
+/// Whether a working tip of `tip_rows` rows fits above the default dock and the last two reply
+/// rows in a `terminal_rows`-tall regular-mode pane. Only the optional tip yields that space; the
+/// spinner stays embedded in the editor.
+pub fn working_tip_fits(tip_rows: usize, terminal_rows: usize) -> bool {
+    tip_rows + DOCK_ROWS + REPLY_ROWS <= terminal_rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tip_yields_space_when_it_would_take_the_last_reply_rows() {
+        assert!(working_tip_fits(3, 11));
+        assert!(!working_tip_fits(3, 10));
+        assert!(!working_tip_fits(3, 9));
+    }
+}

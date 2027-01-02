@@ -48,6 +48,9 @@ pub struct LoginDialogComponent {
     content: Vec<Slot>,
     input: Input,
     live_hint: Option<usize>,
+    /// The rows the prompt still waiting for input showed above its input (its spacer, message and placeholder),
+    /// as a range of `content`, for `replace_content`.
+    open_prompt_rows: Option<std::ops::Range<usize>>,
     focused: bool,
     pending: Option<oneshot::Sender<String>>,
     cancelled: bool,
@@ -76,6 +79,7 @@ impl LoginDialogComponent {
             content: vec![Slot::text(Text::with_padding(title, 1, 0))],
             input: Input::new(InputOptions::default()),
             live_hint: None,
+            open_prompt_rows: None,
             focused: false,
             pending: None,
             cancelled: false,
@@ -137,24 +141,69 @@ impl LoginDialogComponent {
         self.live_hint = Some(self.content.len() - 1);
     }
 
-    /// Content that clears the dialog also drops any tracked live hint with it.
+    /// Content that clears the dialog also drops any tracked live hint and open prompt rows with it.
     fn reset_content(&mut self) {
         self.content.clear();
         self.live_hint = None;
+        self.open_prompt_rows = None;
+    }
+
+    /// Adds a prompt's rows above its input and remembers them while the prompt waits, for `replace_content`.
+    fn add_open_prompt_rows(&mut self, rows: Vec<Slot>) {
+        let start = self.content.len();
+        self.content.extend(rows);
+        self.open_prompt_rows = Some(start..self.content.len());
+    }
+
+    /// Starts a new step: clears the dialog, adds the step's rows, then puts back a prompt that is still waiting for
+    /// input below them, with its input and live hint. A step can land while a prompt is open: the Claude CLI prints
+    /// its paste-code fallback (a prompt opens) before its `$BROWSER` helper reports the browser URL (`show_auth`).
+    /// Clearing that prompt would leave the user no visible place to paste the code.
+    fn replace_content(&mut self, step_rows: Vec<Slot>) {
+        let hint = self
+            .live_hint
+            .take()
+            .and_then(|index| match self.content.get_mut(index) {
+                Some(slot) if matches!(slot, Slot::Text(_)) => {
+                    Some(std::mem::replace(slot, Slot::Blank))
+                }
+                _ => None,
+            });
+        let open_rows = if self.pending.is_some() {
+            match self.open_prompt_rows.take() {
+                Some(range) => Some(self.content.drain(range).collect::<Vec<_>>()),
+                None => None,
+            }
+        } else {
+            self.open_prompt_rows = None;
+            None
+        };
+        self.reset_content();
+        self.content.extend(step_rows);
+        let Some(open_rows) = open_rows else {
+            return;
+        };
+        self.add_open_prompt_rows(open_rows);
+        self.content.push(Slot::Input);
+        if let Some(hint) = hint {
+            self.content.push(hint);
+            self.live_hint = Some(self.content.len() - 1);
+        }
     }
 
     fn cancel(&mut self) {
         self.cancelled = true;
         self.pending = None;
+        self.open_prompt_rows = None;
         (self.on_complete)(false, Some("Login cancelled"));
     }
 
     /// Called by the onAuth callback - show URL and optional instructions.
     pub fn show_auth(&mut self, url: &str, instructions: Option<&str>) {
-        self.reset_content();
-        self.content.push(Slot::Blank);
+        let mut rows = Vec::new();
+        rows.push(Slot::Blank);
         let linked_url = format!("\u{1b}]8;;{url}\u{7}{url}\u{1b}]8;;\u{7}");
-        self.content.push(Slot::text(Text::with_padding(
+        rows.push(Slot::text(Text::with_padding(
             self.theme.fg(ThemeColor::Accent, &linked_url),
             1,
             0,
@@ -166,15 +215,15 @@ impl LoginDialogComponent {
             "Ctrl+click to open"
         };
         let hyperlink = format!("\u{1b}]8;;{url}\u{7}{click_hint}\u{1b}]8;;\u{7}");
-        self.content.push(Slot::text(Text::with_padding(
+        rows.push(Slot::text(Text::with_padding(
             self.theme.fg(ThemeColor::Dim, &hyperlink),
             1,
             0,
         )));
 
         if let Some(instructions) = instructions {
-            self.content.push(Slot::Blank);
-            self.content.push(Slot::text(Text::with_padding(
+            rows.push(Slot::Blank);
+            rows.push(Slot::text(Text::with_padding(
                 self.theme.fg(ThemeColor::Warning, instructions),
                 1,
                 0,
@@ -184,8 +233,8 @@ impl LoginDialogComponent {
         if let Some(open_browser) = &self.open_browser
             && let Err(reason) = open_browser(url)
         {
-            self.content.push(Slot::Blank);
-            self.content.push(Slot::text(Text::with_padding(
+            rows.push(Slot::Blank);
+            rows.push(Slot::text(Text::with_padding(
                 self.theme.fg(
                     ThemeColor::Warning,
                     &format!("Could not open the browser: {reason}. Open the link above yourself."),
@@ -194,18 +243,19 @@ impl LoginDialogComponent {
                 0,
             )));
         }
+        self.replace_content(rows);
         self.request_render();
     }
 
     /// Called by the onDeviceCode callback - show URL and user code.
     pub fn show_device_code(&mut self, info: &OAuthDeviceCodeInfo) {
-        self.reset_content();
-        self.content.push(Slot::Blank);
+        let mut rows = Vec::new();
+        rows.push(Slot::Blank);
         let linked_url = format!(
             "\u{1b}]8;;{}\u{7}{}\u{1b}]8;;\u{7}",
             info.verification_uri, info.verification_uri
         );
-        self.content.push(Slot::text(Text::with_padding(
+        rows.push(Slot::text(Text::with_padding(
             self.theme.fg(ThemeColor::Accent, &linked_url),
             1,
             0,
@@ -220,13 +270,13 @@ impl LoginDialogComponent {
             "\u{1b}]8;;{}\u{7}{click_hint}\u{1b}]8;;\u{7}",
             info.verification_uri
         );
-        self.content.push(Slot::text(Text::with_padding(
+        rows.push(Slot::text(Text::with_padding(
             self.theme.fg(ThemeColor::Dim, &hyperlink),
             1,
             0,
         )));
-        self.content.push(Slot::Blank);
-        self.content.push(Slot::text(Text::with_padding(
+        rows.push(Slot::Blank);
+        rows.push(Slot::text(Text::with_padding(
             self.theme.fg(
                 ThemeColor::Warning,
                 &format!("Enter code: {}", info.user_code),
@@ -234,19 +284,21 @@ impl LoginDialogComponent {
             1,
             0,
         )));
-
+        self.replace_content(rows);
         self.request_render();
     }
 
     /// Show input for manual code/URL entry (for callback server providers).
     pub fn show_manual_input(&mut self, prompt: &str) -> oneshot::Receiver<String> {
         self.input.set_value("");
-        self.content.push(Slot::Blank);
-        self.content.push(Slot::text(Text::with_padding(
-            self.theme.fg(ThemeColor::Dim, prompt),
-            1,
-            0,
-        )));
+        self.add_open_prompt_rows(vec![
+            Slot::Blank,
+            Slot::text(Text::with_padding(
+                self.theme.fg(ThemeColor::Dim, prompt),
+                1,
+                0,
+            )),
+        ]);
         let hint = Text::with_padding(
             format!(
                 "({})",
@@ -266,20 +318,23 @@ impl LoginDialogComponent {
         message: &str,
         placeholder: Option<&str>,
     ) -> oneshot::Receiver<String> {
-        self.content.push(Slot::Blank);
-        self.content.push(Slot::text(Text::with_padding(
-            self.theme.fg(ThemeColor::Text, message),
-            1,
-            0,
-        )));
+        let mut rows = vec![
+            Slot::Blank,
+            Slot::text(Text::with_padding(
+                self.theme.fg(ThemeColor::Text, message),
+                1,
+                0,
+            )),
+        ];
         if let Some(placeholder) = placeholder {
-            self.content.push(Slot::text(Text::with_padding(
+            rows.push(Slot::text(Text::with_padding(
                 self.theme
                     .fg(ThemeColor::Dim, &format!("e.g., {placeholder}")),
                 1,
                 0,
             )));
         }
+        self.add_open_prompt_rows(rows);
         let hint = Text::with_padding(
             format!(
                 "({} {})",
@@ -303,12 +358,11 @@ impl LoginDialogComponent {
 
     /// Show informational text before another login step.
     pub fn show_details(&mut self, lines: &[String]) {
-        self.reset_content();
-        self.content.push(Slot::Blank);
+        let mut rows = vec![Slot::Blank];
         for line in lines {
-            self.content
-                .push(Slot::text(Text::with_padding(line.clone(), 1, 0)));
+            rows.push(Slot::text(Text::with_padding(line.clone(), 1, 0)));
         }
+        self.replace_content(rows);
         self.request_render();
     }
 
@@ -380,6 +434,7 @@ impl LoginDialogComponent {
     fn submit(&mut self) {
         if let Some(sender) = self.pending.take() {
             let value = self.input.get_value().to_owned();
+            self.open_prompt_rows = None;
             self.replace_input_with_submitted_text(&value);
             let _ = sender.send(value);
         }
@@ -468,6 +523,98 @@ mod tests {
         let screen = dialog.render(120).join("\n");
         assert!(screen.contains("https://example.com/a"), "{screen}");
         assert!(!screen.contains("Could not open the browser"), "{screen}");
+    }
+
+    /// senpi test/suite/regressions/5433-extension-oauth-prompt-input.test.ts: an auth URL, a device code or setup
+    /// details arriving while a prompt is open keeps the prompt visible and answerable.
+    #[test]
+    fn a_step_that_arrives_while_a_prompt_is_open_keeps_the_prompt_visible_and_answerable() {
+        for (name, shown) in [
+            ("an auth URL", "https://example.invalid/login"),
+            ("a device code", "ABCD-EFGH"),
+            ("setup details", "Sign in below."),
+        ] {
+            let mut dialog = dialog(Rc::new(|_| Ok::<(), String>(())));
+            let mut paste =
+                dialog.show_prompt("Paste the code:", Some("https://example.invalid/manual"));
+            match name {
+                "an auth URL" => dialog.show_auth("https://example.invalid/login", None),
+                "a device code" => dialog.show_device_code(&OAuthDeviceCodeInfo {
+                    user_code: "ABCD-EFGH".into(),
+                    verification_uri: "https://example.invalid/device".into(),
+                }),
+                _ => dialog.show_details(&["Sign in below.".to_owned()]),
+            }
+            dialog.handle_input("code-value");
+            let lines = dialog.render(120);
+            let output = lines.join("\n");
+            assert!(output.contains(shown), "{name}: {output}");
+            assert!(output.contains("Paste the code:"), "{name}: {output}");
+            assert!(
+                output.find(shown) < output.find("Paste the code:"),
+                "{name}: the step lands above the prompt: {output}"
+            );
+            assert_eq!(
+                lines
+                    .iter()
+                    .filter(|line| line.contains("code-value"))
+                    .count(),
+                1,
+                "{name}: one rendered input: {output}"
+            );
+            assert_eq!(
+                lines
+                    .iter()
+                    .filter(|line| {
+                        let plain = maho_tui::utils::strip_terminal_sequences(line.trim());
+                        plain.starts_with('(')
+                            && (plain.contains("to cancel") || plain.contains("to submit"))
+                    })
+                    .count(),
+                1,
+                "{name}: one live hint row: {output}"
+            );
+            dialog.handle_input("\r");
+            assert_eq!(
+                paste.try_recv().expect("the prompt is answered"),
+                "code-value",
+                "{name}"
+            );
+        }
+    }
+
+    /// senpi test/suite/regressions/5433-extension-oauth-prompt-input.test.ts: a second step arriving while the
+    /// prompt is still open must keep it too, replacing the first step's rows instead of losing the prompt.
+    #[test]
+    fn a_second_step_that_arrives_while_a_prompt_is_open_keeps_the_prompt_visible_and_answerable() {
+        let mut dialog = dialog(Rc::new(|_| Ok::<(), String>(())));
+        let mut paste =
+            dialog.show_prompt("Paste the code:", Some("https://example.invalid/manual"));
+        dialog.show_details(&["Sign in below.".to_owned()]);
+        dialog.show_auth("https://example.invalid/login", None);
+        dialog.handle_input("code-value");
+        let lines = dialog.render(120);
+        let output = lines.join("\n");
+        assert!(output.contains("https://example.invalid/login"), "{output}");
+        assert!(!output.contains("Sign in below."), "{output}");
+        assert!(output.contains("Paste the code:"), "{output}");
+        assert!(
+            output.find("https://example.invalid/login") < output.find("Paste the code:"),
+            "the latest step lands above the prompt: {output}"
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains("code-value"))
+                .count(),
+            1,
+            "one rendered input: {output}"
+        );
+        dialog.handle_input("\r");
+        assert_eq!(
+            paste.try_recv().expect("the prompt is answered"),
+            "code-value"
+        );
     }
 
     #[test]

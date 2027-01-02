@@ -10,6 +10,41 @@ pub const LOST_EXPLANATION: &str = "The task was marked lost: its process disapp
 
 pub const SUSPENDED_EXPLANATION: &str = "suspended (resumes with session)";
 
+const AWAITING_INPUT_ABORTED: &str = "its resumed session's last turn ended on an abort";
+const AWAITING_INPUT_UNFINISHED: &str = "its resumed session's last turn stopped before finishing (an error, a pending tool call, or an unanswered prompt)";
+
+/// The user-facing flag text (senpi#3266): why the child cannot continue on its own, and the two
+/// one-step actions out of the state.
+fn awaiting_input_explanation(reason: crate::state::AwaitingInputReason) -> String {
+    let cause = match reason {
+        crate::state::AwaitingInputReason::ResumedTurnAborted => AWAITING_INPUT_ABORTED,
+        crate::state::AwaitingInputReason::ResumedTurnUnfinished => AWAITING_INPUT_UNFINISHED,
+    };
+    format!(
+        "resumed, waiting for input: {cause}, so it cannot continue on its own. Cancel it (task_cancel) or re-dispatch it onto a live session (task_send with redispatch:true replays its persisted prompt)."
+    )
+}
+
+/// `AwaitingInputDetails`: the reason and its user-facing explanation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AwaitingInputDetails {
+    pub reason: crate::state::AwaitingInputReason,
+    pub explanation: String,
+}
+
+/// The one projection of the flag every status surface shows (task_output, the RPC task snapshot): a
+/// terminal record never reads as waiting, whatever stale flag it still carries.
+pub fn awaiting_input_details(record: &TaskRecord) -> Option<AwaitingInputDetails> {
+    let awaiting = record.awaiting_input.as_ref()?;
+    if record.status.is_terminal() {
+        return None;
+    }
+    Some(AwaitingInputDetails {
+        reason: awaiting.reason,
+        explanation: awaiting_input_explanation(awaiting.reason),
+    })
+}
+
 const SUSPENDED_RESIDENCIES: [&str; 2] = ["persisted_only", "rpc_detached"];
 
 /// Record snapshot for task_output status view (pi-task task-status result fields). For a `lost` task
@@ -129,8 +164,9 @@ pub fn active_parent_model_fallback(
 mod parity_tests {
     use super::*;
     use crate::state::{
-        EffectiveModelRecord, EffectiveModelSource, ParentModelFallback, ParentModelFallbackReason,
-        TaskRecordInput, create_task_record,
+        AwaitingInputReason, EffectiveModelRecord, EffectiveModelSource, ParentModelFallback,
+        ParentModelFallbackReason, TaskAwaitingInput, TaskRecordInput, TaskStatus,
+        create_task_record,
     };
     #[test]
     fn snapshot_exposes_only_current_parent_fallback() {
@@ -157,5 +193,32 @@ mod parity_tests {
                 .parent_model_fallback
                 .is_none()
         );
+    }
+
+    #[test]
+    fn awaiting_input_details_names_an_unfinished_turn_and_hides_a_terminal_record() {
+        let mut record = create_task_record(TaskRecordInput::default(), Some(1)).expect("record");
+        record.status = TaskStatus::Running;
+        record.awaiting_input = Some(TaskAwaitingInput {
+            reason: AwaitingInputReason::ResumedTurnUnfinished,
+            since: "now".into(),
+        });
+        let details = awaiting_input_details(&record).expect("awaiting input");
+        assert_eq!(details.reason, AwaitingInputReason::ResumedTurnUnfinished);
+        assert!(
+            details
+                .explanation
+                .contains("resumed, waiting for input: its resumed session's last turn stopped before finishing"),
+            "{}",
+            details.explanation
+        );
+        for terminal in [
+            TaskStatus::Completed,
+            TaskStatus::Error,
+            TaskStatus::Cancelled,
+        ] {
+            record.status = terminal;
+            assert_eq!(awaiting_input_details(&record), None, "{terminal:?}");
+        }
     }
 }

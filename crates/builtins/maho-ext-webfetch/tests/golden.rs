@@ -48,9 +48,9 @@ fn normalize(value: &str) -> String {
 
 fn convert(format: &str, html: &str) -> String {
     if format == "md" {
-        html_to_markdown(html, FINAL_URL)
+        html_to_markdown(html, FINAL_URL).expect("markdown conversion succeeds")
     } else {
-        html_to_text(html, FINAL_URL)
+        html_to_text(html, FINAL_URL).expect("text conversion succeeds")
     }
 }
 
@@ -127,7 +127,7 @@ fn preserves_output_when_document_tags_comment_or_script_are_omitted() {
 
 #[test]
 fn caps_complete_utf8_output_when_the_multibyte_article_exceeds_50_kib() {
-    let markdown = html_to_markdown(&fixture("12-multibyte.html"), FINAL_URL);
+    let markdown = html_to_markdown(&fixture("12-multibyte.html"), FINAL_URL).unwrap();
     let capped = cap_webfetch_output(&markdown);
     assert!(capped.truncated);
     assert!(capped.total_bytes > DEFAULT_OUTPUT_MAX_BYTES);
@@ -140,8 +140,8 @@ const DOCUMENT_URL: &str = "https://example.test/posts/final";
 #[test]
 fn keeps_url_state_isolated_when_converting_consecutive_pages() {
     let html = r#"<div class="article_view"><p>Article content long enough for explicit selection with a <a href="child">link</a>.</p></div>"#;
-    html_to_markdown(html, "https://previous.test/first/");
-    let markdown = html_to_markdown(html, DOCUMENT_URL);
+    html_to_markdown(html, "https://previous.test/first/").unwrap();
+    let markdown = html_to_markdown(html, DOCUMENT_URL).unwrap();
     assert!(
         markdown.contains("](https://example.test/posts/child)"),
         "{markdown}"

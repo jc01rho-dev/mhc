@@ -3762,6 +3762,7 @@ dependencies = [
  "ulw-loop-core",
  "url",
  "uuid",
+ "windows-sys 0.61.2",
  "winsafe",
  "zip",
 ]
@@ -4068,10 +4069,14 @@ dependencies = [
 name = "maho-ext-bash-timeout"
 version = "0.0.0"
 dependencies = [
+ "maho-core",
  "maho-ext-anthropic-bash",
  "maho-ext-api",
+ "maho-ext-prompt-preset",
  "maho-tools",
  "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -5129,6 +5134,7 @@ dependencies = [
  "maho-ext-api",
  "maho-ext-host",
  "maho-ext-openai-web-search",
+ "maho-ext-webfetch",
  "maho-interactive",
  "maho-test-support",
  "maho-tools",
@@ -5792,6 +5798,7 @@ dependencies = [
  "maho-omo-computer-core",
  "maho-omo-computer-session",
  "maho-support",
+ "nix 0.28.0",
  "serde",
  "serde_json",
  "sha2",
@@ -6418,6 +6425,9 @@ dependencies = [
 [[package]]
 name = "maho-process-env"
 version = "0.0.0"
+dependencies = [
+ "maho-support",
+]
 
 [[package]]
 name = "maho-prompts-core"
@@ -6436,6 +6446,7 @@ version = "0.0.0"
 dependencies = [
  "libc",
  "portable-pty",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

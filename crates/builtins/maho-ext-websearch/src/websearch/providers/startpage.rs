@@ -2,7 +2,9 @@
 //!
 //! The upstream `prepareRequest` handshake (open the homepage, then post its search form) is split
 //! into `prepare_request`, which takes the fetched homepage, so the transport stays with the caller.
-use crate::websearch::html_document::{parse_html_document, query_selector, text_content};
+use crate::websearch::html_document::{
+    Document, parse_html_document, query_selector, text_content,
+};
 use crate::websearch::providers::shared::{
     BuildContext, BuiltSearchRequest, FetchedPage, SearchResultItem, append_domain_filters,
     browser_headers, clean_text, collect, external_result_url, result, unique_by_url,
@@ -56,7 +58,11 @@ pub fn search_form_inputs(html: &str) -> Option<Vec<(String, String)>> {
 }
 
 pub fn normalize_html(html: &str) -> Vec<SearchResultItem> {
-    let document = parse_html_document(html);
+    normalize_document(&parse_html_document(html))
+}
+
+/// Normalizes a results document the caller already parsed.
+pub fn normalize_document(document: &Document) -> Vec<SearchResultItem> {
     let blocks = document.select("div.result");
     unique_by_url(collect(blocks.nodes().iter().map(|block| {
         let anchor = query_selector(block, "a.result-link");

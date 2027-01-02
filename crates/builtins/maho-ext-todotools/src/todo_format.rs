@@ -175,6 +175,9 @@ pub fn gpt_handoff_cue_text(moment: HandoffMoment) -> String {
     }
 }
 
+/// The closing cue where the prompt keeps the default block for open work only (gemini-4-neon, senpi#8279).
+pub const PROGRESS_BLOCK_CLOSING_CUE: &str = "Every task is closed. Your final message is the result itself, with no handoff block; any other report an instruction asks for (a self-review, a checklist, a summary) is part of it.";
+
 /// senpi `formatHandoffCue`: the cue line appended to a todo result, or nothing when no handoff moment
 /// was reached or the active preset defines no handoff block to cue (senpi#6977).
 pub fn format_handoff_cue_with_kind(moment: Option<HandoffMoment>, kind: HandoffCueKind) -> String {
@@ -184,7 +187,12 @@ pub fn format_handoff_cue_with_kind(moment: Option<HandoffMoment>, kind: Handoff
     match kind {
         HandoffCueKind::None => String::new(),
         HandoffCueKind::GptBlock => format!("\n\n{}", gpt_handoff_cue_text(moment)),
-        HandoffCueKind::Default => format!("\n\n{}", handoff_cue_text(moment)),
+        HandoffCueKind::ProgressBlock if moment == HandoffMoment::AllClosed => {
+            format!("\n\n{PROGRESS_BLOCK_CLOSING_CUE}")
+        }
+        HandoffCueKind::ProgressBlock | HandoffCueKind::Default => {
+            format!("\n\n{}", handoff_cue_text(moment))
+        }
     }
 }
 
@@ -488,7 +496,11 @@ mod tests {
             let expected = if prompt.contains("[Outcome so far] toward") {
                 HandoffCueKind::GptBlock
             } else if prompt.contains("Ask: [the user's original request]") {
-                HandoffCueKind::Default
+                if prompt.contains("write no handoff") {
+                    HandoffCueKind::ProgressBlock
+                } else {
+                    HandoffCueKind::Default
+                }
             } else {
                 HandoffCueKind::None
             };
@@ -500,6 +512,35 @@ mod tests {
             );
         }
         assert_eq!(preset_handoff_cue_kind(None), HandoffCueKind::Default);
+        assert_eq!(
+            preset_handoff_cue_kind(Some(PromptPresetName::Gemini4Neon)),
+            HandoffCueKind::ProgressBlock
+        );
+        // senpi#8279: the progress-block cue names the block while work is open and drops it once all closed.
+        assert_eq!(
+            format_handoff_cue_with_kind(
+                Some(HandoffMoment::ListCreated),
+                HandoffCueKind::ProgressBlock
+            ),
+            format!("\n\n{}", handoff_cue_text(HandoffMoment::ListCreated))
+        );
+        assert_eq!(
+            format_handoff_cue_with_kind(
+                Some(HandoffMoment::PhaseClosed),
+                HandoffCueKind::ProgressBlock
+            ),
+            format!("\n\n{}", handoff_cue_text(HandoffMoment::PhaseClosed))
+        );
+        let closed = format_handoff_cue_with_kind(
+            Some(HandoffMoment::AllClosed),
+            HandoffCueKind::ProgressBlock,
+        );
+        assert_eq!(closed, format!("\n\n{PROGRESS_BLOCK_CLOSING_CUE}"));
+        assert!(!closed.contains("Ask / For you / Now / Next"));
+        assert_eq!(
+            format_handoff_cue_with_kind(None, HandoffCueKind::ProgressBlock),
+            ""
+        );
         let labels: Vec<&str> = GPT_HANDOFF_LABELS.split(" / ").collect();
         assert_eq!(labels, vec!["Outcome so far", "You need", "Now", "Next"]);
         for id in ["gpt-5.5", "gpt-5.6", "gpt-6-astra"] {

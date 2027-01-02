@@ -76,6 +76,7 @@ pub struct ModelsJsonModel {
     pub supports_assistant_prefill: Option<bool>,
     pub id: String,
     pub name: Option<String>,
+    pub release_date: Option<String>,
     pub upstream_model_id: Option<String>,
     pub service_tier: Option<ServiceTierPreference>,
     pub prompt_preset: Option<String>,
@@ -122,6 +123,7 @@ pub enum ThinkingLevelMapMode {
 #[serde(rename_all = "camelCase")]
 pub struct ModelsJsonModelOverride {
     pub name: Option<String>,
+    pub release_date: Option<String>,
     pub prompt_preset: Option<String>,
     pub recover_text_tool_calls: Option<bool>,
     pub reasoning: Option<bool>,
@@ -242,6 +244,7 @@ pub fn validate_models_config(value: Value) -> Result<ModelsJson, ModelsConfigVa
             for (name, value) in [
                 ("id", Some(model.id.as_str())),
                 ("name", model.name.as_deref()),
+                ("releaseDate", model.release_date.as_deref()),
                 ("upstreamModelId", model.upstream_model_id.as_deref()),
                 ("promptPreset", model.prompt_preset.as_deref()),
                 ("api", model.api.as_deref()),
@@ -266,6 +269,10 @@ pub fn validate_models_config(value: Value) -> Result<ModelsJson, ModelsConfigVa
             nonempty(
                 model.name.as_deref(),
                 format!("{path}.modelOverrides.{id}.name"),
+            )?;
+            nonempty(
+                model.release_date.as_deref(),
+                format!("{path}.modelOverrides.{id}.releaseDate"),
             )?;
             nonempty(
                 model.prompt_preset.as_deref(),
@@ -474,33 +481,45 @@ mod tests {
         );
     }
 
+    fn assert_gzip_switch_scope(place: impl Fn(Value) -> Value, expected_path: &str) {
+        assert!(validate_models_config(place(json!({"supportsWebSearch": true}))).is_ok());
+        for value in [false, true] {
+            assert!(
+                validate_models_config(place(
+                    json!({"supportsGzipRequestBody": value, "supportsWebSearch": true})
+                ))
+                .is_ok()
+            );
+        }
+        for value in [json!("false"), json!("true"), json!(0), json!(null)] {
+            let error = validate_models_config(place(json!({"supportsGzipRequestBody": value})))
+                .expect_err("a non-boolean gzip switch is refused");
+            match &error {
+                ModelsConfigValidationError::Constraint { path, message } => {
+                    assert_eq!(path.as_str(), expected_path, "{value} gzip switch scope");
+                    assert_eq!(*message, "Expected boolean", "{value} gzip switch message");
+                }
+                other => panic!("{value}: expected a constraint refusal, got {other:?}"),
+            }
+        }
+    }
+
     /// senpi#9891: a quoted "false" is truthy when the transport selects its fetch wrapper, so the gzip
     /// switch must be a JSON boolean at the provider, model and override scope.
     #[test]
     fn the_gzip_switch_is_a_boolean_at_every_models_json_scope() {
-        let placements: [fn(Value) -> Value; 3] = [
+        assert_gzip_switch_scope(
             |compat| json!({"providers":{"proxy":{"compat":compat}}}),
+            "providers.proxy.compat.supportsGzipRequestBody",
+        );
+        assert_gzip_switch_scope(
             |compat| json!({"providers":{"proxy":{"models":[{"id":"custom","compat":compat}]}}}),
+            "providers.proxy.models.0.compat.supportsGzipRequestBody",
+        );
+        assert_gzip_switch_scope(
             |compat| json!({"providers":{"proxy":{"modelOverrides":{"custom":{"compat":compat}}}}}),
-        ];
-        for place in placements {
-            assert!(validate_models_config(place(json!({"supportsWebSearch": true}))).is_ok());
-            for value in [false, true] {
-                assert!(
-                    validate_models_config(place(
-                        json!({"supportsGzipRequestBody": value, "supportsWebSearch": true})
-                    ))
-                    .is_ok()
-                );
-            }
-            for value in [json!("false"), json!("true"), json!(0), json!(null)] {
-                assert!(
-                    validate_models_config(place(json!({"supportsGzipRequestBody": value})))
-                        .is_err(),
-                    "{value} is not a boolean gzip switch"
-                );
-            }
-        }
+            "providers.proxy.modelOverrides.custom.compat.supportsGzipRequestBody",
+        );
     }
 
     #[test]
@@ -514,5 +533,33 @@ mod tests {
             Some(ModelThinkingLevel::Xhigh)
         );
         assert!(validate_models_config(json!({"providers":{"openai":{"models":[{"id":"m","defaultThinkingLevel":"extra-high"}]}}})).is_err());
+    }
+
+    #[test]
+    fn release_date_accepts_a_string_and_rejects_an_empty_one() {
+        assert!(
+            validate_models_config(json!({"providers":{"openai":{"models":[
+                {"id":"m1","releaseDate":"2026-10-07"}
+            ]}}}))
+            .is_ok()
+        );
+        assert!(
+            validate_models_config(json!({"providers":{"openai":{"models":[
+                {"id":"m1","releaseDate":""}
+            ]}}}))
+            .is_err()
+        );
+        assert!(
+            validate_models_config(json!({"providers":{"openai":{"modelOverrides":{
+                "m1":{"releaseDate":""}
+            }}}}))
+            .is_err()
+        );
+        assert!(
+            validate_models_config(json!({"providers":{"openai":{"models":[
+                {"id":"m1","releaseDate":20261007}
+            ]}}}))
+            .is_err()
+        );
     }
 }

@@ -91,12 +91,22 @@ pub fn get_file_revision(path: &str) -> Option<String> {
     ))
 }
 
+fn bytes_revision(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
+/// `getFileContentRevision` over content already read: the same sha256 hex the file revision
+/// would have for those bytes.
+pub fn content_revision(content: &str) -> String {
+    bytes_revision(content.as_bytes())
+}
+
 /// `getFileContentRevision`: sha256 of the file contents, or `None` when unreadable.
 pub fn get_file_content_revision(path: &str) -> Option<String> {
     let bytes = std::fs::read(path).ok()?;
-    let mut hasher = Sha256::new();
-    hasher.update(&bytes);
-    Some(hex::encode(hasher.finalize()))
+    Some(bytes_revision(&bytes))
 }
 
 /// `isLocalPath`: true unless the value is a package source or a remote URL protocol.

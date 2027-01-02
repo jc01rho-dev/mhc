@@ -313,7 +313,6 @@ fn native_mode_with_session_provider_responses_and_host(
 
 #[tokio::test]
 async fn native_prompt_renders_one_user_card_and_one_completed_assistant() {
-    use maho_tui::tui::Component;
     let (mut mode, _directory) = native_mode();
     assert_eq!(
         tokio::time::timeout(
@@ -327,7 +326,10 @@ async fn native_prompt_renders_one_user_card_and_one_completed_assistant() {
     );
     assert!(mode.agent_idle);
     for width in [40, 80, 120] {
-        let text = mode.render(width).join("\n");
+        // The transcript, not the dock: the footer prints the temp-directory cwd, whose random
+        // suffix could contain the echoed prompt.
+        let (document, _dock) = mode.render_split(width);
+        let text = document.join("\n");
         assert_eq!(text.matches("hi").count(), 1, "user echo at {width}");
         assert_eq!(text.matches("hello").count(), 1, "assistant at {width}");
     }
@@ -1287,6 +1289,7 @@ fn a_key_typed_while_an_answer_streams_does_not_replay_the_scrollback() {
                 delta: String::new(),
                 partial,
             },
+            response_id: None,
         });
     };
     let mut terminal = ScreenTerminal {
@@ -1385,6 +1388,7 @@ fn streamed_updates_draw_each_text_segment_once_on_its_side_of_the_tool_cards() 
                 delta: String::new(),
                 partial,
             },
+            response_id: None,
         });
 
         let lines = mode.render(80).join("\n");
@@ -1431,6 +1435,7 @@ fn streamed_tool_arguments_finish_with_exact_parsed_arguments() {
             delta: "{\"value\":\"partial".into(),
             partial: message.as_assistant().expect("assistant").clone(),
         },
+        response_id: None,
     });
     mode.handle_event(&AgentEvent::MessageEnd { message });
     mode.tick(1000.0);
@@ -1558,6 +1563,7 @@ async fn smooth_reveal_ticks_show_buffered_text_and_final_event_flushes_it() {
             delta: "paced-reply".into(),
             partial: assistant,
         },
+        response_id: None,
     });
     for frame in 100..200 {
         mode.tick(f64::from(frame) * 100.0);
@@ -1697,6 +1703,146 @@ fn working_row_animates_until_exact_agent_end_event() {
         messages: Vec::new(),
     });
     assert!(mode.working_frame(800.0).is_none());
+}
+
+/// senpi 84e71c16d: the working row's presentation (its color shimmer) moves on its own 80 ms
+/// cadence while the content (the elapsed text) keeps the session cadence, so a long session
+/// still animates between its one-second content updates.
+#[test]
+fn long_session_working_row_animates_between_its_content_ticks() {
+    let (mut mode, _directory) = native_mode_with_session(None, |cwd| {
+        let mut manager = maho_core::session_manager::SessionManager::in_memory(cwd, None, None);
+        for index in 0..2500 {
+            manager.append_custom(
+                "animation-fixture",
+                Some(serde_json::json!({ "index": index })),
+            );
+        }
+        assert!(
+            manager.get_entry_count() >= 2500,
+            "the session is a large one"
+        );
+        manager
+    });
+    mode.handle_event(&maho_agent::types::AgentEvent::AgentStart);
+    let strip = |frame: &str| maho_tui::utils::strip_terminal_sequences(frame);
+    let mut same_text_animated = 0;
+    let mut content_advanced = 0;
+    // The working row started at an unknown point of the mode clock, so walk several 480 ms
+    // pairs: at least one stays inside a single content tick and must still repaint.
+    for step in 0..10 {
+        let first_time = 10_000.0 + f64::from(step) * 480.0;
+        let first = mode.working_frame(first_time).expect("working frame");
+        let next = mode
+            .working_frame(first_time + 480.0)
+            .expect("working frame");
+        if strip(&first) == strip(&next) {
+            if first != next {
+                same_text_animated += 1;
+            }
+        } else {
+            content_advanced += 1;
+        }
+    }
+    assert!(
+        same_text_animated > 0,
+        "the shimmer moves between the one-second content ticks of a large session"
+    );
+    assert!(
+        content_advanced > 0,
+        "the elapsed text advances on its own one-second cadence"
+    );
+}
+
+/// senpi 84e71c16d: a pending exploration group requests frames on its own, so an exploring
+/// read keeps its spinner moving without a working row or tool output, and stops when it settles.
+#[test]
+fn pending_exploration_group_holds_the_frame_cadence_until_it_settles() {
+    use maho_agent::types::AgentEvent;
+    use maho_interactive::tool_progress::tool_spinner_glyph;
+    use maho_tui::tui::Component;
+    let (mut mode, _directory) = native_mode();
+    // The spinner glyph the exploring header shows; the mode's own clock moves it on.
+    let exploring_glyph =
+        |mode: &mut maho_interactive::interactive_mode::InteractiveMode| -> String {
+            let line = mode
+                .render(120)
+                .into_iter()
+                .map(|line| maho_tui::utils::strip_terminal_sequences(&line))
+                .find(|line| line.contains("Exploring"))
+                .expect("exploring header");
+            (0i64..10)
+                .map(tool_spinner_glyph)
+                .find(|glyph| line.contains(*glyph))
+                .expect("spinner glyph")
+                .to_string()
+        };
+    mode.handle_event(&AgentEvent::ToolExecutionStart {
+        parent_tool_call_id: None,
+        tool_call_id: "exploring".into(),
+        tool_name: "read".into(),
+        args: serde_json::json!({ "path": "fixture.ts" }),
+    });
+    let first = exploring_glyph(&mut mode);
+    assert!(
+        mode.frame_is_animating(),
+        "a pending exploration spinner keeps the frame cadence"
+    );
+    // Further frames move the spinner on the mode clock; drop the call if it never moves.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let moved = loop {
+        let glyph = exploring_glyph(&mut mode);
+        if glyph != first {
+            break glyph;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the pending group spinner never advanced past {first:?}"
+        );
+        // The spinner follows the mode's wall clock, one frame per 80 ms: yield until it crosses.
+        std::thread::yield_now();
+    };
+    assert_ne!(moved, first, "the tick moved the spinner glyph");
+    assert!(
+        (0i64..10)
+            .map(tool_spinner_glyph)
+            .any(|glyph| glyph == moved.as_str()),
+        "the advanced frame is a spinner glyph: {moved:?}"
+    );
+    assert!(
+        mode.frame_is_animating(),
+        "the pending group still animates one spinner frame later"
+    );
+    mode.handle_event(&AgentEvent::ToolExecutionEnd {
+        parent_tool_call_id: None,
+        tool_call_id: "exploring".into(),
+        tool_name: "read".into(),
+        result: serde_json::json!({ "content": [{ "type": "text", "text": "done" }] }),
+        is_error: false,
+    });
+    mode.render(120);
+    assert!(
+        !mode.frame_is_animating(),
+        "the settled group draws no spinner and asks for no more frames"
+    );
+
+    // A pending group that leaves the transcript stops holding the cadence on its own.
+    mode.handle_event(&AgentEvent::ToolExecutionStart {
+        parent_tool_call_id: None,
+        tool_call_id: "exploring-again".into(),
+        tool_name: "read".into(),
+        args: serde_json::json!({ "path": "fixture.ts" }),
+    });
+    mode.render(120);
+    assert!(
+        mode.frame_is_animating(),
+        "a second pending group holds the cadence"
+    );
+    mode.rebuild_history();
+    assert!(
+        !mode.frame_is_animating(),
+        "a rebuilt transcript drops the projected pending group and stops animating"
+    );
 }
 
 #[test]
@@ -2404,6 +2550,105 @@ async fn a_deadline_stop_replaces_the_working_status_until_the_next_run() {
     );
     mode.handle_event(&maho_agent::types::AgentEvent::AgentStart);
     assert!(strip_terminal_sequences(&mode.render(160).join("\n")).contains("Working ("));
+}
+
+/// senpi#10036: a working tip yields its rows when it would take the last two reply rows above the
+/// default dock in a regular pane, and returns when the pane is tall enough again. A fullscreen
+/// renderer keeps the tip even in a short pane.
+#[tokio::test]
+async fn a_working_tip_yields_the_last_reply_rows_in_a_short_pane() {
+    use maho_interactive::tui_renderer::{InteractiveTuiOptions, TuiMode, create_interactive_tui};
+    use maho_tui::{tui::Component, utils::strip_terminal_sequences};
+    let (mut mode, _directory) = native_mode();
+    let theme = maho_interactive::theme::Theme::builtin(
+        "dark",
+        maho_interactive::theme::ColorMode::Truecolor,
+    )
+    .expect("theme");
+    let mount = |mode: &mut maho_interactive::interactive_mode::InteractiveMode,
+                 tui_mode: TuiMode|
+     -> std::rc::Rc<
+        std::cell::RefCell<maho_interactive::tui_renderer::InteractiveTui>,
+    > {
+        let renderer = std::rc::Rc::new(std::cell::RefCell::new(create_interactive_tui(
+            InteractiveTuiOptions {
+                tui_mode,
+                show_hardware_cursor: false,
+                bottom_shortcut: String::new(),
+            },
+            theme.clone(),
+        )));
+        mode.set_mounted_renderer(renderer.clone());
+        renderer
+    };
+    mode.handle_event(&maho_agent::types::AgentEvent::AgentStart);
+    // The mode keeps only a weak handle, so the test holds the renderer for as long as it is mounted.
+    let _regular = mount(&mut mode, TuiMode::Regular);
+    mode.set_terminal_dimensions(120, 40);
+    let tall = strip_terminal_sequences(&mode.render(120).join("\n"));
+    assert!(
+        tall.contains("Tip: "),
+        "a tall pane shows the working tip: {tall}"
+    );
+
+    mode.set_terminal_dimensions(120, 8);
+    let short = strip_terminal_sequences(&mode.render(120).join("\n"));
+    assert!(
+        !short.contains("Tip: "),
+        "the short pane yields the tip: {short}"
+    );
+    assert!(
+        short.contains("Working ("),
+        "the spinner stays in the editor border: {short}"
+    );
+
+    mode.set_terminal_dimensions(120, 40);
+    let tall_again = strip_terminal_sequences(&mode.render(120).join("\n"));
+    assert!(
+        tall_again.contains("Tip: "),
+        "the tip returns when the pane grows: {tall_again}"
+    );
+
+    // The renderer borrows itself for the frame it renders, so the mode falls back to the cached
+    // mode while it is borrowed: a short regular pane still yields the tip.
+    mode.set_terminal_dimensions(120, 8);
+    {
+        let _borrowed = _regular.borrow_mut();
+        let borrowed_short = strip_terminal_sequences(&mode.render(120).join("\n"));
+        assert!(
+            !borrowed_short.contains("Tip: "),
+            "a borrowed regular renderer yields the tip from the cached mode: {borrowed_short}"
+        );
+        assert!(
+            borrowed_short.contains("Working ("),
+            "the spinner stays in the editor border while the renderer is borrowed: {borrowed_short}"
+        );
+    }
+
+    // Switching the mounted renderer to fullscreen refreshes the cached mode, so a borrowed
+    // fullscreen renderer keeps the working tip in a short pane.
+    let _fullscreen = mount(&mut mode, TuiMode::Fullscreen);
+    mode.set_terminal_dimensions(120, 8);
+    {
+        let _borrowed = _fullscreen.borrow_mut();
+        let fullscreen_short = strip_terminal_sequences(&mode.render(120).join("\n"));
+        assert!(
+            fullscreen_short.contains("Tip: "),
+            "a fullscreen renderer keeps the working tip in a short pane: {fullscreen_short}"
+        );
+    }
+
+    // Switching back to regular refreshes the cache in the other direction too.
+    let _regular_again = mount(&mut mode, TuiMode::Regular);
+    mode.set_terminal_dimensions(120, 8);
+    {
+        let _borrowed = _regular_again.borrow_mut();
+        let regular_again_short = strip_terminal_sequences(&mode.render(120).join("\n"));
+        assert!(
+            !regular_again_short.contains("Tip: "),
+            "a borrowed regular renderer yields the tip again after the mode switch: {regular_again_short}"
+        );
+    }
 }
 
 fn oauth_refresh_failure_message(with_diagnostic: bool) -> maho_agent::types::AgentMessage {

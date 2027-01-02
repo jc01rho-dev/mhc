@@ -27,6 +27,90 @@ fn pty_session_streams_raw_bytes_and_exit_code() {
     );
 }
 
+#[cfg(unix)]
+struct HeldOutputDir {
+    dir: std::path::PathBuf,
+    keep: String,
+}
+
+#[cfg(unix)]
+impl Drop for HeldOutputDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.keep);
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// The program holds the terminal's output after the shell has ended. The session has to report the exit, deliver nothing
+/// after it, and leave the program running, which touches `alive` until its file is gone.
+#[cfg(unix)]
+fn assert_exit_beside_a_program_that_holds_the_output(name: &str, start: &str) {
+    let dir = std::env::temp_dir().join(format!("maho-pty-held-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |file: &str| dir.join(file).display().to_string();
+    let (keep, alive, work_script) = (path("keep"), path("alive"), path("work.sh"));
+    let cleanup = HeldOutputDir {
+        dir: dir.clone(),
+        keep: keep.clone(),
+    };
+    std::fs::write(
+        &work_script,
+        format!(
+            "i=0\nwhile [ -e '{keep}' ] && [ \"$i\" -lt 400 ]; do\n  i=$((i+1))\n  echo late\n  echo x >> '{alive}'\n  sleep 0.05\ndone\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(&keep, "").unwrap();
+    let script = format!(
+        "{} while [ ! -s '{alive}' ]; do sleep 0.02; done; echo done; exit 3",
+        start.replace("WORK", &format!("sh '{work_script}'"))
+    );
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&output);
+    let mut session = PtySession::start(PtySessionOptions::new("sh").arg("-c").arg(script), move |chunk| {
+        seen.lock().unwrap().extend_from_slice(chunk);
+    })
+    .unwrap();
+    let waiter = session.wait_in_background().unwrap();
+    let (done_tx, done_rx) = mpsc::channel();
+    std::thread::spawn(move || done_tx.send(waiter.join().unwrap()).unwrap());
+    let exit = done_rx.recv_timeout(Duration::from_secs(20));
+    let at_exit = output.lock().unwrap().len();
+    let written = || std::fs::metadata(&alive).map(|file| file.len()).unwrap_or(0);
+    let before = written();
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while written() < before + 10 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let after = written();
+    drop(cleanup);
+    let text = String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
+
+    let exit = exit.expect("the terminal never reported its exit").unwrap();
+    assert_eq!(exit.exit_code, Some(3));
+    assert!(text.contains("done"), "output of the shell was lost: {text}");
+    assert_eq!(text.len(), at_exit, "output came after the exit");
+    assert!(
+        after >= before + 10,
+        "the program that let go of the shell was ended"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_shell_that_exits_is_reported_beside_a_program_that_ignores_the_hangup() {
+    assert_exit_beside_a_program_that_holds_the_output("hup", "(trap '' HUP; WORK) &");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_shell_that_exits_is_reported_beside_a_program_in_its_own_session() {
+    assert_exit_beside_a_program_that_holds_the_output(
+        "setsid",
+        "export BODY=\"WORK\"; setsid sh -c \"$BODY\" &",
+    );
+}
+
 #[test]
 fn background_wait_does_not_complete_before_reader_drain() {
     let output = Arc::new(Mutex::new(Vec::new()));
@@ -191,6 +275,34 @@ fn exact_env_child_sees_only_the_supplied_variables() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_value_that_is_not_utf8_reaches_the_child_and_the_text_environment_wins() {
+    use std::os::unix::ffi::OsStringExt;
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&output);
+    let mut options = PtySessionOptions::new("/bin/sh")
+        .arg("-c")
+        .arg("printf '%s|%s' \"$DATA\" \"$BOTH\"")
+        .env("BOTH", "text")
+        .exact_env();
+    options.non_utf8_env = ["DATA", "BOTH"]
+        .map(|name| {
+            (
+                name.to_owned(),
+                std::ffi::OsString::from_vec(b"/d/caf\xe9".to_vec()),
+            )
+        })
+        .into();
+    let mut session = PtySession::start(options, move |chunk| {
+        seen.lock().unwrap().extend_from_slice(chunk)
+    })
+    .unwrap();
+
+    assert_eq!(session.wait().unwrap().exit_code, Some(0));
+    assert_eq!(output.lock().unwrap().as_slice(), b"/d/caf\xe9|text");
+}
+
 /// `NUMBER_OF_PROCESSORS` is stored in the machine's registry environment on every Windows, so it
 /// comes back through the registry merge unless the environment is exact.
 #[cfg(windows)]
@@ -268,6 +380,47 @@ fn background_wait_retains_deadline_after_session_drop() {
     observer.join().unwrap();
     assert!(exit.timed_out);
     assert!(exit.cancelled);
+}
+
+/// The command's child keeps the console open after the shell exits; the session ends it through the Job Object and
+/// still reports the shell's exit.
+#[cfg(windows)]
+#[test]
+fn windows_pty_session_ends_a_program_that_holds_the_console() {
+    let (started_tx, started_rx) = mpsc::channel();
+    let mut transcript = Vec::new();
+    let mut session = PtySession::start(
+        PtySessionOptions::new("cmd.exe")
+            .arg("/d")
+            .arg("/q")
+            .arg("/c")
+            .arg("start /b ping -n 120 127.0.0.1")
+            .timeout(Duration::from_secs(120)),
+        move |chunk| {
+            transcript.extend_from_slice(chunk);
+            if String::from_utf8_lossy(&transcript).contains("127.0.0.1") {
+                let _ = started_tx.send(());
+            }
+        },
+    )
+    .unwrap();
+    started_rx.recv_timeout(Duration::from_secs(60)).unwrap();
+    let shell = session.pid().unwrap();
+    let ping = crate::process_tree_windows::process_table()
+        .expect("the process table is readable")
+        .into_iter()
+        .find_map(|(pid, parent)| (parent == shell).then_some(pid))
+        .expect("ping runs as a child of cmd.exe");
+    let exit = session.wait().unwrap();
+    assert_eq!(exit.exit_code, Some(0));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while crate::process_alive(ping) && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !crate::process_alive(ping),
+        "ping (pid {ping}) outlived the closed console"
+    );
 }
 
 /// A kill ends the whole tree, not just the direct child: a grandchild still attached to the

@@ -9,7 +9,9 @@ fn clone_usage(usage: &Usage) -> Usage {
 
 /// `preserveAll = false` clones only the legacy metadata fields the TS `cloneLegacyUsage`/
 /// `cloneLegacyMessage` pair kept (usage minus `cacheWrite1h`/`reasoning`, no diagnostics carried
-/// forward).
+/// forward). Every other usage flag, `reasoning_summarized` included, is copied whole upstream
+/// (the TS destructures only those two fields), so the legacy strip must not drop the
+/// summarized-thinking marker (senpi#3399) or TPS starts counting summaries from the first chunk.
 fn clone_legacy_message(source: &AssistantMessage, content: Vec<ContentBlock>) -> AssistantMessage {
     AssistantMessage {
         error_cause: None,
@@ -34,6 +36,7 @@ fn clone_legacy_message(source: &AssistantMessage, content: Vec<ContentBlock>) -
             cache_write: source.usage.cache_write,
             cache_write_1h: None,
             reasoning: None,
+            reasoning_summarized: source.usage.reasoning_summarized,
             total_tokens: source.usage.total_tokens,
             cost: source.usage.cost,
         },
@@ -139,6 +142,7 @@ mod tests {
             cache_write: 4,
             cache_write_1h: Some(5),
             reasoning,
+            reasoning_summarized: None,
             total_tokens: 6,
             cost: UsageCost {
                 input: 0.1,
@@ -197,8 +201,40 @@ mod tests {
     }
 
     #[test]
+    fn legacy_clone_keeps_reasoning_summarized_marker() {
+        let mut source = message();
+        source.usage.reasoning_summarized = Some(true);
+        let cloned = clone_assistant_message_metadata(&source, vec![], &[], false);
+        assert_eq!(cloned.usage.cache_write_1h, None);
+        assert_eq!(cloned.usage.reasoning, None);
+        assert_eq!(cloned.usage.reasoning_summarized, Some(true));
+    }
+
+    #[test]
+    fn sync_keeps_reasoning_summarized_marker_for_both_projections() {
+        for preserve_all in [false, true] {
+            let mut target = message();
+            target.content = vec![ContentBlock::text("outer")];
+            let mut source = message();
+            source.usage.reasoning_summarized = Some(true);
+            sync_assistant_message_metadata(&mut target, &source, &[], preserve_all);
+            assert_eq!(
+                target.usage.reasoning_summarized,
+                Some(true),
+                "preserve_all={preserve_all}"
+            );
+            assert_eq!(
+                target.usage.cache_write_1h,
+                if preserve_all { Some(5) } else { None },
+                "preserve_all={preserve_all}"
+            );
+        }
+    }
+
+    #[test]
     fn preserve_all_clone_carries_full_usage_and_appends_diagnostics() {
         let mut source = message();
+        source.usage.reasoning_summarized = Some(true);
         source.failure_source = Some(crate::types::AssistantFailureSource::Local);
         source.timing = Some(crate::types::AssistantMessageTiming {
             requested_at: 1,
@@ -217,6 +253,7 @@ mod tests {
         );
         assert_eq!(cloned.usage.cache_write_1h, Some(5));
         assert_eq!(cloned.usage.reasoning, Some(9));
+        assert_eq!(cloned.usage.reasoning_summarized, Some(true));
         assert_eq!(cloned.response_model, source.response_model);
         assert_eq!(cloned.failure_source, source.failure_source);
         assert_eq!(cloned.timing, source.timing);

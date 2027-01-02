@@ -22,6 +22,8 @@ const WRITE_PARTIAL_FULL_HIGHLIGHT_LINES: usize = 50;
 pub struct WriteHighlightCache {
     raw_path: Option<String>,
     lang: &'static str,
+    /// The theme every highlighted line was styled with; another active theme rebuilds the cache.
+    theme_identity: usize,
     raw_content: String,
     normalized_lines: Vec<String>,
     highlighted_lines: Vec<String>,
@@ -64,6 +66,7 @@ fn rebuild_write_highlight_cache_full(
     Some(WriteHighlightCache {
         raw_path: raw_path.map(str::to_owned),
         lang,
+        theme_identity: theme.identity(),
         raw_content: file_content.to_owned(),
         normalized_lines: normalized.split('\n').map(str::to_owned).collect(),
         highlighted_lines: crate::theme::highlight_code(theme, &normalized, Some(lang)),
@@ -80,7 +83,10 @@ fn update_write_highlight_cache_incremental(
     let Some(mut cache) = cache else {
         return rebuild_write_highlight_cache_full(raw_path, file_content, theme);
     };
-    if cache.lang != lang || cache.raw_path.as_deref() != raw_path {
+    if cache.lang != lang
+        || cache.raw_path.as_deref() != raw_path
+        || cache.theme_identity != theme.identity()
+    {
         return rebuild_write_highlight_cache_full(raw_path, file_content, theme);
     }
     if !file_content.starts_with(&cache.raw_content) {
@@ -252,21 +258,16 @@ impl ToolRenderers for WriteRenderers {
             .and_then(Value::as_str)
             .map(str::to_owned);
         let file_content = str_value(context.args.get("content")).flatten();
-        match &file_content {
-            Some(content) => {
-                self.cache = if context.args_complete {
-                    rebuild_write_highlight_cache_full(raw_path.as_deref(), content, theme)
-                } else {
-                    update_write_highlight_cache_incremental(
-                        self.cache.take(),
-                        raw_path.as_deref(),
-                        content,
-                        theme,
-                    )
-                };
-            }
-            None => self.cache = None,
-        }
+        // Complete arguments render through the diff view, which reads no streaming highlight cache.
+        self.cache = match &file_content {
+            Some(content) if !context.args_complete => update_write_highlight_cache_incremental(
+                self.cache.take(),
+                raw_path.as_deref(),
+                content,
+                theme,
+            ),
+            _ => None,
+        };
         let text = format_write_call(
             Some(context.args),
             ToolRenderResultOptions {
@@ -294,5 +295,127 @@ impl ToolRenderers for WriteRenderers {
             component.add_child(Rc::new(RefCell::new(Text::with_padding(output, 0, 0))));
         }
         Some(Rc::new(RefCell::new(component)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::{ColorMode, Theme};
+
+    fn context<'a>(args: &'a Value, args_complete: bool) -> ToolRenderContext<'a> {
+        ToolRenderContext {
+            args,
+            tool_call_id: "call-1",
+            cwd: "/tmp",
+            execution_started: false,
+            args_complete,
+            is_partial: true,
+            expanded: false,
+            show_images: false,
+            is_error: false,
+            has_result: false,
+            spinner_frame: None,
+            now_ms: 0.0,
+            invalidate: Rc::new(|| {}),
+        }
+    }
+
+    fn render_text(component: &RenderedComponent) -> String {
+        component.borrow_mut().render(80).join("\n")
+    }
+
+    #[test]
+    fn the_streaming_cache_keeps_the_theme_it_was_built_with() {
+        let dark = Theme::builtin("dark", ColorMode::Color256).expect("dark theme");
+        let light = Theme::builtin("light", ColorMode::Color256).expect("light theme");
+        let dark_cache =
+            update_write_highlight_cache_incremental(None, Some("src/a.rs"), "fn a() {}\n", &dark)
+                .expect("cache");
+        assert_eq!(dark_cache.theme_identity, dark.identity());
+        // The same content under another theme is re-highlighted rather than kept.
+        let light_cache = update_write_highlight_cache_incremental(
+            Some(dark_cache.clone()),
+            Some("src/a.rs"),
+            "fn a() {}\n",
+            &light,
+        )
+        .expect("cache");
+        assert_eq!(light_cache.theme_identity, light.identity());
+        assert_ne!(
+            light_cache.highlighted_lines, dark_cache.highlighted_lines,
+            "the old theme colors are dropped, not reused"
+        );
+        // Growing content under the matching theme extends the rebuilt lines.
+        let grown = update_write_highlight_cache_incremental(
+            Some(light_cache.clone()),
+            Some("src/a.rs"),
+            "fn a() {}\nfn b() {}\n",
+            &light,
+        )
+        .expect("cache");
+        assert_eq!(grown.theme_identity, light.identity());
+        assert_eq!(
+            grown.highlighted_lines.len(),
+            light_cache.highlighted_lines.len() + 1,
+            "the delta adds exactly the new line to the rebuilt lines"
+        );
+        assert_eq!(
+            grown.highlighted_lines[0], light_cache.highlighted_lines[0],
+            "an untouched line keeps the rebuilt theme colors"
+        );
+    }
+
+    #[test]
+    fn switching_the_theme_rebuilds_the_streaming_highlight_cache() {
+        let dark = Theme::builtin("dark", ColorMode::Color256).expect("dark theme");
+        let light = Theme::builtin("light", ColorMode::Color256).expect("light theme");
+        let args = serde_json::json!({"file_path": "src/a.rs", "content": "fn a() {}\n"});
+        let mut renderer = WriteRenderers::default();
+        let dark_component = renderer
+            .render_call(&dark, &context(&args, false))
+            .expect("call");
+        let dark_cache = renderer.cache.as_ref().expect("streaming cache");
+        assert_eq!(dark_cache.theme_identity, dark.identity());
+        let dark_lines = dark_cache.highlighted_lines.clone();
+        assert!(!render_text(&dark_component).is_empty());
+
+        let light_component = renderer
+            .render_call(&light, &context(&args, false))
+            .expect("call");
+        let light_cache = renderer.cache.as_ref().expect("streaming cache");
+        assert_eq!(light_cache.theme_identity, light.identity());
+        assert_ne!(
+            light_cache.highlighted_lines, dark_lines,
+            "another theme re-highlights the streaming lines instead of reusing the old colors"
+        );
+        assert!(!render_text(&light_component).is_empty());
+    }
+
+    #[test]
+    fn complete_arguments_drop_the_streaming_highlight_cache_and_render_the_diff() {
+        let dark = Theme::builtin("dark", ColorMode::Color256).expect("dark theme");
+        let args = serde_json::json!({"file_path": "src/a.rs", "content": "fn a() {}\n"});
+        let mut renderer = WriteRenderers::default();
+        let _ = renderer
+            .render_call(&dark, &context(&args, false))
+            .expect("call");
+        assert!(
+            renderer.cache.is_some(),
+            "streaming arguments keep the highlight cache"
+        );
+
+        let complete = renderer
+            .render_call(&dark, &context(&args, true))
+            .expect("call");
+        assert!(
+            renderer.cache.is_none(),
+            "complete arguments drop the streaming highlight cache"
+        );
+        let text = maho_tui::utils::strip_terminal_sequences(&render_text(&complete));
+        assert!(
+            text.contains("1 fn a() {}"),
+            "the complete call renders through the diff view: {text:?}"
+        );
     }
 }

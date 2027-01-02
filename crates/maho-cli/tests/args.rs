@@ -85,6 +85,22 @@ fn parses_ne_flag() {
     assert!(value.no_extensions);
 }
 #[test]
+fn parses_the_memory_and_mcp_switches_apart_from_no_extensions() {
+    let switches = |args: &[&str]| parse(args).extension_switches();
+    let only =
+        |no_extensions, no_memory, no_mcp| maho_cli::cli::default_extensions::ExtensionSwitches {
+            no_extensions,
+            no_memory,
+            no_mcp,
+        };
+    assert_eq!(switches(&["--no-memory"]), only(false, true, false));
+    assert_eq!(switches(&["--no-mcp"]), only(false, false, true));
+    assert_eq!(switches(&["--no-extensions"]), only(true, false, false));
+    let value = parse(&["--no-memory", "--no-mcp", "hello"]);
+    assert!(value.unknown_flags.is_empty());
+    assert_eq!(value.messages, ["hello"]);
+}
+#[test]
 fn parses_no_skills_flag() {
     let value = parse(&["--no-skills"]);
     assert!(value.no_skills);
@@ -755,6 +771,108 @@ fn a_permission_flag_without_a_value_stays_an_error() {
     ] {
         assert!(parse(values).unknown_flags["permission"] == FlagValue::Boolean(true));
     }
+}
+
+/// The task runner's child command line reaches print mode with no prompt argument and no `-`,
+/// so the redirected `<id>.input.md` on stdin is read to EOF as the prompt.
+#[tokio::test]
+async fn a_task_child_command_line_reads_its_prompt_from_stdin_without_a_dash() {
+    use maho_cli::cli::piped_stdin_options::piped_stdin_options;
+    use maho_cli::cli::startup::resolve_app_mode;
+    use maho_cli::utils::piped_stdin::{
+        PIPED_STDIN_GRACE_MS, ReadPipedStdinOptions, read_piped_stdin,
+    };
+    let dir = tempfile::tempdir().expect("tmp");
+    let state = dir.path().join("state");
+    let spec = maho_task::RunSpec {
+        task_id: "T".into(),
+        session_id: "sid".into(),
+        cwd: dir.path().to_path_buf(),
+        prompt: "where is it".into(),
+        system_prompt_file: Some(dir.path().join("p.md")),
+        model: Some("a/b".into()),
+        thinking: Some("low".into()),
+        tools: Some(vec!["read".into(), "grep".into()]),
+        exclude_tools: vec!["bash".into()],
+        depth: 1,
+        input_path: state.join("T.input.md"),
+        output_path: state.join("T.md"),
+        log_path: state.join("T.log"),
+        sessions_dir: state.join("sessions"),
+        permissions: maho_task::ChildPermissions {
+            preset: Some("read-only".into()),
+            rules: Some("edit:src/*=ask".into()),
+            exclude_tools: vec!["computer".into()],
+        },
+        ..Default::default()
+    };
+    let argv: Vec<String> = maho_task::ProcessRunner::args(&spec)
+        .into_iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        !argv.iter().any(|arg| arg == "-" || arg == "--"),
+        "{argv:?}"
+    );
+    let parsed = parse_args(&argv, false).expect("parse");
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    assert!(parsed.print);
+    assert_eq!(parsed.mode, Some(Mode::Text));
+    assert_eq!(parsed.name.as_deref(), Some("T"));
+    assert_eq!(parsed.session_id.as_deref(), Some("sid"));
+    assert_eq!(parsed.model.as_deref(), Some("a/b"));
+    assert_eq!(parsed.thinking.as_deref(), Some("low"));
+    assert_eq!(
+        parsed.tools,
+        Some(vec!["read".to_owned(), "grep".to_owned()])
+    );
+    assert_eq!(
+        parsed.exclude_tools,
+        Some(vec!["bash".to_owned(), "computer".to_owned()])
+    );
+    assert_eq!(
+        parsed.unknown_flags.get("permission-preset"),
+        Some(&FlagValue::String("read-only".to_owned()))
+    );
+    assert_eq!(
+        parsed.unknown_flags.get("permission"),
+        Some(&FlagValue::String("edit:src/*=ask".to_owned()))
+    );
+    assert!(
+        parsed.messages.is_empty() && parsed.file_args.is_empty(),
+        "{:?}",
+        parsed.messages
+    );
+    assert!(
+        !parsed.read_stdin,
+        "the prompt arrives on stdin without `-`"
+    );
+    assert_eq!(
+        resolve_app_mode(&parsed, false, false),
+        maho_core::project_trust::AppMode::Print
+    );
+    let stdin = piped_stdin_options(&parsed);
+    assert!(!stdin.has_prompt_argument && !stdin.force_read);
+    // stdin is the redirected input file, which the print-mode reader takes to EOF.
+    std::fs::create_dir_all(&state).expect("state dir");
+    std::fs::write(&spec.input_path, spec.prompt.as_bytes()).expect("input");
+    let mut file = tokio::fs::File::open(&spec.input_path)
+        .await
+        .expect("redirected stdin");
+    let received = read_piped_stdin(
+        &mut file,
+        ReadPipedStdinOptions {
+            is_tty: false,
+            has_prompt_argument: stdin.has_prompt_argument,
+            force_read: stdin.force_read,
+            grace: std::time::Duration::from_millis(PIPED_STDIN_GRACE_MS),
+            is_regular_file: true,
+            on_skip: None,
+        },
+    )
+    .await
+    .expect("read stdin");
+    assert_eq!(received.as_deref(), Some("where is it"));
 }
 
 #[test]

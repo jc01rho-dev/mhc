@@ -76,6 +76,7 @@ fn list_message(
         .cloned()
         .collect::<Vec<_>>();
     let account_strategy = crate::settings::account_strategy(settings)?;
+    let weekly_reset_tie_break = crate::settings::weekly_reset_tie_break(settings);
     let pick = (!accounts.is_empty()).then(|| {
         select_account(
             &eligible,
@@ -89,6 +90,7 @@ fn list_message(
                     .and_then(serde_json::Value::as_bool),
                 account_order: order.as_deref(),
                 account_strategy,
+                weekly_reset_tie_break: Some(weekly_reset_tie_break),
                 ..Default::default()
             },
             now,

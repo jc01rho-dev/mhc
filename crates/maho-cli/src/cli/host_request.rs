@@ -201,6 +201,7 @@ fn ensure_request(
     let launch_profile_id = launch_profile.map_or_else(String::new, |profile| profile.profile_id);
     let start = HostStartOptions {
         env,
+        removed_env: maho_rpc::host_spawn_environment::removed_names(&overrides),
         settings,
         launch_profile_id: launch_profile_id.clone(),
         timeout: std::time::Duration::from_millis(DEFAULT_READINESS_MS),

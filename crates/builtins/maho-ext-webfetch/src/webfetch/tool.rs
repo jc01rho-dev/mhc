@@ -169,6 +169,7 @@ pub fn create_webfetch_tool() -> maho_tools::definition::ToolDefinition {
                             unreachable!("raw HTML does not require conversion")
                         }
                     }
+                    .map_err(ToolError::Message)?
                 } else {
                     raw.to_owned()
                 };
@@ -449,5 +450,51 @@ mod tests {
             WebfetchFormat::Markdown
         );
         assert_eq!(parse_webfetch_format(None), WebfetchFormat::Markdown);
+    }
+    #[tokio::test]
+    async fn native_executor_refuses_a_page_nested_deeper_than_the_limit() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let body = format!(
+            "{}<p>Article</p>{}",
+            "<div>".repeat(513),
+            "</div>".repeat(513)
+        );
+        let server = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            assert!(socket.read(&mut request).await.unwrap() > 0);
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        };
+        let client = async {
+            let error = (create_webfetch_tool().execute)(maho_tools::definition::ToolCall {
+                id: "deep",
+                params: serde_json::json!({"url": url, "format": "markdown"}),
+                signal: Default::default(),
+                context: None,
+                on_update: None,
+            })
+            .await
+            .expect_err("a page nested deeper than the limit is refused");
+            assert!(
+                error.to_string().contains("nested deeper than 512 levels"),
+                "{error}"
+            );
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(server, client);
+        })
+        .await
+        .unwrap();
     }
 }

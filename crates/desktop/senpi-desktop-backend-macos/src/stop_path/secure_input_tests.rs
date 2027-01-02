@@ -48,7 +48,8 @@ impl Drop for SecureInput {
 /// A listener wired the way `start()` wires it: its probe registered.
 fn shared() -> Shared {
     let supervisor = Arc::new(Supervisor::new(Arc::new(FakeClock::new(1_000))));
-    let hotkey = Hotkey::parse(&Chord::parse(DEFAULT_STOP_CHORD).unwrap()).unwrap();
+    let hotkey =
+        Hotkey::parse_with(&Chord::parse(DEFAULT_STOP_CHORD).unwrap(), &|_, _| None).unwrap();
     let shared = Shared::with_secure_input(supervisor, hotkey, secure_input).unwrap();
     shared.supervisor.set_deaf_probe(Some(shared.deaf_probe()));
     shared

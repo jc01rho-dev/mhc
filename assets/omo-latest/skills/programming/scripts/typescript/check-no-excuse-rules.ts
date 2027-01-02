@@ -61,7 +61,7 @@ function loadTypescriptFromCaller(): TsModule {
     }
   } catch {
     // no-excuse-ok: catch
-    // fall through to the clear error below
+    return reportMissingTypescript()
   }
   return reportMissingTypescript()
 }

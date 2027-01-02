@@ -257,6 +257,7 @@ fn upstream_prompt_preset_model_cases_resolve() {
         ("xai", "grok-4.6", P::Grok46),
         ("xai", "grok-4.5", P::Grok45),
         ("google", "gemini-4-argon", P::Gemini4Argon),
+        ("google", "gemini-4-neon", P::Gemini4Neon),
     ] {
         assert_eq!(
             resolve_preset_name(
@@ -311,4 +312,48 @@ fn gemini_4_argon_variants_route_and_bare_gemini_4_does_not() {
         );
     }
     assert_eq!(resolve_preset_name(model("gemini-4"), P::Auto), None);
+}
+#[test]
+fn gemini_4_neon_variants_route_and_its_siblings_do_not() {
+    for id in [
+        "gemini-4-neon",
+        "google/gemini-4-neon:batch",
+        "chat:gemini-4-neon",
+        "gemini-4-neon-fast",
+        "gemini-4-neon-high",
+        "~google/gemini-neon-latest",
+    ] {
+        assert_eq!(
+            resolve_preset_name(model(id), P::Auto),
+            Some(P::Gemini4Neon),
+            "model id {id}"
+        );
+    }
+    for id in [
+        "gemini-4",
+        "gemini-4-neonx",
+        "gemini-5-neon",
+        "gemini-4-carbon",
+        "gemini-4-hydrogen",
+        "neon",
+    ] {
+        assert_eq!(
+            resolve_preset_name(model(id), P::Auto),
+            None,
+            "model id {id}"
+        );
+    }
+    assert_eq!(
+        resolve_preset_name(
+            ModelMetadata {
+                id: "custom-id",
+                provider: "google",
+                name: Some("Google: Gemini 4 Neon (batch)"),
+                prompt_preset: None,
+            },
+            P::Auto,
+        ),
+        Some(P::Gemini4Neon),
+        "model display name"
+    );
 }

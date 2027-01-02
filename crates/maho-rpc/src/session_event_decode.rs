@@ -15,8 +15,25 @@ fn get<T: DeserializeOwned>(record: &Value, key: &str) -> Option<T> {
     T::deserialize(record.get(key)?).ok()
 }
 
+/// A `message_update` wire record carries `partial: null` for text and thinking updates (senpi
+/// `withoutRepeatedMessage`, oh-my-openagent#18035): the message it already carries is that snapshot.
+fn hydrated_message_update(record: &Value) -> Option<Value> {
+    if record.get("type").and_then(Value::as_str) != Some("message_update") {
+        return None;
+    }
+    let event = record.get("assistantMessageEvent")?;
+    if !event.get("partial").is_some_and(Value::is_null) {
+        return None;
+    }
+    let message = record.get("message").filter(|message| !message.is_null())?;
+    let mut hydrated = record.clone();
+    hydrated["assistantMessageEvent"]["partial"] = message.clone();
+    Some(hydrated)
+}
+
 fn agent(record: &Value) -> Option<AgentSessionEvent> {
-    AgentEvent::deserialize(record)
+    let hydrated = hydrated_message_update(record);
+    AgentEvent::deserialize(hydrated.as_ref().unwrap_or(record))
         .ok()
         .map(AgentSessionEvent::Agent)
 }
@@ -664,6 +681,36 @@ mod tests {
     fn unknown_records_are_ignored() {
         assert!(session_event_from_record(&json!({"type": "not_a_real_event"})).is_none());
         assert!(session_event_from_record(&json!({"no": "type"})).is_none());
+    }
+
+    /// senpi `withoutRepeatedMessage` (oh-my-openagent#18035): a text update goes out with `partial: null`, and
+    /// decoding it restores the snapshot from the `message` it already carries.
+    #[test]
+    fn a_text_update_with_a_null_partial_decodes_from_its_message() {
+        let message = json!({
+            "role": "assistant",
+            "content": [{"type": "text", "text": "hi"}],
+            "api": "faux",
+            "provider": "faux",
+            "model": "faux",
+            "usage": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0, "cost": {"input": 0.0, "output": 0.0, "cacheRead": 0.0, "cacheWrite": 0.0, "total": 0.0}},
+            "stopReason": "stop",
+            "timestamp": 0,
+        });
+        let record = json!({
+            "type": "message_update",
+            "message": message,
+            "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "h", "partial": null},
+        });
+        let Some(AgentSessionEvent::Agent(AgentEvent::MessageUpdate {
+            assistant_message_event,
+            ..
+        })) = session_event_from_record(&record)
+        else {
+            panic!("a text update decodes from its message");
+        };
+        let decoded = serde_json::to_value(assistant_message_event).expect("json");
+        assert_eq!(decoded["partial"], message);
     }
 
     /// senpi#7989 added `scope` to `retry_fallback_applied`; a record written before it decodes as a

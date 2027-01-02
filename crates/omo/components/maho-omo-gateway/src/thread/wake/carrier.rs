@@ -24,6 +24,7 @@ use super::carrier_connection::{
 use super::closed_intake::settle_closed_intake;
 use super::engine_state::{EngineView, read_engine_state};
 use super::memory_headroom::WAKE_MEMORY_FLOOR_BYTES;
+use super::session_holder::held_by_this_standalone_process;
 use super::session_target::{WakeSessionKind, WakeTarget, resolve_wake_target};
 use crate::thread::constants::WAKE_LEASE_MS;
 use crate::thread::delivery_ledger::ledger_device;
@@ -62,10 +63,10 @@ pub type CwdSwitch = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 pub type Switch = Arc<dyn Fn() -> bool + Send + Sync>;
 pub type MemoryProbe = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
 pub type MemoryFloor = Arc<dyn Fn() -> u64 + Send + Sync>;
-/// True while this process's foreground session is still publishing its control endpoint.
-pub type RegistrationPending = Arc<dyn Fn(&str) -> bool + Send + Sync>;
-/// Returns when a pending foreground registration either succeeds or fails.
-pub type WaitForRegistration = Arc<dyn Fn(&str) + Send + Sync>;
+/// True while this process is a standalone terminal whose control endpoint for the durable id is
+/// registering or registered (omo#17475). The carrier still verifies the session's holder records before it
+/// leaves the wake to this process's own drain.
+pub type ForegroundHolder = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 pub type CarrierEventListener = Arc<dyn Fn(&CarrierEvent) + Send + Sync>;
 pub type CarrierErrorListener = Arc<dyn Fn(&CarrierError) + Send + Sync>;
 
@@ -189,10 +190,9 @@ pub struct CarrierOptions {
     pub memory_headroom: Option<MemoryProbe>,
     /// The headroom a wake needs; `WAKE_MEMORY_FLOOR_BYTES` when absent.
     pub memory_floor: Option<MemoryFloor>,
-    /// True while this process's foreground session is still publishing its control endpoint.
-    pub registration_pending: Option<RegistrationPending>,
-    /// Returns when a pending foreground registration either succeeds or fails.
-    pub wait_for_registration: Option<WaitForRegistration>,
+    /// True while this process is a standalone terminal whose control endpoint for the durable id is
+    /// registering or registered.
+    pub foreground_holder: Option<ForegroundHolder>,
     pub schedule: Schedule,
     pub on_event: Option<CarrierEventListener>,
     /// A wake, takeover or look the carrier tends by itself failed; the row stays and the next sweep tries it again.
@@ -809,31 +809,19 @@ impl CarrierInner {
         )
     }
 
-    fn wake_now(self: &Arc<Self>, durable_id: &str) -> Result<CarrierWakeOutcome, CarrierError> {
-        // A session_start can queue its first delivery before the foreground has published the
-        // endpoint and recorded the incarnation. Do not open a second host attachment during that
-        // narrow window: wait for registration, then re-evaluate this same durable request under
-        // the normal gates.
-        if self
-            .options
-            .registration_pending
+    /// This process holds the session itself as a standalone terminal and its control endpoint is registering
+    /// or registered for the durable id (omo#17475). Its own drain receives the queued rows, so a carrier
+    /// wake must not take an opening lease for it: that lease would only start a host for a session the
+    /// engine refuses as held and gate that same drain, splitting one recovery across turns.
+    fn self_held_foreground(&self, durable_id: &str, session_path: &str, cwd: &str) -> bool {
+        self.options
+            .foreground_holder
             .as_ref()
-            .is_some_and(|pending| pending(durable_id))
-        {
-            if let Some(wait) = self.options.wait_for_registration.as_ref() {
-                wait(durable_id);
-            }
-            if self
-                .options
-                .registration_pending
-                .as_ref()
-                .is_some_and(|pending| pending(durable_id))
-            {
-                return Ok(CarrierWakeOutcome::Busy {
-                    code: "registration_pending".to_owned(),
-                });
-            }
-        }
+            .is_some_and(|holder| holder(durable_id))
+            && held_by_this_standalone_process(durable_id, session_path, cwd)
+    }
+
+    fn wake_now(self: &Arc<Self>, durable_id: &str) -> Result<CarrierWakeOutcome, CarrierError> {
         if let Some(entry) = self.carried_entry(durable_id) {
             return Ok(CarrierWakeOutcome::Open {
                 session_id: entry.session_id.clone(),
@@ -873,6 +861,13 @@ impl CarrierInner {
                 store.woken().request(durable_id, &session_path)?;
                 return Ok(CarrierWakeOutcome::SwitchedOff);
             }
+        }
+        // Leave this process's own foreground session to its control-endpoint drain: the durable request stays
+        // requested, and the wake after the drain admits the rows finds nothing queued and ends it (omo#17475).
+        if self.self_held_foreground(durable_id, &session_path, &cwd) {
+            return Ok(CarrierWakeOutcome::Busy {
+                code: "foreground_holder".to_owned(),
+            });
         }
         let limit = self.options.wake_limit.as_ref().map_or(0, |limit| limit());
         if limit > 0 && store.woken().wake_count(durable_id)? >= limit {
@@ -1025,6 +1020,12 @@ impl CarrierInner {
                 }
             };
         if self.open_allowance(durable_id, &cwd, closed_at)? != Allowance::Open {
+            let _ = store.woken().end(&fence)?;
+            return Ok(());
+        }
+        // The expired lease belonged to a dead carrier for this process's own foreground session: end it so the
+        // store republishes the session's queued inbox markers to its drain, and open nothing (omo#17475).
+        if self.self_held_foreground(durable_id, &session_path, &cwd) {
             let _ = store.woken().end(&fence)?;
             return Ok(());
         }

@@ -4,7 +4,9 @@ use std::rc::Rc;
 
 use serde_json::{Value, json};
 
-use super::{PhraseKeyBlocker, create_account_http, phrase_key_blockers_of};
+use super::{
+    PhraseKeyBlocker, PhraseKeyBlockerReason, create_account_http, phrase_key_blockers_of,
+};
 use crate::sync::{
     contract_version::{SYNC_CAPABILITIES, SYNC_CONTRACT_VERSION, sync_request_headers},
     engine::{
@@ -154,6 +156,7 @@ fn blocker_decoder_sanitizes_limits_and_serializes_public_labels() {
             kind: "cli".into(),
             platform: "p".into(),
             last_sync_at: "fallback".into(),
+            reason: None,
         }
     );
     assert_eq!(blockers[1].last_sync_at, "primary");
@@ -191,7 +194,42 @@ async fn account_state_decodes_the_services_blocker_list() -> Result<(), Box<dyn
             kind: "desktop".into(),
             platform: "linux".into(),
             last_sync_at: "recent".into(),
+            reason: None,
         }]
     );
     Ok(())
+}
+
+#[test]
+fn blocker_decoder_keeps_valid_reasons_and_drops_unknown_ones() {
+    let decoded = phrase_key_blockers_of(&json!([
+        {
+            "label": "A",
+            "kind": "cli",
+            "platform": "windows",
+            "last_sync_at": "2026-11-20T00:00:00.000Z",
+            "reason": "never_synced"
+        },
+        {
+            "label": "B",
+            "kind": "desktop",
+            "platform": "windows",
+            "lastSyncAt": "2026-11-20T00:00:00.000Z",
+            "reason": "future_reason"
+        },
+        {
+            "label": "C",
+            "kind": "desktop",
+            "platform": "linux",
+            "lastSyncAt": "2026-11-18T00:00:00.000Z",
+            "reason": "duplicate_record"
+        }
+    ]));
+    assert_eq!(decoded.len(), 3);
+    assert_eq!(decoded[0].reason, Some(PhraseKeyBlockerReason::NeverSynced));
+    assert_eq!(decoded[1].reason, None);
+    assert_eq!(
+        decoded[2].reason,
+        Some(PhraseKeyBlockerReason::DuplicateRecord)
+    );
 }

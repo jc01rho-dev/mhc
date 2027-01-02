@@ -39,6 +39,8 @@ mod detached_eval_result;
 mod detached_notification_queue;
 #[path = "display_code.rs"]
 mod display_code;
+#[path = "engine_spawn.rs"]
+mod engine_spawn;
 #[path = "eval_execution_event.rs"]
 mod eval_execution_event;
 #[path = "eval_handle_close.rs"]
@@ -95,6 +97,8 @@ mod js_kernel;
 mod js_kernel_contract;
 #[path = "js_kernel_globals_ledger.rs"]
 mod js_kernel_globals_ledger;
+#[path = "js_kernel_retire_if_idle.rs"]
+mod js_kernel_retire_if_idle;
 #[path = "js_kernel_scope.rs"]
 mod js_kernel_scope;
 #[path = "js_last_expression.rs"]
@@ -188,5 +192,9 @@ mod terminal_snapshot_store;
 mod timeouts;
 #[path = "tool_result_marshal.rs"]
 mod tool_result_marshal;
+#[path = "webview_chrome_retire.rs"]
+mod webview_chrome_retire;
+#[path = "windows_tree_kill.rs"]
+mod windows_tree_kill;
 #[path = "worker_host.rs"]
 mod worker_host;

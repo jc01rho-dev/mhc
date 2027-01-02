@@ -142,6 +142,21 @@ impl ExplorationTranscriptContainer {
         &mut self.children
     }
 
+    /// Whether a projected exploration group still draws its spinner (senpi: a pending group
+    /// requests frames on its own, without a working row or tool output).
+    pub fn has_pending_exploration(&self) -> bool {
+        self.groups
+            .iter()
+            .any(|(_, group)| group.borrow().is_pending())
+    }
+
+    /// Feeds the mode clock to the projected groups so their spinner glyph advances.
+    pub fn tick_exploration_groups(&mut self, now_ms: f64) {
+        for (_, group) in &self.groups {
+            group.borrow_mut().set_now_ms(now_ms);
+        }
+    }
+
     /// senpi `clear`: drop the projection and its groups, re-arm hydration, then clear the children.
     pub fn clear(&mut self) {
         self.display.children_mut().clear();
@@ -335,6 +350,14 @@ impl ExplorationTranscriptContainer {
             members_at_set,
         );
 
+        // A group that left the projection stops animating: senpi cancels the timers of projected
+        // groups the new projection no longer shows.
+        self.groups.retain(|(_, group)| {
+            let group_ptr = Rc::as_ptr(group) as *const ();
+            projected
+                .iter()
+                .any(|child| Rc::as_ptr(child) as *const () == group_ptr)
+        });
         self.remember_projection_from(from);
         *self.display.children_mut() = projected;
     }
@@ -382,6 +405,7 @@ impl Component for ExplorationTranscriptContainer {
     }
 
     fn dispose(&mut self) {
+        self.groups.clear();
         self.display.dispose();
     }
 }
@@ -547,6 +571,107 @@ mod tests {
             hits: Rc::new(Cell::new(0)),
             text: Rc::new(Cell::new(text)),
         })))
+    }
+
+    fn pending_read_tool_card(
+        theme: &Theme,
+        id: &str,
+        path: &str,
+    ) -> Rc<RefCell<crate::components::tool_execution::ToolExecutionComponent>> {
+        use crate::components::tool_execution::{
+            ToolExecutionComponent, ToolExecutionOptions, ToolExecutionPresentation,
+        };
+        Rc::new(RefCell::new(ToolExecutionComponent::new(
+            "read",
+            id,
+            serde_json::json!({ "file_path": path }),
+            ToolExecutionOptions {
+                show_images: Some(false),
+                image_width_cells: None,
+            },
+            None,
+            "/tmp/project",
+            ToolExecutionPresentation::Classic,
+            None,
+            theme.clone(),
+        )))
+    }
+
+    #[test]
+    fn the_mode_clock_moves_the_projected_groups_spinner() {
+        use crate::tool_progress::tool_spinner_glyph;
+        use maho_tui::utils::strip_terminal_sequences;
+        let mut transcript = container();
+        let theme = theme();
+        transcript.add_child(TranscriptChild::Tool(pending_read_tool_card(
+            &theme,
+            "pending-1",
+            "a.rs",
+        )));
+        let frame = |transcript: &mut ExplorationTranscriptContainer| {
+            transcript
+                .render(48)
+                .into_iter()
+                .map(|line| strip_terminal_sequences(&line))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let first = frame(&mut transcript);
+        assert!(
+            first.contains(tool_spinner_glyph(0)),
+            "the pending group draws its first frame: {first:?}"
+        );
+        transcript.tick_exploration_groups(80.0);
+        let second = frame(&mut transcript);
+        assert!(
+            second.contains(tool_spinner_glyph(1)),
+            "the mode clock advances the spinner: {second:?}"
+        );
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn a_pending_group_that_leaves_the_projection_stops_animating() {
+        let mut transcript = container();
+        let theme = theme();
+        let pending = pending_read_tool_card(&theme, "pending-1", "a.rs");
+        transcript.add_child(TranscriptChild::Tool(Rc::clone(&pending)));
+        transcript.add_child(probe("after"));
+        let _ = transcript.render(48);
+        assert_eq!(transcript.groups.len(), 1);
+        assert!(
+            transcript.has_pending_exploration(),
+            "a projected pending group animates"
+        );
+        transcript.children_mut().remove(0);
+        let _ = transcript.render(48);
+        assert!(
+            transcript.groups.is_empty(),
+            "the group whose card left the transcript left the projection"
+        );
+        assert!(
+            !transcript.has_pending_exploration(),
+            "a group out of the projection stops animating"
+        );
+    }
+
+    #[test]
+    fn disposing_the_transcript_stops_its_pending_groups() {
+        let mut transcript = container();
+        let theme = theme();
+        transcript.add_child(TranscriptChild::Tool(pending_read_tool_card(
+            &theme,
+            "pending-1",
+            "a.rs",
+        )));
+        let _ = transcript.render(48);
+        assert!(transcript.has_pending_exploration());
+        transcript.dispose();
+        assert!(transcript.groups.is_empty());
+        assert!(
+            !transcript.has_pending_exploration(),
+            "a disposed transcript keeps no pending group animating"
+        );
     }
 
     #[test]

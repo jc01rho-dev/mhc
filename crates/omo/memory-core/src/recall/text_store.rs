@@ -270,11 +270,23 @@ impl RecallTextStore {
         sparse
     }
 
-    /// Removes the temp files of dead writes, and segments whose live notes newer segments have held
-    /// for a while.
+    /// Whether a write would remove files. It looks without the lock; the write looks again under it.
+    pub(crate) fn has_stale(&self, live: &HashSet<String>) -> bool {
+        !self.stale_names(live).is_empty()
+    }
+
     fn remove_stale(&mut self, live: &HashSet<String>) {
+        for name in self.stale_names(live) {
+            self.remove(&name);
+            self.segments.remove(&name);
+        }
+    }
+
+    /// The temp files of dead writes, and segments whose live notes newer segments have held for a while.
+    fn stale_names(&self, live: &HashSet<String>) -> Vec<String> {
         let now = SystemTime::now();
         let mut ages: HashMap<String, Duration> = HashMap::new();
+        let mut stale: Vec<String> = Vec::new();
         for name in self.names() {
             let Ok(metadata) = resilient::metadata(&self.dir.join(&name)) else {
                 continue;
@@ -289,7 +301,7 @@ impl RecallTextStore {
                     && (rejected.damaged || age > FOREIGN_SEGMENT)
             });
             if useless || (name.ends_with(".tmp") && age > STALE_TEMP) {
-                self.remove(&name);
+                stale.push(name.clone());
             }
             ages.insert(name, age);
         }
@@ -309,11 +321,11 @@ impl RecallTextStore {
                 .filter(|oid| live.contains(*oid) && !covered.contains(*oid))
                 .collect();
             if serves.is_empty() {
-                self.remove(&name);
-                self.segments.remove(&name);
+                stale.push(name);
             }
             covered.extend(serves.into_iter().cloned());
         }
+        stale
     }
 
     /// Windows refuses while a reader has the file open, and a read-only disk always; the next write

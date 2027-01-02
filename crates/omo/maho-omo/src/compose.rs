@@ -298,19 +298,25 @@ impl Extension for OmoExtension {
                 Box::pin(async { Ok(maho_ext_api::EventResult::None) })
             }),
         );
-        for kind in [
+        // Upstream `createFirstRequestScheduler`: a submitted input only restarts the quiet wait, and
+        // `before_provider_request` opens the gate one macrotask later so the request is never held
+        // behind the deferred work.
+        let startup_input = runtime.startup_deferral();
+        api.on(
             maho_ext_api::EventKind::Input,
-            maho_ext_api::EventKind::BeforeAgentStart,
-        ] {
-            let startup = runtime.startup_deferral();
-            api.on(
-                kind,
-                Arc::new(move |_, _| {
-                    startup.open();
-                    Box::pin(async { Ok(maho_ext_api::EventResult::None) })
-                }),
-            );
-        }
+            Arc::new(move |_, _| {
+                startup_input.arm_quiet_wait();
+                Box::pin(async { Ok(maho_ext_api::EventResult::None) })
+            }),
+        );
+        let startup_request = runtime.startup_deferral();
+        api.on(
+            maho_ext_api::EventKind::BeforeProviderRequest,
+            Arc::new(move |_, _| {
+                startup_request.request_left();
+                Box::pin(async { Ok(maho_ext_api::EventResult::None) })
+            }),
+        );
         let _turn = runtime.enter_turn();
         let existing: std::collections::BTreeMap<_, _> = api
             .registered

@@ -110,6 +110,7 @@ fn to_cursor_model(
         compat: Some(compat),
         input_limits: None,
         deprecated: None,
+        release_date: None,
     }
 }
 
@@ -255,6 +256,7 @@ mod tests {
             compat: None,
             input_limits: None,
             deprecated: None,
+            release_date: None,
         }
     }
 

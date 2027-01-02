@@ -178,6 +178,12 @@ pub fn combine_usage(first: &Usage, second: &Usage) -> Usage {
     } else {
         None
     };
+    let reasoning_summarized =
+        if first.reasoning_summarized == Some(true) || second.reasoning_summarized == Some(true) {
+            Some(true)
+        } else {
+            None
+        };
     Usage {
         context_usage: None,
         cost_unknown,
@@ -187,6 +193,7 @@ pub fn combine_usage(first: &Usage, second: &Usage) -> Usage {
         cache_write: first.cache_write + second.cache_write,
         cache_write_1h,
         reasoning,
+        reasoning_summarized,
         total_tokens: first.total_tokens + second.total_tokens,
         cost: UsageCost {
             input: first.cost.input + second.cost.input,
@@ -326,6 +333,41 @@ pub(crate) fn counted_message_mask<M: Borrow<Value>>(messages: &[M]) -> Vec<bool
             _ => true,
         })
         .collect()
+}
+
+/// senpi `contextKeepBudgetTokens`: what a context weighs in the unit of a keep budget, which
+/// counts CJK text higher than `estimate_tokens` does and leaves out the turns a failed request
+/// never sends.
+pub fn context_keep_budget_tokens<M: Borrow<Value>>(messages: &[M]) -> u64 {
+    counted_message_mask(messages)
+        .into_iter()
+        .zip(messages)
+        .filter(|(counted, _)| *counted)
+        .map(|(_, message)| estimate_cut_point_tokens(message.borrow()))
+        .sum()
+}
+
+/// senpi `pendingSwitchKeepRecentTokens`'s unit conversion (senpi#9737): a keep budget is in the
+/// reported tokens a held switch is charged in, while the cut weighs messages by its own estimate.
+/// `charged_tokens` and `keep_budget_tokens` are the transcript in both units; the budget converts
+/// by their ratio, never raised on the word of an estimate that weighs heavier than the charge.
+pub fn keep_recent_tokens_in_cut_units(
+    keep_tokens: f64,
+    charged_tokens: f64,
+    keep_budget_tokens: f64,
+) -> i64 {
+    let estimated_per_charged = if charged_tokens.is_finite()
+        && charged_tokens > 0.0
+        && keep_budget_tokens.is_finite()
+        && keep_budget_tokens > 0.0
+    {
+        keep_budget_tokens / charged_tokens
+    } else {
+        1.0
+    };
+    (keep_tokens * estimated_per_charged.min(1.0))
+        .floor()
+        .max(1.0) as i64
 }
 
 /// senpi estimateContextTokens: the last valid assistant usage plus the trailing estimate.
@@ -2354,6 +2396,63 @@ mod tests {
         );
         let cjk_content = json!({"role":"user","content":"\u{d55c}\u{ae00}\u{d55c}\u{ae00}"});
         assert!(estimate_cut_point_tokens(&cjk_content) > estimate_tokens(&cjk_content));
+    }
+
+    #[test]
+    fn context_keep_budget_tokens_weighs_cjk_and_skips_failed_turns() {
+        let korean = json!({"role":"user","content":"작업 기록 ".repeat(1_000)});
+        let plain = json!({"role":"user","content":"word ".repeat(1_200)});
+        let failed = json!({"role":"assistant","content":[],"stopReason":"error",
+            "errorMessage":"overloaded_error","timestamp":1});
+        let messages = vec![korean.clone(), failed, plain.clone()];
+        assert_eq!(
+            context_keep_budget_tokens(messages.as_slice()),
+            estimate_cut_point_tokens(&korean) + estimate_cut_point_tokens(&plain),
+            "a failed answer is not counted and CJK weighs as the cut weighs it"
+        );
+        assert!(estimate_cut_point_tokens(&korean) > estimate_tokens(&korean));
+    }
+
+    #[test]
+    fn keep_recent_tokens_in_cut_units_converts_by_the_transcripts_ratio() {
+        // A transcript charged at its own estimate keeps the whole keep budget.
+        assert_eq!(
+            keep_recent_tokens_in_cut_units(20_000.0, 25_000.0, 25_000.0),
+            20_000
+        );
+        // A transcript the provider charges four times its estimate keeps a quarter as much.
+        assert_eq!(
+            keep_recent_tokens_in_cut_units(20_000.0, 100_000.0, 25_000.0),
+            5_000
+        );
+        // An estimate that weighs heavier than the charge never raises the budget on its word.
+        assert_eq!(
+            keep_recent_tokens_in_cut_units(20_000.0, 25_000.0, 50_000.0),
+            20_000
+        );
+        // A keep budget that rounds below one token still keeps one.
+        assert_eq!(keep_recent_tokens_in_cut_units(2.0, 10_000.0, 1.0), 1);
+    }
+
+    #[test]
+    fn keep_recent_tokens_in_cut_units_ignores_an_unusable_ratio() {
+        // A charged figure that is absent, infinite or NaN, or a keep budget that is not a positive
+        // finite number, is no ratio at all: the keep budget stands unconverted.
+        for (charged, keep_budget) in [
+            (0.0, 25_000.0),
+            (f64::NAN, 25_000.0),
+            (f64::INFINITY, 25_000.0),
+            (25_000.0, 0.0),
+            (25_000.0, -1.0),
+            (25_000.0, f64::NAN),
+            (25_000.0, f64::INFINITY),
+        ] {
+            assert_eq!(
+                keep_recent_tokens_in_cut_units(20_000.0, charged, keep_budget),
+                20_000,
+                "charged {charged}, keep budget {keep_budget}"
+            );
+        }
     }
 
     fn assistant_response(stop_reason: &str, error_message: Option<&str>) -> AssistantMessage {

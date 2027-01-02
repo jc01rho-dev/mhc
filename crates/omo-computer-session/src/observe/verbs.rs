@@ -77,10 +77,19 @@ impl Session {
         Ok(packet)
     }
 
+    /// Whether the window `reference` was minted in may be read, asked before the element is. Answers
+    /// the session's report mode.
+    fn admit_ref_read(&mut self, reference: &str) -> Result<bool, Refusal> {
+        let object_mode = self.object_mode()?;
+        let (window, ..) = self.refs.locate(reference, object_mode)?;
+        self.admit_window_read(&window)?;
+        Ok(object_mode)
+    }
+
     /// # Errors
     /// [`NOT_OPEN`], no reader, or the ref's resolution refusal.
     pub fn drill(&mut self, params: DrillParams) -> Result<Observation, Unresolved> {
-        let object_mode = self.object_mode()?;
+        let object_mode = self.admit_ref_read(&params.reference)?;
         let reader = self.backend.ax_reader().ok_or(NO_READER)?;
         drill(
             &mut self.refs,
@@ -96,7 +105,7 @@ impl Session {
     /// # Errors
     /// [`NOT_OPEN`], no reader, or the ref's resolution refusal.
     pub fn ax_node(&mut self, params: AxRefParams) -> Result<AxNode, Unresolved> {
-        let object_mode = self.object_mode()?;
+        let object_mode = self.admit_ref_read(&params.reference)?;
         let reader = self.backend.ax_reader().ok_or(NO_READER)?;
         let resolved = self.refs.resolve(&params.reference, object_mode, reader)?;
         let generation = self
@@ -111,7 +120,7 @@ impl Session {
     /// # Errors
     /// [`NOT_OPEN`], no reader, or the ref's resolution refusal.
     pub fn ax_children(&mut self, params: AxRefParams) -> Result<Vec<AxNode>, Unresolved> {
-        let object_mode = self.object_mode()?;
+        let object_mode = self.admit_ref_read(&params.reference)?;
         let reader = self.backend.ax_reader().ok_or(NO_READER)?;
         let resolved = self.refs.resolve(&params.reference, object_mode, reader)?;
         let generation = self

@@ -317,6 +317,7 @@ fn model_config(entry: &ModelSpec) -> ProviderModelConfig {
         headers: None,
         extra_body: None,
         compat: Some(maho_ai::model::ModelCompat(compat)),
+        release_date: None,
     }
 }
 

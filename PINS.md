@@ -30,7 +30,7 @@ Excluded on purpose: omo #14367 (v5.1.80, `agent_with_model`, refusing a call-si
 
 - `PINS.md` senpi row: latest upstream commit whose behavior has been ported (parity baseline).
 - `tools/golden/pin.mjs` `SENPI_PIN`: commit the golden fixtures were generated from.
-- `tools/golden/pin.mjs` `SENPI_CATALOG_PIN`: senpi commit `crates/maho-ai/data/models.json` is generated from (currently v2026.12.20, `7c2bffbac4`); it may lead the parity pin, see docs/divergences.md CAT-1. The classifier catalog (`CLASSIFIER_MODELS_JSON` in `crates/maho-ai/src/models_generated.rs`) and `crates/maho-ai/src/providers/data/model_data_manifest.json` follow the same commit; `providers/data/meta.json` and `radius.json` still carry the v2026.11.23 rows, see `docs/senpi-sync/v2026.12.20/catalog.md`.
+- `tools/golden/pin.mjs` `SENPI_CATALOG_PIN`: senpi commit `crates/maho-ai/data/models.json` is generated from (currently v2026.12.28, `8019d5a58d`); it may lead the parity pin, see docs/divergences.md CAT-1. The classifier catalog (`CLASSIFIER_MODELS_JSON` in `crates/maho-ai/src/models_generated.rs`) and `crates/maho-ai/src/providers/data/model_data_manifest.json` follow the same commit; `providers/data/meta.json` and `radius.json` are fork-owned shards synced by their own commits (currently senpi 45ca31842, 2dd015fd3, 4ae38448e), see `docs/senpi-sync/v2026.12.20/catalog.md`.
 - `.github/workflows/ci.yml` `SENPI_PIN`: must equal pin.mjs (fixtures checkout).
 - `tools/golden/faux-common.mjs` `OMO_PIN` (`77f3067f15`): omo commit the faux fixtures were recorded from; it moves only when they are regenerated.
 - `tools/parity-audit.mjs` `OMO_PIN` (`354bcf9fc4`): omo file set the parity ledgers enumerate; it moves only when the ledgers carry rows for the newer files.

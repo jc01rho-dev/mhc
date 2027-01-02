@@ -88,6 +88,12 @@ struct PublisherState {
     warned: bool,
     generation: u64,
     timer: Option<tokio::task::AbortHandle>,
+    /// A renewal is writing or renaming now; a tick during it leaves one renewal due.
+    refreshing: bool,
+    /// Identifies the renewal that owns `refreshing`, so a guard from an ended task cannot clear a newer one.
+    refresh_token: u64,
+    /// A renewal is due once the running one ends.
+    due: bool,
 }
 
 struct PublisherInner {
@@ -122,6 +128,9 @@ impl TuiTurnPublisher {
                     warned: false,
                     generation: 0,
                     timer: None,
+                    refreshing: false,
+                    refresh_token: 0,
+                    due: false,
                 }),
             }),
         }
@@ -137,9 +146,8 @@ impl TuiTurnPublisher {
             if state.timer.is_some() {
                 return;
             }
-            let generation = state.generation.wrapping_add(1);
-            state.generation = generation;
-            // Extension-initiated turns can skip the preflight hook.
+            // Extension-initiated turns can skip the preflight hook. Only this first write of a turn stays
+            // synchronous (#16631): the provider can block the event loop right after this returns.
             let message = publish_locked(&self.inner, &mut state);
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 let inner = Arc::clone(&self.inner);
@@ -149,8 +157,27 @@ impl TuiTurnPublisher {
                         tokio::time::interval_at(tokio::time::Instant::now() + period, period);
                     loop {
                         ticker.tick().await;
-                        if !publish_for_generation(&inner, generation) {
-                            break;
+                        let start_refresh = {
+                            let mut state = lock_state(&inner);
+                            if state.timer.is_none() {
+                                break;
+                            }
+                            if state.refreshing {
+                                // A slow disk can hold a write or a rename for seconds: leave one renewal due.
+                                state.due = true;
+                                false
+                            } else {
+                                state.refreshing = true;
+                                state.refresh_token = state.refresh_token.wrapping_add(1);
+                                state.due = true;
+                                true
+                            }
+                        };
+                        if start_refresh {
+                            let refresh_inner = Arc::clone(&inner);
+                            tokio::spawn(async move {
+                                refresh_loop(refresh_inner).await;
+                            });
                         }
                     }
                 });
@@ -166,7 +193,7 @@ impl TuiTurnPublisher {
     pub fn stop(&self) {
         let failed = {
             let mut state = lock_state(&self.inner);
-            state.generation = state.generation.wrapping_add(1);
+            abandon_refresh(&self.inner, &mut state);
             if let Some(timer) = state.timer.take() {
                 timer.abort();
             }
@@ -189,8 +216,7 @@ impl TuiTurnPublisher {
 impl Drop for TuiTurnPublisher {
     fn drop(&mut self) {
         let should_stop = {
-            let mut state = lock_state(&self.inner);
-            state.generation = state.generation.wrapping_add(1);
+            let state = lock_state(&self.inner);
             state.timer.is_some() || state.published
         };
         if should_stop {
@@ -199,6 +225,7 @@ impl Drop for TuiTurnPublisher {
     }
 }
 
+#[cfg(test)]
 fn publish_for_generation(inner: &PublisherInner, generation: u64) -> bool {
     let (keep_running, message) = {
         let mut state = lock_state(inner);
@@ -224,8 +251,20 @@ fn publish_inner(inner: &PublisherInner) {
     }
 }
 
+/// A newer publish or the end of a turn: a renewal that has not renamed yet then finds no source and cannot bring
+/// the old record back (senpi#17854).
+fn abandon_refresh(inner: &PublisherInner, state: &mut PublisherState) {
+    state.generation = state.generation.wrapping_add(1);
+    state.due = false;
+    if state.refreshing {
+        let refresh_temp = format!("{}.turn.new", inner.socket);
+        let _ = remove_file_force(&refresh_temp);
+    }
+}
+
 fn publish_locked(inner: &PublisherInner, state: &mut PublisherState) -> Option<&'static str> {
     state.published = true;
+    abandon_refresh(inner, state);
     match publish_once(inner, state) {
         Some(()) => {
             state.warned = false;
@@ -239,7 +278,7 @@ fn publish_locked(inner: &PublisherInner, state: &mut PublisherState) -> Option<
     }
 }
 
-fn publish_once(inner: &PublisherInner, state: &mut PublisherState) -> Option<()> {
+fn record_content(inner: &PublisherInner, state: &mut PublisherState) -> Option<String> {
     let key = match state.key {
         Some(key) => key,
         None => {
@@ -258,21 +297,130 @@ fn publish_once(inner: &PublisherInner, state: &mut PublisherState) -> Option<()
     })
     .ok()?;
     let signature = turn_signature(&key, &payload);
+    Some(format!("{signature}\n{payload}"))
+}
+
+fn publish_once(inner: &PublisherInner, state: &mut PublisherState) -> Option<()> {
+    let content = record_content(inner, state)?;
     let path = format!("{}.turn", inner.socket);
     let temp = format!("{path}.tmp");
-    let content = format!("{signature}\n{payload}");
     write_turn_file(&temp, &path, &content).ok()
 }
 
+/// Clears `refreshing` when its renewal ends, including on panic or task cancellation, and never clears a
+/// renewal that started after it.
+struct RefreshGuard {
+    inner: Arc<PublisherInner>,
+    token: u64,
+}
+
+impl Drop for RefreshGuard {
+    fn drop(&mut self) {
+        let mut state = lock_state(&self.inner);
+        if state.refresh_token == self.token {
+            state.refreshing = false;
+        }
+    }
+}
+
+/// A renewal runs off the event loop, one at a time, with at most one waiting: a slow disk held the terminal for
+/// seconds when every tick wrote and renamed synchronously (senpi#17854).
+async fn refresh_loop(inner: Arc<PublisherInner>) {
+    let token = lock_state(&inner).refresh_token;
+    let _guard = RefreshGuard {
+        inner: Arc::clone(&inner),
+        token,
+    };
+    loop {
+        let (current, record) = {
+            let mut state = lock_state(&inner);
+            if !state.due || state.timer.is_none() {
+                state.due = false;
+                return;
+            }
+            state.due = false;
+            let current = state.generation;
+            let record = record_content(&inner, &mut state);
+            (current, record)
+        };
+        let path = format!("{}.turn", inner.socket);
+        // Not `temp`: an unfinished refresh must not fail the next turn's exclusive create.
+        let refresh_temp = format!("{path}.new");
+        // A previous process that died mid-refresh left this file behind; this loop is the only writer, so clear
+        // it before the exclusive create instead of failing the renewal and warning.
+        {
+            let temp = refresh_temp.clone();
+            let _ = tokio::task::spawn_blocking(move || remove_file_force(&temp)).await;
+        }
+        let written = match record {
+            Some(record) => {
+                let temp = refresh_temp.clone();
+                tokio::task::spawn_blocking(move || write_exclusive_file(&temp, &record))
+                    .await
+                    .unwrap_or_else(|_| Err(std::io::Error::other("refresh write task failed")))
+            }
+            None => Err(std::io::Error::other("refresh record unavailable")),
+        };
+        if written.is_ok() {
+            let still_current = {
+                let state = lock_state(&inner);
+                state.timer.is_some() && state.generation == current
+            };
+            if still_current {
+                let temp = refresh_temp.clone();
+                let destination = path.clone();
+                let renamed = tokio::task::spawn_blocking(move || fs::rename(&temp, &destination))
+                    .await
+                    .unwrap_or_else(|_| Err(std::io::Error::other("refresh rename task failed")));
+                let should_warn = {
+                    let mut state = lock_state(&inner);
+                    if state.generation != current {
+                        false
+                    } else if renamed.is_ok() {
+                        state.warned = false;
+                        continue;
+                    } else {
+                        let should_warn = !state.warned;
+                        state.warned = true;
+                        should_warn
+                    }
+                };
+                if should_warn {
+                    (inner.log)(PUBLISH_WARNING);
+                }
+                let temp = refresh_temp.clone();
+                let _ = tokio::task::spawn_blocking(move || remove_file_force(&temp)).await;
+                continue;
+            }
+        } else {
+            let should_warn = {
+                let mut state = lock_state(&inner);
+                if state.generation == current {
+                    let should_warn = !state.warned;
+                    state.warned = true;
+                    should_warn
+                } else {
+                    false
+                }
+            };
+            if should_warn {
+                (inner.log)(PUBLISH_WARNING);
+            }
+        }
+        let temp = refresh_temp.clone();
+        let _ = tokio::task::spawn_blocking(move || remove_file_force(&temp)).await;
+    }
+}
+
 fn write_turn_file(temp: &str, path: &str, content: &str) -> std::io::Result<()> {
-    let result = write_turn_temp(temp, path, content);
+    let result = write_exclusive_file(temp, content).and_then(|()| fs::rename(temp, path));
     if result.is_err() {
         let _ = fs::remove_file(temp);
     }
     result
 }
 
-fn write_turn_temp(temp: &str, path: &str, content: &str) -> std::io::Result<()> {
+fn write_exclusive_file(temp: &str, content: &str) -> std::io::Result<()> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -283,7 +431,7 @@ fn write_turn_temp(temp: &str, path: &str, content: &str) -> std::io::Result<()>
     let mut file = options.open(temp)?;
     file.write_all(content.as_bytes())?;
     drop(file);
-    fs::rename(temp, path)
+    Ok(())
 }
 
 fn remove_file_force(path: &str) -> std::io::Result<()> {
@@ -864,6 +1012,93 @@ mod tests {
 
         publisher.stop();
         assert_eq!(log_messages(&logs), vec![REMOVE_WARNING.to_owned()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unfinished_refresh_file_does_not_block_the_next_turn_and_an_abandoned_one_is_removed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = temp_socket(&dir);
+        let _listener = bind_socket(&socket);
+        write_secret(&socket, &secret_key());
+        let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let publisher = publisher_with(&socket, Some("/sessions/current.jsonl"), &logs);
+        let refresh_temp = format!("{socket}.turn.new");
+        fs::write(&refresh_temp, b"partial").expect("write unfinished refresh");
+        publisher.publish();
+        assert!(Path::new(&format!("{socket}.turn")).is_file());
+
+        fs::write(&refresh_temp, b"partial").expect("write unfinished refresh");
+        {
+            let mut state = lock_state(&publisher.inner);
+            state.refreshing = true;
+        }
+        publisher.stop();
+        assert!(!Path::new(&refresh_temp).exists());
+        assert!(log_messages(&logs).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_refresh_rewrites_the_heartbeat_in_the_background() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = temp_socket(&dir);
+        let _listener = bind_socket(&socket);
+        write_secret(&socket, &secret_key());
+        let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let publisher = publisher_with(&socket, Some("/sessions/current.jsonl"), &logs);
+        publisher.start();
+        // Remove what `start()` wrote, so only a real renewal can bring the heartbeat back.
+        let turn = format!("{socket}.turn");
+        fs::remove_file(&turn).expect("remove first heartbeat");
+        {
+            let mut state = lock_state(&publisher.inner);
+            state.refreshing = true;
+            state.due = true;
+        }
+        refresh_loop(Arc::clone(&publisher.inner)).await;
+        let session = read_tui_turn(&socket, now_ms(), |_| Some(secret_key())).expect("heartbeat");
+        assert_eq!(session.session_id, "current");
+        assert!(log_messages(&logs).is_empty());
+        assert!(!Path::new(&format!("{socket}.turn.new")).exists());
+        {
+            let state = lock_state(&publisher.inner);
+            assert!(!state.refreshing);
+            assert!(!state.due);
+        }
+        publisher.stop();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_stale_refresh_generation_does_not_publish_and_clears_its_due_flag() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = temp_socket(&dir);
+        let _listener = bind_socket(&socket);
+        write_secret(&socket, &secret_key());
+        let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let publisher = publisher_with(&socket, Some("/sessions/current.jsonl"), &logs);
+        publisher.start();
+        let turn = format!("{socket}.turn");
+        fs::remove_file(&turn).expect("remove first heartbeat");
+        let stale = lock_state(&publisher.inner).generation;
+        {
+            let mut state = lock_state(&publisher.inner);
+            state.refreshing = true;
+            state.due = true;
+            abandon_refresh(&publisher.inner, &mut state);
+        }
+        assert!(!publish_for_generation(&publisher.inner, stale));
+        assert!(!Path::new(&turn).exists());
+        refresh_loop(Arc::clone(&publisher.inner)).await;
+        assert!(!Path::new(&turn).exists());
+        {
+            let state = lock_state(&publisher.inner);
+            assert!(!state.refreshing);
+            assert!(!state.due);
+        }
+        assert!(log_messages(&logs).is_empty());
+        publisher.stop();
     }
 
     #[cfg(unix)]

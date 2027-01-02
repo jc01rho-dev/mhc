@@ -97,7 +97,8 @@ pub struct SeedTranscriptOptions<'a> {
     /// The model the seeded session runs on; assistant messages from it keep their signed thinking.
     pub model: &'a Model,
     pub custom_tool_name_to_sdk: Option<&'a BTreeMap<String, String>>,
-    /// Lifetime of the one senpi breakpoint at the tail of the history; without it no breakpoint is written.
+    /// Lifetime of the one senpi breakpoint at the tail of the history (see `with_tail_breakpoint`); without it none
+    /// is written.
     pub cache_ttl: Option<PromptCacheTtl>,
 }
 
@@ -182,23 +183,35 @@ fn with_sdk_tool_names(
     )
 }
 
-/// Claude Code drops a breakpoint set on an image, so the last text or tool_result block carries it.
-fn with_tail_breakpoint(content: Value, ttl: PromptCacheTtl) -> Value {
-    let cache_control = json!({ "type": "ephemeral", "ttl": ttl.as_str() });
-    if let Some(text) = content.as_str() {
-        return json!([{ "type": "text", "text": text, "cache_control": cache_control }]);
+/// Claude Code places its own breakpoints on every request and fills the API's limit of four itself: two on
+/// the system prompt, one on the last message and, under a per-account server flag, one on the last message
+/// before it that can hold a marker. A `cache_control` already in the transcript goes out as it is, uncounted
+/// (senpi#8628). So the seed's breakpoint goes only where that second marker lands: the closing text of a
+/// final assistant turn, which the prompt directly follows. A history ending on a user turn gets none: Claude
+/// Code puts its own assistant line between that turn and the prompt, and marks that line.
+fn with_tail_breakpoint(role: &str, content: Value, ttl: PromptCacheTtl) -> Value {
+    if role != "assistant" {
+        return content;
     }
-    let Some(blocks) = content.as_array() else {
+    let blocks: Vec<Value> = match &content {
+        Value::String(text) => vec![json!({ "type": "text", "text": text })],
+        Value::Array(blocks) => blocks.clone(),
+        _ => return content,
+    };
+    let Some(last) = blocks.last() else {
         return content;
     };
-    let mut marked = blocks.clone();
-    for block in marked.iter_mut().rev() {
-        if matches!(block["type"].as_str(), Some("text" | "tool_result")) {
-            block["cache_control"] = cache_control;
-            return Value::Array(marked);
-        }
+    if last["type"] != "text"
+        || last["text"]
+            .as_str()
+            .is_none_or(|text| text.trim().is_empty())
+    {
+        return content;
     }
-    content
+    let mut marked = blocks;
+    marked.last_mut().expect("last block")["cache_control"] =
+        json!({ "type": "ephemeral", "ttl": ttl.as_str() });
+    Value::Array(marked)
 }
 
 fn has_block(content: &Value, block_type: &str) -> bool {
@@ -263,7 +276,7 @@ pub fn build_seed_transcript(
         let is_last = param_index + 1 == converted.messages.len();
         let named = with_sdk_tool_names(&param["content"], options.custom_tool_name_to_sdk);
         let content = if is_last && let Some(cache_ttl) = options.cache_ttl {
-            with_tail_breakpoint(named, cache_ttl)
+            with_tail_breakpoint(role, named, cache_ttl)
         } else {
             named
         };
@@ -696,6 +709,66 @@ mod tests {
             }
             SeedMessage::User { .. } => panic!("the history ends on the assistant"),
         }
+    }
+
+    /// senpi#8628: a seed's breakpoint only goes where Claude Code's gated marker lands - the closing text of a
+    /// final assistant turn. A seeded history ending on tool results gets none.
+    #[test]
+    fn no_breakpoint_when_the_seeded_history_ends_on_tool_results() {
+        let model = model();
+        let mut calls = maho_ai::providers::faux::faux_assistant_message(
+            maho_ai::providers::faux::FauxContent::Blocks(vec![
+                maho_ai::providers::faux::faux_tool_call(
+                    "read",
+                    serde_json::Map::new(),
+                    Some("call_a"),
+                ),
+            ]),
+            maho_ai::providers::faux::FauxAssistantMessageOptions {
+                stop_reason: Some(maho_ai::types::StopReason::ToolUse),
+                response_id: Some("msg_2000".into()),
+                timestamp: Some(2_000),
+                ..Default::default()
+            },
+        );
+        calls.api = "anthropic-messages".into();
+        calls.provider = "anthropic".into();
+        calls.model = "claude-tools".into();
+        let messages = vec![
+            user(1_000, "question"),
+            Message::Assistant(std::sync::Arc::new(calls)),
+            Message::ToolResult(maho_ai::types::ToolResultMessage {
+                tool_call_id: "call_a".into(),
+                tool_name: "read".into(),
+                content: vec![maho_ai::types::ContentBlock::text("call_a output")],
+                details: None,
+                usage: None,
+                nested_calls: None,
+                added_tool_names: None,
+                is_error: false,
+                timestamp: 2_100,
+            }),
+        ];
+        let options = SeedTranscriptOptions {
+            session_id: "sdk-3",
+            cwd: "/work/project",
+            model: &model,
+            custom_tool_name_to_sdk: None,
+            cache_ttl: Some(PromptCacheTtl::OneHour),
+        };
+        let seed = build_seed_transcript(&messages, &options);
+        assert_eq!(seed.entries.len(), 3, "user, assistant call, tool result");
+        let rendered: Vec<serde_json::Value> = seed
+            .entries
+            .iter()
+            .map(SeedTranscriptEntry::to_value)
+            .collect();
+        assert!(
+            !serde_json::to_string(&rendered)
+                .expect("entries")
+                .contains("cache_control"),
+            "no senpi marker when the seeded history ends on tool results"
+        );
     }
 
     #[test]

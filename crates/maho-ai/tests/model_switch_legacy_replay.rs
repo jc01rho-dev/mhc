@@ -129,14 +129,20 @@ fn keeps_foreign_unsigned_steps_paired_without_teaching_an_action_or_inventing_e
         ConvertMessagesOptions::default(),
     ))
     .expect("contents serialize");
-    let wire_text = |index: usize| {
-        wire[index]["parts"][0]["text"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned()
-    };
-    assert!(wire_text(1).contains("toolu_live"));
-    assert!(wire_text(2).contains("file data"));
+    assert_eq!(
+        wire.as_array()
+            .expect("contents")
+            .iter()
+            .map(|turn| turn["role"].clone())
+            .collect::<Vec<_>>(),
+        vec![json!("user"), json!("model"), json!("user")]
+    );
+    assert_eq!(
+        wire[0]["parts"][1]["text"],
+        json!(
+            "[Tool Result: read (id: toolu_live)]\nInput: {\"path\":\"live.txt\"}\nOutput:\nfile data"
+        )
+    );
     let parts: Vec<Value> = wire
         .as_array()
         .expect("contents is an array")

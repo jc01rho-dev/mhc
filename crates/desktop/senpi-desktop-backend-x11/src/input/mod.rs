@@ -17,6 +17,7 @@ mod keys;
 mod send_event;
 mod server;
 mod settle;
+mod spare;
 mod synthetic_input;
 mod toolkit_filter;
 mod transitions;
@@ -39,6 +40,8 @@ mod release_tests;
 #[cfg(test)]
 mod settle_tests;
 #[cfg(test)]
+mod spare_tests;
+#[cfg(test)]
 mod table_tests;
 #[cfg(test)]
 mod tests;
@@ -51,14 +54,19 @@ use x11rb::protocol::xproto::Window;
 
 pub use connection::X11InputConnection;
 use held::{Held, Route};
-use keys::Stroke;
 pub use keys::{keysym_variants, Keymap};
+use keys::{Layout, Stroke, TextKey};
 pub use server::InputServer;
 use server::Spot;
+use spare::Binding;
+use synthetic_input::Acceptance;
+use toolkit_filter::Toolkit;
 
 pub struct X11Input<S = X11InputConnection> {
     server: S,
     held: Held,
+    /// Spare keycodes carrying a character of the text being typed.
+    bindings: Vec<Binding>,
     last_pointer_motion: Option<DesktopPoint>,
 }
 
@@ -75,6 +83,7 @@ impl<S: InputServer> X11Input<S> {
         Self {
             server,
             held: Held::default(),
+            bindings: Vec::new(),
             last_pointer_motion: None,
         }
     }
@@ -111,8 +120,8 @@ impl<S: InputServer> X11Input<S> {
     }
 
     /// # Errors
-    /// As [`Self::pointer`], plus `InvalidKey` for a character the keymap
-    /// cannot type (checked before any key is sent).
+    /// As [`Self::pointer`], plus `InvalidKey` for a character that
+    /// cannot be typed (checked before any key is sent).
     pub fn type_text(&mut self, target: &Target, text: &str, mode: DeliveryMode) -> CoreResult<()> {
         self.type_text_interruptible(target, text, mode, &|| Ok(()), &mut || {})
     }
@@ -125,19 +134,31 @@ impl<S: InputServer> X11Input<S> {
         check_stop: &dyn Fn() -> CoreResult<()>,
         delivered: &mut dyn FnMut(),
     ) -> CoreResult<()> {
-        let keymap = self.server.keymap()?;
-        let strokes = text
+        // A keycode an earlier text could not empty is spare again after this.
+        self.restore_keymap()?;
+        let layout = self.layout()?;
+        let keys = text
             .chars()
-            .map(|ch| keymap.strokes(KeyName::Char(ch)))
+            .map(|ch| layout.text_key(ch))
             .collect::<CoreResult<Vec<_>>>()?;
-        self.deliver_keys(target, mode, "text", |this, route| {
-            for chord in &strokes {
+        spare::check(&layout, &keys)?;
+        let state = layout.group_state();
+        let typed = self.deliver_keys(target, mode, "text", |this, route| {
+            for (index, key) in keys.iter().enumerate() {
                 check_stop()?;
-                this.chord(route, chord)?;
+                match key {
+                    TextKey::Mapped(strokes) => this.chord(route, strokes, state)?,
+                    TextKey::Missing(keysym) => {
+                        let code = this.bound_code(*keysym, &keys[index..])?;
+                        this.chord(route, &[Stroke { code, mask: 0 }], state)?;
+                    }
+                }
                 delivered();
             }
             Ok(())
-        })
+        });
+        // Also after a failure or a stop, whose error comes first.
+        typed.and(self.restore_keymap())
     }
 
     /// # Errors
@@ -148,13 +169,13 @@ impl<S: InputServer> X11Input<S> {
         keys: &[KeyName],
         mode: DeliveryMode,
     ) -> CoreResult<()> {
-        let keymap = self.server.keymap()?;
+        let layout = self.layout()?;
         let mut strokes = Vec::with_capacity(keys.len());
         for &key in keys {
-            strokes.extend(keymap.strokes(key)?);
+            strokes.extend(layout.chord_strokes(key)?);
         }
         self.deliver_keys(target, mode, "key", |this, route| {
-            this.chord(route, &strokes)
+            this.chord(route, &strokes, layout.group_state())
         })
     }
 
@@ -166,10 +187,11 @@ impl<S: InputServer> X11Input<S> {
     }
 
     /// Releases every key and button still held, through the route it went
-    /// down on; reports the first failure without stopping.
+    /// down on, then empties the spare keycodes still bound; reports the first
+    /// failure without stopping.
     ///
     /// # Errors
-    /// The first release that failed; the rest were still attempted.
+    /// The first request that failed; the rest were still attempted.
     pub fn release_all(&mut self) -> CoreResult<()> {
         let mut first_error = None;
         for key in self.held.keys() {
@@ -189,6 +211,9 @@ impl<S: InputServer> X11Input<S> {
             if let Err(error) = self.button(button, false, 0) {
                 first_error.get_or_insert(error);
             }
+        }
+        if let Err(error) = self.restore_keymap() {
+            first_error.get_or_insert(error);
         }
         if let Err(error) = self.server.flush() {
             first_error.get_or_insert(error);
@@ -269,15 +294,33 @@ impl<S: InputServer> X11Input<S> {
     }
 
     fn accepting(&self, window: Window, class: &[u8], id: &str, kind: &str) -> CoreResult<()> {
-        let acceptance = synthetic_input::acceptance(class, || self.server.client_process(window));
+        let acceptance = match toolkit_filter::GTK_PROPERTIES
+            .iter()
+            .find(|name| self.server.has_property(window, name))
+        {
+            Some(name) => Acceptance::Drops {
+                toolkit: Toolkit::Gtk,
+                evidence: format!("its window sets {name}"),
+            },
+            None => synthetic_input::acceptance(class, || self.server.client_process(window)),
+        };
         synthetic_input::refusal(id, kind, acceptance).map_or(Ok(()), Err)
     }
 
+    /// The keyboard as it is now: the user may switch layouts at any time.
+    fn layout(&self) -> CoreResult<Layout> {
+        Ok(Layout {
+            keymap: self.server.keymap()?,
+            group: self.server.active_group()?,
+            groups: self.server.group_count()?,
+            modifiers: self.server.modifier_map()?,
+        })
+    }
+
     /// Presses `strokes` in order and releases them in reverse; each event
-    /// carries the modifiers held before it. A failed press still releases
-    /// what went down.
-    fn chord(&mut self, route: Route, strokes: &[Stroke]) -> CoreResult<()> {
-        let mut state = 0;
+    /// carries `state` and the modifiers held before it. A failed press still
+    /// releases what went down.
+    fn chord(&mut self, route: Route, strokes: &[Stroke], mut state: u16) -> CoreResult<()> {
         let mut pressed = 0;
         let mut first_error = None;
         for &stroke in strokes {

@@ -191,7 +191,7 @@ fn uninstall_disables_then_removes_and_is_idempotent() {
     install_unit(&host, ManagedUnit::DeviceService, &launch());
     runner.clear();
     assert_eq!(
-        uninstall_unit(&host, ManagedUnit::DeviceService),
+        uninstall_unit(&host, ManagedUnit::DeviceService, &launch()),
         ColdWakeOutcome::Removed
     );
     assert_eq!(
@@ -204,7 +204,7 @@ fn uninstall_disables_then_removes_and_is_idempotent() {
     assert!(!unit_path(&host, ManagedUnit::DeviceService).exists());
     runner.clear();
     assert_eq!(
-        uninstall_unit(&host, ManagedUnit::DeviceService),
+        uninstall_unit(&host, ManagedUnit::DeviceService, &launch()),
         ColdWakeOutcome::Removed
     );
     assert!(runner.calls().is_empty());

@@ -488,3 +488,174 @@ fn isolation_settings_defaults_match_the_config_schema() {
     assert!(default.apply, "the schema default for apply is true");
     assert_eq!(default.merge, IsolationMergeMode::Patch);
 }
+
+// --- a clone that differs from its baseline is refused before the child starts (7a315da0934) -----
+
+struct DivergingRuntime {
+    inner: Arc<dyn IsolationRuntime>,
+    file: PathBuf,
+    committed: String,
+    uncommitted: String,
+    handles: Mutex<Vec<PathBuf>>,
+}
+
+impl IsolationRuntime for DivergingRuntime {
+    fn resolve_repo_root(&self, cwd: &Path) -> Option<PathBuf> {
+        self.inner.resolve_repo_root(cwd)
+    }
+    fn capture_baseline(&self, repo_root: &Path) -> Result<WorktreeBaseline, IsolationError> {
+        self.inner.capture_baseline(repo_root)
+    }
+    fn ensure(&self, input: &EnsureInput) -> Result<IsolationHandle, IsolationError> {
+        std::fs::write(&self.file, &self.committed).expect("committed content");
+        let result = self.inner.ensure(input);
+        std::fs::write(&self.file, &self.uncommitted).expect("uncommitted content");
+        if let Ok(handle) = &result {
+            self.handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(handle.base_dir.clone());
+        }
+        result
+    }
+    fn capture_delta(
+        &self,
+        merged_dir: &Path,
+        baseline: &WorktreeBaseline,
+    ) -> Result<DeltaPatchResult, IsolationError> {
+        self.inner.capture_delta(merged_dir, baseline)
+    }
+    fn merge(
+        &self,
+        options: IsolationMergeOptions,
+    ) -> Result<IsolationMergeResult, IsolationError> {
+        self.inner.merge(options)
+    }
+    fn cleanup(&self, handle: &IsolationHandle) -> Result<(), IsolationError> {
+        self.inner.cleanup(handle)
+    }
+    fn retain(
+        &self,
+        base_dir: &Path,
+        backend: BackendKind,
+        reason: &str,
+    ) -> Result<PathBuf, IsolationError> {
+        self.inner.retain(base_dir, backend, reason)
+    }
+    fn mark_saved(&self, base_dir: &Path) -> Result<(), IsolationError> {
+        self.inner.mark_saved(base_dir)
+    }
+    fn may_still_write(
+        &self,
+        base_dir: &Path,
+        probe: &dyn OwnerProbe,
+    ) -> Result<bool, IsolationError> {
+        self.inner.may_still_write(base_dir, probe)
+    }
+    fn reclaim(&self, base_dir: &Path, id: &str) -> Result<(), IsolationError> {
+        self.inner.reclaim(base_dir, id)
+    }
+    fn write_owner(&self, base_dir: &Path, id: &str, owner: &IsolationOwner) {
+        self.inner.write_owner(base_dir, id, owner)
+    }
+    fn sweep(
+        &self,
+        roots: &[PathBuf],
+        probe: Arc<dyn OwnerProbe>,
+        saved: std::collections::HashMap<PathBuf, String>,
+    ) -> Result<SweepResult, IsolationError> {
+        self.inner.sweep(roots, probe, saved)
+    }
+    fn sweep_roots(&self) -> Vec<PathBuf> {
+        self.inner.sweep_roots()
+    }
+}
+
+fn nested_git_repo(repo_root: &Path) -> PathBuf {
+    let dir = repo_root.join("lib");
+    std::fs::create_dir_all(&dir).expect("nested dir");
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init"]);
+    git(&["config", "user.email", "fixture@example.invalid"]);
+    git(&["config", "user.name", "Fixture"]);
+    git(&["config", "core.autocrlf", "false"]);
+    std::fs::write(dir.join("lib.txt"), "lib\n").expect("lib file");
+    git(&["add", "."]);
+    git(&["commit", "-m", "lib"]);
+    dir
+}
+
+fn refuse_diverging_clone(committed: &str, uncommitted: &str, nested: bool) {
+    let fixture = isolation_core::backends::git_fixture::repo();
+    let (path, where_segment) = if nested {
+        let dir = nested_git_repo(&fixture.repo_root);
+        (dir.join("lib.txt"), "lib")
+    } else {
+        (fixture.repo_root.join("tracked"), ".")
+    };
+    std::fs::write(&path, uncommitted).expect("uncommitted parent work");
+    let inner =
+        crate::isolation::create_isolation_runtime(&crate::isolation::IsolationRuntimeOptions {
+            home_dir: Some(fixture.home_dir.clone()),
+        });
+    let runtime = DivergingRuntime {
+        inner,
+        file: path.clone(),
+        committed: committed.to_string(),
+        uncommitted: uncommitted.to_string(),
+        handles: Mutex::default(),
+    };
+    let state_dir = tempfile::tempdir().expect("state dir");
+
+    let preparation = prepare_isolation(&PrepareIsolationInput {
+        runtime: &runtime,
+        cwd: &fixture.repo_root,
+        task_id: "st_00000001",
+        state_dir: state_dir.path(),
+        backend: Some(BackendKind::Rcopy),
+        mode: IsolationMergeMode::Patch,
+        apply: true,
+        host_pid: 1,
+    });
+
+    let IsolationPreparation::Refused { reason } = preparation else {
+        panic!("expected a refusal for a clone that differs from its baseline");
+    };
+    assert!(
+        reason.contains(crate::isolation::CLONE_BASELINE_MISMATCH),
+        "{reason}"
+    );
+    assert!(reason.contains(&format!("({where_segment})")), "{reason}");
+    let handles = runtime
+        .handles
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert_eq!(handles.len(), 1);
+    assert!(!handles[0].exists(), "the clone is removed");
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("parent work"),
+        uncommitted
+    );
+}
+
+#[test]
+fn prepare_refuses_a_root_clone_that_differs_from_its_baseline_and_keeps_the_parent_work() {
+    refuse_diverging_clone("base\n", "work\n", false);
+}
+
+#[test]
+fn prepare_refuses_a_nested_clone_that_differs_from_its_baseline_and_keeps_the_parent_work() {
+    refuse_diverging_clone("lib\n", "work\n", true);
+}

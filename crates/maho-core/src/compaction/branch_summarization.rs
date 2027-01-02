@@ -178,12 +178,19 @@ pub fn prepare_branch_entries(entries: &[Value], token_budget: i64) -> BranchPre
     let mut total_tokens: i64 = 0;
 
     // Refusal detection and built-in summaries' file history both span the entire branch, including
-    // entries outside the token budget: collect message-entry indexes in the same forward pass (#8917).
-    let mut message_entry_indices: Vec<usize> = Vec::new();
+    // entries outside the token budget: collect the branch's messages in the same forward pass (#8917).
+    let mut turn_messages: Vec<(usize, Value)> = Vec::new();
     for (index, entry) in entries.iter().enumerate() {
         let entry_type = entry.get("type").and_then(Value::as_str);
-        if entry_type == Some("message") {
-            message_entry_indices.push(index);
+        // A message entry keeps its message whole, tool results included, so the tool calls and results of a
+        // refused turn are seen; any other entry contributes the message it stands for (senpi#9847).
+        let turn_message = if entry_type == Some("message") {
+            entry.get("message").cloned()
+        } else {
+            get_message_from_entry(entry)
+        };
+        if let Some(message) = turn_message {
+            turn_messages.push((index, message));
         }
         if entry_type == Some("branch_summary")
             && !entry
@@ -206,29 +213,21 @@ pub fn prepare_branch_entries(entries: &[Value], token_budget: i64) -> BranchPre
     }
 
     // A policy-refused turn is never summarized: the summary would replay what was refused (senpi#7989).
-    let refused_entry_indices: HashSet<usize> = {
-        let refused_messages: Vec<Value> = message_entry_indices
-            .iter()
-            .map(|&index| {
-                entries[index]
-                    .get("message")
-                    .cloned()
-                    .unwrap_or(Value::Null)
-            })
-            .collect();
-        refused_turn_indexes(&refused_messages)
-            .into_iter()
-            .filter_map(|message_index| message_entry_indices.get(message_index).copied())
-            .collect()
-    };
+    let refused_messages: Vec<&Value> = turn_messages.iter().map(|(_, message)| message).collect();
+    let refused_entry_indices: HashSet<usize> = refused_turn_indexes(&refused_messages)
+        .into_iter()
+        .filter_map(|message_index| {
+            turn_messages
+                .get(message_index)
+                .map(|(entry_index, _)| *entry_index)
+        })
+        .collect();
 
     // Walk newest to oldest and append, then reverse once: inserting at the front was quadratic in the
     // branch length (senpi#8917).
     for index in (0..entries.len()).rev() {
         let entry = &entries[index];
-        if entry.get("type").and_then(Value::as_str) == Some("message")
-            && refused_entry_indices.contains(&index)
-        {
+        if refused_entry_indices.contains(&index) {
             continue;
         }
         let Some(message) = get_message_from_entry(entry) else {
@@ -411,6 +410,26 @@ mod tests {
             .map(|index| if index < 511 { index } else { index + 1 })
             .collect();
         assert_eq!(timestamps, expected);
+    }
+
+    // senpi#9847: a wake after an answered turn opens its own turn, so a refusal that ends it drops the wake and the
+    // refusal from the summary, not the task before them.
+    #[test]
+    fn a_refused_wake_is_left_out_of_the_summary_not_the_turn_before_it() {
+        let timestamp = "2026-01-01T00:00:00.000Z";
+        let entries = vec![
+            json!({"id":"u1","parentId":null,"timestamp":timestamp,"type":"message","message":{"role":"user","content":"task","timestamp":0}}),
+            json!({"id":"a1","parentId":"u1","timestamp":timestamp,"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"done"}],"stopReason":"stop","timestamp":1}}),
+            json!({"id":"w1","parentId":"a1","timestamp":timestamp,"type":"custom_message","customType":"job","content":"job finished","display":true}),
+            json!({"id":"r1","parentId":"w1","timestamp":timestamp,"type":"message","message":{"role":"assistant","content":[],"stopReason":"error","stopDetails":{"type":"refusal"},"timestamp":3}}),
+        ];
+        let result = prepare_branch_entries(&entries, 0);
+        let roles: Vec<&str> = result
+            .messages
+            .iter()
+            .filter_map(|message| message.get("role").and_then(Value::as_str))
+            .collect();
+        assert_eq!(roles, ["user", "assistant"]);
     }
 
     fn message_entry(id: &str, parent: Option<&str>, message: Value) -> Value {

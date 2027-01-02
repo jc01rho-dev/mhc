@@ -7,13 +7,15 @@
 //! `Global` stop path).
 //!
 //! The class matrix ([`delivery`]), the key vocabulary ([`input::keys`]),
-//! and the stop-chord mapping ([`stop_path::chord`]) are pure and compile on
-//! every host so their tests run everywhere; everything else is Windows-only.
+//! the lock-screen mapping ([`session_lock`]), and the stop-chord mapping
+//! ([`stop_path::chord`]) are pure and compile on every host so their tests
+//! run everywhere; everything else is Windows-only.
 
 pub mod delivery;
 pub mod input;
 #[cfg(any(test, target_os = "windows"))]
 mod menus;
+pub mod session_lock;
 pub mod stop_path;
 
 #[cfg(target_os = "windows")]

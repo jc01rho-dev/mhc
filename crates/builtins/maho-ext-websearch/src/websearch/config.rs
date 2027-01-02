@@ -91,6 +91,7 @@ fn provider(value: &str) -> Option<SearchProvider> {
         "public" => SearchProvider::Public,
         "synthetic" => SearchProvider::Synthetic,
         "tinyfish" => SearchProvider::Tinyfish,
+        "searchapi" => SearchProvider::Searchapi,
         _ => return None,
     })
 }
@@ -518,6 +519,18 @@ mod tests {
         assert_eq!(config.providers[0].config.max_results, None);
         assert_eq!(config.providers[0].config.timeout_ms, Some(0.));
         assert!(validate_websearch_config(&config).is_err());
+    }
+    #[test]
+    fn parses_the_searchapi_provider_and_rejects_unknown_names() {
+        assert_eq!(provider("searchapi"), Some(SearchProvider::Searchapi));
+        assert_eq!(provider("unknown-provider"), None);
+        let config = config_from_object(&json!({"provider":"searchapi","apiKey":"sa-test"}))
+            .expect("searchapi config");
+        assert_eq!(
+            config.providers[0].config.provider,
+            SearchProvider::Searchapi
+        );
+        assert!(config_from_object(&json!({"provider":"unknown-provider"})).is_none());
     }
     #[test]
     fn invalid_entries_are_filtered_before_validation() {

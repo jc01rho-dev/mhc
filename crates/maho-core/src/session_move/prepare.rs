@@ -1,6 +1,6 @@
 use super::{
     bundle::RepositoryIdentity,
-    landing_occupied::{LandingFile, MoveTargetOccupiedError, landing_file},
+    landing_occupied::{LandingFile, MoveTargetOccupiedError, landing_file, refuse_second_session},
     move_ledger::{MoveLedger, MoveRecord},
     repository_check::{MoveRefusedError, is_checkout_of_repository},
 };
@@ -12,6 +12,9 @@ pub struct PrepareLanding<'a> {
     pub session_id: &'a str,
     pub session_file_name: &'a str,
     pub session_dir: &'a Path,
+    /// The folder of all projects' session folders, looked through for a session that has the id already
+    /// (senpi#10114 `refuseSecondSession`).
+    pub sessions_root: Option<&'a Path>,
 }
 
 pub struct PrepareMoveOptions<'a> {
@@ -38,6 +41,13 @@ pub async fn prepare_move(options: PrepareMoveOptions<'_>) -> Result<MoveRecord,
         if landing_file(&target, landing.session_id).await? == LandingFile::Occupied {
             return Err(MoveTargetOccupiedError::new(target.display()).to_string());
         }
+        refuse_second_session(
+            &target,
+            landing.session_id,
+            landing.session_dir,
+            landing.sessions_root,
+        )
+        .await?;
     }
     options
         .ledger

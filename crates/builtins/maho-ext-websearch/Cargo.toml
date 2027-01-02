@@ -17,6 +17,7 @@ maho-ai = { path = "../../maho-ai" }
 maho-core = { path = "../../maho-core" }
 maho-ext-anthropic-web-search = { path = "../maho-ext-anthropic-web-search" }
 maho-ext-openai-web-search = { path = "../maho-ext-openai-web-search" }
+maho-ext-webfetch = { path = "../maho-ext-webfetch" }
 maho-tools = { path = "../../maho-tools" }
 maho-tui = { path = "../../maho-tui" }
 maho-interactive = { path = "../../maho-interactive" }

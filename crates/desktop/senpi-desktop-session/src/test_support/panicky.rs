@@ -43,6 +43,17 @@ impl Watches {
     }
 }
 
+/// Counts `prepare_input` calls: each stands for a consent dialog the user
+/// just answered.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Consents(Arc<AtomicUsize>);
+
+impl Consents {
+    pub(crate) fn count(&self) -> usize {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
 /// One edit to every `windows()` reply once a pointer call has run: a
 /// window that closes or resizes after input was sent. Clones share the slot.
 #[derive(Debug, Clone, Default)]
@@ -73,6 +84,7 @@ pub(crate) struct PanickyFake {
     pub(crate) awake: super::AwakeHolds,
     pub(crate) screen: super::FakeScreen,
     pub(crate) watches: Watches,
+    pub(crate) consents: Consents,
 }
 
 impl Backend for PanickyFake {
@@ -115,6 +127,10 @@ impl Backend for PanickyFake {
         exclude_window_titles: &[String],
     ) -> CoreResult<(RgbaImage, FrameGeometry)> {
         self.inner.capture(target, caps, exclude_window_titles)
+    }
+    fn prepare_input(&mut self, target: &Target) -> CoreResult<()> {
+        self.consents.0.fetch_add(1, Ordering::SeqCst);
+        self.inner.prepare_input(target)
     }
     fn pointer(
         &mut self,

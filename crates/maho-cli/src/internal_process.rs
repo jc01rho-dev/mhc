@@ -48,7 +48,22 @@ pub fn encode_control_line(message: &serde_json::Value) -> Result<String, String
 }
 pub fn normalize_agent_dir_lane(env: &mut std::collections::BTreeMap<String, String>) {
     if env.contains_key("PI_CODING_AGENT_DIR") {
-        env.retain(|key, _| key == "PI_CODING_AGENT_DIR" || !key.ends_with("_CODING_AGENT_DIR"));
+        env.retain(|key, _| {
+            key == "PI_CODING_AGENT_DIR" || !is_agent_dir_lane_suffix(key, cfg!(windows))
+        });
+    }
+}
+
+/// Whether `name` ends with the `_CODING_AGENT_DIR` suffix of a folder lane variable; Windows matches an
+/// environment name ASCII case-insensitively, so a lowercase suffix is that lane too.
+fn is_agent_dir_lane_suffix(name: &str, windows: bool) -> bool {
+    const SUFFIX: &str = "_CODING_AGENT_DIR";
+    if windows {
+        name.len()
+            .checked_sub(SUFFIX.len())
+            .is_some_and(|at| name.as_bytes()[at..].eq_ignore_ascii_case(SUFFIX.as_bytes()))
+    } else {
+        name.ends_with(SUFFIX)
     }
 }
 pub fn consume_internal_process_role(
@@ -66,10 +81,8 @@ pub fn get_internal_process_role() -> Result<Option<InternalProcessRole>, String
 /// descendants do not inherit it. An invalid role is an error and stays set, as upstream throws before the delete.
 /// Removing a variable is only sound while the process is single-threaded (see `maho_process_env`).
 pub fn consume_process_internal_role() -> Result<Option<InternalProcessRole>, String> {
-    let current: std::collections::HashMap<String, String> = maho_support::env_vars().collect();
-    let mut env: std::collections::BTreeMap<String, String> = current.clone().into_iter().collect();
-    let role = consume_internal_process_role(&mut env)?;
-    maho_process_env::apply(&current, &env.into_iter().collect());
+    let role = get_internal_process_role()?;
+    maho_process_env::remove([INTERNAL_PROCESS_ENV]);
     Ok(role)
 }
 /// senpi `terminateInternalProcess`: force the child to exit (SIGKILL on Unix) and wait until it can no longer take ownership.
@@ -98,11 +111,16 @@ pub fn spawn_internal_process(
         }
         .to_owned(),
     );
+    // The folder variables that `normalize_agent_dir_lane` drops from the text environment.
+    let one_agent_dir = env.contains_key("PI_CODING_AGENT_DIR");
     let mut command = tokio::process::Command::new(std::env::current_exe()?);
     command
         .args(args)
         .current_dir(cwd)
         .env_clear()
+        .envs(maho_support::non_utf8_env(|name| {
+            !(one_agent_dir && is_agent_dir_lane_suffix(name, cfg!(windows)))
+        }))
         .envs(env)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -112,4 +130,25 @@ pub fn spawn_internal_process(
     #[cfg(windows)]
     command.creation_flags(0x00000008 | 0x00000200 | 0x08000000);
     command.spawn()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_lane_suffix_is_matched_without_case_on_windows_only() {
+        for name in [
+            "OMO_CODING_AGENT_DIR",
+            "omo_coding_agent_dir",
+            "Omo_Coding_Agent_Dir",
+        ] {
+            assert!(is_agent_dir_lane_suffix(name, true), "{name} on Windows");
+        }
+        assert!(is_agent_dir_lane_suffix("OMO_CODING_AGENT_DIR", false));
+        assert!(!is_agent_dir_lane_suffix("omo_coding_agent_dir", false));
+        assert!(!is_agent_dir_lane_suffix("CODING_AGENT_DIR", true));
+        assert!(!is_agent_dir_lane_suffix("PI_CODING_AGENT_DIRS", true));
+        assert!(!is_agent_dir_lane_suffix("í", true));
+    }
 }

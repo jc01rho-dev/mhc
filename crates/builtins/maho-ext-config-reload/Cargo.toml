@@ -34,3 +34,8 @@ workspace = true
 [[test]]
 name = "integration"
 path = "tests/main.rs"
+
+# Its own binary: `leave_watches_to_process_exit` is a process-wide state that no other test may see.
+[[test]]
+name = "watch_exit"
+path = "tests/watch_exit.rs"

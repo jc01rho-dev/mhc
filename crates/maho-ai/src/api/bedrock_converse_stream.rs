@@ -23,8 +23,8 @@ use crate::api::transform_messages::{TransformMessagesOptions, transform_message
 use crate::models::calculate_cost;
 use crate::types::{
     AssistantMessage, AssistantMessageEvent, CacheRetention, ContentBlock, Context, DoneReason,
-    ErrorReason, Model, ProviderEnv, SimpleStreamOptions, StopReason, StreamOptions, TextContent,
-    ThinkingBudgets, ThinkingContent, ThinkingLevel, Tool, ToolCall,
+    ErrorReason, Message, Model, ProviderEnv, SimpleStreamOptions, StopReason, StreamOptions,
+    TextContent, ThinkingBudgets, ThinkingContent, ThinkingLevel, Tool, ToolCall,
 };
 use crate::utils::diagnostics::{
     AssistantMessageDiagnostic, append_assistant_message_diagnostic, now_ms,
@@ -796,13 +796,35 @@ fn is_gov_cloud_bedrock_target(model: &Model, options: &StreamOptions) -> bool {
     model_id.starts_with("us-gov.") || model_id.starts_with("arn:aws-us-gov:")
 }
 
+/// The thinking display mode the request carries for Claude models. GovCloud Bedrock currently rejects the Claude
+/// thinking.display field, so it stays unset there until the GovCloud Converse schema catches up.
+fn bedrock_thinking_display(model: &Model, options: &StreamOptions) -> Option<String> {
+    if is_gov_cloud_bedrock_target(model, options) {
+        return None;
+    }
+    Some(option_str(options, "thinkingDisplay").unwrap_or_else(|| "summarized".to_owned()))
+}
+
+#[cfg(test)]
 fn build_additional_model_request_fields(model: &Model, options: &StreamOptions) -> Option<Value> {
+    build_additional_model_request_fields_with(model, options, false, false)
+}
+
+fn build_additional_model_request_fields_with(
+    model: &Model,
+    options: &StreamOptions,
+    suppress_reasoning: bool,
+    binds_thinking: bool,
+) -> Option<Value> {
     if !model.reasoning {
         return None;
     }
 
-    let reasoning =
-        option_str(options, "reasoning").and_then(|level| thinking_level_from_str(&level));
+    let reasoning = if suppress_reasoning {
+        None
+    } else {
+        option_str(options, "reasoning").and_then(|level| thinking_level_from_str(&level))
+    };
 
     if reasoning.is_none() {
         if !is_anthropic_claude_model(model) || !supports_adaptive_thinking(model) {
@@ -819,11 +841,7 @@ fn build_additional_model_request_fields(model: &Model, options: &StreamOptions)
         return None;
     }
 
-    let display = if is_gov_cloud_bedrock_target(model, options) {
-        None
-    } else {
-        Some(option_str(options, "thinkingDisplay").unwrap_or_else(|| "summarized".to_owned()))
-    };
+    let display = bedrock_thinking_display(model, options);
 
     let reasoning = reasoning.expect("reasoning present");
     let mut result = if supports_adaptive_thinking(model) {
@@ -876,8 +894,60 @@ fn build_additional_model_request_fields(model: &Model, options: &StreamOptions)
             json!(["interleaved-thinking-2025-05-14"]),
         );
     }
+    // The request replays signed thinking: ask Claude to drop a block bound to another conversation (senpi#9829).
+    if binds_thinking && let Some(object) = result.as_object_mut() {
+        crate::api::anthropic_thinking_binding::bind_replayed_thinking(object);
+        let beta = object
+            .entry("anthropic_beta".to_owned())
+            .or_insert_with(|| json!([]));
+        if let Some(list) = beta.as_array_mut() {
+            list.push(json!(
+                crate::api::anthropic_thinking_binding::THINKING_BINDING_CONTROLS_BETA
+            ));
+        }
+    }
 
     Some(result)
+}
+
+/// Whether the converted Bedrock messages replay reasoning the provider can bind to this request.
+fn replays_reasoning_content(messages: &[Value]) -> bool {
+    messages.iter().any(|message| {
+        message
+            .get("content")
+            .and_then(Value::as_array)
+            .is_some_and(|blocks| {
+                blocks
+                    .iter()
+                    .any(|block| block.get("reasoningContent").is_some())
+            })
+    })
+}
+
+/// Budget-based Claude refuses a tool turn whose assistant message does not open with thinking,
+/// so an active tool turn that lost its leading thinking must go without reasoning too.
+fn active_tool_turn_needs_thinking_suppressed(messages: &[Message]) -> bool {
+    let turn_start = messages
+        .iter()
+        .rposition(|message| matches!(message, Message::User(_)))
+        .map_or(0, |index| index + 1);
+    let turn = &messages[turn_start..];
+    if !turn
+        .iter()
+        .any(|message| matches!(message, Message::ToolResult(_)))
+    {
+        return false;
+    }
+    turn.iter().any(|message| match message {
+        Message::Assistant(assistant) => {
+            assistant
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::ToolCall(_)))
+                && !matches!(assistant.content.first(), Some(ContentBlock::Thinking(_)))
+        }
+        _ => false,
+    })
 }
 
 fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
@@ -1144,6 +1214,7 @@ async fn run_stream(
     let mut output = create_output(&model);
     let mut blocks = Vec::new();
     let outcome = drive(&model, &context, &options, &mut output, &mut blocks, &sink).await;
+    let sent_summarized_thinking = outcome.as_ref().is_ok_and(|sent| *sent);
     for (meta, block) in blocks.iter_mut().zip(&mut output.content) {
         finalize_streaming_block(meta, block);
     }
@@ -1173,6 +1244,20 @@ async fn run_stream(
             error: output,
         });
     } else {
+        // senpi#3399: Claude on Bedrock never reports a reasoning token count, and a request sent
+        // with `thinking.display: "summarized"` streams a summary, not the billed reasoning
+        // itself. Mark usage so the timing window starts at the response start. The stamp follows
+        // the `additionalModelRequestFields` actually sent (the Anthropic adapter's rule): a turn
+        // whose reasoning is off or suppressed, an omitted display, a GovCloud request that carries
+        // no display field and a non-Anthropic model streaming raw reasoning never earn it.
+        if sent_summarized_thinking
+            && is_anthropic_claude_model(&model)
+            && output.content.iter().any(|block| {
+                matches!(block, ContentBlock::Thinking(thinking) if thinking.redacted != Some(true))
+            })
+        {
+            output.usage.reasoning_summarized = Some(true);
+        }
         sink.push(AssistantMessageEvent::Done {
             reason: match output.stop_reason {
                 StopReason::Length => DoneReason::Length,
@@ -1185,6 +1270,7 @@ async fn run_stream(
     }
 }
 
+/// Returns whether the payload the provider accepted asked for `thinking.display: "summarized"`.
 async fn drive(
     model: &Model,
     context: &Context,
@@ -1192,7 +1278,7 @@ async fn drive(
     output: &mut AssistantMessage,
     blocks: &mut Vec<BlockMeta>,
     sink: &AssistantMessageEventStream,
-) -> Result<(), BedrockFailure> {
+) -> Result<bool, BedrockFailure> {
     let resolved_context = crate::types::transcript::resolve_provider_context(context, false);
     let context = &resolved_context;
     let env = options.request.env.as_ref();
@@ -1280,21 +1366,16 @@ async fn drive(
         }
     });
 
-    let messages = convert_messages(
-        context,
-        model,
-        cache_retention,
-        option_str(options, "reasoning").is_some(),
-        env,
-    )
-    .map_err(|message| BedrockFailure {
-        message,
-        code: None,
-        status: None,
-        request_id: None,
-    })?;
     let mut disable_preferred_strict_tools =
         have_strict_tools_been_rejected(options.session_id.as_deref());
+    let mut thinking_recovery =
+        crate::api::anthropic_thinking_binding::ThinkingBindingRecovery::new(
+            options.session_id.as_deref().map(|session| {
+                let base_url = &model.base_url;
+                let model_id = &model.id;
+                format!("{session}\0{base_url}\0{model_id}")
+            }),
+        );
 
     let mut inference_config = Map::new();
     if let Some(max_tokens) = inference_max_tokens {
@@ -1306,7 +1387,6 @@ async fn drive(
 
     let mut command_input = Map::new();
     command_input.insert("modelId".into(), Value::from(model.id.clone()));
-    command_input.insert("messages".into(), Value::Array(messages.clone()));
     if let Some(system) = build_system_prompt(
         context.system_prompt.as_deref(),
         model,
@@ -1316,9 +1396,6 @@ async fn drive(
         command_input.insert("system".into(), Value::Array(system));
     }
     command_input.insert("inferenceConfig".into(), Value::Object(inference_config));
-    if let Some(fields) = build_additional_model_request_fields(model, options) {
-        command_input.insert("additionalModelRequestFields".into(), fields);
-    }
     if let Some(metadata) = options.extra.get("requestMetadata")
         && !metadata.is_null()
     {
@@ -1327,6 +1404,34 @@ async fn drive(
 
     let mut sent_preferred_strict_tools;
     let response = loop {
+        let (replay, removed_thinking) = thinking_recovery.strip(context);
+        // Budget-based Claude refuses an active tool turn whose assistant message does not open
+        // with thinking, so a turn that lost its leading thinking goes without reasoning too.
+        let suppress_reasoning = removed_thinking
+            && !supports_adaptive_thinking(model)
+            && active_tool_turn_needs_thinking_suppressed(&replay.messages);
+        let reasoning_requested = model.reasoning
+            && option_str(options, "reasoning")
+                .and_then(|level| thinking_level_from_str(&level))
+                .is_some();
+        let messages = convert_messages(
+            &replay,
+            model,
+            cache_retention,
+            reasoning_requested && !suppress_reasoning,
+            env,
+        )
+        .map_err(|message| BedrockFailure {
+            message,
+            code: None,
+            status: None,
+            request_id: None,
+        })?;
+        let binds_thinking = thinking_recovery.binding_allowed()
+            && is_anthropic_claude_model(model)
+            && reasoning_requested
+            && !suppress_reasoning
+            && replays_reasoning_content(&messages);
         let (tool_config, has_preferred_strict_tools) = convert_tool_config(
             context.tools.as_deref(),
             options.extra.get("toolChoice"),
@@ -1340,6 +1445,15 @@ async fn drive(
             request_id: None,
         })?;
         let mut command_input = command_input.clone();
+        command_input.insert("messages".into(), Value::Array(messages));
+        if let Some(fields) = build_additional_model_request_fields_with(
+            model,
+            options,
+            suppress_reasoning,
+            binds_thinking,
+        ) {
+            command_input.insert("additionalModelRequestFields".into(), fields);
+        }
         if let Some(tool_config) = tool_config {
             command_input.insert("toolConfig".into(), tool_config);
         }
@@ -1360,6 +1474,12 @@ async fn drive(
         {
             command_input = next;
         }
+        let sent_summarized_thinking = command_input
+            .get("additionalModelRequestFields")
+            .and_then(|fields| fields.get("thinking"))
+            .and_then(|thinking| thinking.get("display"))
+            .and_then(Value::as_str)
+            == Some("summarized");
 
         let payload = command_input.to_string().into_bytes();
         let mut headers = reqwest::header::HeaderMap::new();
@@ -1472,8 +1592,66 @@ async fn drive(
             .map_err(failure_from)?;
 
         if !response.status().is_success() {
+            let error_type = response
+                .headers()
+                .get("x-amzn-errortype")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
             let body = response.text().await.unwrap_or_default();
             let message = format_body_failure(status, &body);
+            let validation_refusal = status == 400
+                && (error_type.as_deref().is_some_and(|kind| {
+                    kind.split(':')
+                        .next()
+                        .and_then(|head| head.rsplit('#').next())
+                        == Some("ValidationException")
+                }) || body.contains("ValidationException"));
+            // senpi#9829: rebuild once without the signed thinking that Claude bound to another conversation.
+            if validation_refusal
+                && crate::api::anthropic_thinking_binding::is_thinking_binding_mismatch_text(
+                    &message,
+                )
+            {
+                let removed = thinking_recovery.reject_replayed_thinking(&context.messages);
+                if removed == 0 {
+                    return Err(BedrockFailure {
+                        message: crate::api::anthropic_thinking_binding::thinking_binding_unrecoverable_message(
+                            &message,
+                        ),
+                        code: None,
+                        status: Some(status),
+                        request_id: request_id.clone(),
+                    });
+                }
+                let mut details = Map::new();
+                details.insert("removedThinkingBlocks".into(), Value::from(removed as u64));
+                details.insert(
+                    "message".into(),
+                    Value::from(
+                        "Retried without earlier reasoning the provider bound to a different conversation.",
+                    ),
+                );
+                append_assistant_message_diagnostic(
+                    &mut output.diagnostics,
+                    AssistantMessageDiagnostic {
+                        kind: crate::api::anthropic_thinking_binding::THINKING_BINDING_RECOVERY_DIAGNOSTIC
+                            .into(),
+                        timestamp: now_ms(),
+                        error: None,
+                        details: Some(details),
+                    },
+                );
+                continue;
+            }
+            if binds_thinking
+                && validation_refusal
+                && crate::api::anthropic_thinking_binding::is_thinking_binding_control_refused_text(
+                    &message,
+                )
+            {
+                thinking_recovery.refuse_binding();
+                continue;
+            }
             if !disable_preferred_strict_tools
                 && sent_preferred_strict_tools
                 && status == 400
@@ -1495,9 +1673,9 @@ async fn drive(
             });
         }
 
-        break (response, request_id);
+        break (response, request_id, sent_summarized_thinking);
     };
-    let (response, request_id) = response;
+    let (response, request_id, sent_summarized_thinking) = response;
     let status = response.status().as_u16();
     let mut buffer: Vec<u8> = Vec::new();
     let mut stream = response.bytes_stream();
@@ -1548,7 +1726,7 @@ async fn drive(
         ));
     }
 
-    Ok(())
+    Ok(sent_summarized_thinking)
 }
 
 fn failure_from(message: String) -> BedrockFailure {
@@ -2614,6 +2792,201 @@ mod tests {
             thinking.thinking_signature.as_deref(),
             Some(encoded.as_str())
         );
+    }
+
+    fn summarized_reasoning_events(redacted: bool) -> Vec<u8> {
+        use crate::utils::capture_test_server::aws_event_frame;
+
+        let mut body = aws_event_frame("messageStart", &json!({"role":"assistant"}));
+        if redacted {
+            let encoded = base64_encode(&[9u8, 8, 7]);
+            body.extend(aws_event_frame(
+                "contentBlockDelta",
+                &json!({"contentBlockIndex":0,"delta":{"reasoningContent":{"redactedContent":encoded}}}),
+            ));
+        } else {
+            body.extend(aws_event_frame(
+                "contentBlockDelta",
+                &json!({"contentBlockIndex":0,"delta":{"reasoningContent":{"text":"condensed plan"}}}),
+            ));
+            body.extend(aws_event_frame(
+                "contentBlockDelta",
+                &json!({"contentBlockIndex":0,"delta":{"reasoningContent":{"signature":"sig"}}}),
+            ));
+        }
+        body.extend(aws_event_frame(
+            "contentBlockStop",
+            &json!({"contentBlockIndex":0}),
+        ));
+        body.extend(aws_event_frame(
+            "contentBlockDelta",
+            &json!({"contentBlockIndex":1,"delta":{"text":"done"}}),
+        ));
+        body.extend(aws_event_frame(
+            "contentBlockStop",
+            &json!({"contentBlockIndex":1}),
+        ));
+        body.extend(aws_event_frame(
+            "messageStop",
+            &json!({"stopReason":"end_turn"}),
+        ));
+        body.extend(aws_event_frame(
+            "metadata",
+            &json!({"usage":{"inputTokens":1,"outputTokens":3400,"totalTokens":3401},"metrics":{"latencyMs":1}}),
+        ));
+        body
+    }
+
+    /// Streams one summarized-reasoning reply and also returns the request body the adapter sent.
+    async fn run_summarized_stream(
+        id: &str,
+        name: &str,
+        reasoning: Option<&str>,
+        thinking_display: Option<&str>,
+        redacted: bool,
+    ) -> (AssistantMessage, Option<Value>) {
+        use crate::utils::capture_test_server::{FixtureServer, fixture_context};
+        use std::sync::{Arc, Mutex};
+
+        let server = FixtureServer::start(
+            "application/vnd.amazon.eventstream",
+            summarized_reasoning_events(redacted),
+        )
+        .await;
+        let mut model = bedrock_model(id);
+        model.name = name.to_owned();
+        model.reasoning = true;
+        model.base_url = server.origin.clone();
+        let mut options = StreamOptions::default();
+        options.request.api_key = Some("fixture".into());
+        if let Some(reasoning) = reasoning {
+            options.extra.insert("reasoning".into(), json!(reasoning));
+        }
+        if let Some(display) = thinking_display {
+            options
+                .extra
+                .insert("thinkingDisplay".into(), json!(display));
+        }
+        let sent: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+        let sink = Arc::clone(&sent);
+        options.request.on_payload = Some(Arc::new(move |payload, _, _| {
+            *sink.lock().expect("payload slot") = Some(payload.clone());
+            None
+        }));
+        let events = stream(&model, &fixture_context(), Some(options));
+        let output = tokio::time::timeout(std::time::Duration::from_secs(5), events.result())
+            .await
+            .expect("terminal event")
+            .expect("assistant message");
+        let sent = sent.lock().expect("payload slot").clone();
+        (output, sent)
+    }
+
+    fn sent_thinking_display(body: &Option<Value>) -> Option<&str> {
+        body.as_ref()?
+            .pointer("/additionalModelRequestFields/thinking/display")?
+            .as_str()
+    }
+
+    #[tokio::test]
+    async fn summarized_reasoning_stamps_the_marker_only_for_claude() {
+        for (id, name, marked) in [
+            ("anthropic.claude-opus-4-8-v1", "Claude Opus", true),
+            ("global.openai.gpt-5.6-terra", "GPT-5.6 Terra", false),
+        ] {
+            let (output, sent) = run_summarized_stream(id, name, Some("high"), None, false).await;
+            assert_ne!(output.stop_reason, StopReason::Error, "{id}");
+            assert_eq!(output.usage.reasoning, None, "{id}");
+            assert_eq!(sent_thinking_display(&sent), marked.then_some("summarized"));
+            assert_eq!(
+                output.usage.reasoning_summarized,
+                marked.then_some(true),
+                "{id}"
+            );
+        }
+    }
+
+    /// The marker follows the `thinking.display` the request really carried: an omitted display, a
+    /// turn that sent no reasoning at all and a GovCloud request without the display field never
+    /// earn it even though the reply streams a thinking block.
+    #[tokio::test]
+    async fn summarized_reasoning_marker_follows_the_sent_thinking_display() {
+        for (id, name, reasoning, display, sent_display, marked) in [
+            (
+                "anthropic.claude-opus-4-8-v1",
+                "Claude Opus",
+                Some("high"),
+                None,
+                Some("summarized"),
+                Some(true),
+            ),
+            (
+                "anthropic.claude-opus-4-8-v1",
+                "Claude Opus",
+                Some("high"),
+                Some("omitted"),
+                Some("omitted"),
+                None,
+            ),
+            (
+                "anthropic.claude-opus-4-8-v1",
+                "Claude Opus",
+                None,
+                None,
+                None,
+                None,
+            ),
+            (
+                "us-gov.anthropic.claude-opus-4-8-v1",
+                "Claude Opus",
+                Some("high"),
+                None,
+                None,
+                None,
+            ),
+        ] {
+            let (output, sent) = run_summarized_stream(id, name, reasoning, display, false).await;
+            assert_ne!(
+                output.stop_reason,
+                StopReason::Error,
+                "{id} {reasoning:?} {display:?}"
+            );
+            assert_eq!(
+                sent_thinking_display(&sent),
+                sent_display,
+                "{id} {reasoning:?} {display:?}"
+            );
+            assert!(
+                output.content.iter().any(|block| matches!(
+                    block,
+                    ContentBlock::Thinking(thinking) if thinking.redacted != Some(true)
+                )),
+                "{id} {reasoning:?} {display:?}"
+            );
+            assert_eq!(
+                output.usage.reasoning_summarized, marked,
+                "{id} {reasoning:?} {display:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn summarized_reasoning_marker_skips_redacted_thinking() {
+        let (output, sent) = run_summarized_stream(
+            "anthropic.claude-opus-4-8-v1",
+            "Claude Opus",
+            Some("high"),
+            None,
+            true,
+        )
+        .await;
+        assert_ne!(output.stop_reason, StopReason::Error);
+        assert_eq!(sent_thinking_display(&sent), Some("summarized"));
+        assert!(output.content.iter().any(|block| matches!(
+            block,
+            ContentBlock::Thinking(thinking) if thinking.redacted == Some(true)
+        )));
+        assert_eq!(output.usage.reasoning_summarized, None);
     }
 
     #[tokio::test]

@@ -318,6 +318,56 @@ pub fn send_completion_notice(
         );
 }
 
+/// senpi#9454: an aborted foreground command whose programs may still be running tells the next
+/// turn, because the turn that was stopped has already answered.
+pub fn notice_aborted_programs(
+    details: Option<&serde_json::Map<String, Value>>,
+    delivery_active: bool,
+    sender: &Arc<ExtensionApi>,
+) {
+    if !delivery_active {
+        return;
+    }
+    let Some(details) = details else {
+        return;
+    };
+    let Some(id) = details.get("bash_id").and_then(Value::as_str) else {
+        return;
+    };
+    let Some(warning) = details
+        .get("aborted_programs_may_remain")
+        .and_then(Value::as_str)
+    else {
+        return;
+    };
+    send_next_turn_notice(
+        format!(
+            "<system-reminder>The bash command in terminal session {id} was aborted. {warning}</system-reminder>"
+        ),
+        sender,
+    );
+}
+
+/// senpi#9454: an aborted foreground command whose programs may still be running tells the next turn.
+pub fn send_next_turn_notice(content: String, sender: &Arc<ExtensionApi>) {
+    use maho_ext_api::types::{CustomMessage, DeliverAs, SendMessageOptions};
+    let sent = sender.send_message_with_receipt(
+        CustomMessage {
+            custom_type: crate::notify::TERMINAL_NOTIFICATION_CUSTOM_TYPE.to_owned(),
+            content: vec![ToolContent::text(content)],
+            display: false,
+            details: None,
+        },
+        SendMessageOptions {
+            trigger_turn: false,
+            deliver_as: Some(DeliverAs::NextTurn),
+        },
+    );
+    if let Err(error) = sent {
+        maho_ext_api::diagnostic(&format!("terminal notification failed: {error}"));
+    }
+}
+
 pub fn monitor_state_payload(snapshot: &[MonitorSnapshotEntry]) -> Value {
     let monitors=snapshot.iter().map(|entry| {
         let mut value=json!({"id":entry.id,"description":entry.description,"paused":entry.paused,"startedAtMs":entry.started_at_ms,"command":entry.command,"filter":entry.filter,"deadlineMs":entry.deadline_ms,"lastFiredAtMs":entry.last_fired_at_ms});
@@ -390,7 +440,18 @@ pub fn monitor_wake_state(
     } else {
         0
     };
-    json!({"source":"terminal-monitors","activeCount":snapshot.len(),"awaitedCount":awaited,"restorableCount":restorable,"monitors":snapshot.iter().map(|entry|json!({"id":entry.monitor_id.as_ref().unwrap_or(&entry.id),"description":entry.description,"startedAtMs":entry.started_at_ms})).collect::<Vec<_>>()})
+    let stalled = snapshot
+        .iter()
+        .filter(|entry| entry.paused)
+        .map(|entry| {
+            json!({"id":entry.monitor_id.as_ref().unwrap_or(&entry.id),"description":entry.description,"reason":"the monitor is paused and drops its output"})
+        })
+        .collect::<Vec<_>>();
+    let mut state = json!({"source":"terminal-monitors","activeCount":snapshot.len(),"awaitedCount":awaited,"restorableCount":restorable,"monitors":snapshot.iter().map(|entry|json!({"id":entry.monitor_id.as_ref().unwrap_or(&entry.id),"description":entry.description,"startedAtMs":entry.started_at_ms})).collect::<Vec<_>>()});
+    if !stalled.is_empty() {
+        state["stalled"] = Value::Array(stalled);
+    }
+    state
 }
 
 /// Persistent watches survive an unload only while a manifest writer is bound, holds the lease, and its writes
@@ -893,7 +954,9 @@ pub fn build_tool_context(state: &TerminalExtensionState) -> TerminalToolContext
 mod tests {
     use super::*;
     use maho_ext_api::types::{
-        EventBus, ExtensionRuntime, ExtensionSessionProfile, LoadedExtension, SourceInfo,
+        CustomMessage, DeliverAs, EventBus, ExtensionActions, ExtensionFailure, ExtensionRuntime,
+        ExtensionSessionProfile, LoadedExtension, SendMessageOptions, SendUserMessageOptions,
+        SourceInfo, ToolInfo, UserMessageContent,
     };
 
     fn state(dir: &std::path::Path) -> TerminalExtensionState {
@@ -1175,6 +1238,46 @@ mod tests {
             maho_core::session_sidecar_store::SidecarError::Invalid("disk full".to_owned()),
         );
         assert!(!writer_is_durable(&slot));
+    }
+
+    /// A paused watch drops its lines, so the wake state names it as stalled and keeps it out of
+    /// the monitors that can still deliver.
+    #[test]
+    fn paused_monitors_are_reported_as_stalled_channels() {
+        let snapshot = [
+            MonitorSnapshotEntry {
+                id: "m1".to_owned(),
+                monitor_id: Some("mon_1".to_owned()),
+                description: "build".to_owned(),
+                paused: true,
+                ..Default::default()
+            },
+            MonitorSnapshotEntry {
+                id: "m2".to_owned(),
+                description: "tests".to_owned(),
+                paused: false,
+                ..Default::default()
+            },
+        ];
+        let state = monitor_wake_state(&snapshot, false, &Mutex::new(None));
+        assert_eq!(state["activeCount"], 2);
+        assert_eq!(
+            state["stalled"],
+            serde_json::json!([{
+                "id": "mon_1",
+                "description": "build",
+                "reason": "the monitor is paused and drops its output"
+            }])
+        );
+        let normal = [MonitorSnapshotEntry {
+            id: "m2".to_owned(),
+            ..Default::default()
+        }];
+        assert!(
+            monitor_wake_state(&normal, false, &Mutex::new(None))
+                .get("stalled")
+                .is_none()
+        );
     }
 
     /// `onMonitorState(snapshot, false)` publishes the state event (bus and RPC) but no wake-source
@@ -1664,5 +1767,95 @@ mod tests {
     #[test]
     fn a_missing_context_has_no_session_key() {
         assert_eq!(session_key_of(None), None);
+    }
+
+    type CapturedSends = Arc<Mutex<Vec<(CustomMessage, SendMessageOptions)>>>;
+    struct CaptureActions {
+        sent: CapturedSends,
+    }
+    impl ExtensionActions for CaptureActions {
+        fn send_message(
+            &self,
+            message: CustomMessage,
+            options: SendMessageOptions,
+        ) -> Result<(), ExtensionFailure> {
+            self.sent.lock().unwrap().push((message, options));
+            Ok(())
+        }
+        fn send_user_message(
+            &self,
+            _content: UserMessageContent,
+            _options: SendUserMessageOptions,
+        ) -> Result<(), ExtensionFailure> {
+            Ok(())
+        }
+        fn append_entry(
+            &self,
+            _custom_type: &str,
+            _data: Option<Value>,
+        ) -> Result<(), ExtensionFailure> {
+            Ok(())
+        }
+        fn get_all_tools(&self) -> Result<Vec<ToolInfo>, ExtensionFailure> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn capturing_api(dir: &std::path::Path) -> (Arc<ExtensionApi>, CapturedSends) {
+        let sent: CapturedSends = Arc::default();
+        let runtime = ExtensionRuntime::default();
+        runtime.bind(Arc::new(CaptureActions { sent: sent.clone() }));
+        let api = Arc::new(ExtensionApi::new(
+            LoadedExtension::new("terminal", dir.to_owned(), SourceInfo::default()),
+            ExtensionSessionProfile::default(),
+            EventBus::default(),
+            runtime,
+        ));
+        (api, sent)
+    }
+
+    /// senpi#9454: an aborted foreground command whose programs may still be running tells the next
+    /// turn without waking one, and only when a delivery exists.
+    #[test]
+    fn an_aborted_foreground_command_tells_the_next_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let (api, sent) = capturing_api(dir.path());
+        let details = json!({
+            "bash_id": "term-7",
+            "aborted_programs_may_remain": "programs the command started may still be running",
+        });
+        notice_aborted_programs(details.as_object(), true, &api);
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        let (message, options) = &sent[0];
+        assert_eq!(
+            message.custom_type,
+            crate::notify::TERMINAL_NOTIFICATION_CUSTOM_TYPE
+        );
+        assert!(!message.display);
+        assert_eq!(options.deliver_as, Some(DeliverAs::NextTurn));
+        assert!(!options.trigger_turn);
+        let text = match &message.content[0] {
+            ToolContent::Text { text, .. } => text.as_str(),
+            _ => panic!("expected text content"),
+        };
+        assert_eq!(
+            text,
+            "<system-reminder>The bash command in terminal session term-7 was aborted. programs the command started may still be running</system-reminder>"
+        );
+    }
+
+    #[test]
+    fn an_aborted_command_without_a_delivery_or_the_warning_stays_quiet() {
+        let dir = tempfile::tempdir().unwrap();
+        let (api, sent) = capturing_api(dir.path());
+        let details = json!({
+            "bash_id": "term-7",
+            "aborted_programs_may_remain": "programs the command started may still be running",
+        });
+        notice_aborted_programs(details.as_object(), false, &api);
+        notice_aborted_programs(None, true, &api);
+        notice_aborted_programs(json!({"bash_id": "term-7"}).as_object(), true, &api);
+        assert!(sent.lock().unwrap().is_empty());
     }
 }

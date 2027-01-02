@@ -11,6 +11,7 @@ pub mod host;
 pub mod installed_unit;
 pub mod linux;
 pub mod session_host_unit;
+pub mod unit_owner;
 
 pub use host::{
     ColdWakeHost, ColdWakeOutcome, CommandOutput, CommandRunner, ServicePlatform,
@@ -21,6 +22,7 @@ pub use session_host_unit::{
     ColdWakeUnitError, DEVICE_SERVICE_LAUNCHD_LABEL, DEVICE_SERVICE_SYSTEMD_UNIT,
     SESSION_HOST_LAUNCHD_LABEL, SESSION_HOST_SYSTEMD_UNIT, SessionHostLaunch, UnitLaunchOptions,
 };
+pub use unit_owner::{own_omo_home, served_omo_home};
 
 /// The installed units this module manages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,18 +39,37 @@ pub fn install_unit(
     unit: ManagedUnit,
     launch: &SessionHostLaunch,
 ) -> ColdWakeOutcome {
-    match host.platform {
-        ServicePlatform::Linux => linux::install(host, unit, launch),
-        ServicePlatform::Darwin => darwin::install(host, unit, launch),
+    // The platform's own installer is picked first: only a platform that keeps a unit has a unit
+    // another omo home could own.
+    let install: fn(&ColdWakeHost, ManagedUnit, &SessionHostLaunch) -> ColdWakeOutcome =
+        match host.platform {
+            ServicePlatform::Linux => linux::install,
+            ServicePlatform::Darwin => darwin::install,
+        };
+    if unit == ManagedUnit::SessionHost
+        && let Some(refusal) = unit_owner::other_omo_home(host, launch)
+    {
+        return refusal;
     }
+    install(host, unit, launch)
 }
 
 /// Stops and removes `unit`; a unit that is not there is already removed.
-pub fn uninstall_unit(host: &ColdWakeHost, unit: ManagedUnit) -> ColdWakeOutcome {
-    match host.platform {
-        ServicePlatform::Linux => linux::uninstall(host, unit),
-        ServicePlatform::Darwin => darwin::uninstall(host, unit),
+pub fn uninstall_unit(
+    host: &ColdWakeHost,
+    unit: ManagedUnit,
+    launch: &SessionHostLaunch,
+) -> ColdWakeOutcome {
+    let uninstall: fn(&ColdWakeHost, ManagedUnit) -> ColdWakeOutcome = match host.platform {
+        ServicePlatform::Linux => linux::uninstall,
+        ServicePlatform::Darwin => darwin::uninstall,
+    };
+    if unit == ManagedUnit::SessionHost
+        && let Some(refusal) = unit_owner::other_omo_home(host, launch)
+    {
+        return refusal;
     }
+    uninstall(host, unit)
 }
 
 /// The unit's file, wherever the platform keeps it.

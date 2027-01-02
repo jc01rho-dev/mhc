@@ -63,6 +63,7 @@ pub fn resolve_preset(
         PromptPresetName::Gemini4Argon => {
             crate::gemini_4_argon::build_gemini4_argon_prompt(options)
         }
+        PromptPresetName::Gemini4Neon => crate::gemini_4_neon::build_gemini4_neon_prompt(options),
         PromptPresetName::ClaudeOpus5 => crate::claude_opus_5::build_claude_opus5_prompt(options),
         PromptPresetName::ClaudeOpus48 => {
             crate::claude_opus_4_8::build_claude_opus48_prompt(options)

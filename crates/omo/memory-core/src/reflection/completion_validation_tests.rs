@@ -15,8 +15,8 @@ use crate::git::{
 
 use crate::reflection::completion_repair::describe_dropped_entries;
 use crate::reflection::completion_validation::{
-    CompletionValidation, DreamTokenBudgetValidation, validate_completion,
-    validate_dream_token_budget,
+    CompletionValidation, CompletionValidationOptions, DreamTokenBudgetValidation,
+    validate_completion, validate_completion_with_options, validate_dream_token_budget,
 };
 use crate::reflection::machine::DreamOrigin;
 use crate::reflection::worktree::{ReflectionWorktree, create_reflection_worktree};
@@ -972,5 +972,383 @@ fn given_a_tip_equal_to_the_base_when_validated_then_it_reports_no_changes() {
             assert!(dropped.is_empty());
         }
         other => panic!("expected NoChanges completion, got {other:?}"),
+    }
+}
+
+const SHRINK_LEDGER: &str = "notes/facts/2026-12.md";
+const SHRINK_OTHER: &str = "notes/topic.md";
+
+/// One cleanup case: its name, the ledger lines before the run, and the notes it wrote.
+#[allow(clippy::type_complexity)]
+type ShrinkCleanupCase = (&'static str, Vec<String>, Vec<(&'static str, Vec<String>)>);
+
+fn shrink_facts(from: usize, to: usize) -> Vec<String> {
+    (from..to)
+        .map(|index| format!("- [2026-12-24] fact number {index}"))
+        .collect()
+}
+
+fn shrink_note(lines: &[String]) -> String {
+    format!("---\ndescription: Test note\n---\n{}\n", lines.join("\n"))
+}
+
+fn validate_shrink(fixture: &Fixture, may_condense: bool) -> CompletionValidation {
+    validate_completion_with_options(
+        &fixture.worktree,
+        &fixture.worktree.base_commit_sha,
+        fixture.exec.as_ref(),
+        &CompletionValidationOptions { may_condense },
+    )
+}
+
+#[test]
+fn given_a_long_ledger_replaced_by_a_few_lines_when_validated_then_it_is_restored_and_the_other_note_kept()
+ {
+    let ledger = shrink_note(&shrink_facts(0, 300));
+    let fixture = fixture(&[(SHRINK_LEDGER, ledger.as_str())], "run-shrink-few");
+    let replacement = shrink_note(&[
+        "# December".to_string(),
+        String::new(),
+        "- [2026-12-24] fact number 900".to_string(),
+    ]);
+    let other = shrink_note(&["learned".to_string()]);
+    commit_files(
+        fixture.exec.as_ref(),
+        &fixture.worktree.dir,
+        &[
+            (SHRINK_LEDGER, replacement.as_str()),
+            (SHRINK_OTHER, other.as_str()),
+        ],
+        "reflect",
+    );
+
+    let validation = validate(&fixture);
+
+    match &validation {
+        CompletionValidation::Valid {
+            changed_paths,
+            dropped,
+            ..
+        } => {
+            assert_eq!(changed_paths, &vec![SHRINK_OTHER.to_string()]);
+            assert_eq!(dropped.len(), 1);
+            assert_eq!(dropped[0].path, SHRINK_LEDGER);
+        }
+        other => panic!("expected Valid completion, got {other:?}"),
+    }
+    assert_eq!(
+        std::fs::read_to_string(fixture.worktree.dir.join(SHRINK_LEDGER)).expect("ledger"),
+        ledger
+    );
+}
+
+#[test]
+fn given_a_ledger_with_a_heading_above_every_fact_when_only_one_line_is_left_then_it_is_restored() {
+    let ledger = shrink_note(
+        &shrink_facts(0, 300)
+            .into_iter()
+            .flat_map(|fact| ["## Record".to_string(), fact])
+            .collect::<Vec<_>>(),
+    );
+    let fixture = fixture(&[(SHRINK_LEDGER, ledger.as_str())], "run-shrink-heading");
+    let replacement = shrink_note(&["## Record".to_string(), "one".to_string()]);
+    let other = shrink_note(&["learned".to_string()]);
+    commit_files(
+        fixture.exec.as_ref(),
+        &fixture.worktree.dir,
+        &[
+            (SHRINK_LEDGER, replacement.as_str()),
+            (SHRINK_OTHER, other.as_str()),
+        ],
+        "reflect",
+    );
+
+    let validation = validate(&fixture);
+
+    match &validation {
+        CompletionValidation::Valid {
+            changed_paths,
+            dropped,
+            ..
+        } => {
+            assert_eq!(changed_paths, &vec![SHRINK_OTHER.to_string()]);
+            assert_eq!(dropped.len(), 1);
+            assert_eq!(dropped[0].path, SHRINK_LEDGER);
+        }
+        other => panic!("expected Valid completion, got {other:?}"),
+    }
+    assert_eq!(
+        std::fs::read_to_string(fixture.worktree.dir.join(SHRINK_LEDGER)).expect("ledger"),
+        ledger
+    );
+}
+
+#[test]
+fn given_notes_whose_lost_lines_survive_only_in_another_shrunk_note_when_validated_then_all_are_restored()
+ {
+    let own = [
+        shrink_facts(0, 200),
+        shrink_facts(1000, 1300),
+        shrink_facts(2000, 2700),
+        shrink_facts(3000, 4000),
+    ];
+    let path = |index: usize| format!("reference/n{index}.md");
+    let ledger = shrink_note(&["- one".to_string()]);
+    let originals: Vec<String> = own
+        .iter()
+        .map(|lines| shrink_note(lines.as_slice()))
+        .collect();
+    let paths: Vec<String> = (0..4).map(path).collect();
+    let mut seeds: Vec<(&str, &str)> = vec![(SHRINK_LEDGER, ledger.as_str())];
+    for (index, original) in originals.iter().enumerate() {
+        seeds.push((paths[index].as_str(), original.as_str()));
+    }
+    let fixture = fixture(&seeds, "run-shrink-survive");
+    let n1 = shrink_note(&own[0][..130]);
+    let n2 = shrink_note(&own[1][..160]);
+    let n3 = shrink_note(&own[2][..360]);
+    let short = shrink_note(&["- short".to_string()]);
+    let other = shrink_note(&["learned".to_string()]);
+    commit_files(
+        fixture.exec.as_ref(),
+        &fixture.worktree.dir,
+        &[
+            (paths[0].as_str(), short.as_str()),
+            (paths[1].as_str(), n1.as_str()),
+            (paths[2].as_str(), n2.as_str()),
+            (paths[3].as_str(), n3.as_str()),
+            (SHRINK_OTHER, other.as_str()),
+        ],
+        "reflect",
+    );
+
+    let validation = validate(&fixture);
+
+    match &validation {
+        CompletionValidation::Valid {
+            changed_paths,
+            dropped,
+            ..
+        } => {
+            assert_eq!(changed_paths, &vec![SHRINK_OTHER.to_string()]);
+            let mut dropped_paths: Vec<&str> =
+                dropped.iter().map(|entry| entry.path.as_str()).collect();
+            dropped_paths.sort_unstable();
+            let mut expected: Vec<&str> = paths.iter().map(String::as_str).collect();
+            expected.sort_unstable();
+            assert_eq!(dropped_paths, expected);
+        }
+        other => panic!("expected Valid completion, got {other:?}"),
+    }
+}
+
+#[test]
+fn given_notes_that_each_hold_the_start_of_the_next_longer_one_when_cut_then_all_are_restored() {
+    let sizes = [1200usize, 500, 200, 80];
+    let path = |index: usize| format!("reference/n{index}.md");
+    let ledger = shrink_note(&["- one".to_string()]);
+    let originals: Vec<String> = sizes
+        .iter()
+        .map(|size| shrink_note(&shrink_facts(0, *size)))
+        .collect();
+    let paths: Vec<String> = (0..4).map(path).collect();
+    let mut seeds: Vec<(&str, &str)> = vec![(SHRINK_LEDGER, ledger.as_str())];
+    for (index, original) in originals.iter().enumerate() {
+        seeds.push((paths[index].as_str(), original.as_str()));
+    }
+    let fixture = fixture(&seeds, "run-shrink-chain");
+    let cuts: Vec<String> = (0..4)
+        .map(|index| shrink_note(&shrink_facts(0, sizes.get(index + 1).copied().unwrap_or(1))))
+        .collect();
+    let other = shrink_note(&["learned".to_string()]);
+    let mut files: Vec<(&str, &str)> = paths
+        .iter()
+        .enumerate()
+        .map(|(index, path)| (path.as_str(), cuts[index].as_str()))
+        .collect();
+    files.push((SHRINK_OTHER, other.as_str()));
+    commit_files(
+        fixture.exec.as_ref(),
+        &fixture.worktree.dir,
+        &files,
+        "reflect",
+    );
+
+    let validation = validate(&fixture);
+
+    match &validation {
+        CompletionValidation::Valid {
+            changed_paths,
+            dropped,
+            ..
+        } => {
+            assert_eq!(changed_paths, &vec![SHRINK_OTHER.to_string()]);
+            let mut dropped_paths: Vec<&str> =
+                dropped.iter().map(|entry| entry.path.as_str()).collect();
+            dropped_paths.sort_unstable();
+            let mut expected: Vec<&str> = paths.iter().map(String::as_str).collect();
+            expected.sort_unstable();
+            assert_eq!(dropped_paths, expected);
+        }
+        other => panic!("expected Valid completion, got {other:?}"),
+    }
+}
+
+#[test]
+fn given_a_dream_run_when_it_condenses_a_long_ledger_then_the_change_is_kept() {
+    let ledger = shrink_note(&shrink_facts(0, 300));
+    let fixture = fixture(&[(SHRINK_LEDGER, ledger.as_str())], "run-shrink-dream");
+    let summary = shrink_note(&["- 2026-12: summary".to_string()]);
+    commit_files(
+        fixture.exec.as_ref(),
+        &fixture.worktree.dir,
+        &[(SHRINK_LEDGER, summary.as_str())],
+        "reflect",
+    );
+
+    let validation = validate_shrink(&fixture, true);
+
+    match validation {
+        CompletionValidation::Valid {
+            changed_paths,
+            dropped,
+            ..
+        } => {
+            assert_eq!(changed_paths, vec![SHRINK_LEDGER.to_string()]);
+            assert!(dropped.is_empty());
+        }
+        other => panic!("expected Valid completion, got {other:?}"),
+    }
+}
+
+#[test]
+fn given_a_cleanup_that_keeps_most_lines_when_validated_then_it_is_kept() {
+    let repeated_before: Vec<String> = (0..3).flat_map(|_| shrink_facts(0, 60)).collect();
+    let reworded_after: Vec<String> = shrink_facts(0, 300)
+        .into_iter()
+        .enumerate()
+        .map(|(index, fact)| {
+            if index < 200 {
+                format!("{fact} (confirmed)")
+            } else {
+                fact
+            }
+        })
+        .collect();
+    let cases: Vec<ShrinkCleanupCase> = vec![
+        (
+            "repeated lines are merged",
+            repeated_before,
+            vec![(SHRINK_LEDGER, shrink_facts(0, 60))],
+        ),
+        (
+            "most lines move to another note",
+            shrink_facts(0, 300),
+            vec![
+                (SHRINK_LEDGER, shrink_facts(0, 20)),
+                (SHRINK_OTHER, shrink_facts(20, 300)),
+            ],
+        ),
+        (
+            "most lines are reworded",
+            shrink_facts(0, 300),
+            vec![(SHRINK_LEDGER, reworded_after)],
+        ),
+        (
+            "a short note is rewritten",
+            shrink_facts(0, 40),
+            vec![(SHRINK_LEDGER, vec!["- merged".to_string()])],
+        ),
+    ];
+    for (name, before, after) in cases {
+        let original = shrink_note(&before);
+        let fixture = fixture(&[(SHRINK_LEDGER, original.as_str())], "run-shrink-cleanup");
+        let contents: Vec<(&str, String)> = after
+            .iter()
+            .map(|(path, lines)| (*path, shrink_note(lines)))
+            .collect();
+        let files: Vec<(&str, &str)> = contents
+            .iter()
+            .map(|(path, content)| (*path, content.as_str()))
+            .collect();
+        commit_files(
+            fixture.exec.as_ref(),
+            &fixture.worktree.dir,
+            &files,
+            "reflect",
+        );
+
+        let validation = validate(&fixture);
+
+        match &validation {
+            CompletionValidation::Valid { dropped, .. } => {
+                assert!(dropped.is_empty(), "{name}: {validation:?}");
+            }
+            other => panic!("{name}: expected Valid completion, got {other:?}"),
+        }
+        for (path, content) in &contents {
+            assert_eq!(
+                &std::fs::read_to_string(fixture.worktree.dir.join(path)).expect("file"),
+                content,
+                "{name}: {path}"
+            );
+        }
+    }
+}
+
+struct UnreadableLedgerExec {
+    inner: Arc<dyn GitExec>,
+    spec: String,
+}
+
+impl GitExec for UnreadableLedgerExec {
+    fn run(&self, argv: &[String], options: &GitExecOptions) -> std::io::Result<GitExecResult> {
+        if argv.iter().any(|arg| arg == &self.spec) {
+            return Ok(GitExecResult {
+                code: 128,
+                stdout: String::new(),
+                stderr: "fatal: unable to read blob".to_string(),
+                termination: None,
+            });
+        }
+        self.inner.run(argv, options)
+    }
+
+    fn run_bytes(
+        &self,
+        argv: &[String],
+        options: &GitExecOptions,
+    ) -> std::io::Result<GitExecBytesResult> {
+        self.inner.run_bytes(argv, options)
+    }
+}
+
+#[test]
+fn given_git_cannot_read_the_old_ledger_when_the_run_rewrote_it_then_the_run_fails() {
+    let ledger = shrink_note(&shrink_facts(0, 300));
+    let fixture = fixture(&[(SHRINK_LEDGER, ledger.as_str())], "run-shrink-unreadable");
+    let short = shrink_note(&["- short".to_string()]);
+    commit_files(
+        fixture.exec.as_ref(),
+        &fixture.worktree.dir,
+        &[(SHRINK_LEDGER, short.as_str())],
+        "reflect",
+    );
+    let unreadable = UnreadableLedgerExec {
+        inner: Arc::clone(&fixture.exec),
+        spec: format!("{}:{SHRINK_LEDGER}", fixture.worktree.base_commit_sha),
+    };
+
+    let validation = validate_completion(
+        &fixture.worktree,
+        &fixture.worktree.base_commit_sha,
+        &unreadable,
+    );
+
+    match validation {
+        CompletionValidation::Failed { detail } => {
+            assert_eq!(detail, "fatal: unable to read blob");
+        }
+        other => panic!("expected Failed completion, got {other:?}"),
     }
 }

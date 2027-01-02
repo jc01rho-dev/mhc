@@ -21,6 +21,14 @@ pub async fn run(env: &BTreeMap<String, String>) -> Result<(), String> {
     if transcript["request"]["trigger"] != "dream" || transcript["request"]["origin"] != "manual" {
         return Err("dream request payload is required".into());
     }
+    if let Some(commit_message) = env.get("COMMIT_MESSAGE_PATH") {
+        let dir = Path::new(commit_message).parent().unwrap_or(Path::new("."));
+        std::fs::write(
+            dir.join(crate::child_write_confinement::CHILD_CONFINEMENT_LOADED_FILENAME),
+            "",
+        )
+        .map_err(|error| error.to_string())?;
+    }
     let empty = env
         .get("DREAM_FIXTURE_EMPTY_LEDGERS")
         .is_some_and(|value| value == "1");

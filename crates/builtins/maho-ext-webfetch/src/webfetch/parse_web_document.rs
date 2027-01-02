@@ -3,7 +3,7 @@ use html5ever::tokenizer::{
     states::RawKind,
 };
 use html5ever::{QualName, ns};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use url::Url;
 struct InertParser {
     document: dom_query::Document,
@@ -447,6 +447,341 @@ pub fn normalize_web_url(
         NormalizedWebUrl::Set(url.into())
     })
 }
+/// Browsers nest no deeper; ordinary pages stay under 40 levels (`MAX_PAGE_DEPTH`).
+pub const MAX_PAGE_DEPTH: usize = 512;
+
+/// The document scaffolding every page carries does not nest content; the websearch DOM check
+/// ignores the same elements so both crates measure one depth for one page. `tbody`, `tr`, and
+/// `colgroup` are included because the parser inserts them implicitly around table rows and columns.
+fn counts_toward_depth(name: &str) -> bool {
+    !matches!(name, "html" | "head" | "body" | "tbody" | "tr" | "colgroup")
+}
+
+const DEFAULT_SCOPE: &[&str] = &[
+    "applet", "caption", "html", "table", "td", "th", "marquee", "object", "template",
+];
+const LIST_ITEM_SCOPE: &[&str] = &[
+    "applet", "caption", "html", "table", "td", "th", "marquee", "object", "template", "ol", "ul",
+];
+const BUTTON_SCOPE: &[&str] = &[
+    "applet", "caption", "html", "table", "td", "th", "marquee", "object", "template", "button",
+];
+const TABLE_SCOPE: &[&str] = &["html", "table", "template"];
+const TABLE_BODY_CONTEXT: &[&str] = &["tbody", "tfoot", "thead", "template", "html", "table"];
+
+#[derive(Clone)]
+struct OpenElement {
+    name: String,
+    foreign: bool,
+}
+
+impl OpenElement {
+    /// Foreign elements nest even when their local name is table scaffolding or a document root.
+    fn counts_toward_depth(&self) -> bool {
+        self.foreign || counts_toward_depth(&self.name)
+    }
+}
+
+struct DepthState {
+    stack: Vec<OpenElement>,
+    depth: usize,
+}
+
+impl DepthState {
+    /// Pops the element at `len` and everything opened inside it.
+    fn pop_to(&mut self, len: usize) {
+        while self.stack.len() > len {
+            let Some(element) = self.stack.pop() else {
+                break;
+            };
+            if element.counts_toward_depth() {
+                self.depth -= 1;
+            }
+        }
+    }
+
+    fn pop_one(&mut self) {
+        let len = self.stack.len().saturating_sub(1);
+        self.pop_to(len);
+    }
+
+    /// Closes the nearest target open in scope, as the HTML tree builder does for `<li><span>...<li>`.
+    fn close_in_scope(&mut self, targets: &[&str], boundaries: &[&str]) {
+        for index in (0..self.stack.len()).rev() {
+            let name = self.stack[index].name.as_str();
+            if targets.contains(&name) {
+                self.pop_to(index);
+                return;
+            }
+            if boundaries.contains(&name) {
+                return;
+            }
+        }
+    }
+
+    /// Pops open elements until the top is one of the `boundaries` (or the stack is empty).
+    fn clear_to(&mut self, boundaries: &[&str]) {
+        while self
+            .stack
+            .last()
+            .is_some_and(|element| !boundaries.contains(&element.name.as_str()))
+        {
+            self.pop_one();
+        }
+    }
+
+    /// Whether a `table` is open in table scope, which the tree builder requires before it
+    /// handles table-only tags; elsewhere those tags are ignored.
+    fn has_table_in_scope(&self) -> bool {
+        self.stack
+            .iter()
+            .rev()
+            .find(|element| matches!(element.name.as_str(), "table" | "html" | "template"))
+            .is_some_and(|element| element.name == "table")
+    }
+}
+
+fn closes_p(name: &str) -> bool {
+    matches!(
+        name,
+        "address"
+            | "article"
+            | "aside"
+            | "blockquote"
+            | "center"
+            | "details"
+            | "dialog"
+            | "dir"
+            | "div"
+            | "dl"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "form"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "header"
+            | "hgroup"
+            | "hr"
+            | "li"
+            | "listing"
+            | "main"
+            | "menu"
+            | "nav"
+            | "ol"
+            | "p"
+            | "plaintext"
+            | "pre"
+            | "section"
+            | "summary"
+            | "table"
+            | "ul"
+            | "xmp"
+    )
+}
+
+/// Table-only start tags the tree builder ignores unless a `table` is open in table scope.
+fn is_table_context_tag(name: &str) -> bool {
+    matches!(
+        name,
+        "caption" | "col" | "colgroup" | "tbody" | "td" | "tfoot" | "th" | "thead" | "tr"
+    )
+}
+
+/// Applies the tree builder's implied end tags before opening `name`.
+fn auto_close_for_start(name: &str, state: &mut DepthState) {
+    if closes_p(name) {
+        state.close_in_scope(&["p"], BUTTON_SCOPE);
+    }
+    match name {
+        "li" => state.close_in_scope(&["li"], LIST_ITEM_SCOPE),
+        "dd" | "dt" => state.close_in_scope(&["dd", "dt"], DEFAULT_SCOPE),
+        "td" | "th" => state.close_in_scope(&["td", "th"], TABLE_SCOPE),
+        "tr" => state.clear_to(TABLE_BODY_CONTEXT),
+        "thead" | "tbody" | "tfoot" | "caption" | "colgroup" => {
+            state.clear_to(&["table", "template", "html"])
+        }
+        "option"
+            if state
+                .stack
+                .last()
+                .is_some_and(|element| element.name == "option") =>
+        {
+            state.pop_one();
+        }
+        "optgroup" => {
+            if state
+                .stack
+                .last()
+                .is_some_and(|element| element.name == "option")
+            {
+                state.pop_one();
+            }
+            if state
+                .stack
+                .last()
+                .is_some_and(|element| element.name == "optgroup")
+            {
+                state.pop_one();
+            }
+        }
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+            if state.stack.last().is_some_and(|element| {
+                matches!(
+                    element.name.as_str(),
+                    "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+                )
+            }) =>
+        {
+            state.pop_one();
+        }
+        _ => {}
+    }
+    while state
+        .stack
+        .last()
+        .is_some_and(|element| implies_close(name, &element.name))
+    {
+        state.pop_one();
+    }
+}
+
+/// SVG/MathML integration points whose children are parsed as HTML again.
+fn is_integration_point(element: &OpenElement) -> bool {
+    element.foreign
+        && matches!(
+            element.name.as_str(),
+            "foreignobject"
+                | "desc"
+                | "title"
+                | "mi"
+                | "mo"
+                | "mn"
+                | "ms"
+                | "mtext"
+                | "annotation-xml"
+        )
+}
+
+fn starts_foreign_content(stack: &[OpenElement], name: &str) -> bool {
+    let parent_foreign = stack
+        .last()
+        .is_some_and(|parent| parent.foreign && !is_integration_point(parent));
+    parent_foreign || matches!(name, "svg" | "math")
+}
+
+/// Counts open elements the way the inert parser stacks them, without building a document.
+struct DepthSink {
+    stack: RefCell<DepthState>,
+    too_deep: Cell<bool>,
+}
+impl TokenSink for DepthSink {
+    type Handle = ();
+    fn process_token(&self, token: Token, _line: u64) -> TokenSinkResult<()> {
+        if self.too_deep.get() {
+            // The verdict is already settled; scanning the rest of a multi-megabyte run would
+            // only spend CPU proportional to the remaining tokens times the open stack.
+            return TokenSinkResult::Continue;
+        }
+        let Token::TagToken(tag) = token else {
+            return TokenSinkResult::Continue;
+        };
+        let name = tag.name.as_ref();
+        let mut state = self.stack.borrow_mut();
+        if tag.kind == TagKind::StartTag {
+            let foreign = starts_foreign_content(&state.stack, name);
+            if !foreign {
+                if is_table_context_tag(name) && !state.has_table_in_scope() {
+                    drop(state);
+                    return TokenSinkResult::Continue;
+                }
+                // The tree builder ignores repeated html/head/body start tags; letting them
+                // stack would let one uncounted element repeat without bound.
+                if matches!(name, "html" | "head" | "body")
+                    && state
+                        .stack
+                        .iter()
+                        .any(|open| !open.foreign && open.name == name)
+                {
+                    drop(state);
+                    return TokenSinkResult::Continue;
+                }
+                auto_close_for_start(name, &mut state);
+            }
+            let void = is_void(name) && !foreign;
+            let self_closed = foreign && tag.self_closing;
+            let counted = foreign || counts_toward_depth(name);
+            if (void || self_closed) && counted && state.depth + 1 > MAX_PAGE_DEPTH {
+                // A leaf still sits one level below its parent in the document tree.
+                self.too_deep.set(true);
+            }
+            if !void && !self_closed {
+                state.stack.push(OpenElement {
+                    name: name.to_owned(),
+                    foreign,
+                });
+                if counted {
+                    state.depth += 1;
+                    if state.depth > MAX_PAGE_DEPTH {
+                        self.too_deep.set(true);
+                    }
+                }
+            }
+            drop(state);
+            if foreign {
+                // Foreign elements keep the tokenizer in the data state; only HTML elements
+                // switch it to raw text.
+                return TokenSinkResult::Continue;
+            }
+            return match name {
+                "script" => TokenSinkResult::RawData(RawKind::ScriptData),
+                "style" | "xmp" | "iframe" | "noembed" | "noframes" => {
+                    TokenSinkResult::RawData(RawKind::Rawtext)
+                }
+                "textarea" | "title" => TokenSinkResult::RawData(RawKind::Rcdata),
+                "plaintext" => TokenSinkResult::Plaintext,
+                _ => TokenSinkResult::Continue,
+            };
+        }
+        if let Some(index) = state
+            .stack
+            .iter()
+            .rposition(|open| open.name.as_str() == name)
+        {
+            state.pop_to(index);
+        }
+        TokenSinkResult::Continue
+    }
+}
+
+/// `checkPageDepth`: refuses a page nested deeper than the limit before a document is built from it.
+pub fn check_page_depth(html: &str) -> Result<(), String> {
+    let input = BufferQueue::default();
+    let tokenizer = Tokenizer::new(
+        DepthSink {
+            stack: RefCell::new(DepthState {
+                stack: Vec::new(),
+                depth: 0,
+            }),
+            too_deep: Cell::new(false),
+        },
+        TokenizerOpts::default(),
+    );
+    input.push_back(html.into());
+    let _ = tokenizer.feed(&input);
+    tokenizer.end();
+    if tokenizer.sink.too_deep.get() {
+        return Err(format!(
+            "Page is nested deeper than {MAX_PAGE_DEPTH} levels"
+        ));
+    }
+    Ok(())
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -638,5 +973,159 @@ mod tests {
             ),
             NormalizedWebUrl::Set("https://example.com/image.png".into())
         );
+    }
+    #[test]
+    fn refuses_a_page_nested_deeper_than_the_limit_and_reads_one_at_the_limit() {
+        let nested = |levels: usize| {
+            format!(
+                "{}<p>Article</p>{}",
+                "<div>".repeat(levels),
+                "</div>".repeat(levels)
+            )
+        };
+        let stacked =
+            |levels: usize| format!("{}{}", "<div>".repeat(levels), "</div>".repeat(levels));
+        assert!(check_page_depth(&stacked(MAX_PAGE_DEPTH - 1)).is_ok());
+        assert!(check_page_depth(&stacked(MAX_PAGE_DEPTH)).is_ok());
+        assert_eq!(
+            check_page_depth(&stacked(MAX_PAGE_DEPTH + 1)),
+            Err("Page is nested deeper than 512 levels".into())
+        );
+        assert!(check_page_depth(&nested(MAX_PAGE_DEPTH - 1)).is_ok());
+        assert_eq!(
+            check_page_depth(&nested(MAX_PAGE_DEPTH)),
+            Err("Page is nested deeper than 512 levels".into())
+        );
+        // Void elements, implied closes, raw text, and self-closing foreign elements do not nest.
+        assert!(check_page_depth("<ul><li>a<li>b<li>c</ul><br><img src=x>").is_ok());
+        assert!(check_page_depth(&"<br>".repeat(MAX_PAGE_DEPTH + 1)).is_ok());
+        assert!(
+            check_page_depth(&format!(
+                "<ul>{}</ul>",
+                "<li><span>x".repeat(MAX_PAGE_DEPTH + 1)
+            ))
+            .is_ok()
+        );
+        assert!(
+            check_page_depth(&format!(
+                "<script>{}</script>",
+                "<div>".repeat(MAX_PAGE_DEPTH + 1)
+            ))
+            .is_ok()
+        );
+        for raw in ["iframe", "noembed", "noframes", "plaintext"] {
+            assert!(
+                check_page_depth(&format!(
+                    "<{raw}>{}</{raw}>",
+                    "<div>".repeat(MAX_PAGE_DEPTH + 1)
+                ))
+                .is_ok(),
+                "{raw} content is raw text"
+            );
+        }
+        let svg = format!("<svg>{}</svg>", "<path/>".repeat(MAX_PAGE_DEPTH + 100));
+        assert!(check_page_depth(&svg).is_ok());
+        assert!(
+            check_page_depth(&format!("<svg>{}</svg>", "<g>".repeat(MAX_PAGE_DEPTH + 1))).is_err()
+        );
+    }
+    #[test]
+    fn foreign_self_closing_raw_text_elements_do_not_hide_nested_content() {
+        let stacked =
+            |levels: usize| format!("{}{}", "<div>".repeat(levels), "</div>".repeat(levels));
+        for raw in ["title", "style", "script", "textarea"] {
+            assert_eq!(
+                check_page_depth(&format!(
+                    "<svg><{raw}/></svg>{}",
+                    stacked(MAX_PAGE_DEPTH + 1)
+                )),
+                Err("Page is nested deeper than 512 levels".into()),
+                "a self-closing foreign <{raw}/> must not swallow the rest of the page"
+            );
+            assert!(
+                check_page_depth(&format!("<svg><{raw}/></svg>{}", stacked(MAX_PAGE_DEPTH)))
+                    .is_ok()
+            );
+        }
+    }
+    #[test]
+    fn table_tags_outside_a_table_do_not_discard_open_ancestors() {
+        for (open, close) in [("", ""), ("<html><body>", "</body></html>")] {
+            for tag in ["tr", "thead", "tbody", "tfoot", "caption", "colgroup"] {
+                let page = format!(
+                    "{open}{}<{tag}>{}{}{close}",
+                    "<div>".repeat(400),
+                    "<div>".repeat(400),
+                    "</div>".repeat(800),
+                );
+                assert_eq!(
+                    check_page_depth(&page),
+                    Err("Page is nested deeper than 512 levels".into()),
+                    "a stray <{tag}> outside a table must not reset the depth"
+                );
+            }
+        }
+        assert!(
+            check_page_depth(&format!("{}<td><th><col>", "<div>".repeat(MAX_PAGE_DEPTH))).is_ok()
+        );
+        assert!(
+            check_page_depth(&format!(
+                "<table><tr><td>{}</td></tr></table>",
+                "<div>".repeat(MAX_PAGE_DEPTH - 2)
+            ))
+            .is_ok()
+        );
+        assert!(
+            check_page_depth(&format!(
+                "<table><tr><td>{}</td></tr></table>",
+                "<div>".repeat(MAX_PAGE_DEPTH - 1)
+            ))
+            .is_err()
+        );
+    }
+    #[test]
+    fn repeated_scaffolding_and_deep_runs_stay_bounded() {
+        assert_eq!(
+            check_page_depth(&"<div>".repeat(500_000)),
+            Err("Page is nested deeper than 512 levels".into())
+        );
+        for open in ["<html>", "<head>", "<body>"] {
+            let page = format!("{}<div>Article</div>", open.repeat(100_000));
+            assert!(
+                check_page_depth(&page).is_ok(),
+                "repeated {open} does not nest"
+            );
+        }
+        let stray_end = format!("{}{}", "<html>".repeat(100_000), "</x>".repeat(100_000));
+        assert!(check_page_depth(&stray_end).is_ok());
+    }
+    #[test]
+    fn foreign_table_names_nest_toward_the_depth_limit() {
+        let nested = format!("<svg>{}<tr>", "<g>".repeat(MAX_PAGE_DEPTH - 1));
+        assert_eq!(
+            check_page_depth(&nested),
+            Err("Page is nested deeper than 512 levels".into())
+        );
+        assert!(
+            check_page_depth(&format!("<svg>{}<tr>", "<g>".repeat(MAX_PAGE_DEPTH - 2))).is_ok()
+        );
+    }
+    #[test]
+    fn script_plaintext_and_textarea_use_their_html5_tokenizer_states() {
+        let escaped_script = format!(
+            "<script><!-- <script></script> -->{}</script>",
+            "<div>".repeat(MAX_PAGE_DEPTH + 1)
+        );
+        assert!(check_page_depth(&escaped_script).is_ok());
+        let plaintext = format!(
+            "<plaintext></plaintext>{}",
+            "<div>".repeat(MAX_PAGE_DEPTH + 1)
+        );
+        assert!(check_page_depth(&plaintext).is_ok());
+        let textarea = format!(
+            "<textarea><div>{}</div></textarea>",
+            "<div>".repeat(MAX_PAGE_DEPTH + 1)
+        );
+        assert!(check_page_depth(&textarea).is_ok());
     }
 }

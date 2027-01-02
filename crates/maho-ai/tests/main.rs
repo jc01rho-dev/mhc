@@ -7,6 +7,8 @@ pub mod anthropic_replay;
 pub mod anthropic_retry_after;
 #[path = "anthropic_session_affinity.rs"]
 pub mod anthropic_session_affinity;
+#[path = "anthropic_summarized_thinking_usage.rs"]
+pub mod anthropic_summarized_thinking_usage;
 #[path = "anthropic_tool_references.rs"]
 pub mod anthropic_tool_references;
 #[path = "chatgpt_subscription_system_prompt_prefix.rs"]
@@ -91,6 +93,8 @@ pub mod anthropic_common;
 pub mod anthropic_strict_tool_fallback;
 #[path = "bedrock_strict_tool_fallback.rs"]
 pub mod bedrock_strict_tool_fallback;
+#[path = "bedrock_thinking_binding.rs"]
+pub mod bedrock_thinking_binding;
 #[path = "google_fixtures/mod.rs"]
 pub mod google_fixtures;
 #[path = "support/mod.rs"]

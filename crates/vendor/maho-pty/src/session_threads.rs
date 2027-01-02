@@ -1,26 +1,9 @@
 use crate::signals::{kill_signal, send_signal, StopDoubt};
 use portable_pty::ChildKiller;
-use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-
-pub(crate) fn spawn_reader(
-    mut reader: Box<dyn Read + Send>,
-    mut on_chunk: impl FnMut(&[u8]) + Send + 'static,
-) -> JoinHandle<()> {
-    std::thread::spawn(move || {
-        let mut buffer = [0_u8; 8192];
-        while let Ok(count) = reader.read(&mut buffer) {
-            if count == 0 {
-                break;
-            }
-            on_chunk(&buffer[..count]);
-        }
-        on_chunk(&[]);
-    })
-}
 
 pub(crate) struct TimeoutGuard {
     state: Arc<(Mutex<bool>, Condvar)>,

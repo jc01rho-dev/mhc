@@ -21,6 +21,7 @@ pub mod deepseek_v4_pro;
 pub mod execution_tooling;
 pub mod file_operations;
 pub mod gemini_4_argon;
+pub mod gemini_4_neon;
 pub mod glm_5;
 pub mod glm_5_2;
 pub mod glm_5_3;

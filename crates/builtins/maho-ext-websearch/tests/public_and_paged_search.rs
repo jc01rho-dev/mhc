@@ -422,6 +422,42 @@ async fn tinyfish_walks_every_page_and_drops_repeated_urls() {
 }
 
 #[tokio::test]
+async fn tinyfish_paging_reads_the_page_threshold_from_the_configured_max_results() {
+    let fake = Fake::start(|target| {
+        let body = if tinyfish_page_of(target) == 0 {
+            let results = (1..=6)
+                .map(|index| {
+                    format!(
+                        r#"{{"title":"u{index}","url":"https://u{index}.test/page","snippet":"u{index}"}}"#
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(r#"{{"results":[{results}]}}"#)
+        } else {
+            r#"{"results":[{"title":"u7","url":"https://u7.test/page","snippet":"u7"}]}"#
+                .to_owned()
+        };
+        Some((200, body))
+    })
+    .await;
+    let mut tinyfish = tinyfish_entry(&fake);
+    tinyfish.config.max_results = Some(5.);
+    let details = perform_search(&config(vec![tinyfish]), &request(20.), None, None, None)
+        .await
+        .expect("tinyfish search");
+    assert_eq!(details.error, None);
+    assert_eq!(details.results.len(), 7);
+    assert_eq!(
+        fake.hits()
+            .iter()
+            .map(|target| tinyfish_page_of(target))
+            .collect::<Vec<_>>(),
+        [0, 1]
+    );
+}
+
+#[tokio::test]
 async fn tinyfish_pages_stop_at_the_requested_count() {
     let fake = Fake::start(|target| Some((200, tinyfish_page(tinyfish_page_of(target))))).await;
     let details = perform_search(
@@ -497,4 +533,341 @@ async fn a_single_page_provider_answers_through_the_shared_path() {
     assert_eq!(details.results.len(), 2);
     assert!(details.truncated);
     assert_eq!(fake.hits().len(), 1);
+}
+
+fn searchapi_entry(fake: &Fake) -> SearchProviderEntry {
+    let mut searchapi = SearchProviderConfig::new(SearchProvider::Searchapi);
+    searchapi.api_key = Some("sa-test".into());
+    searchapi.base_url = Some(fake.endpoint("/searchapi"));
+    entry(searchapi)
+}
+
+fn organic_page(page: usize, count: usize) -> String {
+    let items = (0..count)
+        .map(|index| {
+            format!(
+                r#"{{"position":{},"title":"R{page}-{index}","link":"https://example.com/{page}/{index}","snippet":"snippet {page}-{index}"}}"#,
+                index + 1
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        r#"{{"search_metadata":{{"status":"Success"}},"organic_results":[{items}],"pagination":{{"current":{page},"next":"https://www.google.com/search?start={}"}}}}"#,
+        page * 10
+    )
+}
+
+fn searchapi_page_number(target: &str) -> usize {
+    target
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("page="))
+        .unwrap_or("1")
+        .parse()
+        .expect("fixture page number")
+}
+
+#[test]
+fn searchapi_requires_an_api_key_and_accepts_one() {
+    use maho_ext_websearch::websearch::config::validate_provider_config;
+    use maho_ext_websearch::websearch::types::ConfigLoadFailureReason;
+    let missing =
+        validate_provider_config(&entry(SearchProviderConfig::new(SearchProvider::Searchapi)))
+            .expect_err("a keyed provider needs an apiKey");
+    assert_eq!(missing.0, ConfigLoadFailureReason::MissingApiKey);
+    let mut searchapi = SearchProviderConfig::new(SearchProvider::Searchapi);
+    searchapi.api_key = Some("sa-test".into());
+    assert!(validate_provider_config(&entry(searchapi)).is_ok());
+}
+
+#[tokio::test]
+async fn searchapi_reads_one_page_up_to_ten_results_and_trims_to_the_count() {
+    let fake =
+        Fake::start(|target| Some((200, organic_page(searchapi_page_number(target), 10)))).await;
+    let details = perform_search(
+        &config(vec![searchapi_entry(&fake)]),
+        &request(3.),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("searchapi search");
+    assert_eq!(details.error, None);
+    assert_eq!(
+        details
+            .results
+            .iter()
+            .map(|item| item.url.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "https://example.com/1/0",
+            "https://example.com/1/1",
+            "https://example.com/1/2"
+        ]
+    );
+    assert_eq!(
+        fake.hits(),
+        ["/searchapi?engine=google&q=typescript+satisfies+operator"]
+    );
+}
+
+#[tokio::test]
+async fn searchapi_reads_page_two_when_the_count_is_above_ten() {
+    let fake = Fake::start(|target| {
+        assert!(
+            !target.contains("num="),
+            "no page size parameter is sent: {target}"
+        );
+        Some((200, organic_page(searchapi_page_number(target), 10)))
+    })
+    .await;
+    let details = perform_search(
+        &config(vec![searchapi_entry(&fake)]),
+        &request(15.),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("searchapi search");
+    assert_eq!(details.error, None);
+    assert_eq!(details.results.len(), 15);
+    assert_eq!(details.results[0].url, "https://example.com/1/0");
+    assert_eq!(details.results[14].url, "https://example.com/2/4");
+    assert_eq!(
+        fake.hits(),
+        [
+            "/searchapi?engine=google&q=typescript+satisfies+operator",
+            "/searchapi?engine=google&q=typescript+satisfies+operator&page=2"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn searchapi_stops_at_two_pages_and_when_google_has_no_next_page() {
+    let fake =
+        Fake::start(|target| Some((200, organic_page(searchapi_page_number(target), 10)))).await;
+    let many = perform_search(
+        &config(vec![searchapi_entry(&fake)]),
+        &request(50.),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("searchapi search");
+    assert_eq!(many.error, None);
+    assert_eq!(many.results.len(), 20);
+    assert_eq!(fake.hits().len(), 2);
+
+    let last = Fake::start(|_| {
+        Some((
+            200,
+            r#"{"search_metadata":{"status":"Success"},"organic_results":[{"title":"A","link":"https://example.com/1/0"},{"title":"B","link":"https://example.com/1/1"},{"title":"C","link":"https://example.com/1/2"},{"title":"D","link":"https://example.com/1/3"},{"title":"E","link":"https://example.com/1/4"},{"title":"F","link":"https://example.com/1/5"}],"pagination":{"current":1}}"#.to_owned(),
+        ))
+    })
+    .await;
+    let short = perform_search(
+        &config(vec![searchapi_entry(&last)]),
+        &request(15.),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("searchapi search");
+    assert_eq!(short.results.len(), 6);
+    assert_eq!(last.hits().len(), 1);
+}
+
+fn goto_page() -> String {
+    r#"{"search_metadata":{"status":"Success"},"organic_results":[
+        {"title":"Docs","link":"https://www.google.com/goto?url=CAESdocs","domain":"docs.example.com","snippet":"docs"},
+        {"title":"Spam","link":"https://www.google.com/goto?url=CAESspam","domain":"spam.example.org","snippet":"spam"},
+        {"title":"Direct","link":"https://blog.example.com/post","domain":"blog.example.com","snippet":"direct"}
+    ],"pagination":{"current":1}}"#
+        .to_owned()
+}
+
+#[tokio::test]
+async fn searchapi_goto_links_are_filtered_by_their_destination_domain() {
+    let fake = Fake::start(|_| Some((200, goto_page()))).await;
+    let mut search = request(10.);
+    search.allowed_domains = Some(vec!["example.com".into()]);
+    let allowed = perform_search(
+        &config(vec![searchapi_entry(&fake)]),
+        &search,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("searchapi search");
+    assert_eq!(allowed.error, None);
+    assert_eq!(
+        allowed
+            .results
+            .iter()
+            .map(|item| item.title.as_str())
+            .collect::<Vec<_>>(),
+        ["Docs", "Direct"]
+    );
+    let mut search = request(10.);
+    search.blocked_domains = Some(vec!["example.com".into()]);
+    let blocked = perform_search(
+        &config(vec![searchapi_entry(&fake)]),
+        &search,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("searchapi search");
+    assert_eq!(blocked.error, None);
+    assert_eq!(
+        blocked
+            .results
+            .iter()
+            .map(|item| item.title.as_str())
+            .collect::<Vec<_>>(),
+        ["Spam"]
+    );
+}
+
+#[tokio::test]
+async fn searchapi_treats_googles_no_results_answer_as_an_empty_result() {
+    let fake = Fake::start(|_| {
+        Some((
+            200,
+            r#"{"search_metadata":{"status":"Success"},"error":"Google didn't return any results."}"#
+                .to_owned(),
+        ))
+    })
+    .await;
+    let details = perform_search(
+        &config(vec![searchapi_entry(&fake)]),
+        &request(5.),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("searchapi search");
+    assert!(details.results.is_empty());
+    let error = details.error.expect("an empty answer explains itself");
+    assert!(error.contains("returned no results"), "{error}");
+    assert!(
+        !error.contains("Search provider searchapi failed"),
+        "{error}"
+    );
+    assert_eq!(fake.hits().len(), 1);
+}
+
+#[tokio::test]
+async fn searchapi_reports_an_error_inside_a_successful_answer() {
+    let fake = Fake::start(|_| {
+        Some((
+            200,
+            r#"{"error":"Engine timed out, please retry."}"#.to_owned(),
+        ))
+    })
+    .await;
+    let details = perform_search(
+        &config(vec![searchapi_entry(&fake)]),
+        &request(5.),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("searchapi search");
+    assert!(details.results.is_empty());
+    let error = details.error.expect("a service error is reported");
+    assert!(error.contains("Engine timed out, please retry."), "{error}");
+    assert!(!error.contains("returned no results"), "{error}");
+}
+
+#[tokio::test]
+async fn searchapi_surfaces_an_invalid_key_as_an_http_401_failure() {
+    let fake = Fake::start(|_| Some((401, r#"{"error":"Invalid API key."}"#.to_owned()))).await;
+    let details = perform_search(
+        &config(vec![searchapi_entry(&fake)]),
+        &request(5.),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("searchapi search");
+    let error = details.error.expect("a failed status is reported");
+    assert!(error.contains("401"), "{error}");
+    assert!(error.contains("Invalid API key."), "{error}");
+}
+
+const MINIMAL_MOJEK: &str = r#"<ul class="results-standard"><li><h2><a class="title" href="https://docs.example/a">Title</a></h2><p class="s">Text</p></li></ul>"#;
+
+#[tokio::test]
+async fn a_results_page_nested_deeper_than_the_limit_is_refused_and_a_deep_one_still_reads() {
+    let flat = Fake::start(|_| Some((200, MINIMAL_MOJEK.to_owned()))).await;
+    let mut mojeek = SearchProviderConfig::new(SearchProvider::Mojeek);
+    mojeek.base_url = Some(flat.endpoint("/mojeek"));
+    let flat_details = perform_search(
+        &config(vec![entry(mojeek)]),
+        &request(10.),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("mojeek search");
+    assert_eq!(flat_details.results.len(), 1);
+
+    // `<div>` wrappers plus the four-element chain `ul > li > h2 > a` inside MINIMAL_MOJEK.
+    let at_limit = maho_ext_websearch::websearch::html_document::MAX_PAGE_DEPTH - 5;
+    let deep_body = format!(
+        "{}<div>{MINIMAL_MOJEK}</div>{}",
+        "<div>".repeat(at_limit),
+        "</div>".repeat(at_limit)
+    );
+    let deep = Fake::start(move |_| Some((200, deep_body.clone()))).await;
+    let mut mojeek = SearchProviderConfig::new(SearchProvider::Mojeek);
+    mojeek.base_url = Some(deep.endpoint("/mojeek"));
+    let deep_details = perform_search(
+        &config(vec![entry(mojeek)]),
+        &request(10.),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("mojeek search");
+    assert_eq!(deep_details.error, None);
+    assert_eq!(deep_details.results, flat_details.results);
+
+    let over_limit = at_limit + 1;
+    let too_deep_body = format!(
+        "{}<div>{MINIMAL_MOJEK}</div>{}",
+        "<div>".repeat(over_limit),
+        "</div>".repeat(over_limit)
+    );
+    let too_deep = Fake::start(move |_| Some((200, too_deep_body.clone()))).await;
+    let mut mojeek = SearchProviderConfig::new(SearchProvider::Mojeek);
+    mojeek.base_url = Some(too_deep.endpoint("/mojeek"));
+    let refused = perform_search(
+        &config(vec![entry(mojeek)]),
+        &request(10.),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("mojeek search");
+    assert!(refused.results.is_empty());
+    let error = refused.error.expect("a too-deep page is refused");
+    assert!(error.contains("nested deeper than 512 levels"), "{error}");
+    assert_eq!(
+        refused.blocked,
+        Some(maho_ext_websearch::websearch::types::SearchBlockReason::Network)
+    );
 }

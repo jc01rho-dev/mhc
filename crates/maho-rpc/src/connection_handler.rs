@@ -868,7 +868,7 @@ pub(crate) fn session_quiescence_value(
 }
 /// The classic `get_protocol_info` capabilities that precede the tool-runtime and negotiated ones (senpi
 /// connection-handler.ts), `entries_tail` last.
-const CLASSIC_CAPABILITIES: [&str; 25] = [
+const CLASSIC_CAPABILITIES: [&str; 26] = [
     "multi_session",
     crate::custom_capability::SNAPSHOT_CURSOR_CAPABILITY,
     crate::custom_capability::UI_ANSWER_LEDGER_CAPABILITY,
@@ -878,6 +878,7 @@ const CLASSIC_CAPABILITIES: [&str; 25] = [
     crate::client_admission_record::DURABLE_CLIENT_MESSAGE_ID_CAPABILITY,
     crate::effect_record::EFFECT_LEDGER_CAPABILITY,
     crate::rpc_types::STEER_WHEN_IDLE_CAPABILITY,
+    crate::rpc_types::STEER_AS_TEXT_CAPABILITY,
     "continue_from_leaf",
     crate::custom_capability::ABORT_KEEP_QUEUED_CAPABILITY,
     "eval_cells",
@@ -1527,12 +1528,23 @@ async fn run_queued_client_input(
     signal: maho_ai::utils::abort::AbortSignal,
     ticket: Option<std::sync::Arc<crate::prompt_preflights::PreflightTicket>>,
 ) -> Option<RpcResponse> {
-    let (kind, message, images, order, when_idle, mode) = match &command.body {
+    let (
+        kind,
+        message,
+        images,
+        order,
+        when_idle,
+        mode,
+        expand_prompt_templates,
+        unknown_command_as_text,
+    ) = match &command.body {
         RpcCommandBody::Steer {
             message,
             images,
             enqueue_order,
             when_idle,
+            expand_prompt_templates,
+            unknown_command_as_text,
             ..
         } => (
             "steer",
@@ -1541,12 +1553,16 @@ async fn run_queued_client_input(
             enqueue_order,
             when_idle,
             maho_ext_api::StreamingBehavior::Steer,
+            *expand_prompt_templates,
+            *unknown_command_as_text,
         ),
         RpcCommandBody::FollowUp {
             message,
             images,
             enqueue_order,
             when_idle,
+            expand_prompt_templates,
+            unknown_command_as_text,
             ..
         } => (
             "follow_up",
@@ -1555,6 +1571,8 @@ async fn run_queued_client_input(
             enqueue_order,
             when_idle,
             maho_ext_api::StreamingBehavior::FollowUp,
+            *expand_prompt_templates,
+            *unknown_command_as_text,
         ),
         _ => unreachable!(),
     };
@@ -1616,6 +1634,7 @@ async fn run_queued_client_input(
         let result = maho_agent::heap_future::heap_future(|| session.prompt(message, maho_core::agent_session::PromptOptions {
             images, streaming_behavior: Some(mode), enqueue_order: order.map(|order| order as u64), source: Some(maho_ext_api::InputSource::Rpc), person_started,
             client_message_id: hooks.client_message_id.clone(), client_turn_id: hooks.client_turn_id.clone(),
+            expand_prompt_templates, unknown_command_as_text: unknown_command_as_text.unwrap_or(false),
             on_queued_input: Some(callback), signal: Some(signal.clone()), preflight_abort: Some(signal.clone()), preflight_claim: claim,
             prompt_admitted: Some(std::sync::Arc::new(move |disposition| {
                 if callback_signal.aborted() { return; }
@@ -1649,6 +1668,8 @@ async fn run_queued_client_input(
                     source: Some(maho_ext_api::InputSource::Rpc),
                     client_message_id: hooks.client_message_id.clone(),
                     client_turn_id: hooks.client_turn_id.clone(),
+                    expand_prompt_templates,
+                    unknown_command_as_text: unknown_command_as_text.unwrap_or(false),
                     on_queued_input: Some(callback),
                     person_started,
                     ..Default::default()
@@ -2258,10 +2279,14 @@ async fn handle_session_command_with_sink(
                 let answer=crate::effect_commands::run_set_model(&ctx,&value).await;
                 return Some(effect_response(command,answer));
             }
+            let mut runtime=session.model_runtime().clone();runtime.refresh_if_credentials_changed().await;
             let model=session.model_registry().get_available().into_iter().find(|model|&model.provider==provider&&&model.id==model_id);
             let result=if let Some(model)=model{session.set_session_model(model.clone()).await.map(|change|{let mut value=serde_json::json!(model);if let Some(name)=change.and_then(|change|change.system_prompt_name){value["systemPromptName"]=name.into();}Some(value)})}else{Err(format!("Model not found: {provider}/{model_id}"))};("set_model",result)
         },
-        RpcCommandBody::CycleModel{direction}=>("cycle_model",session.cycle_model(!matches!(direction,Some(crate::rpc_types::ModelDirection::Backward))).await.map(|result|Some(result.map_or(serde_json::Value::Null,|result|{
+        RpcCommandBody::CycleModel{direction}=>{
+            // senpi#6511: a model cycle acts on the sign-ins as another process saved them.
+            let mut runtime=session.model_runtime().clone();runtime.refresh_if_credentials_changed().await;
+            ("cycle_model",session.cycle_model(!matches!(direction,Some(crate::rpc_types::ModelDirection::Backward))).await.map(|result|Some(result.map_or(serde_json::Value::Null,|result|{
             let mut value=serde_json::json!({"model":result.model,"thinkingLevel":result.thinking_level,"isScoped":result.is_scoped,"skippedModels":result.skipped_models});
             if let Some(change)=result.system_prompt_change{
                 let mut event=serde_json::json!({"type":"system_prompt_change","systemPrompt":change.system_prompt,"previousSystemPrompt":change.previous_system_prompt,"model":change.model,"source":"model_select"});
@@ -2270,7 +2295,8 @@ async fn handle_session_command_with_sink(
                 value["systemPromptChange"]=event;
             }
             value
-        })))),
+        }))))
+        },
         RpcCommandBody::GetForkMessages=>{let messages=session.get_user_messages_for_forking().into_iter().map(|(entry_id,text)|serde_json::json!({"entryId":entry_id,"text":text})).collect::<Vec<_>>();("get_fork_messages",Ok(Some(serde_json::json!({"messages":messages}))))},
         RpcCommandBody::Wake{..}=>("wake",Ok(Some(serde_json::json!({"admitted":[]})))),
         RpcCommandBody::ContinueFromLeaf=>{
@@ -2318,7 +2344,11 @@ async fn handle_session_command_with_sink(
             let root=maho_core::message_path_resolution::message_path_project_root(&cwd);
             ("resolve_path",Ok(Some(resolved_message_path_json(maho_core::message_path_resolution::resolve_message_path(path,&cwd,root.as_deref())))))
         },
-        RpcCommandBody::GetSubscriptionLimits=>("get_subscription_limits",serde_json::to_value(maho_core::subscription_limits::limit_store::subscription_limits().snapshot()).map(|accounts|Some(serde_json::json!({"accounts":accounts}))).map_err(|error|error.to_string())),
+        RpcCommandBody::GetSubscriptionLimits=>{
+            let snapshot=maho_core::subscription_limits::limit_store::subscription_limits().snapshot();
+            let readings=maho_core::subscription_limits::usage_poller::subscription_usage_readings_for(&snapshot);
+            ("get_subscription_limits",serde_json::to_value(&snapshot).map(|accounts|Some(serde_json::json!({"accounts":accounts,"readings":readings}))).map_err(|error|error.to_string()))
+        },
         RpcCommandBody::VerifyApiKey{provider,key,region}=>{
             // senpi#5649: a region moves the probe to the host the region's accounts live on; without one the
             // catalog host is probed, as before.
@@ -2403,6 +2433,8 @@ async fn handle_session_command_with_sink(
             ("get_commands",Ok(Some(serde_json::json!({"commands":commands}))))
         },
         RpcCommandBody::GetAuthProviders=>{
+            // senpi#6511: the sign-in list follows the file another process saved.
+            let mut runtime=session.model_runtime().clone();runtime.refresh_if_credentials_changed().await;
             let registry=session.model_registry();
             let infos=maho_core::auth_providers::build_login_provider_infos(registry,Some(maho_core::auth_storage::CredentialKind::Oauth)).and_then(|oauth| {
                 let api_keys=maho_core::auth_providers::build_login_provider_infos(registry,Some(maho_core::auth_storage::CredentialKind::ApiKey))?;
@@ -2490,7 +2522,7 @@ async fn handle_session_command_with_sink(
                 None=>storage.logout(provider),
             };
             match signed_out {
-                Ok(())=>{let registry=session.model_registry();let mut runtime=registry.model_runtime.clone();tokio::spawn(async move{let _=runtime.refresh(Default::default()).await;});("logout",Ok(None))}
+                Ok(())=>{maho_core::emit_provider_accounts_changed(provider);let registry=session.model_registry();let mut runtime=registry.model_runtime.clone();tokio::spawn(async move{let _=runtime.refresh(Default::default()).await;});("logout",Ok(None))}
                 Err(error) if maho_core::linked_sign_in::is_linked_sign_in_refusal(&error)=>return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:"logout".into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error,error_code:Some(maho_core::linked_sign_in::LINKED_SIGN_IN_CODE.into()),error_data:default_error_data(session,"logout")}}),
                 Err(error)=>("logout",Err(error)),
             }
@@ -5170,6 +5202,7 @@ mod new_session_tests {
         assert_eq!(fallback["command"], "set_retry_fallback");
         let limits = answer(serde_json::json!({"type":"get_subscription_limits"})).await;
         assert!(limits["data"]["accounts"].is_array());
+        assert!(limits["data"]["readings"].is_object());
         // An unknown provider is answered before any probe goes out.
         let verify =
             answer(serde_json::json!({"type":"verify_api_key","provider":"nope","key":"k"})).await;
@@ -5320,6 +5353,7 @@ mod new_session_tests {
                 "durable_client_message_id",
                 "effect_ledger",
                 "steer_when_idle",
+                "steer_as_text",
                 "continue_from_leaf",
                 "abort_keep_queued",
                 "eval_cells",
@@ -7864,6 +7898,78 @@ mod connection_events_tests {
                         assert_eq!(queued["success"], true);
                         assert_eq!(session.get_follow_up_messages(), vec!["later".to_owned()]);
 
+                        // senpi#9594: the text-only fields reach the session through `run_queued_client_input`.
+                        let skill_dir = tempfile::tempdir().expect("skill dir");
+                        let skill_path = skill_dir.path().join("SKILL.md");
+                        std::fs::write(&skill_path, "---\nname: demo\n---\nDEMO BODY\n")
+                            .expect("skill file");
+                        session.set_prompt_resources(
+                            vec![maho_core::prompt_templates::PromptTemplate {
+                                name: "handoff".into(),
+                                description: String::new(),
+                                argument_hint: None,
+                                requires_arguments: false,
+                                content: "hand off".into(),
+                                source_info: maho_core::source_info::create_synthetic_source_info(
+                                    "/tmp/handoff.md",
+                                    Default::default(),
+                                ),
+                                file_path: "/tmp/handoff.md".into(),
+                            }],
+                            vec![maho_core::skills::Skill {
+                                name: "demo".into(),
+                                description: "demo skill".into(),
+                                file_path: skill_path.to_string_lossy().into_owned(),
+                                base_dir: skill_dir.path().to_string_lossy().into_owned(),
+                                source_info: maho_core::source_info::create_synthetic_source_info(
+                                    skill_path.to_string_lossy().as_ref(),
+                                    Default::default(),
+                                ),
+                                disable_model_invocation: false,
+                                provenance: None,
+                                allowed_set: None,
+                            }],
+                        );
+                        let text_only = answer(
+                            &rpc,
+                            serde_json::json!({"id":"w2b","type":"follow_up","message":"/handoff","expandPromptTemplates":false}),
+                        )
+                        .await;
+                        assert_eq!(text_only["success"], true, "{text_only}");
+                        assert_eq!(
+                            session.get_follow_up_messages(),
+                            vec!["later".to_owned(), "/handoff".to_owned()]
+                        );
+                        let expanded = answer(
+                            &rpc,
+                            serde_json::json!({"id":"w2c","type":"follow_up","message":"/handoff"}),
+                        )
+                        .await;
+                        assert_eq!(expanded["success"], true, "{expanded}");
+                        assert_eq!(
+                            session.get_follow_up_messages(),
+                            vec!["later".to_owned(), "/handoff".to_owned(), "hand off".to_owned()]
+                        );
+                        let confirmed = answer(
+                            &rpc,
+                            serde_json::json!({"id":"w2d","type":"steer","message":"/agreement","unknownCommandAsText":true}),
+                        )
+                        .await;
+                        assert_eq!(confirmed["success"], true, "{confirmed}");
+                        let literal_skill = answer(
+                            &rpc,
+                            serde_json::json!({"id":"w2e","type":"follow_up","message":"$demo hi","expandPromptTemplates":false}),
+                        )
+                        .await;
+                        assert_eq!(literal_skill["success"], true, "{literal_skill}");
+                        assert!(
+                            session
+                                .get_follow_up_messages()
+                                .iter()
+                                .any(|text| text == "$demo hi"),
+                            "a text-only message leaves the skill unexpanded"
+                        );
+
                         // `whenIdle: "start"` dispatches through `session.prompt` (not pure queueing); the
                         // connection's sink answers with the disposition as soon as the session admits the
                         // input, so the dispatch itself carries no second response.
@@ -8565,6 +8671,34 @@ mod client_message_id_wire_tests {
                 client_message_id, ..
             } => assert_eq!(client_message_id.as_deref(), Some("sl:C1:1.4")),
             other => panic!("expected a follow_up, got {other:?}"),
+        }
+    }
+
+    /// senpi#9594: steer and follow_up take the prompt path's text-only fields.
+    #[test]
+    fn steer_and_follow_up_decode_the_text_only_fields() {
+        for kind in ["steer", "follow_up"] {
+            let command: RpcCommand = serde_json::from_value(serde_json::json!({
+                "id": "r4", "type": kind, "message": "/note hi",
+                "expandPromptTemplates": false, "unknownCommandAsText": true
+            }))
+            .expect("command");
+            match command.body {
+                RpcCommandBody::Steer {
+                    expand_prompt_templates,
+                    unknown_command_as_text,
+                    ..
+                }
+                | RpcCommandBody::FollowUp {
+                    expand_prompt_templates,
+                    unknown_command_as_text,
+                    ..
+                } => {
+                    assert_eq!(expand_prompt_templates, Some(false));
+                    assert_eq!(unknown_command_as_text, Some(true));
+                }
+                other => panic!("expected steer or follow_up, got {other:?}"),
+            }
         }
     }
 

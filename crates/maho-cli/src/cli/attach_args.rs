@@ -53,6 +53,11 @@ pub fn apply_attach_args(args: &mut Args) {
             "--attach uses the endpoint's session configuration; omit model, prompt configuration and export options",
         );
     }
+    if args.no_memory || args.no_mcp {
+        errors.push(
+            "--attach uses the extensions the endpoint's session runs with; omit --no-memory and --no-mcp",
+        );
+    }
     for message in errors {
         push_error(args, message);
     }
@@ -137,6 +142,18 @@ mod tests {
                 "{extra:?} -> {:?}",
                 errors(&args)
             );
+        }
+    }
+
+    #[test]
+    fn attach_refuses_the_memory_and_mcp_switches() {
+        let diagnostics = |extra: &[&str]| {
+            let mut argv = vec!["--attach", "/tmp/host.sock", "--session", "s1"];
+            argv.extend_from_slice(extra);
+            errors(&parse(&argv)).join("|")
+        };
+        for flag in ["--no-memory", "--no-mcp"] {
+            assert!(diagnostics(&[flag]).contains(flag), "{flag}");
         }
     }
 }

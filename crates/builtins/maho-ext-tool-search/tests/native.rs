@@ -80,17 +80,18 @@ struct FedSearch;
 impl maho_ext_api::Extension for FedSearch {
     fn register(&self, api: &mut maho_ext_api::ExtensionApi) {
         let catalog = std::sync::Arc::new(Catalog::with(vec![read_docs_tool()]));
-        let service = std::sync::Arc::new(tokio::sync::Mutex::new(
-            maho_ext_tool_search::service::ToolSearchService::new(
-                api.runtime.clone(),
-                catalog.clone(),
-            ),
-        ));
+        let service = maho_ext_tool_search::service::ToolSearchService::new(
+            api.runtime.clone(),
+            catalog.clone(),
+        );
+        let handles = service.registration_handles();
+        let service = std::sync::Arc::new(tokio::sync::Mutex::new(service));
         maho_ext_tool_search::index::ToolSearchExtension {
             actions: catalog.clone(),
             mcp_native_enabled: std::sync::Arc::new(|| false),
         }
-        .register_with_service(api, service.clone());
+        .register_with_service(api, service.clone(), handles)
+        .expect("register");
         api.on(
             maho_ext_api::EventKind::BeforeAgentStart,
             std::sync::Arc::new(move |_, _| {
@@ -479,9 +480,10 @@ fn mcp_service(
         active: std::sync::Mutex::new(Vec::new()),
         catalog: catalog.clone(),
     }));
-    let service = std::sync::Arc::new(tokio::sync::Mutex::new(
-        maho_ext_tool_search::service::ToolSearchService::new(runtime.clone(), catalog.clone()),
-    ));
+    let service =
+        maho_ext_tool_search::service::ToolSearchService::new(runtime.clone(), catalog.clone());
+    let handles = service.registration_handles();
+    let service = std::sync::Arc::new(tokio::sync::Mutex::new(service));
     let mut api = maho_ext_api::ExtensionApi::new(
         maho_ext_api::LoadedExtension::new(
             "tool-search",
@@ -499,7 +501,8 @@ fn mcp_service(
         actions: catalog.clone(),
         mcp_native_enabled: std::sync::Arc::new(|| true),
     }
-    .register_with_service(&mut api, service.clone());
+    .register_with_service(&mut api, service.clone(), handles)
+    .expect("register");
     (runtime, service, api)
 }
 #[tokio::test]

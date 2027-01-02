@@ -112,6 +112,17 @@ fn run_start_and_terminal_hooks_republish_live_state() {
     source.on_run_terminal("run-1");
     assert_eq!(events.lock().expect("events").len(), 2);
 }
+
+#[test]
+fn attached_hook_republishes_live_state() {
+    let (_root, source, events, _subscription) = fixture(false);
+    source.on_attached();
+    let events = events.lock().expect("events");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["source"], "omo-dag");
+    assert_eq!(events[0]["activeCount"], 1);
+    assert_eq!(events[0]["channels"][0]["id"], "run-1");
+}
 #[test]
 fn pruned_run_does_not_hide_surviving_channel() {
     let (_root, source, events, _subscription) = fixture(true);

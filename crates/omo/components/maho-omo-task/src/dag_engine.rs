@@ -1563,6 +1563,11 @@ impl TaskDagEngine {
             bridge.attach();
         }
         let surfaces = lock(&self.surfaces).clone();
+        if let Some(surfaces) = &surfaces {
+            // The runs of the attached session are known: a goal that waited for one before the restart
+            // hears that it is still there.
+            surfaces.wake.on_attached();
+        }
         if let (Some(surfaces), Some(bridge)) = (&surfaces, &bridge)
             && let Err(error) = surfaces.reconcile_activity(
                 &self.manager,

@@ -3,8 +3,14 @@ pub mod oom_score;
 mod process_tree_windows;
 mod session;
 mod session_input;
+#[cfg(unix)]
+mod session_reader_unix;
+#[cfg(windows)]
+mod session_reader_windows;
 mod session_threads;
 mod signals;
+#[cfg(windows)]
+mod windows_job;
 
 #[cfg(windows)]
 pub use process_tree_windows::terminate_process_tree;
@@ -59,6 +65,8 @@ mod tests {
 mod session_input_pty_tests;
 #[cfg(test)]
 mod session_input_tests;
+#[cfg(all(test, unix))]
+mod session_reader_unix_tests;
 #[cfg(test)]
 mod session_tests;
 #[cfg(test)]

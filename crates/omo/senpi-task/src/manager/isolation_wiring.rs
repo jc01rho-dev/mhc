@@ -93,6 +93,8 @@ pub struct IsolationWiring {
     bindings: Mutex<HashMap<String, Binding>>,
     /// Tasks whose completed child is applying its isolated merge to the parent checkout.
     applying: Mutex<HashMap<String, ApplyClaim>>,
+    /// Tasks whose isolated child's changes are being captured and merged right now.
+    settling: Mutex<std::collections::HashSet<String>>,
     /// Per-task gates serialize an apply decision with that task's cancellation.
     merge_cancel_gates: Mutex<HashMap<String, Weak<Mutex<()>>>>,
 }
@@ -106,6 +108,7 @@ pub fn create_isolation_wiring(ports: IsolationWiringPorts) -> IsolationWiring {
         settings: ports.settings,
         bindings: Mutex::new(HashMap::new()),
         applying: Mutex::new(HashMap::new()),
+        settling: Mutex::new(std::collections::HashSet::new()),
         merge_cancel_gates: Mutex::new(HashMap::new()),
     }
 }
@@ -232,6 +235,9 @@ impl IsolationWiring {
                 );
             true
         };
+        // The guard spans the merge AND the merge_result write below: by the time `settling` clears,
+        // the record already says the checkout is closed, so no gap opens between them.
+        let _settling = SettlingGuard::enter(self, task_id);
         let result = settle_isolation(&SettleIsolationInput {
             runtime,
             state_dir: self.store.state_dir(),
@@ -286,6 +292,24 @@ impl IsolationWiring {
             .is_some_and(|claim| claim.run_start_epoch == record.run_start_epoch)
     }
 
+    /// Whether an isolated child's changes are being captured and merged right now (TS `settling`).
+    pub fn settling(&self, task_id: &str) -> bool {
+        self.settling
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(task_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_settling_for_test(&self, task_id: &str, settling: bool) {
+        let mut active = self.settling.lock().unwrap_or_else(PoisonError::into_inner);
+        if settling {
+            active.insert(task_id.to_string());
+        } else {
+            active.remove(task_id);
+        }
+    }
+
     /// The merge/terminal path finished (or failed); a later cancellation walks the ordinary path.
     pub fn release_apply(&self, task_id: &str) {
         self.applying
@@ -312,9 +336,217 @@ impl IsolationWiring {
     }
 }
 
+/// Marks a task as settling for the duration of its isolation merge (TS `settling.add` / `finally settling.delete`).
+struct SettlingGuard<'a> {
+    wiring: &'a IsolationWiring,
+    task_id: String,
+}
+
+impl<'a> SettlingGuard<'a> {
+    fn enter(wiring: &'a IsolationWiring, task_id: &str) -> Self {
+        wiring
+            .settling
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(task_id.to_string());
+        Self {
+            wiring,
+            task_id: task_id.to_string(),
+        }
+    }
+}
+
+impl Drop for SettlingGuard<'_> {
+    fn drop(&mut self) {
+        self.wiring
+            .settling
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.task_id);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use isolation_core::{
+        DeltaPatchResult, IsolationError, IsolationMergeOptions,
+        IsolationMergeResult as CoreMergeResult, MergeKind, MergeState, OwnerProbe, RepoBaseline,
+        SweepResult,
+    };
+
+    struct SettlingRuntime {
+        baseline: WorktreeBaseline,
+        wiring: Mutex<Option<Arc<IsolationWiring>>>,
+        observed_settling: Mutex<Option<bool>>,
+    }
+
+    impl IsolationRuntime for SettlingRuntime {
+        fn resolve_repo_root(&self, _cwd: &std::path::Path) -> Option<PathBuf> {
+            None
+        }
+
+        fn capture_baseline(
+            &self,
+            _repo_root: &std::path::Path,
+        ) -> Result<WorktreeBaseline, IsolationError> {
+            Ok(self.baseline.clone())
+        }
+
+        fn ensure(
+            &self,
+            _input: &crate::isolation::EnsureInput,
+        ) -> Result<IsolationHandle, IsolationError> {
+            Err(IsolationError::other("unused"))
+        }
+
+        fn capture_delta(
+            &self,
+            _merged_dir: &std::path::Path,
+            _baseline: &WorktreeBaseline,
+        ) -> Result<DeltaPatchResult, IsolationError> {
+            Ok(DeltaPatchResult {
+                root_patch: "patch".to_string(),
+                nested_patches: Vec::new(),
+            })
+        }
+
+        fn merge(
+            &self,
+            _options: IsolationMergeOptions,
+        ) -> Result<CoreMergeResult, IsolationError> {
+            let settling = self
+                .wiring
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+                .map(|wiring| wiring.settling("st_00000001"));
+            *self
+                .observed_settling
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = settling;
+            Ok(CoreMergeResult {
+                state: MergeState::new(MergeKind::Applied, true),
+                patch_path: Some("patch.diff".to_string()),
+                nested_patch_paths: None,
+                summary_path: "summary.md".to_string(),
+                files_changed: 1,
+            })
+        }
+
+        fn cleanup(&self, _handle: &IsolationHandle) -> Result<(), IsolationError> {
+            Ok(())
+        }
+
+        fn retain(
+            &self,
+            base_dir: &std::path::Path,
+            _backend: BackendKind,
+            _reason: &str,
+        ) -> Result<PathBuf, IsolationError> {
+            Ok(base_dir.to_path_buf())
+        }
+
+        fn mark_saved(&self, _base_dir: &std::path::Path) -> Result<(), IsolationError> {
+            Ok(())
+        }
+
+        fn may_still_write(
+            &self,
+            _base_dir: &std::path::Path,
+            _probe: &dyn OwnerProbe,
+        ) -> Result<bool, IsolationError> {
+            Ok(false)
+        }
+
+        fn reclaim(&self, _base_dir: &std::path::Path, _id: &str) -> Result<(), IsolationError> {
+            Ok(())
+        }
+
+        fn write_owner(&self, _base_dir: &std::path::Path, _id: &str, _owner: &IsolationOwner) {}
+
+        fn sweep(
+            &self,
+            _roots: &[PathBuf],
+            _probe: Arc<dyn OwnerProbe>,
+            _saved: std::collections::HashMap<PathBuf, String>,
+        ) -> Result<SweepResult, IsolationError> {
+            Ok(SweepResult::default())
+        }
+
+        fn sweep_roots(&self) -> Vec<PathBuf> {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn settle_keeps_the_task_settling_until_its_merge_result_is_stored() {
+        let root = tempfile::tempdir().expect("state");
+        let store = TaskRecordStore::new(&crate::store::StateDirConfig {
+            project_dir: root.path().to_path_buf(),
+            task_state_dir: None,
+        });
+        let task_id = "st_00000001";
+        let baseline = WorktreeBaseline {
+            root: RepoBaseline {
+                repo_root: root.path().to_path_buf(),
+                head_commit: "deadbeef".to_string(),
+                staged: String::new(),
+                unstaged: String::new(),
+                untracked_files: Vec::new(),
+                untracked_patch: String::new(),
+            },
+            nested: Vec::new(),
+        };
+        crate::isolation::write_baseline(store.state_dir(), task_id, &baseline).expect("baseline");
+        let mut record = crate::test_support::base_record(task_id, "parent");
+        record.status = crate::state::TaskStatus::Running;
+        record.isolation = Some(IsolationRecord {
+            spec: crate::state::TaskIsolationSpec {
+                backend: BackendKind::Rcopy,
+                fell_back: None,
+                merged_dir: "/tmp/clone".to_string(),
+                base_dir: "/tmp/base".to_string(),
+                mode: crate::state::IsolationMergeMode::Patch,
+                apply: true,
+            },
+            merge_result: None,
+        });
+        store.save(&record).expect("save");
+        let runtime = Arc::new(SettlingRuntime {
+            baseline,
+            wiring: Mutex::new(None),
+            observed_settling: Mutex::new(None),
+        });
+        let wiring = Arc::new(create_isolation_wiring(IsolationWiringPorts {
+            runtime: Some(runtime.clone()),
+            store: store.clone(),
+            cwd: root.path().to_string_lossy().into_owned(),
+            host_pid: 1,
+            settings: IsolationSettings::default(),
+        }));
+        *runtime
+            .wiring
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&wiring));
+
+        wiring.settle(task_id, false);
+
+        assert_eq!(
+            *runtime
+                .observed_settling
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            Some(true),
+            "settling must still be set while the merge runs"
+        );
+        assert!(!wiring.settling(task_id));
+        let stored = store.load(task_id).expect("load").expect("record");
+        assert!(
+            stored.isolation.expect("isolation").merge_result.is_some(),
+            "merge_result is stored before settling clears"
+        );
+    }
 
     #[test]
     fn an_apply_claim_belongs_to_one_run() {

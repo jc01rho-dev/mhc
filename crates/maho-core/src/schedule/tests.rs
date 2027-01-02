@@ -77,6 +77,8 @@ fn a_job_keeps_its_creator_permission_mode_and_older_records_read_without_one() 
         preset: Some("read-only".into()),
         rules: Some("bash=deny".into()),
         exclude_tools: vec!["computer".into()],
+        no_memory: true,
+        no_mcp: true,
     };
     let job = create_scheduled_job(
         dir.path(),
@@ -88,10 +90,20 @@ fn a_job_keeps_its_creator_permission_mode_and_older_records_read_without_one() 
     )?;
     let path = dir.path().join("pending").join(format!("{}.json", job.id));
     assert_eq!(read_job_file(&path, &job.id)?.permissions, permissions);
+    let stored = serde_json::to_value(&job)?;
+    assert_eq!(stored["noMemory"], true);
+    assert_eq!(stored["noMcp"], true);
+    assert!(stored.get("noMemoryLanes").is_none());
 
     let old = create_scheduled_job(dir.path(), input(None), 10)?;
     let raw = serde_json::to_value(&old)?;
-    for key in ["permissionPreset", "permission", "excludeTools"] {
+    for key in [
+        "permissionPreset",
+        "permission",
+        "excludeTools",
+        "noMemory",
+        "noMcp",
+    ] {
         assert!(raw.get(key).is_none(), "{key} must be omitted");
     }
     assert_eq!(

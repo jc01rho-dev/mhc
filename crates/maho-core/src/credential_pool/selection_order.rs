@@ -77,6 +77,17 @@ const READING_WITHOUT_RESET_TTL_MS: i64 = 24 * 60 * 60_000;
 /// The share of a window at which an account counts as near its limit (omo#9234).
 const NEAR_LIMIT_PERCENT: f64 = 95.0;
 
+const WEEKLY_WINDOW_MINUTES: u64 = 7 * 24 * 60;
+const WEEKLY_TIE_MAX_PERCENTAGE_POINTS: f64 = 5.0;
+const WEEKLY_TIE_MAX_READING_AGE_MS: i64 = 15 * 60_000;
+const WEEKLY_TIE_EARLY_RESET_MS: i64 = 24 * 60 * 60_000;
+
+#[derive(Clone, Copy)]
+struct WeeklyCapacity {
+    used_percent: f64,
+    resets_at: i64,
+}
+
 fn epoch_ms(iso: &str) -> Option<i64> {
     chrono::DateTime::parse_from_rfc3339(iso)
         .ok()
@@ -105,6 +116,187 @@ pub struct HeadroomPreference {
     pub preferred_account: Option<String>,
     /// The account an earlier headroom skip moved the session to; it only breaks a headroom tie (senpi#5100).
     pub headroom_memory: Option<String>,
+    /// For new sessions only, prefer a similarly used weekly window that resets within 24 hours (senpi#6824).
+    pub weekly_reset_tie_break: bool,
+}
+
+fn fresh_limits(limits: Option<&AccountLimits>, now: i64) -> Option<&AccountLimits> {
+    let limits = limits?;
+    for window in &limits.windows {
+        if window
+            .resets_at
+            .as_deref()
+            .and_then(epoch_ms)
+            .is_some_and(|resets_at| resets_at <= now)
+        {
+            continue;
+        }
+        let reported_at = limits
+            .window_reported_at
+            .as_ref()
+            .and_then(|times| times.get(&window.id))
+            .map(String::as_str)
+            .unwrap_or(&limits.reported_at);
+        let reported_at = epoch_ms(reported_at)?;
+        if now - reported_at > WEEKLY_TIE_MAX_READING_AGE_MS {
+            return None;
+        }
+    }
+    Some(limits)
+}
+
+fn weekly_capacity(limits: &AccountLimits, now: i64) -> Option<WeeklyCapacity> {
+    let mut selected: Option<WeeklyCapacity> = None;
+    for window in &limits.windows {
+        if window.window_minutes != Some(WEEKLY_WINDOW_MINUTES) || !window.used_percent.is_finite()
+        {
+            continue;
+        }
+        let Some(resets_at) = window.resets_at.as_deref().and_then(epoch_ms) else {
+            continue;
+        };
+        if resets_at <= now {
+            continue;
+        }
+        let better = match selected {
+            None => true,
+            Some(current) => {
+                window.used_percent > current.used_percent
+                    || (window.used_percent == current.used_percent
+                        && resets_at < current.resets_at)
+            }
+        };
+        if better {
+            selected = Some(WeeklyCapacity {
+                used_percent: window.used_percent,
+                resets_at,
+            });
+        }
+    }
+    selected
+}
+
+fn has_comparable_usage(limits: &AccountLimits, now: i64) -> bool {
+    limits.windows.iter().all(|window| {
+        window
+            .resets_at
+            .as_deref()
+            .and_then(epoch_ms)
+            .is_some_and(|resets_at| resets_at <= now)
+            || (window.used_percent.is_finite() && window.used_percent < NEAR_LIMIT_PERCENT)
+    })
+}
+
+fn usage_is_tied(first: &AccountLimits, second: &AccountLimits, now: i64) -> bool {
+    if !has_comparable_usage(first, now) || !has_comparable_usage(second, now) {
+        return false;
+    }
+    let usage = |limits: &AccountLimits| -> std::collections::BTreeMap<String, f64> {
+        let mut result: std::collections::BTreeMap<String, f64> = std::collections::BTreeMap::new();
+        for window in &limits.windows {
+            if window
+                .resets_at
+                .as_deref()
+                .and_then(epoch_ms)
+                .is_some_and(|resets_at| resets_at <= now)
+            {
+                continue;
+            }
+            let floored = window.used_percent.floor();
+            let value = if floored.is_nan() {
+                floored
+            } else {
+                floored.max(0.0)
+            };
+            let entry = result.entry(window.id.clone()).or_insert(0.0);
+            if entry.is_nan() || value.is_nan() {
+                *entry = f64::NAN;
+            } else if value > *entry {
+                *entry = value;
+            }
+        }
+        result
+    };
+    let first_usage = usage(first);
+    let second_usage = usage(second);
+    let ids: std::collections::BTreeSet<&String> =
+        first_usage.keys().chain(second_usage.keys()).collect();
+    ids.into_iter().all(|id| {
+        let first_value = first_usage.get(id).copied().unwrap_or(0.0);
+        let second_value = second_usage.get(id).copied().unwrap_or(0.0);
+        (first_value - second_value).abs() <= WEEKLY_TIE_MAX_PERCENTAGE_POINTS
+    })
+}
+
+/// A window scoped to a model family counts only for a request on that family (senpi#6970).
+fn window_applies(
+    window: &crate::subscription_limits::limit_windows::LimitWindow,
+    model: Option<&str>,
+) -> bool {
+    let family = crate::subscription_limits::limit_windows::window_model(window);
+    family.is_none_or(|family| {
+        model.is_some_and(|model| {
+            crate::credential_pool::model_scope::model_block_applies(family, model)
+        })
+    })
+}
+
+fn prefer_earlier_weekly_reset<T: NamedSlot>(
+    ordered: Vec<T>,
+    provider: &str,
+    limits: &[AccountLimits],
+    now: i64,
+    model: Option<&str>,
+) -> Vec<T> {
+    if ordered.len() < 2 {
+        return ordered;
+    }
+    // A window scoped to a model family counts only for a request on that family (senpi#6970).
+    let scoped: Vec<AccountLimits> = limits
+        .iter()
+        .filter(|limit| limit.provider == provider)
+        .map(|limit| AccountLimits {
+            windows: limit
+                .windows
+                .iter()
+                .filter(|window| window_applies(window, model))
+                .cloned()
+                .collect(),
+            ..limit.clone()
+        })
+        .collect();
+    let first_limits = fresh_limits(
+        scoped
+            .iter()
+            .find(|limit| limit.account == ordered[0].slot_name()),
+        now,
+    );
+    let second_limits = fresh_limits(
+        scoped
+            .iter()
+            .find(|limit| limit.account == ordered[1].slot_name()),
+        now,
+    );
+    let (Some(first_limits), Some(second_limits)) = (first_limits, second_limits) else {
+        return ordered;
+    };
+    if !usage_is_tied(first_limits, second_limits, now) {
+        return ordered;
+    }
+    let (Some(first_capacity), Some(second_capacity)) = (
+        weekly_capacity(first_limits, now),
+        weekly_capacity(second_limits, now),
+    ) else {
+        return ordered;
+    };
+    if second_capacity.resets_at >= first_capacity.resets_at
+        || second_capacity.resets_at > now + WEEKLY_TIE_EARLY_RESET_MS
+    {
+        return ordered;
+    }
+    let mut ordered = ordered;
+    ordered.swap(0, 1);
+    ordered
 }
 
 /// Reported usage is a preference, not a block. The normal order is kept when no account has headroom, and windows
@@ -123,13 +315,7 @@ pub fn prefer_headroom<T: NamedSlot + Clone>(
         .filter(|limit| {
             limit.provider == preference.provider
                 && limit.windows.iter().any(|window| {
-                    let family = crate::subscription_limits::limit_windows::window_model(window);
-                    let applies = family.is_none_or(|family| {
-                        preference.model.as_deref().is_some_and(|model| {
-                            crate::credential_pool::model_scope::model_block_applies(family, model)
-                        })
-                    });
-                    applies
+                    window_applies(window, preference.model.as_deref())
                         && window.used_percent >= NEAR_LIMIT_PERCENT
                         && window_still_live(
                             window.resets_at.as_deref(),
@@ -145,14 +331,29 @@ pub fn prefer_headroom<T: NamedSlot + Clone>(
         .filter(|account| !near_limit.contains(&account.slot_name()))
         .cloned()
         .collect();
-    if with_headroom.is_empty() {
-        return normal;
+    let selected = if with_headroom.is_empty() {
+        normal
+    } else if first_name(with_headroom.as_slice()) == first_name(normal.as_slice()) {
+        with_headroom
+    } else {
+        lead_with(&mut with_headroom, preference.headroom_memory.as_deref());
+        with_headroom
+    };
+    let preferred_found = preference
+        .preferred_account
+        .as_deref()
+        .is_some_and(|name| ordered.iter().any(|account| account.slot_name() == name));
+    if preference.weekly_reset_tie_break && !preferred_found {
+        prefer_earlier_weekly_reset(
+            selected,
+            &preference.provider,
+            &preference.limits,
+            preference.now,
+            preference.model.as_deref(),
+        )
+    } else {
+        selected
     }
-    if first_name(with_headroom.as_slice()) == first_name(normal.as_slice()) {
-        return with_headroom;
-    }
-    lead_with(&mut with_headroom, preference.headroom_memory.as_deref());
-    with_headroom
 }
 
 fn first_name<T: NamedSlot>(accounts: &[T]) -> Option<&str> {
@@ -235,6 +436,7 @@ mod tests {
                 resets_at: resets_at.map(iso),
             }],
             reported_at: iso(reported_at),
+            window_reported_at: None,
             plan: None,
             codex_plan_allowed: false,
             error: None,
@@ -398,6 +600,7 @@ mod tests {
                 resets_at: Some(iso(NOW + HOUR_MS)),
             }],
             reported_at: iso(NOW),
+            window_reported_at: None,
             plan: None,
             codex_plan_allowed: false,
             error: None,
@@ -416,6 +619,323 @@ mod tests {
                 choose(None),
             ],
             ["alpha", "beta", "alpha"]
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn weekly_reading(
+        account: &str,
+        used_percent: f64,
+        reset_hours: i64,
+        read_age_minutes: i64,
+        scoped: Option<(f64, i64)>,
+        short: Option<(f64, i64)>,
+    ) -> AccountLimits {
+        let mut windows = vec![LimitWindow {
+            id: "claude:7d".into(),
+            label: "7d".into(),
+            window_minutes: Some(10_080),
+            used_percent,
+            resets_at: Some(iso(NOW + reset_hours * 3_600_000)),
+        }];
+        if let Some((used, hours)) = scoped {
+            windows.push(LimitWindow {
+                id: "claude:7d_opus".into(),
+                label: "7d opus".into(),
+                window_minutes: Some(10_080),
+                used_percent: used,
+                resets_at: Some(iso(NOW + hours * 3_600_000)),
+            });
+        }
+        if let Some((used, hours)) = short {
+            windows.push(LimitWindow {
+                id: "claude:5h".into(),
+                label: "5h".into(),
+                window_minutes: Some(300),
+                used_percent: used,
+                resets_at: Some(iso(NOW + hours * 3_600_000)),
+            });
+        }
+        AccountLimits {
+            provider: "p".into(),
+            account: account.into(),
+            windows,
+            reported_at: iso(NOW - read_age_minutes * 60_000),
+            window_reported_at: None,
+            plan: None,
+            codex_plan_allowed: false,
+            error: None,
+        }
+    }
+
+    fn weekly_tie_break(ordered: &[Account], limits: Vec<AccountLimits>) -> Vec<&'static str> {
+        let preference = HeadroomPreference {
+            weekly_reset_tie_break: true,
+            ..preference(limits)
+        };
+        names(&prefer_headroom(ordered, &preference))
+    }
+
+    fn weekly_tie_break_for_model(
+        ordered: &[Account],
+        limits: Vec<AccountLimits>,
+        model: &str,
+    ) -> Vec<&'static str> {
+        let preference = HeadroomPreference {
+            model: Some(model.to_owned()),
+            weekly_reset_tie_break: true,
+            ..preference(limits)
+        };
+        names(&prefer_headroom(ordered, &preference))
+    }
+
+    #[test]
+    fn weekly_reset_tie_break_swaps_only_the_first_two_at_the_boundaries() {
+        let ordered = accounts(&["alpha", "beta", "gamma"]);
+        assert_eq!(
+            weekly_tie_break(
+                &ordered,
+                vec![
+                    weekly_reading("alpha", 40.0, 48, 0, None, None),
+                    weekly_reading("beta", 45.0, 24, 0, None, None),
+                    weekly_reading("gamma", 40.0, 1, 0, None, None),
+                ]
+            ),
+            ["beta", "alpha", "gamma"]
+        );
+        let first = |limits: Vec<AccountLimits>| weekly_tie_break(&ordered, limits)[0];
+        assert_eq!(
+            first(vec![
+                weekly_reading("alpha", 40.9, 48, 0, None, None),
+                weekly_reading("beta", 46.1, 24, 0, None, None),
+            ]),
+            "alpha"
+        );
+        assert_eq!(
+            first(vec![
+                weekly_reading("alpha", 40.0, 48, 15, None, None),
+                weekly_reading("beta", 45.0, 24, 15, None, None),
+            ]),
+            "beta"
+        );
+        assert_eq!(
+            first(vec![
+                weekly_reading("alpha", 40.0, 48, 16, None, None),
+                weekly_reading("beta", 45.0, 24, 16, None, None),
+            ]),
+            "alpha"
+        );
+        assert_eq!(
+            first(vec![
+                weekly_reading("alpha", 40.0, 48, -1, None, None),
+                weekly_reading("beta", 45.0, 24, -1, None, None),
+            ]),
+            "beta"
+        );
+        assert_eq!(
+            first(vec![
+                weekly_reading("alpha", 40.0, 24, 0, None, None),
+                weekly_reading("beta", 45.0, 24, 0, None, None),
+            ]),
+            "alpha"
+        );
+        assert_eq!(
+            first(vec![
+                weekly_reading("alpha", 40.0, 48, 0, None, None),
+                weekly_reading("beta", 45.0, 25, 0, None, None),
+            ]),
+            "alpha"
+        );
+    }
+
+    #[test]
+    fn weekly_reset_tie_break_uses_highest_weekly_window_and_every_live_window() {
+        let ordered = accounts(&["alpha", "beta"]);
+        let first_for_model = |limits: Vec<AccountLimits>, model: &str| {
+            weekly_tie_break_for_model(&ordered, limits, model)[0]
+        };
+        assert_eq!(
+            first_for_model(
+                vec![
+                    weekly_reading("alpha", 20.0, 20, 0, Some((50.0, 20)), None),
+                    weekly_reading("beta", 20.0, 20, 0, Some((54.0, 2)), None),
+                ],
+                "claude-opus-5-5"
+            ),
+            "beta"
+        );
+        // Another model family's weekly window does not count (senpi#6970).
+        assert_eq!(
+            first_for_model(
+                vec![
+                    weekly_reading("alpha", 20.0, 20, 0, Some((50.0, 20)), None),
+                    weekly_reading("beta", 20.0, 20, 0, Some((54.0, 2)), None),
+                ],
+                "claude-sonnet-5-5"
+            ),
+            "alpha"
+        );
+        // A scoped window counts when the scopes reset together: the account window decides then.
+        assert_eq!(
+            first_for_model(
+                vec![
+                    weekly_reading("alpha", 50.0, 48, 0, Some((50.0, 20)), None),
+                    weekly_reading("beta", 50.0, 24, 0, Some((50.0, 2)), None),
+                ],
+                "claude-opus-5-5"
+            ),
+            "beta"
+        );
+        let first = |limits: Vec<AccountLimits>| weekly_tie_break(&ordered, limits)[0];
+        assert_eq!(
+            first(vec![
+                weekly_reading("alpha", 40.0, 48, 0, None, Some((80.0, -1))),
+                weekly_reading("beta", 45.0, 24, 0, None, Some((5.0, 1))),
+            ]),
+            "beta"
+        );
+        assert_eq!(
+            first(vec![
+                weekly_reading("alpha", 40.0, 20, 0, None, Some((10.0, 1))),
+                weekly_reading("beta", 45.0, 2, 0, None, Some((60.0, 1))),
+            ]),
+            "alpha"
+        );
+    }
+
+    #[test]
+    fn a_stale_weekly_window_is_not_refreshed_by_a_newer_short_window() {
+        let store = crate::subscription_limits::limit_store::SubscriptionLimitStore::new();
+        let windows = |weekly_reset_hours: i64, short_percent: f64| {
+            vec![
+                LimitWindow {
+                    id: "claude:7d".into(),
+                    label: "7d".into(),
+                    window_minutes: Some(10_080),
+                    used_percent: 40.0,
+                    resets_at: Some(iso(NOW + weekly_reset_hours * HOUR_MS)),
+                },
+                LimitWindow {
+                    id: "claude:5h".into(),
+                    label: "5h".into(),
+                    window_minutes: Some(300),
+                    used_percent: short_percent,
+                    resets_at: Some(iso(NOW + 3 * HOUR_MS)),
+                },
+            ]
+        };
+        let ordered = accounts(&["alpha", "beta"]);
+        let at = |ms: i64| {
+            chrono::DateTime::from_timestamp_millis(ms)
+                .expect("instant")
+                .with_timezone(&chrono::Utc)
+        };
+        store.record("p", "alpha", &windows(48, 10.0), at(NOW));
+        store.record("p", "beta", &windows(12, 10.0), at(NOW));
+        let snapshot = || store.snapshot();
+        assert_eq!(
+            names(&prefer_headroom(
+                &ordered,
+                &HeadroomPreference {
+                    weekly_reset_tie_break: true,
+                    now: NOW + 60_000,
+                    ..preference(snapshot())
+                }
+            ))[0],
+            "beta",
+            "control: a fresh tied weekly reading prefers the earlier reset"
+        );
+        assert_eq!(
+            names(&prefer_headroom(
+                &ordered,
+                &HeadroomPreference {
+                    weekly_reset_tie_break: true,
+                    now: NOW + 60 * 60_000,
+                    ..preference(snapshot())
+                }
+            ))[0],
+            "alpha",
+            "guard: the hour-old weekly reading keeps the order"
+        );
+        // Only the five-hour window is reported afresh: the weekly readings are still an hour old.
+        for account in ["alpha", "beta"] {
+            store.record(
+                "p",
+                account,
+                &[LimitWindow {
+                    id: "claude:5h".into(),
+                    label: "5h".into(),
+                    window_minutes: Some(300),
+                    used_percent: 12.0,
+                    resets_at: Some(iso(NOW + 60 * 60_000 + 3 * HOUR_MS)),
+                }],
+                at(NOW + 60 * 60_000),
+            );
+        }
+        assert_eq!(
+            names(&prefer_headroom(
+                &ordered,
+                &HeadroomPreference {
+                    weekly_reset_tie_break: true,
+                    now: NOW + 61 * 60_000,
+                    ..preference(snapshot())
+                }
+            ))[0],
+            "alpha",
+            "the weekly readings are still 61 minutes old"
+        );
+    }
+
+    #[test]
+    fn weekly_reset_tie_break_preserves_order_for_guarded_cases() {
+        let ordered = accounts(&["alpha", "beta", "gamma"]);
+        let first = |limits: Vec<AccountLimits>| weekly_tie_break(&ordered, limits)[0];
+        assert_eq!(
+            first(vec![
+                weekly_reading("alpha", 40.0, 20, 16, None, None),
+                weekly_reading("beta", 45.0, 2, 0, None, None),
+            ]),
+            "alpha"
+        );
+        assert_eq!(
+            first(vec![
+                weekly_reading("alpha", 40.0, 20, 0, None, None),
+                weekly_reading("beta", 45.0, -1, 0, None, None),
+            ]),
+            "alpha"
+        );
+        assert_eq!(
+            first(vec![weekly_reading("beta", 45.0, 2, 0, None, None)]),
+            "alpha"
+        );
+        assert_eq!(
+            first(vec![
+                weekly_reading("alpha", 90.0, 20, 0, None, None),
+                weekly_reading("beta", 95.0, 2, 0, None, None),
+            ]),
+            "alpha"
+        );
+        assert_eq!(
+            first(vec![
+                weekly_reading("alpha", 96.0, 48, 0, None, None),
+                weekly_reading("beta", 97.0, 2, 0, None, None),
+                weekly_reading("gamma", 98.0, 1, 0, None, None),
+            ]),
+            "alpha"
+        );
+        let swap_limits = vec![
+            weekly_reading("alpha", 40.0, 48, 0, None, None),
+            weekly_reading("beta", 45.0, 2, 0, None, None),
+        ];
+        let preferred = HeadroomPreference {
+            preferred_account: Some("alpha".into()),
+            weekly_reset_tie_break: true,
+            ..preference(swap_limits.clone())
+        };
+        assert_eq!(names(&prefer_headroom(&ordered, &preferred))[0], "alpha");
+        assert_eq!(
+            names(&prefer_headroom(&ordered, &preference(swap_limits)))[0],
+            "alpha"
         );
     }
 }

@@ -574,7 +574,9 @@ impl OtlpSender {
             }
             let mut attributes = WireAttributes::new();
             attributes.insert("omo.dropped.count".into(), count.into());
-            attributes.insert("omo.dropped.reason".into(), Value::String(name.to_string()));
+            // `cause`, not `reason`: the collector's field-name rule forbids the `reason` suffix
+            // (upstream `otlp-sender-core.ts` b85851a6396).
+            attributes.insert("omo.dropped.cause".into(), Value::String(name.to_string()));
             self.emit("client_dropped", &attributes);
         }
     }

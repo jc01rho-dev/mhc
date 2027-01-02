@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 /// Shared lock on `R/versions/<v>.lock`, held by a running payload session for its lifetime. A session that
 /// may not open that file holds the lock on the folder `R/versions/<v>` instead.
 pub struct SessionLease {
-    _file: File,
+    file: File,
+    /// The lock file of the version this lease guards, whichever handle carries the lock.
+    path: PathBuf,
 }
 
 /// Exclusive lock on `R/.update.lock`, held only by an updater; sessions never take it.
@@ -130,13 +132,22 @@ impl SessionLease {
             return Ok(None);
         };
         match file.try_lock_shared() {
-            Ok(()) => Ok(Some(Self { _file: file })),
+            Ok(()) => Ok(Some(Self { file, path })),
             Err(TryLockError::Error(error)) if on_folder || locks_unavailable(&error) => Ok(None),
             Err(error) => Err(lock_error(
                 error,
                 "it is being replaced or removed; try again in a moment",
             )),
         }
+    }
+
+    pub(super) fn is_for(&self, root: &Path, version: &str) -> bool {
+        self.path == version_lock_path(root, version)
+    }
+
+    /// Gives the lock up before the process ends, so that this process can lock the version exclusively.
+    pub(super) fn release(&self) -> io::Result<()> {
+        self.file.unlock()
     }
 }
 
@@ -213,6 +224,19 @@ mod tests {
         );
         drop(repair);
         assert!(SessionLease::acquire(root.path(), "1.0.0")?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn a_released_lease_lets_its_own_process_lock_the_version() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        std::fs::create_dir(root.path().join("versions"))?;
+        let session = SessionLease::acquire(root.path(), "1.0.0")?.expect("lease");
+        assert!(session.is_for(root.path(), "1.0.0"));
+        assert!(!session.is_for(root.path(), "2.0.0"));
+        assert!(try_exclusive_version(root.path(), "1.0.0")?.is_none());
+        session.release()?;
+        assert!(try_exclusive_version(root.path(), "1.0.0")?.is_some());
         Ok(())
     }
 

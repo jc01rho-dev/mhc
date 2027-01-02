@@ -346,3 +346,155 @@ async fn spawn_hook_cannot_reintroduce_scrubbed_secrets() {
     .await;
     assert!(!env.contains_key("GITHUB_TOKEN"));
 }
+
+/// Both reach the command as this process has them, or not at all: `DATA` is no secret, `DB_PASSWORD` is.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_value_that_is_not_utf8_reaches_bash_unless_its_name_is_scrubbed() {
+    use maho_support::test_env::{has_not_utf8_variables, report_command};
+    if !has_not_utf8_variables(concat!(
+        module_path!(),
+        "::a_value_that_is_not_utf8_reaches_bash_unless_its_name_is_scrubbed"
+    )) {
+        return;
+    }
+    let run = |env_passthrough: Option<Vec<String>>| async move {
+        let tool = create_bash_tool_definition(
+            ".".into(),
+            BashToolOptions {
+                env_passthrough,
+                ..Default::default()
+            },
+        );
+        let result = (tool.execute)(ToolCall {
+            id: "not-utf8",
+            params: json!({"command": report_command("DATA", "DB_PASSWORD")}),
+            signal: AbortSignal::default(),
+            on_update: None,
+            context: None,
+        })
+        .await
+        .expect("bash ran");
+        result.structured_content.expect("structured result")["output"].clone()
+    };
+    assert_eq!(run(Some(vec![])).await, "data|none");
+    assert_eq!(
+        run(Some(vec!["DB_PASSWORD".into()])).await,
+        "data|p\u{fffd}"
+    );
+    let names = maho_support::non_utf8_env(|_| true);
+    assert!(names.iter().any(|(name, _)| name == "DATA"));
+    assert!(names.iter().all(|(name, _)| !name.starts_with("NAME_")));
+}
+
+/// A spawn hook and `process_env::delete` remove by name, so they must reach a value that no text
+/// environment holds.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_removal_wins_over_a_value_that_is_not_utf8() {
+    use maho_support::test_env::{has_not_utf8_variables, report_command};
+    if !has_not_utf8_variables(concat!(
+        module_path!(),
+        "::a_removal_wins_over_a_value_that_is_not_utf8"
+    )) {
+        return;
+    }
+    let run = |hook: Option<BashSpawnHook>, command: String| async move {
+        let tool = create_bash_tool_definition(
+            ".".into(),
+            BashToolOptions {
+                env_passthrough: Some(vec![]),
+                spawn_hook: hook,
+                ..Default::default()
+            },
+        );
+        let result = (tool.execute)(ToolCall {
+            id: "removal",
+            params: json!({"command": command}),
+            signal: AbortSignal::default(),
+            on_update: None,
+            context: None,
+        })
+        .await
+        .expect("bash ran");
+        result.structured_content.expect("structured result")["output"].clone()
+    };
+    let report = || report_command("DATA", "DB_PASSWORD");
+    let keep: BashSpawnHook = Arc::new(Ok);
+    assert_eq!(run(Some(keep), report()).await, "data|none");
+    let remove: BashSpawnHook = Arc::new(|mut context| {
+        assert!(context.env.remove("DATA").is_some());
+        Ok(context)
+    });
+    assert_eq!(run(Some(remove), report()).await, "none|none");
+    let replace: BashSpawnHook = Arc::new(|mut context| {
+        context.env.insert("DATA".into(), "text".into());
+        Ok(context)
+    });
+    let print = "printf %s \"$DATA\"".to_owned();
+    assert_eq!(run(Some(replace), print).await, "text");
+    maho_support::process_env::delete("DATA");
+    assert_eq!(run(None, report()).await, "none|none");
+}
+
+#[cfg(unix)]
+type NonUtf8Names = Arc<Mutex<Vec<(String, std::ffi::OsString)>>>;
+
+#[cfg(unix)]
+struct NonUtf8Capture(NonUtf8Names);
+#[cfg(unix)]
+impl BashOperations for NonUtf8Capture {
+    fn exec<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a Path,
+        options: BashExecOptions,
+    ) -> ToolFuture<'a, BashExit> {
+        Box::pin(async move {
+            *self.0.lock().expect("test") = options.non_utf8_env;
+            Ok(BashExit { exit_code: Some(0) })
+        })
+    }
+}
+
+#[cfg(unix)]
+async fn executed_non_utf8_env(
+    env: Option<std::collections::BTreeMap<String, String>>,
+) -> Vec<(String, std::ffi::OsString)> {
+    let seen: NonUtf8Names = Arc::new(Mutex::new(Vec::new()));
+    let operations = NonUtf8Capture(Arc::clone(&seen));
+    execute_bash_with_operations(
+        "ignored",
+        Path::new("."),
+        &operations,
+        BashExecutorOptions {
+            env,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("execution");
+    seen.lock().expect("test").clone()
+}
+
+/// `options.env` is the caller's whole environment: this process's values that no text map can hold do not
+/// ride beside it, while a command that starts from the ambient environment gets them.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_given_executor_environment_does_not_get_the_process_non_utf8_variables() {
+    use maho_support::test_env::has_not_utf8_variables;
+    if !has_not_utf8_variables(concat!(
+        module_path!(),
+        "::a_given_executor_environment_does_not_get_the_process_non_utf8_variables"
+    )) {
+        return;
+    }
+    let inherited: Vec<String> = executed_non_utf8_env(None)
+        .await
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    assert!(inherited.iter().any(|name| name == "LC_X"), "{inherited:?}");
+    let given = executed_non_utf8_env(Some(std::collections::BTreeMap::new())).await;
+    assert!(given.is_empty(), "{given:?}");
+}

@@ -43,6 +43,8 @@ pub struct TerminalJobArgs {
     pub tool_call_id: String,
     pub cwd: String,
     pub env: HashMap<String, String>,
+    /// The variables this process hands on although their value is not UTF-8.
+    pub non_utf8_env: Vec<String>,
     pub shell_path: Option<String>,
     /// Why the server could not load the shell settings; the command is refused.
     pub policy_error: Option<String>,
@@ -85,6 +87,12 @@ pub fn parse_args(value: &Value) -> Result<TerminalJobArgs, ToolChildJobError> {
         env: env
             .iter()
             .filter_map(|(name, value)| Some((name.clone(), value.as_str()?.to_owned())))
+            .collect(),
+        non_utf8_env: field("nonUtf8Env")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|name| name.as_str().map(str::to_owned))
             .collect(),
         shell_path: field("shellPath")
             .and_then(Value::as_str)
@@ -195,7 +203,7 @@ fn exit_summary(id: &str, runtime: &TerminalExitView) -> Value {
     } else {
         output.to_owned()
     };
-    json!({
+    let mut value = json!({
         "event": "background_exit",
         "id": id,
         "exit": runtime.exit_result.as_ref().map_or(Value::Null, |exit| json!({
@@ -205,7 +213,13 @@ fn exit_summary(id: &str, runtime: &TerminalExitView) -> Value {
             "timedOut": exit.timed_out,
         })),
         "output": output,
-    })
+    });
+    if let Some(warning) = &runtime.programs_warning
+        && let Some(object) = value.as_object_mut()
+    {
+        object.insert("programsWarning".to_owned(), json!(warning));
+    }
+    value
 }
 
 fn wake_value(wake: &TerminalBackgroundWake) -> Value {
@@ -227,8 +241,15 @@ fn wake_value(wake: &TerminalBackgroundWake) -> Value {
             }
             value
         }
-        TerminalBackgroundWake::BackgroundExit { id, exit, output } => {
-            exit_summary(id, &TerminalExitView::new(exit.clone(), output.clone()))
+        TerminalBackgroundWake::BackgroundExit {
+            id,
+            exit,
+            output,
+            programs_warning,
+        } => {
+            let mut view = TerminalExitView::new(exit.clone(), output.clone());
+            view.programs_warning = programs_warning.clone();
+            exit_summary(id, &view)
         }
     }
 }
@@ -422,6 +443,9 @@ async fn run_job(
                 .iter()
                 .map(|(name, value)| (name.clone(), value.clone()))
                 .collect::<BTreeMap<_, _>>(),
+            non_utf8_env: maho_support::non_utf8_env(|name| {
+                args.non_utf8_env.iter().any(|kept| kept == name)
+            }),
             cwd: args.cwd.clone().into(),
         };
         let policy = ShellPolicy {
@@ -722,6 +746,7 @@ mod tests {
         );
         assert_eq!(summary["exit"]["exitCode"], 3);
         assert_eq!(summary["exit"]["signal"], Value::Null);
+        assert_eq!(summary.get("programsWarning"), None);
         assert_eq!(
             summary["output"]
                 .as_str()
@@ -734,6 +759,27 @@ mod tests {
         );
         assert_eq!(none["exit"], Value::Null);
         assert_eq!(none["output"], "done");
+    }
+    /// senpi#9454: the child's exit summary carries the programs-may-remain warning to the server.
+    #[test]
+    fn exit_summary_carries_the_programs_warning_through_the_wake() {
+        let mut view = TerminalExitView::new(None, "out".to_owned());
+        view.programs_warning = Some("Programs it started may still be running".to_owned());
+        let summary = exit_summary("bash_c1_1", &view);
+        assert_eq!(
+            summary["programsWarning"],
+            "Programs it started may still be running"
+        );
+        match crate::tools::child_placement::parse_background_wake(&summary) {
+            Some(crate::tools::child_placement::TerminalBackgroundWake::BackgroundExit {
+                programs_warning,
+                ..
+            }) => assert_eq!(
+                programs_warning.as_deref(),
+                Some("Programs it started may still be running")
+            ),
+            other => panic!("expected a background exit wake: {other:?}"),
+        }
     }
 
     #[test]

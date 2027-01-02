@@ -27,21 +27,16 @@ pub struct ShellConfig {
 }
 
 pub use maho_agent::shell_lookup::{
-    GIT_BASH_PATH_ENV, SYSTEM_SHELL, find_system_windows_bash, is_wsl_launcher,
+    GIT_BASH_PATH_ENV, RUN_COMMAND_FROM_ENV, SHELL_COMMAND_ENV, SYSTEM_SHELL,
+    find_system_windows_bash, is_cygwin_shell, is_wsl_launcher, put_shell_command_env,
+    shell_invocation,
 };
 
+/// `isWslLauncherPath`: Windows' own launcher (`System32`, `Sysnative`) or the Store WSL app
+/// execution alias (`Microsoft\WindowsApps`), which runs the same legacy entry point and takes its
+/// command on stdin. Delegates to the one implementation in `maho_agent::shell_lookup`.
 fn is_legacy_wsl_bash_path(path: &str) -> bool {
-    let normalized = path.replace('/', "\\").to_lowercase();
-    normalized
-        .as_bytes()
-        .first()
-        .is_some_and(u8::is_ascii_alphabetic)
-        && normalized.get(1..).is_some_and(|rest| {
-            matches!(
-                rest,
-                ":\\windows\\system32\\bash.exe" | ":\\windows\\sysnative\\bash.exe"
-            )
-        })
+    is_wsl_launcher(path)
 }
 
 /// Classify a shell executable by its basename so non-bash shells get correct args.
@@ -64,6 +59,15 @@ fn get_bash_shell_config(shell: &str) -> ShellConfig {
             command_transport: Some("stdin"),
             kind: Some(ShellKind::Bash),
         }
+    } else if is_cygwin_shell(shell) {
+        // Git Bash and MSYS2 parse the command line again; the command rides in the environment
+        // and is unset before it runs (senpi#9822).
+        ShellConfig {
+            shell: shell.to_owned(),
+            args: vec!["-c".to_owned(), RUN_COMMAND_FROM_ENV.to_owned()],
+            command_transport: Some("env"),
+            kind: Some(ShellKind::Bash),
+        }
     } else {
         ShellConfig {
             shell: shell.to_owned(),
@@ -81,7 +85,12 @@ pub fn shell_config_for_path(path: &str) -> ShellConfig {
     let args: &[&str] = match kind {
         ShellKind::Cmd => &["/c"],
         ShellKind::Powershell => &["-NoProfile", "-Command"],
-        ShellKind::Sh => &["-c"],
+        ShellKind::Sh => {
+            // Git's sh.exe on Windows is a Cygwin program too, so it gets the same transport.
+            let mut config = get_bash_shell_config(path);
+            config.kind = Some(ShellKind::Sh);
+            return config;
+        }
         ShellKind::Bash => return get_bash_shell_config(path),
     };
     ShellConfig {

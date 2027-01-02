@@ -93,15 +93,11 @@ fn unknown_helper_list_hides_every_title_match() {
 fn permission_error_names_host_app_pane_and_relaunch() {
     let error = super::permission_denied();
     println!("{}", error.message);
-    let app = std::env::var("SENPI_DESKTOP_HOST_APP")
-        .ok()
-        .filter(|app| !app.trim().is_empty())
-        .unwrap_or_else(|| {
-            "the app that launched OmO (for a terminal launch, that terminal app)".to_owned()
-        });
     assert_eq!(error.code, ErrorCode::PermissionDenied);
     let data = error.permission.expect("structured permission payload");
-    assert_eq!(data.app, app);
+    let app = data.app.clone();
+    assert!(!app.is_empty(), "the refusal names the host app");
+    assert!(error.message.contains(&format!("turn on \"{app}\"")));
     assert_eq!(data.permission, TccPermission::ScreenRecording);
     assert_eq!(
         data.settings_url,

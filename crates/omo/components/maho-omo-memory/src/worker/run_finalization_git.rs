@@ -16,7 +16,7 @@ use memory_core::{
         ReflectionIntegrationMode, ReflectionIntegrationProbe, ValidatedReflectionTip,
         cleanup_reflection_worktree, describe_dropped_entries, integrate_validated_reflection,
         paths_outside_target, preflight_reflection_descriptions, probe_legacy_auto_run_receipt,
-        probe_reflection_integration, read_dropped_trailers, validate_completion,
+        probe_reflection_integration, read_dropped_trailers,
     },
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -664,6 +664,7 @@ fn finalize(
                 run_dir,
                 &identity.id,
                 kind,
+                ledger.value()["targetDoc"].as_str(),
             )?
         {
             let result = decision("failed", Some("completion_validation"), Some(detail), None);
@@ -673,7 +674,14 @@ fn finalize(
         }
         // A run that only overran the description cap is repaired here, before the pure gate runs.
         preflight_descriptions(&worktree, base_sha, warn);
-        match validate_completion(&worktree, base_sha, worktree.exec.as_ref()) {
+        match memory_core::reflection::validate_completion_with_options(
+            &worktree,
+            base_sha,
+            worktree.exec.as_ref(),
+            &memory_core::reflection::CompletionValidationOptions {
+                may_condense: kind == "dream",
+            },
+        ) {
             CompletionValidation::Valid {
                 tip_sha,
                 changed_paths,
@@ -1005,6 +1013,11 @@ mod tests {
         let value = serde_json::json!({"version":1,"runId":"run","kind":"reflection","trigger":"manual","startedAt":"now","hardDeadlineAt":100,"terminationGraceMs":5,"deadlineAt":105,"mergePolicy":"auto","worktreeDir":worktree.dir,"worktreeBranch":worktree.branch,"baseSha":worktree.base_commit_sha,"gitFilePath":worktree.git_file_path,"gitFileSnapshot":worktree.git_file_snapshot,"commonConfigPath":worktree.common_config_path,"commonConfigSnapshot":worktree.common_config_snapshot});
         let dir = root.join("run");
         std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(crate::child_write_confinement::CHILD_CONFINEMENT_LOADED_FILENAME),
+            "",
+        )
+        .unwrap();
         write_run_json_atomic(&dir.join("ledger.json"), &value, 0o600).unwrap();
         (
             identity,

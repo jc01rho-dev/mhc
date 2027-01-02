@@ -63,6 +63,10 @@ pub fn merge_remote_catalog_models(
         let mut replacement = static_model;
         replacement.name = model.name.clone();
         replacement.cost = model.cost.clone();
+        replacement.release_date = replacement
+            .release_date
+            .clone()
+            .or_else(|| model.release_date.clone());
         merged[index] = replacement;
     }
     RemoteCatalogMerge {
@@ -111,6 +115,7 @@ fn is_model_catalog_entry(value: &Value) -> bool {
         && is_model_cost(object.get("cost"))
         && is_finite_number(object.get("contextWindow"))
         && is_finite_number(object.get("maxTokens"))
+        && object.get("releaseDate").is_none_or(Value::is_string)
 }
 
 pub fn parse_remote_catalog(provider_id: &str, value: &Value) -> Result<Vec<Model>, String> {
@@ -182,6 +187,36 @@ mod tests {
         let merged = merge_remote_catalog_models("p", &baseline, &dynamic);
         assert_eq!(merged.models[0].name, "Renamed");
         assert_eq!(merged.models[0].context_window, 1000);
+    }
+
+    #[test]
+    fn a_missing_release_date_is_filled_from_the_remote_row_and_a_local_one_is_kept() {
+        let mut dated = model("dated", "Dated", 1000);
+        dated.release_date = Some("2026-10-07".into());
+        let mut remote_undated = model("undated", "Undated", 1000);
+        remote_undated.release_date = Some("2026-12-14".into());
+        let mut remote_dated = model("dated", "Dated", 1000);
+        remote_dated.release_date = Some("2020-01-01".into());
+        let unknown = model("unknown", "Unknown", 1000);
+        let baseline = vec![model("undated", "Undated", 1000), dated, unknown];
+        let dynamic = vec![remote_undated, remote_dated];
+        let merged = merge_remote_catalog_models("p", &baseline, &dynamic);
+        let dates: Vec<Option<&str>> = merged
+            .models
+            .iter()
+            .map(|entry| entry.release_date.as_deref())
+            .collect();
+        assert_eq!(dates, vec![Some("2026-12-14"), Some("2026-10-07"), None]);
+        assert!(merged.conflicts.is_empty());
+    }
+
+    #[test]
+    fn parsing_rejects_a_release_date_that_is_not_a_string() {
+        let value = json!([{ "id": "broken", "name": "Broken", "api": "openai-completions", "provider": "other",
+            "baseUrl": "", "reasoning": false, "input": ["text"],
+            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+            "contextWindow": 1000, "maxTokens": 100, "releaseDate": 20261007 }]);
+        assert!(parse_remote_catalog("p", &value).is_err());
     }
 
     #[test]

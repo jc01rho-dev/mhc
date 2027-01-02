@@ -347,6 +347,113 @@ pub fn lex_markdown_tokens_for_test(source: &str, prefilter: bool) -> Vec<Token>
     )
 }
 
+/// One lexed state of a text that grows (senpi `LexedMarkdown`). The tokens are shared so
+/// keeping the state for the next delta copies no token tree.
+pub struct LexedMarkdown {
+    pub text: String,
+    pub tokens: Arc<Vec<Token>>,
+}
+
+/// Blocks that a blank line ends for good, whatever text follows it (senpi `BLANK_LINE_ENDS`).
+const BLANK_LINE_ENDS: [&str; 5] = ["paragraph", "heading", "hr", "table", "code"];
+/// Blocks that are settled once one of [`BLANK_LINE_ENDS`] follows them; HTML and math are always
+/// lexed again (senpi `SETTLED_BY_NEXT`).
+const SETTLED_BY_NEXT: [&str; 8] = [
+    "paragraph",
+    "heading",
+    "hr",
+    "table",
+    "code",
+    "space",
+    "list",
+    "blockquote",
+];
+/// Opens block math, which a later delimiter may close across blank lines (senpi
+/// `BLOCK_MATH_OPENER`).
+static BLOCK_MATH_OPENER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\$\$|\\\[").expect("valid regex"));
+
+/// The leading blocks of `last` that no longer text can change, with where they end (senpi
+/// `settledBlocks`). `None` when nothing is settled or a block may change with later text.
+fn settled_blocks(text: &str, tokens: &[Token]) -> Option<(usize, usize)> {
+    let mut count = 0;
+    let mut end = 0;
+    let mut offset = 0;
+    for index in 0..tokens.len().saturating_sub(1) {
+        let token = &tokens[index];
+        if !SETTLED_BY_NEXT.contains(&token.type_name()) {
+            break;
+        }
+        // The lexer rewrites tabs and carriage returns, so a block that held one cannot be
+        // located in the text.
+        let Some(rest) = text.get(offset..) else {
+            break;
+        };
+        let raw = token.raw();
+        if !rest.starts_with(raw) {
+            break;
+        }
+        offset += raw.len();
+        if token.type_name() == "space"
+            && index > 0
+            && BLANK_LINE_ENDS.contains(&tokens[index - 1].type_name())
+            && is_blank_line_space(raw, tokens[index - 1].raw())
+        {
+            count = index + 1;
+            end = offset;
+        }
+    }
+    // A definition resolves references in every block, the settled ones included.
+    if count == 0 || text.contains("]:") || holds_link_definition(tokens) {
+        return None;
+    }
+    let settled = &text[..end];
+    if BLOCK_MATH_OPENER.is_match(settled) || LEXER_STATE_TAG.is_match(settled) {
+        return None;
+    }
+    Some((count, end))
+}
+
+/// Whether a `space` token after `previous` holds a blank line, the only space that settles the
+/// block before it (senpi `BLANK_LINE_ENDS`). A single newline at the end of a line only separates
+/// the next line, which later text can still join to the block.
+fn is_blank_line_space(space: &str, previous: &str) -> bool {
+    let newlines = space.bytes().filter(|&byte| byte == b'\n').count();
+    newlines >= 2 || (previous.ends_with('\n') && newlines >= 1)
+}
+
+/// [`lex_markdown`] for a `text` that usually extends `last`: only what follows its settled blocks
+/// is lexed (senpi `lexGrownMarkdown`).
+pub fn lex_grown_markdown(text: &str, last: Option<LexedMarkdown>) -> Vec<Token> {
+    let Some(last) = last else {
+        return lex_markdown(text);
+    };
+    if !text.starts_with(&last.text) {
+        return lex_markdown(text);
+    }
+    let Some((count, end)) = settled_blocks(&last.text, &last.tokens) else {
+        return lex_markdown(text);
+    };
+    let tail_text = &text[end..];
+    // A definition resolves references in every block, the settled ones included.
+    if tail_text.contains("]:") {
+        return lex_markdown(text);
+    }
+    let tail = lex_markdown(tail_text);
+    if holds_link_definition(&tail) {
+        return lex_markdown(text);
+    }
+    let mut tokens = match Arc::try_unwrap(last.tokens) {
+        Ok(mut tokens) => {
+            tokens.truncate(count);
+            tokens
+        }
+        Err(shared) => shared[..count].to_vec(),
+    };
+    tokens.extend(tail);
+    tokens
+}
+
 /// Compiles the lexer's rules on a background thread. They compile on first use, and the first
 /// markdown frame (the echo of the first prompt) otherwise paid for the whole set on the render
 /// thread. A render that needs a rule first waits for its one compile, so tokens are unchanged.
@@ -474,6 +581,8 @@ pub struct Markdown {
     /// finished lines. A new text keeps them, since each is keyed by its own text; `invalidate`
     /// drops them.
     finished_rows: Option<FinishedRows>,
+    /// The last stream state's tokens, for the longer text that follows it (senpi `lastLexed`).
+    last_lexed: Option<LexedMarkdown>,
 }
 
 impl Markdown {
@@ -499,6 +608,7 @@ impl Markdown {
             cached_lines: None,
             streaming: false,
             finished_rows: None,
+            last_lexed: None,
         }
     }
 
@@ -508,6 +618,10 @@ impl Markdown {
         if self.streaming != streaming {
             let finished_rows = self.finished_rows.take();
             self.streaming = streaming;
+            if !streaming {
+                // The finished text is rendered whole, so the last stream state is not kept.
+                self.last_lexed = None;
+            }
             self.invalidate();
             // A finished row depends on its own text, never on the rest of the message.
             self.finished_rows = finished_rows;
@@ -575,7 +689,11 @@ impl Markdown {
         };
 
         let tokens: Arc<Vec<Token>> = match &cache_keys {
-            None => Arc::new(lex_markdown(&normalized_text)),
+            None => Arc::new(if self.streaming {
+                lex_grown_markdown(&normalized_text, self.last_lexed.take())
+            } else {
+                lex_markdown(&normalized_text)
+            }),
             Some(keys) => {
                 let cached = {
                     let mut cache = PARSE_CACHE
@@ -606,6 +724,11 @@ impl Markdown {
                 }
             }
         };
+
+        self.last_lexed = self.streaming.then(|| LexedMarkdown {
+            text: normalized_text.clone(),
+            tokens: Arc::clone(&tokens),
+        });
 
         let growing_code = self
             .streaming
@@ -1903,8 +2026,64 @@ static FENCE_MARKER: LazyLock<crate::components::markdown_helpers::Rule> =
 
 #[cfg(test)]
 mod cache_tests {
-    use super::token_tree_bytes;
+    use super::{
+        Markdown, MarkdownOptions, MarkdownTheme, ThemeFn, lex_markdown, settled_blocks,
+        token_tree_bytes,
+    };
     use crate::components::markdown_token::{Align, Inline, TableCell, Token};
+    use std::sync::Arc;
+
+    fn plain_theme() -> MarkdownTheme {
+        let style: ThemeFn = Arc::new(|text: &str| text.to_string());
+        MarkdownTheme {
+            id: 9_202,
+            heading: Arc::clone(&style),
+            link: Arc::clone(&style),
+            link_url: Arc::clone(&style),
+            code: Arc::clone(&style),
+            code_block: Arc::clone(&style),
+            code_block_border: Arc::clone(&style),
+            quote: Arc::clone(&style),
+            quote_border: Arc::clone(&style),
+            hr: Arc::clone(&style),
+            list_bullet: Arc::clone(&style),
+            bold: Arc::clone(&style),
+            italic: Arc::clone(&style),
+            strikethrough: Arc::clone(&style),
+            underline: Arc::clone(&style),
+            strong: None,
+            emphasis: None,
+            deleted: None,
+            highlight_code: None,
+            code_block_indent: None,
+        }
+    }
+
+    #[test]
+    fn drops_the_last_lexed_state_when_streaming_ends() {
+        let mut markdown = Markdown::new("", 0, 0, plain_theme(), None, MarkdownOptions::default());
+        markdown.set_streaming(true);
+        markdown.set_text("# Title\n\nbody");
+        let _ = markdown.render(40);
+        assert!(markdown.last_lexed.is_some());
+        markdown.set_streaming(false);
+        assert!(markdown.last_lexed.is_none());
+    }
+
+    #[test]
+    fn settled_blocks_reports_the_leading_blocks_and_refuses_definitions() {
+        let text = "# Title\n\nfirst\n\n- a\n- b\n\nsecond [ref]\n\nthird";
+        let tokens = lex_markdown(text);
+        let (count, end) = settled_blocks(text, &tokens).expect("leading blocks are settled");
+        assert_eq!(count, tokens.len() - 1);
+        assert_eq!(end, text.find("third").expect("last block"));
+        assert!(text[..end].starts_with("# Title\n\nfirst"));
+        assert!(!text[..end].contains("third"));
+
+        let with_definition = format!("{text}\n\n[ref]: https://example.com");
+        let tokens = lex_markdown(&with_definition);
+        assert!(settled_blocks(&with_definition, &tokens).is_none());
+    }
 
     #[test]
     fn counts_nested_table_and_link_strings_in_utf16_bytes() {

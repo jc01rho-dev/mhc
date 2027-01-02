@@ -619,7 +619,11 @@ async fn task_child_settings_copy_the_caller_but_never_its_fallback_policy() {
             "retry": {"modelFallback": true, "fallbackChains": {"faux/faux-1": ["faux/other"]}, "maxRetries": 7}
         }))
         .await;
-    let settings = task_child_settings(&RetryFallbackSettings::default(), Some(&parent));
+    let settings = task_child_settings(
+        &RetryFallbackSettings::default(),
+        Some(&parent),
+        &parent.cwd(),
+    );
     parent.dispose().await;
 
     assert_eq!(
@@ -653,6 +657,72 @@ async fn sessions_built_outside_the_task_child_factory_stay_extension_free() {
     let created = create_agent_session(options).await.expect("session");
     assert!(!created.session.extension_runner_bound().await);
     created.session.dispose().await;
+}
+
+/// A child task follows the project trust saved for its own folder (omo 7269147a51): the parent's yes goes
+/// along to the same real folder only; any other folder uses the decision saved for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_child_task_follows_the_project_trust_saved_for_its_own_folder() {
+    let machine = Machine::new(Arc::new(|_, _| say("unused")));
+    let parent = machine.parent(serde_json::json!({})).await;
+    let other = machine.root.path().join("other");
+    std::fs::create_dir_all(&other).expect("other folder");
+    let other = other.to_string_lossy().into_owned();
+    let store = maho_core::trust_manager::ProjectTrustStore::new(&machine.agent_dir());
+
+    // Same real folder: the parent's yes goes along.
+    let same = task_child_settings(
+        &RetryFallbackSettings::default(),
+        Some(&parent),
+        &parent.cwd(),
+    );
+    assert!(same.is_project_trusted());
+
+    // Another folder with no saved decision: untrusted.
+    let unsaved = task_child_settings(&RetryFallbackSettings::default(), Some(&parent), &other);
+    assert!(!unsaved.is_project_trusted());
+
+    // Another folder saved as trusted: trusted.
+    store.set(&other, Some(true)).expect("save trust");
+    let saved = task_child_settings(&RetryFallbackSettings::default(), Some(&parent), &other);
+    assert!(saved.is_project_trusted());
+
+    // Another folder saved as untrusted: untrusted.
+    store.set(&other, Some(false)).expect("save distrust");
+    let denied = task_child_settings(&RetryFallbackSettings::default(), Some(&parent), &other);
+    assert!(!denied.is_project_trusted());
+
+    // An untrusted parent does not borrow a saved yes for its own folder.
+    let untrusted_parent = Machine::new(Arc::new(|_, _| say("unused")));
+    let settings = SettingsManager::in_memory(serde_json::Map::new(), false);
+    let created = create_agent_session(CreateAgentSessionOptions {
+        cwd: Some(untrusted_parent.cwd()),
+        agent_dir: Some(untrusted_parent.agent_dir()),
+        model: untrusted_parent.provider.get_model(Some("faux-1")),
+        model_runtime: Some(untrusted_parent.runtime.clone()),
+        session_manager: Some(SessionManager::in_memory(
+            &untrusted_parent.cwd(),
+            None,
+            None,
+        )),
+        settings_manager: Some(settings),
+        ..Default::default()
+    })
+    .await
+    .expect("untrusted parent session");
+    let parent_store =
+        maho_core::trust_manager::ProjectTrustStore::new(&untrusted_parent.agent_dir());
+    parent_store
+        .set(&untrusted_parent.cwd(), Some(true))
+        .expect("saved yes for the parent folder");
+    let child = task_child_settings(
+        &RetryFallbackSettings::default(),
+        Some(&created.session),
+        &untrusted_parent.cwd(),
+    );
+    assert!(!child.is_project_trusted());
+    created.session.dispose().await;
+    parent.dispose().await;
 }
 
 /// A child starts work with `first_call`, ends its turn with a progress note, and answers `woken: true` once a

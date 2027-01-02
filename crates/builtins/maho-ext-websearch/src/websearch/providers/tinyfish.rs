@@ -88,6 +88,7 @@ pub fn has_next_page(payload: &Value, max_results: f64, page_index: usize) -> bo
     (rows as f64) >= clamp(max_results, 1.0, 20.0).min(MAX_PAGE_RESULTS)
 }
 
+/// `nextSearchPageRequest` for Tinyfish: combines the full-page check with the next page request.
 pub fn next_page(
     ctx: &BuildContext<'_>,
     payload: &Value,
@@ -164,6 +165,19 @@ mod tests {
         let short = json!({"results": [{"url": "https://a.test"}]});
         assert!(next_page(&context, &short, 0).is_none());
         assert!(next_page(&context, &full, MAX_PAGES - 1).is_none());
+    }
+
+    #[test]
+    fn next_page_uses_the_configured_count_as_the_full_page_threshold() {
+        let six = json!({"results": vec![json!({"url": "https://a.test"}); 6]});
+        let next =
+            next_page(&ctx(None, None, 5.0), &six, 0).expect("six rows fill a count of five");
+        assert!(next.url.contains("page=1"));
+        assert!(next.url.contains("num_results=5"));
+        assert!(
+            next_page(&ctx(None, None, 10.0), &six, 0).is_none(),
+            "six rows do not fill a count of ten"
+        );
     }
 
     #[test]

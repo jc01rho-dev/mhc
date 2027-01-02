@@ -731,13 +731,31 @@ impl PermissionService {
             maho_ext_api::diagnostic(&format!("Error in permission_replied handler: {error}"));
         }
     }
-    pub fn reply(&mut self, input: ReplyInput) {
+    /// Ends one pending request whose call was stopped. Nobody answered, so the other requests of the
+    /// session stay (senpi#9963).
+    pub fn withdraw(&mut self, request_id: &str) {
+        let Some(index) = self
+            .pending
+            .iter()
+            .position(|entry| entry.info.id == request_id)
+        else {
+            return;
+        };
+        let entry = self.pending.remove(index);
+        self.emit_replied(&entry.info, PermissionDecision::Reject);
+        if entry.sender.send(Err(PermissionError::Rejected)).is_err() {
+            maho_ext_api::diagnostic("Permission requester dropped before rejection");
+        }
+    }
+    /// Applies a reply to the matching pending request and returns the rules an accepted "Always"
+    /// added to the session; a reply for a request that was already settled adds nothing.
+    pub fn reply(&mut self, input: ReplyInput) -> Ruleset {
         let Some(index) = self
             .pending
             .iter()
             .position(|entry| entry.info.id == input.request_id)
         else {
-            return;
+            return Vec::new();
         };
         let entry = self.pending.remove(index);
         let decision = match input.reply {
@@ -773,21 +791,26 @@ impl PermissionService {
                         index += 1;
                     }
                 }
+                Vec::new()
             }
             Reply::Once => {
                 if entry.sender.send(Ok(())).is_err() {
                     maho_ext_api::diagnostic("Permission requester dropped before approval");
                 }
+                Vec::new()
             }
             Reply::Always => {
+                let mut accepted = Vec::new();
                 for pattern in input.always.as_ref().unwrap_or(&entry.info.always) {
-                    self.approved.borrow_mut().push(Rule {
+                    let rule = Rule {
                         preset: false,
                         narrow_only: false,
                         permission: entry.info.permission.clone(),
                         pattern: pattern.clone(),
                         action: Action::Allow,
-                    });
+                    };
+                    self.approved.borrow_mut().push(rule.clone());
+                    accepted.push(rule);
                 }
                 if entry.sender.send(Ok(())).is_err() {
                     maho_ext_api::diagnostic("Permission requester dropped before approval");
@@ -813,6 +836,7 @@ impl PermissionService {
                         index += 1;
                     }
                 }
+                accepted
             }
         }
     }
@@ -823,9 +847,20 @@ impl PermissionService {
             .collect()
     }
     pub fn with_store_paths(
+        self,
+        agent_dir: &std::path::Path,
+        project_dir: &std::path::Path,
+    ) -> Self {
+        let approved_version = crate::storage::approved_file_version(agent_dir, project_dir);
+        self.with_store_paths_loaded_at(agent_dir, project_dir, approved_version)
+    }
+    /// Binds the store paths with the version the caller read before it loaded `approved`, so a
+    /// rule removed while the session starts is seen on the first decision (senpi#8870).
+    pub fn with_store_paths_loaded_at(
         mut self,
         agent_dir: &std::path::Path,
         project_dir: &std::path::Path,
+        approved_version: Option<String>,
     ) -> Self {
         self.agent_dir = Some(agent_dir.to_path_buf());
         self.project_dir = Some(project_dir.to_path_buf());
@@ -833,7 +868,6 @@ impl PermissionService {
             agent_dir,
             project_dir,
         ));
-        let approved_version = crate::storage::approved_file_version(agent_dir, project_dir);
         *self.approved_version.borrow_mut() = approved_version;
         self
     }
@@ -857,6 +891,55 @@ impl PermissionService {
     }
     pub fn get_approved(&self) -> Ruleset {
         self.approved.borrow().clone()
+    }
+    /// This run's answers the store has not taken yet (senpi `getSessionApproved`): a reload carries
+    /// them over and the shutdown append retries them.
+    pub fn session_approved(&self) -> Ruleset {
+        let current = self.approved.borrow();
+        current
+            .get(self.persisted_approved_count.get()..)
+            .unwrap_or_default()
+            .to_vec()
+    }
+    /// These answers are in the project's store now, which every decision re-reads. Their copies here
+    /// go, so that a rule a person removes from the store asks again in the session that gave the
+    /// answer, too (senpi#8870).
+    pub fn answers_stored(&mut self, rules: &[Rule]) {
+        if rules.is_empty() {
+            return;
+        }
+        let persisted = self.persisted_approved_count.get();
+        let mut current = self.approved.borrow_mut();
+        let mut local = current.get(persisted..).unwrap_or_default().to_vec();
+        local.retain(|rule| {
+            !rules.iter().any(|stored| {
+                stored.permission == rule.permission && stored.pattern == rule.pattern
+            })
+        });
+        current.truncate(persisted);
+        current.extend(local);
+    }
+    /// Takes over the answers the service before this one still holds for the same store; a
+    /// re-read of the store leaves them alone and a rule the store already holds is not copied
+    /// twice (senpi#8870).
+    pub fn carry_answers(&mut self, previous: &PermissionService) {
+        if previous.agent_dir != self.agent_dir || previous.project_dir != self.project_dir {
+            return;
+        }
+        // Answers stay local until SessionShutdown writes them, so every rule past the persisted
+        // count is one this store has not taken.
+        let current = previous.approved.borrow();
+        let local = current
+            .get(previous.persisted_approved_count.get()..)
+            .unwrap_or_default()
+            .to_vec();
+        drop(current);
+        let mut own = self.approved.borrow_mut();
+        for rule in local {
+            if !own.contains(&rule) {
+                own.push(rule);
+            }
+        }
     }
 }
 

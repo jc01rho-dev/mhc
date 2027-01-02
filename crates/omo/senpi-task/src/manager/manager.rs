@@ -63,7 +63,7 @@ use crate::state::{
 };
 use crate::steering::{
     CancelOptions, CancelOutcome, DestructionPort, InterruptOutcome, RevivalAdmission, SendInput,
-    SendOutcome, SteeringEngine, SteeringError, SteeringPort,
+    SendOutcome, SteeringEngine, SteeringError, SteeringPort, closed_isolation_denial,
 };
 use crate::store::{
     ClaimError, ClaimOptions, NameBinding, PersistedTaskEvent, StoreError, TaskRecordSaver,
@@ -298,6 +298,8 @@ struct Inner {
     config: crate::manager::types::ManagerConfig,
     /// `task.parent_model_fallback`; `false` is the designated-chain-only policy (omo #12010).
     parent_model_fallback: bool,
+    /// Pause before the one same-rung retry after a proxy's empty-pool answer; `None` keeps the 2 s default.
+    same_rung_retry_delay_ms: Option<u64>,
     cwd: String,
     now: Clock,
     destruction: Arc<dyn DestructionPort>,
@@ -534,7 +536,7 @@ fn refuse_self_resumed_turn(inner: &Inner, task_id: &str, reason: &str, disposit
         );
     }
     utils::logger::log(
-        "senpi-task refused a run a settled DAG child started on its own",
+        "senpi-task refused a run a settled child started on its own",
         Some(&json!({ "taskId": task_id, "reason": reason, "disposition": disposition })),
     );
 }
@@ -686,6 +688,7 @@ impl TaskManager {
                 concurrency: Mutex::new(TaskConcurrency::new(options.config.concurrency.clone())),
                 config: options.config,
                 parent_model_fallback: options.parent_model_fallback,
+                same_rung_retry_delay_ms: options.same_rung_retry_delay_ms,
                 now,
                 destruction,
                 admit: options.admit,
@@ -2158,6 +2161,13 @@ impl TaskManager {
         self.inner.announce_self_resumed(task_id);
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_isolation_settling_for_test(&self, task_id: &str, settling: bool) {
+        self.inner
+            .isolation
+            .set_settling_for_test(task_id, settling);
+    }
+
     /// `listener` runs after the settled task `task_id` reopened itself with a turn it started on its
     /// own, so an owner that folded the earlier outcome can watch the task for this run's end.
     pub fn subscribe_self_resumed(
@@ -3158,10 +3168,12 @@ impl TaskManager {
             .park_launches_on_shutdown
             .store(park_launches, Ordering::SeqCst);
         self.inner.shutdown_started.store(true, Ordering::SeqCst);
+        self.inner.store.wake_all_task_changes();
     }
 
     pub fn settle_launches_for_shutdown(&self, bound: Duration) {
         self.inner.shutdown_started.store(true, Ordering::SeqCst);
+        self.inner.store.wake_all_task_changes();
         let deadline = std::time::Instant::now() + bound;
         let inner = Arc::clone(&self.inner);
         let (tx, rx) = channel();
@@ -3624,6 +3636,7 @@ fn steering_port(
     let revive = this.clone();
     let stop_requested = this.clone();
     let stop_settled = this.clone();
+    let settling = this.clone();
     let stats = this;
     SteeringPort {
         admit_revival: Some(Arc::new(move |record| match revival.upgrade() {
@@ -3631,6 +3644,11 @@ fn steering_port(
             None => Ok(RevivalAdmission::Admitted(None)),
         })),
         send_while_run_held: None,
+        is_settling_isolation: Some(Arc::new(move |task_id| {
+            settling
+                .upgrade()
+                .is_some_and(|inner| inner.isolation.settling(task_id))
+        })),
         store,
         live_handle: Arc::new(move |task_id| live.upgrade()?.live_handle(task_id)),
         dequeue_pending: Arc::new(move |task_id| {
@@ -5453,10 +5471,32 @@ impl Inner {
             {
                 return;
             }
-            let Some(mut record) = inner.try_load(&resumed_id) else {
+            let Some(record) = inner.try_load(&resumed_id) else {
                 return;
             };
+            // Its checkout can be closed while the record still says Running: an isolated merge keeps
+            // the task settling until `merge_result` is stored (#17825). Check before the terminal-only
+            // reopen path so a self-started run cannot write into a checkout that is being closed.
+            let settling = inner.isolation.settling(&resumed_id);
+            let mut record = if !settling
+                && record
+                    .isolation
+                    .as_ref()
+                    .is_some_and(|isolation| isolation.merge_result.is_none())
+            {
+                inner.try_load(&resumed_id).unwrap_or(record)
+            } else {
+                record
+            };
             if !record.status.is_terminal() {
+                if closed_isolation_denial(&record, settling).is_some() {
+                    refuse_self_resumed_turn(
+                        &inner,
+                        &resumed_id,
+                        "isolated_not_revivable",
+                        "retire",
+                    );
+                }
                 return;
             }
             // The owner decides before the record reopens whether this turn may run at all (#11381).
@@ -5505,6 +5545,11 @@ impl Inner {
                         retire = true;
                     }
                 }
+            }
+            // Its checkout is closed: what this run writes would be lost under a record that says it was applied (#17825).
+            if closed_isolation_denial(&record, settling).is_some() {
+                refuse_self_resumed_turn(&inner, &resumed_id, "isolated_not_revivable", "retire");
+                return;
             }
             record.notification.run_epoch += 1;
             record.run_start_epoch = record.notification.run_epoch;
@@ -5747,9 +5792,70 @@ impl Inner {
         Some((record, next_model, managed_spec, runner))
     }
 
+    /// Whether the failed run is still the one this handoff may replace: running, not cancelled, same
+    /// run epoch and live handle, and no manager shutdown in flight.
+    fn fallback_handoff_still_current(&self, input: &ErrorOutcomeInput) -> Option<TaskRecord> {
+        if self.shutdown_started.load(Ordering::SeqCst) {
+            return None;
+        }
+        let record = self.try_load(&input.task_id)?;
+        if record.status != TaskStatus::Running
+            || record.cancel_requested.is_some()
+            || record.killed == Some(true)
+            || record.notification.run_epoch != input.epoch
+        {
+            return None;
+        }
+        let current = lock(&self.state)
+            .live
+            .get(&input.task_id)
+            .is_some_and(|live| Arc::ptr_eq(&live.handle, &input.handle));
+        current.then_some(record)
+    }
+
+    /// Waits out the same-rung retry pause without blocking past a cancel, an epoch change or shutdown:
+    /// a task record commit or shutdown wakes it, and it keeps waiting only while the failed run is
+    /// still the current one. Returns `false` when the handoff no longer belongs to this run.
+    fn wait_same_rung_retry(&self, input: &ErrorOutcomeInput, delay_ms: u64) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(delay_ms);
+        loop {
+            let since = self.store.task_change_seq(&input.task_id);
+            if self.fallback_handoff_still_current(input).is_none() {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return true;
+            }
+            if !self
+                .store
+                .wait_task_change(&input.task_id, since, remaining)
+            {
+                return self.fallback_handoff_still_current(input).is_some();
+            }
+        }
+    }
+
     fn try_runtime_fallback(&self, input: &ErrorOutcomeInput) -> bool {
         let Some((record, next_model, managed_spec, runner)) = self.fallback_candidate(input)
         else {
+            return false;
+        };
+        // The one same-rung retry after a proxy's empty credential pool waits for the pool to refill.
+        let proxy_same_rung_retry =
+            crate::manager::credential_failure::is_proxy_empty_pool(&input.failure.message)
+                && record.resolved_model.as_ref().is_some_and(|failed| {
+                    failed.provider == next_model.provider && failed.model_id == next_model.model_id
+                });
+        if proxy_same_rung_retry {
+            let delay_ms = self
+                .same_rung_retry_delay_ms
+                .unwrap_or(crate::manager::credential_failure::SAME_RUNG_RETRY_DELAY_MS);
+            if delay_ms > 0 && !self.wait_same_rung_retry(input, delay_ms) {
+                return false;
+            }
+        }
+        let Some(record) = self.fallback_handoff_still_current(input) else {
             return false;
         };
         if let Err(error) = self

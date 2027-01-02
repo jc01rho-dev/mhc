@@ -99,6 +99,17 @@ impl<'a> UnusableEntries<'a> {
         self.spent_key(model).is_some()
     }
 
+    /// Whether the gateway upstream serving `provider/id` is held (senpi#4577). A provider-wide account
+    /// hold is not this check: the candidate walk leaves an account-limited provider's rungs to the
+    /// existing provider checks (mhc's next_candidate keeps its pre-existing behaviour there).
+    pub fn is_upstream_held(&mut self, provider: &str, id: &str) -> bool {
+        let Some(upstream) = model_upstream(id) else {
+            return false;
+        };
+        let key = upstream_key(provider, upstream);
+        self.cooldowns.is_suppressed(&key)
+    }
+
     /// The failure text of the account or upstream hold that rules `model` out, if one does.
     pub fn spent_error(&mut self, model: &Model) -> Option<String> {
         let key = self.spent_key(model)?;

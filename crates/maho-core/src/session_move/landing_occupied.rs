@@ -9,7 +9,8 @@
 //! file cannot send the read down the link. An entry that is not a regular file, a link, or an empty file
 //! with no session header is occupied here rather than followed.
 use super::ownership::{SessionOwnership, header_session_id, session_ownership};
-use std::path::Path;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
 /// `MoveTargetOccupiedError` (`code: "move_target_occupied"`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +47,67 @@ pub enum LandingFile {
     Free,
     Predecessor,
     Occupied,
+}
+
+/// Refuses a session whose id a writable session file of this device already carries under another name or for
+/// another folder: a fork's file name begins with the time of its export, so its landing file alone doesn't show
+/// that. senpi ends every file name it makes with the id, so only such files are read. `sessions_root` holds the
+/// folders of all projects (senpi `refuseSecondSession`, #10114).
+pub async fn refuse_second_session(
+    target: &Path,
+    session_id: &str,
+    session_dir: &Path,
+    sessions_root: Option<&Path>,
+) -> Result<(), String> {
+    let mut folders: BTreeSet<PathBuf> = BTreeSet::from([session_dir.to_path_buf()]);
+    if let Some(root) = sessions_root {
+        for name in names_in(root).await? {
+            folders.insert(root.join(name));
+        }
+    }
+    let suffix = format!("_{session_id}.jsonl");
+    for folder in folders {
+        for name in names_in(&folder).await? {
+            if !name.ends_with(&suffix) {
+                continue;
+            }
+            let file = folder.join(&name);
+            if file.as_path() == target {
+                continue;
+            }
+            let entries = super::entries(&file).await;
+            if header_session_id(&entries) == Some(session_id)
+                && session_ownership(&entries) == SessionOwnership::Writable
+            {
+                return Err(MoveTargetOccupiedError::new(file.display()).to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn names_in(folder: &Path) -> Result<Vec<String>, String> {
+    let mut entries = match tokio::fs::read_dir(folder).await {
+        Ok(entries) => entries,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(Vec::new());
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+    let mut names = Vec::new();
+    while let Some(entry) = entries
+        .next_entry()
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        names.push(entry.file_name().to_string_lossy().into_owned());
+    }
+    Ok(names)
 }
 
 /// Whether a move's landing file is taken. What stands at `target`, without following a link; only "nothing by

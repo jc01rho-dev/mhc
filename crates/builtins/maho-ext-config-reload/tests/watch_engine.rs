@@ -58,6 +58,52 @@ fn scan_omits_symlinks_dependencies_and_unallowed_dot_directories() {
     );
     assert_eq!(engine.watched_directories().len(), 2);
 }
+/// A link inside a target reached through a symlinked ancestor (a symlinked workspace, macOS
+/// `/tmp -> private/tmp`) must not watch the filesystem root or subscribe the same directory twice.
+#[cfg(unix)]
+#[test]
+fn link_directories_skip_ancestor_links_root_and_normalized_duplicates() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let real_root = root.path().join("real");
+    fs::create_dir(&real_root).unwrap();
+    let alias = root.path().join("alias");
+    std::os::unix::fs::symlink(&real_root, &alias).unwrap();
+    let real_file = outside.path().join("settings.json");
+    fs::write(&real_file, "one").unwrap();
+    std::os::unix::fs::symlink(&real_file, real_root.join("settings.json")).unwrap();
+    let engine = ConfigReloadWatchEngine::new(vec![WatchTarget {
+        id: "json".into(),
+        kind: WatchKind::Dir,
+        path: alias.clone(),
+        allow_list: Some(vec!["settings.json".into()]),
+        filter: None,
+        directory_filter: None,
+    }])
+    .unwrap();
+    let linked = engine.link_directories();
+    assert!(
+        linked.iter().all(|directory| directory.parent().is_some()),
+        "the filesystem root must never be watched: {linked:?}"
+    );
+    let canonical_outside = fs::canonicalize(outside.path()).unwrap();
+    assert_eq!(
+        linked,
+        std::collections::BTreeSet::from([canonical_outside.clone()])
+    );
+    let link = alias.join("settings.json");
+    let canonical_target = canonical_outside.join("settings.json");
+    assert!(engine.event_paths(&real_file).contains(&link));
+    assert!(engine.event_paths(&canonical_target).contains(&link));
+    assert!(engine.event_paths(&link).contains(&link));
+    assert!(
+        engine
+            .watched_directories()
+            .iter()
+            .all(|directory| directory.parent().is_some()),
+        "no watched directory may be the filesystem root"
+    );
+}
 /// senpi#7796 (ledger row 149) review: a symlinked settings file is followed to its regular-file target and
 /// watched there, so a changed target reloads; a link to a directory or a dangling link is not watched.
 #[test]
@@ -93,8 +139,8 @@ fn scan_reports_bad_path_and_continues_other_targets() {
     let invalid = file.join("child");
     let engine = ConfigReloadWatchEngine::with_error_listener(
         vec![target(&invalid), target(root.path())],
-        std::sync::Arc::new(move |error, path| {
-            sender.send((error, path)).unwrap();
+        std::sync::Arc::new(move |error| {
+            sender.send((error.message, error.path)).unwrap();
         }),
     )
     .unwrap();
@@ -179,7 +225,7 @@ fn failing_error_reporter_does_not_abort_scan() {
     fs::write(&file, "fixture").unwrap();
     let engine = ConfigReloadWatchEngine::with_error_listener(
         vec![target(&file.join("child")), target(root.path())],
-        std::sync::Arc::new(|_, _| panic!("fixture reporter failure")),
+        std::sync::Arc::new(|_| panic!("fixture reporter failure")),
     )
     .unwrap();
     assert_eq!(engine.get_baseline_snapshot().len(), 1);

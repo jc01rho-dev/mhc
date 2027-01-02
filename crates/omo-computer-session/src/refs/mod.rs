@@ -123,6 +123,15 @@ impl RefRegistry {
         self.windows.get(window)?.latest_top()
     }
 
+    /// The token of a resolved element in the window's newest full observation, or `None` when
+    /// that observation does not hold it.
+    #[must_use]
+    pub fn newest_token(&self, found: &Resolved) -> Option<String> {
+        let entry = &self.generation(&found.window, found.generation)?.entries[found.index];
+        let latest = self.latest(&found.window)?;
+        latest.same_as(entry).map(|index| latest.token(index))
+    }
+
     /// The token of the element `token` names in the window's newest full observation, by its
     /// number alone: a new label does not make it another element. It moves only when the entry
     /// the token names is certainly the same element: the same role and native id with the same

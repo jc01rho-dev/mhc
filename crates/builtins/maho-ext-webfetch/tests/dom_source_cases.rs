@@ -7,7 +7,8 @@ fn pinned_malformed_optional_root_and_fragment_converters() {
             maho_ext_webfetch::webfetch::content::html_to_markdown(
                 html,
                 "https://example.test/fixtures/base/final"
-            ),
+            )
+            .unwrap(),
             case["markdown"].as_str().expect("markdown"),
             "{}",
             case["name"]
@@ -16,7 +17,8 @@ fn pinned_malformed_optional_root_and_fragment_converters() {
             maho_ext_webfetch::webfetch::content::html_to_text(
                 html,
                 "https://example.test/fixtures/base/final"
-            ),
+            )
+            .unwrap(),
             case["text"].as_str().expect("text"),
             "{}",
             case["name"]

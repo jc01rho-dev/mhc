@@ -364,9 +364,17 @@ pub async fn terminate_process_trees(roots: &[u32], options: TerminateProcessTre
             for pid in remaining {
                 args.extend(["/PID".to_owned(), pid.to_string()]);
             }
+            // Start the cleanup tool by its full path below SystemRoot: PATH may lack System32
+            // (senpi#9446). The list holds only paths that exist, then the bare name as the last
+            // resort.
+            let taskkill =
+                maho_tools::shell::windows_taskkill_candidates(&maho_support::env_vars().collect())
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| "taskkill.exe".to_owned());
             let _ = tokio::time::timeout(
                 Duration::from_secs(5),
-                tokio::process::Command::new("taskkill")
+                tokio::process::Command::new(taskkill)
                     .args(&args)
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())

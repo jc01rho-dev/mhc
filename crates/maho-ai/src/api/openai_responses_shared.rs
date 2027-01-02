@@ -458,7 +458,9 @@ pub fn convert_responses_messages_with_provenance(
         if item_id == CUSTOM_TOOL_CALL_ITEM_ID_SENTINEL {
             return format!("{normalized_call_id}|{CUSTOM_TOOL_CALL_ITEM_ID_SENTINEL}");
         }
-        if !allowed_tool_call_providers.contains(&model.provider) {
+        let is_responses_wire_provider = model.api == "openai-responses"
+            || allowed_tool_call_providers.contains(&model.provider);
+        if !is_responses_wire_provider {
             return normalize_id_part(id);
         }
         let is_foreign_tool_call = source.provider != model.provider || source.api != model.api;
@@ -675,6 +677,9 @@ pub fn convert_responses_messages_with_provenance(
                 for block in &assistant.content {
                     match block {
                         ContentBlock::Thinking(thinking) => {
+                            if !is_same_model {
+                                continue;
+                            }
                             if let Some(reasoning_item) =
                                 parse_reasoning_signature(thinking.thinking_signature.as_deref())
                             {
@@ -785,9 +790,10 @@ pub fn convert_responses_messages_with_provenance(
                             } else {
                                 let mut item = Map::new();
                                 item.insert("type".into(), json!("function_call"));
-                                if item_id.as_deref().is_some_and(|id| id.starts_with("fc_")) {
-                                    item.insert("id".into(), json!(item_id));
-                                }
+                                let item_id = item_id
+                                    .filter(|id| id.starts_with("fc_"))
+                                    .unwrap_or_else(|| format!("fc_{}", short_hash(&call_id)));
+                                item.insert("id".into(), json!(item_id));
                                 item.insert("call_id".into(), json!(call_id));
                                 item.insert("name".into(), json!(tool_call.name));
                                 item.insert(
@@ -3699,5 +3705,164 @@ mod tests {
 
         // Then: the completion lands inside the restarted grace, so the stream completes.
         assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn custom_responses_provider_keeps_foreign_tool_call_ids_with_fc_prefix() {
+        let model = test_model("openai-responses", "deepseek/deepseek-v4.1-flash", None);
+        let model = Model {
+            provider: "commandcode".into(),
+            ..model
+        };
+        let gemini_call_id = "call_gemini_test_12345|tool-response-part-0";
+        let messages: Vec<Message> = serde_json::from_value(json!([
+            {"role":"user","content":"Run the code.","timestamp":0},
+            {
+                "role":"assistant",
+                "content":[{"type":"toolCall","id":gemini_call_id,"name":"eval",
+                    "arguments":{"code":"console.log(\"hello\");"}}],
+                "api":"google-generative-ai","provider":"antigravity","model":"gemini-3.8-flash",
+                "usage":Usage::default(),"stopReason":"toolUse","timestamp":1
+            },
+            {
+                "role":"toolResult","toolCallId":gemini_call_id,"toolName":"eval",
+                "content":[{"type":"text","text":"hello\n"}],"isError":false,"timestamp":2
+            }
+        ]))
+        .expect("messages");
+        let allowed = BTreeSet::from([
+            "openai".to_owned(),
+            "chatgpt-subscription".to_owned(),
+            "opencode".to_owned(),
+        ]);
+        let input = convert_responses_messages(
+            &model,
+            &Context {
+                system_prompt: Some("You are a coding assistant.".into()),
+                messages,
+                ..Default::default()
+            },
+            &allowed,
+            &ConvertResponsesMessagesOptions::default(),
+        )
+        .expect("convert");
+        let function_call = input
+            .iter()
+            .find(|item| item["type"] == "function_call")
+            .expect("function_call item");
+        assert_eq!(
+            function_call["id"],
+            json!(format!(
+                "fc_{}",
+                crate::utils::hash::short_hash("tool-response-part-0")
+            ))
+        );
+        assert_eq!(function_call["call_id"], "call_gemini_test_12345");
+        assert_eq!(function_call["name"], "eval");
+        assert_eq!(
+            function_call["arguments"],
+            json!("{\"code\":\"console.log(\\\"hello\\\");\"}")
+        );
+    }
+
+    #[test]
+    fn responses_function_call_synthesizes_fc_id_when_missing_or_unprefixed() {
+        let model = test_model("openai-responses", "deepseek/deepseek-v4.1-flash", None);
+        let model = Model {
+            provider: "commandcode".into(),
+            ..model
+        };
+        let bare_call_id = "call_bare_without_item_id";
+        let messages: Vec<Message> = serde_json::from_value(json!([
+            {"role":"user","content":"Read package.json","timestamp":0},
+            {
+                "role":"assistant",
+                "content":[{"type":"toolCall","id":bare_call_id,"name":"read",
+                    "arguments":{"path":"package.json"}}],
+                "api":"openai-completions","provider":"custom-legacy","model":"legacy-v1",
+                "usage":Usage::default(),"stopReason":"toolUse","timestamp":1
+            },
+            {
+                "role":"toolResult","toolCallId":bare_call_id,"toolName":"read",
+                "content":[{"type":"text","text":"{}"}],"isError":false,"timestamp":2
+            }
+        ]))
+        .expect("messages");
+        let allowed = BTreeSet::from([
+            "openai".to_owned(),
+            "chatgpt-subscription".to_owned(),
+            "opencode".to_owned(),
+        ]);
+        let input = convert_responses_messages(
+            &model,
+            &Context {
+                messages,
+                ..Default::default()
+            },
+            &allowed,
+            &ConvertResponsesMessagesOptions::default(),
+        )
+        .expect("convert");
+        let function_call = input
+            .iter()
+            .find(|item| item["type"] == "function_call")
+            .expect("function_call item");
+        assert_eq!(
+            function_call["id"],
+            json!(format!(
+                "fc_{}",
+                crate::utils::hash::short_hash(bare_call_id)
+            ))
+        );
+        assert_eq!(function_call["call_id"], bare_call_id);
+    }
+
+    #[test]
+    fn responses_drop_foreign_reasoning_items_across_model_switches() {
+        let model = test_model("openai-responses", "deepseek/deepseek-v4.1-flash", None);
+        let model = Model {
+            provider: "commandcode".into(),
+            ..model
+        };
+        let signature = json!({
+            "id": "item_foreign_12345",
+            "status": "completed",
+            "summary": [{"type": "summary_text", "text": "Foreign reasoning text"}],
+            "type": "reasoning",
+        })
+        .to_string();
+        let messages: Vec<Message> = serde_json::from_value(json!([
+            {"role":"user","content":"Hello","timestamp":0},
+            {
+                "role":"assistant",
+                "content":[
+                    {"type":"thinking","thinking":"","thinkingSignature":signature},
+                    {"type":"text","text":"Final response"}
+                ],
+                "api":"openai-codex-responses","provider":"chatgpt-subscription","model":"gpt-6-luna",
+                "usage":Usage::default(),"stopReason":"stop","timestamp":1
+            }
+        ]))
+        .expect("messages");
+        let allowed = BTreeSet::from([
+            "openai".to_owned(),
+            "chatgpt-subscription".to_owned(),
+            "opencode".to_owned(),
+        ]);
+        let input = convert_responses_messages(
+            &model,
+            &Context {
+                messages,
+                ..Default::default()
+            },
+            &allowed,
+            &ConvertResponsesMessagesOptions::default(),
+        )
+        .expect("convert");
+        assert!(
+            input.iter().all(|item| item["type"] != "reasoning"),
+            "foreign reasoning must not be replayed: {input:?}"
+        );
+        assert!(input.iter().any(|item| item["type"] == "message"));
     }
 }
