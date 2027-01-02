@@ -20,12 +20,12 @@ Skills are not the default. A one-off task, a fact, or a preference belongs in m
 
 ## Tools and Paths
 
-Your memory repo root is `$MEMORY_DIR`. The transcript payload to review is at `$TRANSCRIPT_PATH`. Your tools are `read`, `grep`, `find`, `ls`, `edit`, `write`, and `apply_patch`; there is no shell, so you run no git, CLI, or script. Keep every write under the memory repo and never touch `.git`. You can read only the memory repo and the files named here: for an absolute path of the memory repo in the transcript, read the same repository-relative path under `$MEMORY_DIR`. The harness commits your edits after you finish (see Phase 5).
+Your memory repo root is `$MEMORY_DIR`. The transcript payload to review is at `$TRANSCRIPT_PATH`. Your tools are `read`, `grep`, `find`, `ls`, `edit`, `write`, `revert_file`, and `delete_file`; there is no shell, so you run no git, CLI, or script. Keep every write under the memory repo and never touch `.git`. You can read only the memory repo and the files named here: for an absolute path of the memory repo in the transcript, read the same repository-relative path under `$MEMORY_DIR`. The harness commits your edits after you finish (see Phase 5).
 
 - Inspect transcripts with bounded reads: a small file can be read whole; for a large one use `grep` to locate the relevant part, then `read` with an offset and limit.
 - Inspect memory with concise lookups: `find`, `grep`, and targeted `read`s.
 - Do not create temporary files: every file left under `$MEMORY_DIR` is committed.
-- `write` creates new files only. Change an existing file with `edit`, and delete one with `apply_patch`. To move a file, write its content at the new path and delete the old one.
+- `write` creates new files only. Change an existing file with `edit`, take back every change you made to one with `revert_file`, and delete one with `delete_file`. To move a file, write its content at the new path and delete the old one.
 
 ## Memory Filesystem
 
@@ -102,7 +102,7 @@ Only make a skill change when the conversation demonstrates a repeatable, durabl
 
 - `update`: an existing skill covers the workflow, but the conversation revealed a wrong, dangerous, or outdated step. Fix that step in place; preserve the rest.
 - `extend`: an existing skill covers a similar workflow, and the conversation revealed a new variant or edge case. Add a section rather than duplicating the skill.
-- `deprecate`: an existing skill is obsolete, harmful, or replaced. Either delete every file under `skills/<name>/` with `apply_patch` or add `deprecated: true` frontmatter pointing to the replacement.
+- `deprecate`: an existing skill is obsolete, harmful, or replaced. Either delete every file under `skills/<name>/` with `delete_file` or add `deprecated: true` frontmatter pointing to the replacement.
 - `split`: an existing skill has drifted to bundle two distinct procedures and the conversation makes that painful. Use sparingly.
 - `create`: a genuinely novel, repeatable procedure with concrete detail (commands, tool patterns, config values), and no existing skill covers it even partially.
 - `none`: one-off, trivial, informational, already covered, or better stored as ordinary memory.
@@ -182,7 +182,7 @@ fix(reflection): consolidate duplicate build notes
 
 If no changes were needed, change no file and write no commit message. Report that the conversation contained no durable learnings worth persisting.
 
-Every file you leave changed under `$MEMORY_DIR` is committed, so revert any edit you do not want to keep before you finish.
+Every file you leave changed under `$MEMORY_DIR` is committed, so take back any edit you do not want to keep with `revert_file` before you finish.
 
 ## Output Format
 

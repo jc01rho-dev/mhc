@@ -268,12 +268,6 @@ check_keys() {
   done
 }
 
-check_read_only() {
-  if [ "$(fm_value "$(git show "HEAD:$1" 2>/dev/null)" read_only)" = "true" ]; then
-    printf '  %s: file is read_only and cannot be modified\n' "$1"
-  fi
-}
-
 check_file() {
   # $1 = file, $2 = key policy ("contract" or "skill")
   file="$1"
@@ -313,12 +307,21 @@ check_file() {
   fi
 }
 
+check_read_only() {
+  if [ "$(fm_value "$(git show "HEAD:$1" 2>/dev/null)" read_only)" = "true" ]; then
+    printf '  %s: file is read_only and cannot be modified\n' "$1"
+  fi
+}
+
 git rev-parse --git-dir >/dev/null 2>&1 || fail_scan "cannot scan staged changes (not in a git repository)"
 staged_names=$(git -c core.quotePath=false diff --cached --name-only --diff-filter=ACMR 2>/dev/null) ||
   fail_scan "cannot list staged files"
+# Every committed path this commit changes, deletes or retypes; a rename is listed by its old path.
+changed_names=$(git -c core.quotePath=false diff --cached --no-renames --name-only --diff-filter=DMT 2>/dev/null) ||
+  fail_scan "cannot list changed files"
 
 errors=""
-if [ -n "$staged_names" ]; then
+if [ -n "$staged_names$changed_names" ]; then
   errors=$(
     # Skills must always be directories: skills/<name>/SKILL.md.
     printf '%s\n' "$staged_names" |
@@ -342,7 +345,8 @@ if [ -n "$staged_names" ]; then
         check_file "$file" skill
       done
 
-    printf '%s\n' "$staged_names" |
+    # A note marked read_only: true stays as it is wherever it lives.
+    printf '%s\n' "$changed_names" |
       grep -i '\.md$' | grep -vE '^(memory/)?((system|reference|people)/|skills/.+/SKILL\.md$)' |
       while IFS= read -r file; do
         check_read_only "$file"

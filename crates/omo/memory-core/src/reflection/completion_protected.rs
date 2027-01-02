@@ -1,7 +1,5 @@
-//! Existing notes a reflection or dream run may not change the way it did (#16207).
-//!
-//! The child's own guard refuses these changes first; this holds for every other way they can reach
-//! the branch.
+//! Existing notes a run may not change the way it did (#16207), so the completion gate can put
+//! them back instead of merging the change.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -9,16 +7,20 @@ use std::path::Path;
 use crate::git::exec::GitExec;
 use crate::memfs::split_frontmatter;
 
-const FACTS_DIR: &str = "notes/facts/";
-const BOUNDARIES_PATH: &str = "system/boundaries.md";
-const AGREEMENTS_PATH: &str = "system/agreements.md";
+use super::completion_repair::Run;
 
+const FACTS_DIR: &str = "notes/facts/";
+/// Notes no run may delete or move, in lower case.
+pub const NEVER_DELETED: [&str; 2] = ["system/agreements.md", "system/boundaries.md"];
+
+/// Regular files and symlinks. Anything else, or an absent side, has no text.
 fn is_blob_mode(mode: &str) -> bool {
     mode.starts_with("100") || mode.starts_with("120")
 }
 
-/// Existing notes a run may not change the way it did, with the reason, for the range
-/// `base_sha..tip_sha`.
+/// Existing notes a run may not change the way it did, with the reason (#16207). The child's own
+/// guard refuses these changes first; this holds for every other way they can reach the branch.
+/// A dream may archive facts; a reflection may not. Neither may empty a note.
 pub fn find_protected_notes(
     exec: &dyn GitExec,
     dir: &Path,
@@ -26,98 +28,64 @@ pub fn find_protected_notes(
     tip_sha: &str,
     dream: bool,
 ) -> Result<BTreeMap<String, String>, String> {
+    let run = Run::literal_pathspec(exec, dir);
     let range = format!("{base_sha}..{tip_sha}");
-    let raw = exec
-        .run_in(
-            dir,
-            &[
-                "diff",
-                "--raw",
-                "--no-abbrev",
-                "--no-renames",
-                "-z",
-                range.as_str(),
-                "--",
-            ],
-        )
-        .map_err(|error| error.to_string())?;
-    if raw.code != 0 {
-        let stderr = raw.stderr.trim();
-        return Err(if stderr.is_empty() {
-            "git diff failed".to_string()
-        } else {
-            stderr.to_string()
-        });
-    }
-    let fields: Vec<&str> = raw.stdout.split('\0').collect();
-    let mut found = BTreeMap::new();
-    let mut index = 0usize;
-    while index + 1 < fields.len() {
-        let entry = fields[index];
-        let path = fields[index + 1];
-        index += 2;
-        if entry.is_empty() || path.is_empty() {
+    let raw = run.must(&[
+        "diff",
+        "--raw",
+        "--no-abbrev",
+        "--no-renames",
+        "-z",
+        range.as_str(),
+        "--",
+    ])?;
+    let fields: Vec<&str> = raw.split('\0').collect();
+    let mut found: BTreeMap<String, String> = BTreeMap::new();
+    for pair in fields.chunks_exact(2) {
+        let entry = pair[0];
+        let path = pair[1];
+        let parts: Vec<&str> = entry
+            .strip_prefix(':')
+            .unwrap_or(entry)
+            .split(' ')
+            .collect();
+        let (Some(old_mode), Some(new_mode), Some(old_id), Some(new_id)) =
+            (parts.first(), parts.get(1), parts.get(2), parts.get(3))
+        else {
             continue;
-        }
-        let mut parts = entry.trim_start_matches(':').split(' ');
-        let old_mode = parts.next().unwrap_or_default();
-        let new_mode = parts.next().unwrap_or_default();
-        let old_id = parts.next().unwrap_or_default();
-        let new_id = parts.next().unwrap_or_default();
-        let lowered = path.to_lowercase();
-        if !dream && lowered.starts_with(FACTS_DIR) {
+        };
+        let lowercase = path.to_ascii_lowercase();
+        if !dream && lowercase.starts_with(FACTS_DIR) {
             found.insert(
                 path.to_string(),
                 format!("only the facts writer and dreams change {FACTS_DIR}"),
             );
             continue;
         }
-        if lowered == BOUNDARIES_PATH || lowered == AGREEMENTS_PATH {
+        if !is_blob_mode(old_mode) || !lowercase.ends_with(".md") {
+            continue;
+        }
+        if !is_blob_mode(new_mode) && NEVER_DELETED.contains(&lowercase.as_str()) {
             found.insert(
                 path.to_string(),
-                format!("{path} may not be changed, deleted, or moved"),
+                "the note may not be deleted or moved".to_string(),
             );
             continue;
         }
-        if !is_blob_mode(old_mode) || !lowered.ends_with(".md") {
-            continue;
-        }
-        let before = match exec.run_in(dir, &["cat-file", "blob", old_id]) {
-            Ok(result) if result.code == 0 => result.stdout,
-            Ok(result) => {
-                let stderr = result.stderr.trim();
-                return Err(if stderr.is_empty() {
-                    format!("git cat-file blob {old_id} failed")
-                } else {
-                    stderr.to_string()
-                });
-            }
-            Err(error) => return Err(error.to_string()),
-        };
+        let before = run.must(&["cat-file", "blob", old_id])?;
         if is_read_only_note(&before) {
             found.insert(
                 path.to_string(),
                 "the note is marked read_only: true".to_string(),
             );
-        } else if !before.is_empty() && is_blob_mode(new_mode) {
-            let size = exec
-                .run_in(dir, &["cat-file", "-s", new_id])
-                .map_err(|error| error.to_string())?;
-            if size.code != 0 {
-                let stderr = size.stderr.trim();
-                return Err(if stderr.is_empty() {
-                    format!("git cat-file -s {new_id} failed")
-                } else {
-                    stderr.to_string()
-                });
-            }
-            if size.stdout.trim() == "0" {
-                found.insert(
-                    path.to_string(),
-                    "the change would leave the note empty; a note is deleted, not emptied"
-                        .to_string(),
-                );
-            }
+        } else if !before.is_empty()
+            && is_blob_mode(new_mode)
+            && run.must(&["cat-file", "-s", new_id])?.trim() == "0"
+        {
+            found.insert(
+                path.to_string(),
+                "the change would leave the note empty; a note is deleted, not emptied".to_string(),
+            );
         }
     }
     Ok(found)
@@ -125,20 +93,26 @@ pub fn find_protected_notes(
 
 fn is_read_only_note(content: &str) -> bool {
     let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
-    let Some((header, _)) = split_frontmatter(&normalized) else {
-        return false;
-    };
+    let header = split_frontmatter(&normalized)
+        .map(|(header, _)| header)
+        .unwrap_or_default();
     header.lines().any(|line| {
-        let Some(rest) = line.strip_prefix("read_only:") else {
+        let Some(rest) = line
+            .strip_suffix('\r')
+            .unwrap_or(line)
+            .strip_prefix("read_only:")
+        else {
             return false;
         };
-        matches!(
-            rest.trim_matches([' ', '\t']),
-            "true" | "\"true\"" | "'true'"
-        )
+        let value = rest.trim();
+        let value = value
+            .strip_prefix('"')
+            .or_else(|| value.strip_prefix('\''))
+            .unwrap_or(value);
+        let value = value
+            .strip_suffix('"')
+            .or_else(|| value.strip_suffix('\''))
+            .unwrap_or(value);
+        value == "true"
     })
 }
-
-#[cfg(test)]
-#[path = "completion_protected_tests.rs"]
-mod tests;

@@ -439,6 +439,59 @@ fn a_slash_message_reaches_the_child_as_text_whatever_the_input_kind() {
     assert!(inputs[3].get("unknownCommandAsText").is_none());
 }
 
+/// omo fa3820adfe: a steer to a child that runs no turn starts one.
+#[test]
+fn a_plain_steer_carries_when_idle_start_and_other_inputs_keep_their_defaults() {
+    let (handle, client) = harness("st_whenidle");
+    handle.start_initial_prompt("first").expect("initial");
+    handle.steer_turn("plain steer").expect("steer");
+    handle.follow_up_turn("plain follow up").expect("follow up");
+    handle.steer_turn("/goal pause").expect("slash steer");
+    let commands = client.commands.lock().expect("commands");
+    let inputs: Vec<&Value> = commands
+        .iter()
+        .filter(|command| {
+            matches!(
+                command["type"].as_str(),
+                Some("prompt" | "steer" | "follow_up")
+            )
+        })
+        .collect();
+    assert_eq!(inputs.len(), 4, "{commands:?}");
+    assert_eq!(inputs[0]["type"], "prompt");
+    assert!(inputs[0].get("whenIdle").is_none());
+    assert_eq!(inputs[1]["type"], "steer");
+    assert_eq!(inputs[1]["whenIdle"], "start");
+    assert_eq!(inputs[2]["type"], "prompt");
+    assert!(inputs[2].get("whenIdle").is_none());
+    // A slash steer goes out as a prompt that steers, which has no `whenIdle`.
+    assert_eq!(inputs[3]["type"], "prompt");
+    assert_eq!(inputs[3]["streamingBehavior"], "steer");
+    assert!(inputs[3].get("whenIdle").is_none());
+}
+
+/// omo fa3820adfe: once the turn settled, its outcome stays until the new run's agent_start.
+#[test]
+fn given_a_settled_turn_when_steered_then_the_outcome_stays_until_the_new_run_starts() {
+    let (handle, client) = harness("st_steer_settled");
+    handle.start_initial_prompt("first").expect("initial");
+    client.emit(answer("done"));
+    client.emit(agent_end());
+    assert_eq!(handle.wait_for_outcome(), RunnerOutcome::completed("done"));
+
+    handle.steer_turn("again").expect("steer");
+    assert_eq!(handle.wait_for_outcome(), RunnerOutcome::completed("done"));
+
+    client.emit(json!({ "type": "agent_start" }));
+    client.emit(answer("second"));
+    client.emit(agent_end());
+    assert_eq!(
+        handle.wait_for_outcome(),
+        RunnerOutcome::completed("second")
+    );
+    handle.dispose().expect("dispose");
+}
+
 fn lifecycle_record(background: Value) -> Value {
     json!({
         "type": "session_lifecycle",

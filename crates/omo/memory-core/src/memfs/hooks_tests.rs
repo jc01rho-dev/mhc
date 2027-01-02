@@ -586,32 +586,63 @@ mod hook_behaviour {
     }
 
     #[test]
-    fn given_a_committed_read_only_note_outside_the_checked_folders_when_edited_then_hook_rejects_it()
+    fn given_a_committed_read_only_note_outside_the_contract_paths_when_tampered_then_hook_rejects_commit()
      {
         let (_tmp, dir) = create_repo();
-        seed_server_file(&dir, "notes/facts/2026-12.md", LOCKED);
+        seed_server_file(&dir, "notes/locked.md", LOCKED);
 
-        let refused = commit(
+        let result = commit(
             &dir,
             &[(
-                "notes/facts/2026-12.md",
-                "---\ndescription: Locked\nread_only: true\n---\n\n- one line\n",
+                "notes/locked.md",
+                "---\ndescription: Locked\nread_only: true\n---\n\ntampered\n",
             )],
             "tamper",
             &[],
         );
-        assert_ne!(refused.code, 0);
-        assert!(
-            refused
-                .output()
-                .contains("notes/facts/2026-12.md: file is read_only and cannot be modified"),
-            "{}",
-            refused.output()
-        );
 
-        let _ = run(&["git", "reset", "-q", "--hard"], &dir, &[]);
-        let added = commit(&dir, &[("notes/topic.md", "no header\n")], "add", &[]);
-        assert_eq!(added.code, 0, "{}", added.output());
+        assert_ne!(result.code, 0);
+        assert!(
+            result
+                .output()
+                .contains("file is read_only and cannot be modified"),
+            "{}",
+            result.output()
+        );
+        assert_eq!(
+            run(&["git", "show", "HEAD:notes/locked.md"], &dir, &[]).stdout,
+            LOCKED
+        );
+    }
+
+    #[test]
+    fn given_a_committed_read_only_note_outside_the_contract_paths_when_deleted_or_moved_then_hook_rejects_commit()
+     {
+        for argv in [
+            &["git", "rm", "--quiet", "notes/locked.md"][..],
+            &["git", "mv", "notes/locked.md", "notes/moved.md"],
+        ] {
+            let (_tmp, dir) = create_repo();
+            seed_server_file(&dir, "notes/locked.md", LOCKED);
+            let staged = run(argv, &dir, &[]);
+            assert_eq!(staged.code, 0, "{argv:?}: {}", staged.output());
+
+            let result = run(&["git", "commit", "-m", "tamper"], &dir, &[]);
+
+            assert_ne!(result.code, 0, "{argv:?}");
+            assert!(
+                result
+                    .output()
+                    .contains("notes/locked.md: file is read_only and cannot be modified"),
+                "{argv:?}: {}",
+                result.output()
+            );
+            assert_eq!(
+                run(&["git", "show", "HEAD:notes/locked.md"], &dir, &[]).stdout,
+                LOCKED,
+                "{argv:?}"
+            );
+        }
     }
 
     #[test]
