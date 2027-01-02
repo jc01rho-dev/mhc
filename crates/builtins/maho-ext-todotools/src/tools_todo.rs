@@ -910,7 +910,7 @@ mod tests {
             &mut api,
             fixture.clone(),
             fixture.clone(),
-            std::sync::Arc::new(|_| Box::pin(async { Ok(()) })),
+            std::sync::Arc::new(|_| Box::pin(async { Ok(None) })),
         );
         let complete = &api.registered.command_argument_completions["todo"];
         let verbs = complete(" D").await.unwrap().unwrap();
@@ -949,7 +949,7 @@ mod tests {
             fixture.clone(),
             std::sync::Arc::new(move |text| {
                 captured.lock().unwrap().push(text);
-                Box::pin(async { Ok(()) })
+                Box::pin(async { Ok(None) })
             }),
         );
         let temp = tempfile::tempdir().unwrap();
