@@ -6,7 +6,6 @@ pub enum AnthropicToolSearchTarget<'a> {
         provider: &'a str,
         base_url: &'a str,
         supports_tool_references: Option<bool>,
-        release_date: None,
     },
 }
 pub fn supports_anthropic_native_tool_search(
