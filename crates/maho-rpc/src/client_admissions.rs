@@ -1662,6 +1662,21 @@ mod tests {
         entered_rx
             .recv_timeout(std::time::Duration::from_secs(6))
             .expect("clear_queued reaches its receipt append");
+        assert!(
+            matches!(
+                ledger.record("a").unwrap().state,
+                AdmissionState::Completed { outcome: Some(ref outcome) }
+                    if outcome.kind == EffectOutcomeKind::Cleared
+            ),
+            "the clear claims the record before its receipt append"
+        );
+        assert!(
+            matches!(
+                ledger.transitions.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ),
+            "the transition lock stays held across the receipt append"
+        );
         // The message starts while clear_queued is still persisting its receipt.
         let observing = {
             let ledger = Arc::clone(&ledger);
@@ -1723,6 +1738,23 @@ mod tests {
         entered_rx
             .recv_timeout(std::time::Duration::from_secs(6))
             .expect("edit_queued_text reaches its receipt append");
+        let edited = ledger.record("a").unwrap();
+        match &edited.state {
+            AdmissionState::Queued { prepared } => {
+                assert_eq!(
+                    prepared.text, "edited",
+                    "the edit claims before its receipt append"
+                )
+            }
+            other => panic!("expected the edited queued state, got {other:?}"),
+        }
+        assert!(
+            matches!(
+                ledger.transitions.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ),
+            "the transition lock stays held across the receipt append"
+        );
         let clearing = {
             let ledger = Arc::clone(&ledger);
             std::thread::spawn(move || ledger.clear_queued())
