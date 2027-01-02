@@ -17,11 +17,9 @@ fn builtin(provider: &str, id: &str) -> Model {
 #[test]
 fn catalog_matches_senpi_generated_counts_and_order() {
     assert_eq!(get_builtin_providers().len(), 43);
-    // SENPI_CATALOG_PIN (v2026.12.20) `models.json` rows (2011) + the 8 `meta` rows from
+    // SENPI_CATALOG_PIN (v2026.12.28) `models.json` rows (2075) + the 8 `meta` rows from
     // providers/data/meta.json (senpi#9396, plus muse-ember-1.1 from senpi 45ca31842).
-    // The 2 Anthropic Claude Opus/Sonnet 5.6 rows and the GPT-6.2 Astra Ultrafast alias land ahead
-    // of the pin bump (senpi#6956).
-    assert_eq!(MODELS.values().map(IndexMap::len).sum::<usize>(), 2014 + 8);
+    assert_eq!(MODELS.values().map(IndexMap::len).sum::<usize>(), 2075 + 8);
     assert_eq!(
         get_builtin_providers().first().copied(),
         Some("alibaba-token-plan")
