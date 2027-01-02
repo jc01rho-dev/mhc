@@ -637,10 +637,16 @@ impl Extension for TtsrExtension {
                             // PERF-DIVERGENCE(senpi ttsr index.ts): upstream reads the rule
                             // directories synchronously inside the handler; this port reads them
                             // asynchronously here, before the state lock is taken.
+                            // A session whose grants omit `context.files` keeps the built-in rules and reads no
+                            // rule file (senpi#7944).
                             let discovered =
-                                crate::discovery::discover_ttsr_rules_default(&ctx.cwd)
-                                    .await
-                                    .rules;
+                                if ctx.holds_grant(maho_ext_api::GRANT_CONTEXT_FILES)? {
+                                    crate::discovery::discover_ttsr_rules_default(&ctx.cwd)
+                                        .await
+                                        .rules
+                                } else {
+                                    Vec::new()
+                                };
                             state
                                 .lock()
                                 .map_err(|error| ExtensionFailure::new(error.to_string()))?

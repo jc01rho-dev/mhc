@@ -2738,6 +2738,31 @@ impl ExtensionRunner {
             .and_then(|index| live_options.get(index))
             .is_some_and(|options| options.policy_safe)
     }
+    /// The handlers of `kind`, each with whether the text it returns is kept (senpi#7944): without the
+    /// `extensions.prompt` grant every handler still runs, but only one registered `{ policySafe: true }` keeps the
+    /// text it returns.
+    fn handlers_with_kept_text(&self, kind: EventKind) -> Vec<(String, ExtensionHandler, bool)> {
+        let grants = self
+            .context_actions
+            .as_ref()
+            .and_then(|actions| actions.get_session_grants());
+        let prompt_granted = maho_ext_api::session_grants::grant_holds(
+            grants.as_ref(),
+            maho_ext_api::session_grants::GRANT_EXTENSIONS_PROMPT,
+        );
+        // Read off the registered handlers: `own_handlers` wraps each one, and a wrapper shares no identity with
+        // the registration its options belong to.
+        let registered = self.raw_handlers(kind);
+        let kept: Vec<bool> = registered
+            .iter()
+            .map(|(path, handler)| prompt_granted || self.policy_safe_handler(path, kind, handler))
+            .collect();
+        self.own_handlers(registered)
+            .into_iter()
+            .zip(kept)
+            .map(|((path, handler), keeps_text)| (path, handler, keeps_text))
+            .collect()
+    }
     /// The handlers that serve a call to `tool_name`: a `tool_call`/`tool_result` handler registered with
     /// `tools` is skipped for every other tool, so an unrelated call builds no context and no hook events for it.
     fn tool_handlers(&self, kind: EventKind, tool_name: &str) -> Vec<(String, ExtensionHandler)> {
@@ -3545,31 +3570,9 @@ impl ExtensionRunner {
         let mut stable_len = event.system_prompt.len();
         let mut event = ExtensionEvent::BeforeAgentStart(event);
         let mut combined = BeforeAgentStartCombinedResult::default();
-        // senpi#7944: without the `extensions.prompt` grant every handler still runs, but only one registered
-        // `{ policySafe: true }` keeps the text it returns, its system prompt and its message alike.
-        let grants = self
-            .context_actions
-            .as_ref()
-            .and_then(|actions| actions.get_session_grants());
-        let prompt_granted = maho_ext_api::session_grants::grant_holds(
-            grants.as_ref(),
-            maho_ext_api::session_grants::GRANT_EXTENSIONS_PROMPT,
-        );
-        // Read off the registered handlers: `own_handlers` wraps each one, and a wrapper shares no identity with
-        // the registration its options belong to.
-        let registered = self.raw_handlers(EventKind::BeforeAgentStart);
-        let policy_safe_flags: Vec<bool> = registered
-            .iter()
-            .map(|(path, handler)| {
-                self.policy_safe_handler(path, EventKind::BeforeAgentStart, handler)
-            })
-            .collect();
-        for ((path, handler), policy_safe) in self
-            .own_handlers(registered)
-            .into_iter()
-            .zip(policy_safe_flags)
+        // The text a handler loses without the grant is its system prompt and its message alike (senpi#7944).
+        for (path, handler, keeps_text) in self.handlers_with_kept_text(EventKind::BeforeAgentStart)
         {
-            let keeps_text = prompt_granted || policy_safe;
             let mut context = self.create_context_for_extension(Some(&path))?;
             if let ExtensionEvent::BeforeAgentStart(current) = &event {
                 let prompt = current.system_prompt.clone();
@@ -3723,14 +3726,15 @@ impl ExtensionRunner {
         self.runtime.assert_active()?;
         let mut event = ExtensionEvent::ModelSelect(event);
         let mut combined: Option<ModelSelectEventResult> = None;
-        for (path, handler) in self.handlers(EventKind::ModelSelect) {
+        for (path, handler, keeps_text) in self.handlers_with_kept_text(EventKind::ModelSelect) {
             let context = self.create_context_for_extension(Some(&path))?;
             if let ExtensionEvent::ModelSelect(current) = &mut event {
                 current.system_prompt_options = context.get_system_prompt_options();
             }
             match handler(&mut event, &context).await {
                 Ok(EventResult::ModelSelect(next))
-                    if next.system_prompt.is_some() || next.system_prompt_name.is_some() =>
+                    if keeps_text
+                        && (next.system_prompt.is_some() || next.system_prompt_name.is_some()) =>
                 {
                     let result = combined.get_or_insert_with(Default::default);
                     if next.system_prompt.is_some() {

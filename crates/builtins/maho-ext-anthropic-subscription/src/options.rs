@@ -1,5 +1,6 @@
+use maho_ext_api::{GRANT_CONTEXT_FILES, GRANT_EXTENSIONS_PROMPT, GRANT_SKILLS, grant_holds};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const MCP_DESCRIPTION_LENGTH_VARIABLE: &str = "CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH";
 /// Claude Code's own ceiling for a tool loaded through its tool search; its default prompt cap is 4096.
@@ -80,6 +81,7 @@ pub struct QueryOptionsInput<'a> {
 pub fn build_query_configuration(input: QueryOptionsInput<'_>) -> anyhow::Result<Value> {
     crate::session_cwd::require_anthropic_subscription_cwd(Some(input.cwd))?;
     let mode = crate::settings::resolve_prompt_mode(input.settings).mode;
+    let grants = session_grants(input.stream_options);
     let prompt = input.context["systemPrompt"].as_str();
     let tool_less = input.stream_options["toolChoice"] == "none";
     let empty_tools = input.context["tools"].as_array().is_none_or(Vec::is_empty);
@@ -89,12 +91,17 @@ pub fn build_query_configuration(input: QueryOptionsInput<'_>) -> anyhow::Result
         "preset-append" => {
             let scope = crate::settings::instruction_scope(input.settings, input.agent_dir);
             let append = [
-                crate::prompt_append::arms_with_scope(
-                    input.cwd,
-                    input.agent_dir,
-                    input.config_directory,
-                    &scope,
-                ),
+                // Without `context.files` the session's policy appends no AGENTS.md (senpi#7944).
+                grant_holds(grants.as_ref(), GRANT_CONTEXT_FILES)
+                    .then(|| {
+                        crate::prompt_append::arms_with_scope(
+                            input.cwd,
+                            input.agent_dir,
+                            input.config_directory,
+                            &scope,
+                        )
+                    })
+                    .flatten(),
                 crate::prompt_append::skills_with_session(
                     prompt,
                     &input.agent_dir.join("skills"),
@@ -154,7 +161,7 @@ pub fn build_query_configuration(input: QueryOptionsInput<'_>) -> anyhow::Result
         input.stream_options["reasoning"].as_str(),
         input.stream_options.get("thinkingBudgets"),
     ));
-    options.extend(json!({"cwd":input.cwd,"model":crate::context_window::sdk_model_id_now(input.model["id"].as_str().unwrap_or_default(),input.model["contextWindow"].as_u64().unwrap_or(0)),"permissionMode":"dontAsk","includePartialMessages":true,"hooks":crate::tools::host_tool_denial_hooks(),"systemPrompt":system_prompt,"settingSources":setting_sources(input.settings,&mode,input.lane)}).as_object().expect("configuration object").clone());
+    options.extend(json!({"cwd":input.cwd,"model":crate::context_window::sdk_model_id_now(input.model["id"].as_str().unwrap_or_default(),input.model["contextWindow"].as_u64().unwrap_or(0)),"permissionMode":"dontAsk","includePartialMessages":true,"hooks":crate::tools::host_tool_denial_hooks(),"systemPrompt":system_prompt,"settingSources":setting_sources(input.settings,&mode,input.lane,grants.as_ref())}).as_object().expect("configuration object").clone());
     let senpi_owns_compaction =
         crate::settings::resolve_compaction_owner(input.settings) == "senpi";
     let claude_ai_connectors_enabled =
@@ -204,11 +211,32 @@ pub fn disable_auto_memory(options: &mut Value) {
         options["settings"]["autoMemoryEnabled"] = json!(false);
     }
 }
+/// The session's own policy (senpi#7944) as the stream options carry it; `None` is unrestricted.
+fn session_grants(stream_options: &Value) -> Option<BTreeSet<String>> {
+    let names = stream_options.get("sessionGrants")?.as_array()?;
+    Some(
+        names
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+/// Which of Claude Code's own settings files a query loads. A policy-governed session (senpi#7944) loads none unless
+/// it holds `context.files`, `skills` and `extensions.prompt`: Claude Code's setting sources carry its CLAUDE.md files,
+/// skills, agents and plugins together.
 pub fn setting_sources(
     settings: &crate::settings::ProviderSettings,
     mode: &str,
     lane: crate::auth_lane::TokenInjection,
+    grants: Option<&BTreeSet<String>>,
 ) -> Value {
+    if ![GRANT_CONTEXT_FILES, GRANT_SKILLS, GRANT_EXTENSIONS_PROMPT]
+        .iter()
+        .all(|grant| grant_holds(grants, grant))
+    {
+        return json!([]);
+    }
     let sources = settings
         .values
         .get("settingSources")
@@ -522,6 +550,74 @@ mod tests {
             8192.0
         );
     }
+    /// What the lane launches for a session under `grants`: its setting sources, and whether the cwd's AGENTS.md is
+    /// appended.
+    fn launch(grants: Option<&[&str]>, provider: Value) -> (Value, bool) {
+        let directory = tempfile::tempdir().expect("dir");
+        std::fs::write(
+            directory.path().join("AGENTS.md"),
+            "CWD-AGENTS-MARKER-7944\n",
+        )
+        .expect("context file");
+        let settings = crate::settings::load(
+            &json!({"anthropicSubscriptionProvider": provider}),
+            &Value::Null,
+            &Default::default(),
+        );
+        let options = build_query_configuration(QueryOptionsInput {
+            model: &json!({"id":"claude-sonnet-4-6","contextWindow":200_000}),
+            context: &json!({}),
+            stream_options: &json!({"sessionGrants": grants}),
+            settings: &settings,
+            lane: crate::auth_lane::TokenInjection::Ambient,
+            cwd: directory.path(),
+            agent_dir: directory.path(),
+            config_directory: ".omo",
+            tools: None,
+            executable: None,
+            session_id: None,
+        })
+        .expect("configuration");
+        let appended = options["systemPrompt"]
+            .to_string()
+            .contains("CWD-AGENTS-MARKER-7944");
+        (options["settingSources"].clone(), appended)
+    }
+    /// Port of `issue-7944-claude-subscription-grants.test.ts`.
+    #[test]
+    fn a_session_loads_only_the_claude_code_files_its_grants_hold() {
+        let preset = || json!({"systemPromptMode":"preset-append"});
+        let loaded = json!(["user", "project"]);
+        assert_eq!(launch(None, preset()), (loaded.clone(), true));
+        assert_eq!(launch(Some(&[]), preset()), (json!([]), false));
+        for (grants, appended) in [
+            (&["context.files"][..], true),
+            (&["skills", "extensions.prompt"][..], false),
+            (&["context.files", "extensions.prompt"][..], true),
+        ] {
+            assert_eq!(
+                launch(Some(grants), preset()),
+                (json!([]), appended),
+                "{grants:?}"
+            );
+        }
+        assert_eq!(
+            launch(
+                Some(&["context.files", "skills", "extensions.prompt"]),
+                preset()
+            ),
+            (loaded, true)
+        );
+        // An explicit list is withheld too.
+        assert_eq!(
+            launch(
+                Some(&[]),
+                json!({"settingSources":["user","project","local"]})
+            )
+            .0,
+            json!([])
+        );
+    }
     #[test]
     fn setting_sources_default_matrix_and_explicit_override() {
         use crate::auth_lane::TokenInjection::*;
@@ -529,7 +625,7 @@ mod tests {
         for mode in ["full", "override", "preset-append"] {
             for lane in [Ambient, OAuthSlots, ConfigDir] {
                 assert_eq!(
-                    setting_sources(&settings, mode, lane),
+                    setting_sources(&settings, mode, lane, None),
                     if mode == "preset-append" && lane == Ambient {
                         json!(["user", "project"])
                     } else {
@@ -544,7 +640,7 @@ mod tests {
             &Default::default(),
         );
         assert_eq!(
-            setting_sources(&settings, "full", OAuthSlots),
+            setting_sources(&settings, "full", OAuthSlots, None),
             json!(["local"])
         );
     }
@@ -557,7 +653,7 @@ mod tests {
             &Default::default(),
         );
         assert_eq!(
-            setting_sources(&explicit, "full", OAuthSlots),
+            setting_sources(&explicit, "full", OAuthSlots, None),
             json!(["project"]),
             "agentDirOnly removes the user source (claude-setting-sources.ts)"
         );
@@ -567,7 +663,7 @@ mod tests {
             &Default::default(),
         );
         assert_eq!(
-            setting_sources(&defaulted, "preset-append", Ambient),
+            setting_sources(&defaulted, "preset-append", Ambient, None),
             json!(["project"]),
             "the default user+project set also loses user"
         );
@@ -577,7 +673,7 @@ mod tests {
             &Default::default(),
         );
         assert_eq!(
-            setting_sources(&off, "full", OAuthSlots),
+            setting_sources(&off, "full", OAuthSlots, None),
             json!(["user", "project"]),
             "flag off keeps the user source"
         );

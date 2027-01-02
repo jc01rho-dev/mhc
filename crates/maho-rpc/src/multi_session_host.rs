@@ -14788,6 +14788,7 @@ mod tests {
             crate::session_persistence::SESSION_PERSISTENCE_NONE_CAPABILITY,
             crate::session_persona::SESSION_TOOLS_NONE_ENFORCED_CAPABILITY,
             crate::session_persona::SESSION_PERSONA_CAPABILITY,
+            crate::session_persona::SESSION_GRANTS_CAPABILITY,
             crate::session_persona::SESSION_PERSONA_DURABLE_CAPABILITY,
         ] {
             assert!(capabilities.iter().any(|named| named == capability));

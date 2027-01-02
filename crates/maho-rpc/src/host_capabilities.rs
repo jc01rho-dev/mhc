@@ -244,6 +244,8 @@ pub fn multi_session_host_capabilities(
         crate::session_persistence::SESSION_PERSISTENCE_NONE_CAPABILITY,
         // Each session's instructions and tool policy narrow its own runtime, held on its launch profile (senpi#7570).
         crate::session_persona::SESSION_PERSONA_CAPABILITY,
+        // A persona's grants are that session's own policy, enforced by its runtime and its extensions (senpi#7944).
+        crate::session_persona::SESSION_GRANTS_CAPABILITY,
         // A persona session's file records its persona, so every open of the file restores it (senpi#7982).
         crate::session_persona::SESSION_PERSONA_DURABLE_CAPABILITY,
         "permission_preset_accept_edits",

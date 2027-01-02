@@ -3111,6 +3111,17 @@ impl ExtensionContext {
     ) -> Result<Option<std::collections::BTreeSet<String>>, ExtensionFailure> {
         Ok(self.actions()?.get_session_grants())
     }
+    /// Whether the session this context belongs to holds `grant` (senpi#7944). A context outside a session has no
+    /// policy, so it holds every grant.
+    pub fn holds_grant(&self, grant: &str) -> Result<bool, ExtensionFailure> {
+        Ok(match self.session_manager.extension_context_actions() {
+            Some(actions) => {
+                actions.assert_active()?;
+                crate::session_grants::grant_holds(actions.get_session_grants().as_ref(), grant)
+            }
+            None => true,
+        })
+    }
     pub fn get_pause_state(&self) -> Result<JsonValue, ExtensionFailure> {
         Ok(self.actions()?.get_pause_state())
     }
@@ -3706,8 +3717,10 @@ pub struct SetActiveToolsOptions {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ExtensionHandlerOptions {
     pub preview_safe: bool,
-    /// senpi `{ policySafe: true }` (senpi#7944): without the `extensions.prompt` grant, only a policy-safe
-    /// handler's system-prompt change is kept; every handler still runs.
+    /// senpi `{ policySafe: true }` (senpi#7944) of a `before_agent_start` or `model_select` handler: the text it
+    /// returns comes from the engine and its own fixed copy, never from files, memory, user configuration or other
+    /// per-user context. Without the `extensions.prompt` grant only the text of such handlers is kept; every
+    /// handler still runs.
     pub policy_safe: bool,
     pub mutates_messages: Option<bool>,
     /// Exact tool names a `tool_call` or `tool_result` handler serves (senpi `ToolHookOptions.tools`).

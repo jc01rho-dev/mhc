@@ -75,7 +75,9 @@ impl Rules {
                             .map_err(|error| ExtensionFailure::new(error.to_string()))?;
                         engine.set_session_env(ctx.session_env().as_ref());
                         let reason = if kind == EventKind::SessionStart {
-                            sync_config(&mut engine, &runtime, env_disabled);
+                            let files_granted =
+                                ctx.holds_grant(maho_ext_api::GRANT_CONTEXT_FILES)?;
+                            sync_config(&mut engine, &runtime, env_disabled, files_granted);
                             if engine.config.disabled {
                                 return Ok(EventResult::None);
                             }
@@ -132,6 +134,7 @@ impl Rules {
                     };
                     let cwd = ctx.cwd.clone();
                     let session_env = ctx.session_env();
+                    let files_granted = ctx.holds_grant(maho_ext_api::GRANT_CONTEXT_FILES)?;
                     // A preview composes the same block but leaves the injection marks untouched: no turn follows it.
                     let commit = !event.preview;
                     let context_paths: Vec<_> = event
@@ -149,7 +152,7 @@ impl Rules {
                             let mut engine = engine
                                 .lock()
                                 .map_err(|error| ExtensionFailure::new(error.to_string()))?;
-                            sync_config(&mut engine, &runtime, env_disabled);
+                            sync_config(&mut engine, &runtime, env_disabled, files_granted);
                             if engine.config.disabled
                                 || matches!(engine.config.mode, RulesMode::Off | RulesMode::Dynamic)
                             {
@@ -241,7 +244,8 @@ impl Rules {
                         .lock()
                         .map_err(|error| ExtensionFailure::new(error.to_string()))?;
                     engine.set_session_env(ctx.session_env().as_ref());
-                    sync_config(&mut engine, &runtime, env_disabled);
+                    let files_granted = ctx.holds_grant(maho_ext_api::GRANT_CONTEXT_FILES)?;
+                    sync_config(&mut engine, &runtime, env_disabled, files_granted);
                     if engine.config.disabled
                         || matches!(engine.config.mode, RulesMode::Off | RulesMode::Static)
                         || event.is_error
@@ -321,9 +325,18 @@ impl Rules {
         );
     }
 }
-fn sync_config(engine: &mut Engine, runtime: &ExtensionRuntime, env_disabled: bool) {
+fn sync_config(
+    engine: &mut Engine,
+    runtime: &ExtensionRuntime,
+    env_disabled: bool,
+    files_granted: bool,
+) {
     if let Some(FlagValue::Boolean(disabled)) = runtime.get_flag("pi-rules-disabled") {
         engine.config.disabled = disabled || env_disabled;
+    }
+    // A session whose grants omit `context.files` reads no rule file, statically or on a tool result (senpi#7944).
+    if !files_granted {
+        engine.config.disabled = true;
     }
     if let Some(FlagValue::String(mode)) = runtime.get_flag("pi-rules-mode")
         && let Some(mode) = match mode.as_str() {

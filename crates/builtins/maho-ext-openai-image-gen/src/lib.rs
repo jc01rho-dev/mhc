@@ -101,7 +101,7 @@ impl Extension for OpenAiImageGen {
             EventKind::BeforeAgentStart,
         ] {
             let state = state.clone();
-            api.on(
+            api.on_with_options(
                 kind,
                 Arc::new(move |event, ctx| {
                     let state = state.clone();
@@ -147,6 +147,10 @@ impl Extension for OpenAiImageGen {
                         })
                     })
                 }),
+                maho_ext_api::ExtensionHandlerOptions {
+                    policy_safe: true,
+                    ..Default::default()
+                },
             );
         }
         api.on(

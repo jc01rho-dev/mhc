@@ -3,7 +3,7 @@ use crate::{
     bash_command_segments::{BashCommandAnalysis, analyze_bash_command, best_effort_command_lines},
     external_dir::{
         expand_home, extract_command_paths, extract_external_paths, is_credential_path,
-        lexical_resolve, resolve_external_path, to_parent_directory_pattern,
+        keep_external_paths, lexical_resolve, resolve_external_path, to_parent_directory_pattern,
         to_parent_directory_pattern_from,
     },
     path_identity::ExecutedPaths,
@@ -265,10 +265,15 @@ fn external_directory_requests(
                 .iter()
                 .map(|(_, _, target)| target.clone())
                 .collect(),
+            // A folder whose own name holds a `*` or `?` would be remembered for its neighbours too.
             always: external
                 .iter()
-                .map(|(input, _, target)| {
-                    to_parent_directory_pattern_from(target, directory, input)
+                .filter_map(|(input, _, target)| {
+                    let pattern = to_parent_directory_pattern_from(target, directory, input);
+                    let folder = pattern
+                        .strip_suffix('*')
+                        .filter(|folder| pattern != *target && folder.ends_with(['/', '\\']));
+                    (!folder.unwrap_or(&pattern).contains(['*', '?'])).then_some(pattern)
                 })
                 .collect(),
             original_paths: original,
@@ -477,13 +482,20 @@ pub fn create_builtin_parser_registry_in(agent_dir: &Path, shell: ShellKind) -> 
                     return fallback("bash");
                 };
                 let requests = bash_command_requests(command, shell);
-                let paths = extract_external_paths(command, cwd, home);
+                let named = extract_command_paths(command);
+                let paths = match shell {
+                    ShellKind::Bash | ShellKind::Sh => extract_external_paths(command, cwd, home),
+                    // The word reader reads bash, where the `\` of a Windows path quotes the next character.
+                    ShellKind::Cmd | ShellKind::Powershell => {
+                        keep_external_paths(named.clone(), cwd, home)
+                    }
+                };
                 let requests =
                     external_directory_requests(requests, &paths, (cwd, home), false, shell_paths);
                 // Credential files are checked over every path-like token, external or not.
                 credential(
                     requests,
-                    &extract_command_paths(command),
+                    &uniq(named.into_iter().chain(paths)),
                     (cwd, home),
                     shell_paths,
                     &agent,

@@ -490,7 +490,7 @@ pub fn stream_anthropic_subscription(
                 watch.reconcile(session, messages); watch.prompt_note(session, messages, &resolved.to_sdk)
             });
             let options_json = match &options {
-                Some(options) => json!({"toolChoice":options.tool_choice,"reasoning":options.reasoning,"thinkingBudgets":options.thinking_budgets,"ephemeralSession":options.stream.extra.get("ephemeralSession").cloned().unwrap_or(serde_json::Value::Null)}),
+                Some(options) => json!({"toolChoice":options.tool_choice,"reasoning":options.reasoning,"thinkingBudgets":options.thinking_budgets,"ephemeralSession":options.stream.extra.get("ephemeralSession").cloned().unwrap_or(serde_json::Value::Null),"sessionGrants":options.stream.request.session_grants}),
                 None => json!({}),
             };
             if let Some(session) = options.as_ref().and_then(|options|options.stream.session_id.as_deref()) {

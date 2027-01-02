@@ -249,7 +249,7 @@ impl Extension for AnthropicWebSearch {
                 }),
             );
         }
-        api.on(
+        api.on_with_options(
             EventKind::BeforeAgentStart,
             Arc::new(|event, ctx| {
                 Box::pin(async move {
@@ -270,6 +270,10 @@ impl Extension for AnthropicWebSearch {
                     }))
                 })
             }),
+            maho_ext_api::ExtensionHandlerOptions {
+                policy_safe: true,
+                ..Default::default()
+            },
         );
     }
 }

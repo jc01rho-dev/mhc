@@ -69,7 +69,7 @@ impl Extension for AnthropicBash {
                 })
             }),
         );
-        api.on(
+        api.on_with_options(
             EventKind::BeforeAgentStart,
             Arc::new(|event, ctx| {
                 Box::pin(async move {
@@ -93,6 +93,10 @@ impl Extension for AnthropicBash {
                     }))
                 })
             }),
+            maho_ext_api::ExtensionHandlerOptions {
+                policy_safe: true,
+                ..Default::default()
+            },
         );
     }
 }

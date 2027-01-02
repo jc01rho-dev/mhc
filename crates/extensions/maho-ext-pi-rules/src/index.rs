@@ -135,6 +135,10 @@ pub fn register_rule_injection_hooks_with_engine<D: EngineDeps + Send + 'static>
                 let ExtensionEvent::BeforeAgentStart(event) = event else {
                     return Ok(EventResult::None);
                 };
+                // A session whose grants omit `context.files` reads no rule file (senpi#7944).
+                if !ctx.holds_grant(maho_ext_api::GRANT_CONTEXT_FILES)? {
+                    return Ok(EventResult::None);
+                }
                 let mut engine = engine
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -192,6 +196,9 @@ pub fn register_rule_injection_hooks_with_engine<D: EngineDeps + Send + 'static>
                 let ExtensionEvent::ToolResult(event) = event else {
                     return Ok(EventResult::None);
                 };
+                if !ctx.holds_grant(maho_ext_api::GRANT_CONTEXT_FILES)? {
+                    return Ok(EventResult::None);
+                }
                 let mut engine = engine
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);

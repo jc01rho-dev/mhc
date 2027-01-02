@@ -16,7 +16,7 @@ use std::sync::Arc;
 pub struct PromptPreset;
 impl Extension for PromptPreset {
     fn register(&self, api: &mut ExtensionApi) {
-        api.on(
+        api.on_with_options(
             EventKind::BeforeAgentStart,
             Arc::new(|event, ctx| {
                 Box::pin(async move {
@@ -50,6 +50,10 @@ impl Extension for PromptPreset {
                     }))
                 })
             }),
+            maho_ext_api::ExtensionHandlerOptions {
+                policy_safe: true,
+                ..Default::default()
+            },
         );
         api.on(
             EventKind::SessionStart,
@@ -60,7 +64,9 @@ impl Extension for PromptPreset {
                 })
             }),
         );
-        api.on(
+        // Policy-safe: the preset is built from the session's own prompt options, which a session's grants already
+        // empty of context files and skills (senpi#7944).
+        api.on_with_options(
             EventKind::ModelSelect,
             Arc::new(|event, ctx| {
                 Box::pin(async move {
@@ -92,6 +98,10 @@ impl Extension for PromptPreset {
                     }))
                 })
             }),
+            maho_ext_api::ExtensionHandlerOptions {
+                policy_safe: true,
+                ..Default::default()
+            },
         );
     }
 }

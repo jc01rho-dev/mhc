@@ -25726,6 +25726,11 @@ impl AgentSession {
         // senpi sdk.ts streamFn: every model request runs in the session cwd, overriding the
         // caller's, so subprocess-backed lanes start there.
         options.stream.request.cwd = Some(self.cwd());
+        // ...and under the session's policy, so a provider that loads files of its own loads none it withholds
+        // (senpi#7944).
+        if let Some(grants) = self.session_grants() {
+            options.stream.request.session_grants = Some(grants.into_iter().collect());
+        }
         options.service_tier = options
             .service_tier
             .or_else(|| self.resolve_request_service_tier(model));

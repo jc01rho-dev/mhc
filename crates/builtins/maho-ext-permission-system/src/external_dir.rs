@@ -1,7 +1,8 @@
 use crate::{
-    external_pattern::stat_identity,
+    external_pattern::{root_of, stat_identity},
     path_facts::{canonical_path, is_worker_unavailable, longest_lookup},
     path_identity::{fold_case, opened_names, windows_file_name},
+    shell_path_words::shell_path_words,
 };
 use std::{
     collections::VecDeque,
@@ -56,6 +57,10 @@ pub fn to_parent_directory_pattern_from(input: &str, directory: bool, original: 
     if input == "~" || input == "$HOME" {
         return format!("{input}/*");
     }
+    // A command that names the root is no reason to remember every path on the machine.
+    if !directory && !input.is_empty() && input == root_of(input) {
+        return input.into();
+    }
     // In a path rooted at `/` a backslash is part of a name.
     let separators: &[char] = if input.starts_with('/') {
         &['/']
@@ -77,7 +82,7 @@ pub fn to_parent_directory_pattern_from(input: &str, directory: bool, original: 
     match input.rfind(separators) {
         Some(index) if index + 1 < input.len() => {
             let parent = format!("{}/*", &input[..index]);
-            let root = crate::external_pattern::root_of(input).replace('\\', "/");
+            let root = root_of(input).replace('\\', "/");
             if parent.replace('\\', "/") == format!("{root}*") {
                 input.into()
             } else {
@@ -370,8 +375,13 @@ fn is_same_file(target: &Path, file: &Path) -> bool {
         _ => true,
     }
 }
+/// The paths outside `cwd` a shell command names, read the way the command rules read it (senpi#9638).
 pub fn extract_external_paths(command: &str, cwd: &Path, home: &Path) -> Vec<String> {
-    extract_command_paths(command)
+    keep_external_paths(shell_path_words(command, cwd, home), cwd, home)
+}
+/// The `paths` of a command that lie outside `cwd`.
+pub(crate) fn keep_external_paths(paths: Vec<String>, cwd: &Path, home: &Path) -> Vec<String> {
+    paths
         .into_iter()
         .filter(|token| {
             // Git Bash opens `/tmp/x` and `/c/x` as native paths, cmd.exe does not.
@@ -496,7 +506,8 @@ fn without_network_urls(command: &str) -> String {
     out
 }
 
-/// Path-like shell tokens (external or not), plus bare credential file names.
+/// Path-like shell tokens (external or not), plus bare credential file names: what the credential check reads, and the
+/// external check of a command that is not for bash ([`extract_external_paths`] reads those).
 pub fn extract_command_paths(command: &str) -> Vec<String> {
     let command = without_network_urls(command);
     let mut tokens = Vec::new();
@@ -586,7 +597,7 @@ pub fn extract_command_paths(command: &str) -> Vec<String> {
 /// Outside quotes and escapes these end a word: `;`, `&` and `|` separate commands, a line break
 /// ends one, and `<` and `>` open a redirection. The command after a separator and the target of a
 /// redirection are then operands of their own: `x;cat</etc/passwd` reads as `x`, `cat`, `/etc/passwd`.
-// SAFETY-DIVERGENCE(packages/coding-agent/src/core/extensions/builtin/permission-system/external-dir.ts): upstream tokenizes on blanks only, so a separator or redirection operator glues an operand to its neighbour and hides it; mhc ends the word at the operator.
+// SAFETY-DIVERGENCE(packages/coding-agent/src/core/extensions/builtin/permission-system/external-dir.ts): upstream reads a command as bash whatever shell runs it, so a cmd.exe or PowerShell path loses its backslashes; mhc splits such a command at blanks and operators and keeps them.
 fn is_shell_operator(ch: char) -> bool {
     matches!(ch, ';' | '&' | '|' | '<' | '>' | '\n')
 }
