@@ -54,7 +54,6 @@ pub enum SessionArgs {
     Model {
         target: Target,
         model: String,
-        release_date: None,
     },
     Interrupt {
         target: Target,
