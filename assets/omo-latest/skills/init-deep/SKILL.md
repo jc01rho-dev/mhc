@@ -411,6 +411,8 @@ Applied by each writer within its own subtree; on the inline path, by the main s
 | Export count | 2x | >10 exports | LSP / ast-grep (`sg`) |
 | Reference centrality | 3x | >20 refs | LSP / ast-grep (`sg`) |
 
+**Score** = sum over factors of `weight x level`, where level is 0 (below half the threshold), 1 (at least half), or 2 (above the threshold; for yes/no factors, 2 = yes). Maximum 34.
+
 ### Decision rules
 
 | Score | Action |

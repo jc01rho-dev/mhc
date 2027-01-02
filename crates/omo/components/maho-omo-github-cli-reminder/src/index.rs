@@ -1,5 +1,4 @@
-//! Port of omo-senpi `components/github-cli-reminder/index.ts` at omo
-//! `c51872786ef640cf78891a02993d959c366bd72d` (v5.1.188): appends a reminder to the result of a
+//! Port of omo-senpi `components/github-cli-reminder/index.ts`: sends one hidden message for a
 //! bash, powershell or eval call that ran the `gh` CLI, naming the github SDK operation and the
 //! SKILL.md-relative import line that replaces it. It fires on every gh call with a typed
 //! equivalent and only when the session's skill listing holds `github` at an absolute path.
@@ -9,8 +8,8 @@ use std::sync::{Arc, LazyLock};
 
 use fancy_regex::Regex;
 use maho_ext_api::{
-    EventKind, EventResult, Extension, ExtensionApi, ExtensionEvent, JsonValue, ToolContent,
-    ToolResultEventResult,
+    CustomMessage, DeliverAs, EventKind, EventResult, Extension, ExtensionApi, ExtensionEvent,
+    JsonValue, SendMessageOptions, ToolContent,
 };
 use maho_omo_config_resolution::load_senpi_omo_config;
 use omo_config_core::{LoadOmoConfigOptions, OmoConfigEnv};
@@ -22,6 +21,9 @@ pub use crate::detect::{line_runs_gh, tool_call_runs_gh};
 /// The config key this component reads; upstream `isGithubCliReminderEnabled` reads
 /// `config.github_cli_reminder?.enabled` and defaults to `true`.
 pub const GITHUB_CLI_REMINDER_CONFIG_KEY: &str = "github_cli_reminder";
+
+/// Custom message type of the hidden reminder steered into the running turn.
+pub const GITHUB_CLI_REMINDER_TYPE: &str = "omo-github-cli-reminder";
 
 const CELL_CALL_PREFIX: &str = "codemode-";
 
@@ -160,7 +162,7 @@ fn session_key(ctx: &maho_ext_api::ExtensionContext) -> String {
 }
 
 /// Upstream `buildReminder`: the import line points at `scripts/sdk.ts` beside the skill's own
-/// SKILL.md, and a group with only general guidance gets no replacement line.
+/// SKILL.md, and a group with only general guidance says the SDK replaces it without naming a call.
 fn build_reminder(skill_path: &str, command: &str, replacements: &[String]) -> String {
     let after_skill_md = skill_path.strip_suffix("SKILL.md").unwrap_or(skill_path);
     let skill_dir = after_skill_md
@@ -169,28 +171,20 @@ fn build_reminder(skill_path: &str, command: &str, replacements: &[String]) -> S
         .unwrap_or(after_skill_md);
     // A JSON string is a JS string literal, so backslashes and quotes in the path survive.
     let specifier = JsonValue::String(format!("{skill_dir}/scripts/sdk.ts")).to_string();
-    let import_line = format!("const {{ client, surface }} = await import({specifier})");
+    let import_line = format!("const {{ client }} = await import({specifier})");
+    let ran = format!("`gh {command}`");
     let replacement = if replacements.first().map(String::as_str) == Some(GENERAL_GUIDANCE) {
-        None
+        format!("It replaces {ran}.")
     } else {
-        Some(replacements.join("; "))
+        format!("Replace {ran} with `{}`.", replacements.join("; "))
     };
-    let mut lines = vec![
+    [
         "<system-reminder>".to_owned(),
-        format!(
-            "**STOP. SWITCH TO THE `github` SKILL SDK RIGHT NOW. RUNNING `gh {command}` WAS A SERIOUS VIOLATION.**"
-        ),
-    ];
-    if let Some(replacement) = replacement {
-        lines.push(format!("**REPLACE IT WITH:** `{replacement}`"));
-    }
-    lines.push(format!("**IMPORT:** `{import_line}` in a js eval cell."));
-    lines.push(
-        "**IF THE SDK LACKS SOMETHING OR BREAKS, REPORT IT TO OMO NOW** (issue on code-yeongyu/oh-my-openagent)."
-            .to_owned(),
-    );
-    lines.push("</system-reminder>".to_owned());
-    lines.join("\n")
+        format!("OmO: use the `github` skill SDK for GitHub work. {replacement}"),
+        format!("Import it in a js eval cell: `{import_line}`"),
+        "</system-reminder>".to_owned(),
+    ]
+    .join("\n")
 }
 
 impl Extension for GithubCliReminderComponent {
@@ -200,11 +194,18 @@ impl Extension for GithubCliReminderComponent {
             self.options.load_enabled.clone().unwrap_or_else(move || {
                 Arc::new(move |cwd: &Path| default_load_enabled(cwd, env.as_ref()))
             });
+        let sender = Arc::new(ExtensionApi::new(
+            api.registered.clone(),
+            api.profile.clone(),
+            api.events.clone(),
+            api.runtime.clone(),
+        ));
 
         api.on(
             EventKind::ToolResult,
             Arc::new(move |event, ctx| {
                 let load_enabled = Arc::clone(&load_enabled);
+                let sender = Arc::clone(&sender);
                 Box::pin(async move {
                     let ExtensionEvent::ToolResult(event) = event else {
                         return Ok(EventResult::None);
@@ -222,6 +223,24 @@ impl Extension for GithubCliReminderComponent {
                     if !load_enabled(&ctx.cwd) {
                         return Ok(EventResult::None);
                     }
+                    // A message of its own, never text added to the result: models treat instructions
+                    // inside tool output as injected data and refuse them (#18195).
+                    sender.send_message(
+                        CustomMessage {
+                            custom_type: GITHUB_CLI_REMINDER_TYPE.to_owned(),
+                            content: vec![ToolContent::text(build_reminder(
+                                &skill_path,
+                                &data.command,
+                                &data.replacements,
+                            ))],
+                            display: false,
+                            details: None,
+                        },
+                        SendMessageOptions {
+                            trigger_turn: false,
+                            deliver_as: Some(DeliverAs::Steer),
+                        },
+                    )?;
                     if let Some(logger) = ctx.logger.as_ref() {
                         let details = JsonValue::Object(
                             [("sessionId".to_owned(), JsonValue::String(session_key(ctx)))]
@@ -230,16 +249,7 @@ impl Extension for GithubCliReminderComponent {
                         );
                         logger.info("omo-senpi github-cli-reminder injected", Some(&details));
                     }
-                    let mut content = event.content.clone();
-                    content.push(ToolContent::text(build_reminder(
-                        &skill_path,
-                        &data.command,
-                        &data.replacements,
-                    )));
-                    Ok(EventResult::ToolResult(ToolResultEventResult {
-                        content: Some(content),
-                        ..Default::default()
-                    }))
+                    Ok(EventResult::None)
                 })
             }),
         );

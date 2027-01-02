@@ -7,7 +7,15 @@ use serde_json::{Value, json};
 
 use crate::gate_rule::match_gate;
 
-const QUESTION_TOOLS: [&str; 2] = ["ask_user_question", "request_user_input"];
+/// What each question tool calls "without an answer, the action is not taken". The engine still
+/// reads the earlier name, `required`, but a value under this one wins, so the gate has to set it.
+fn answer_required_flag(tool_name: &str) -> Option<&'static str> {
+    match tool_name {
+        "ask_user_question" => Some("answerRequired"),
+        "request_user_input" => Some("answer_required"),
+        _ => None,
+    }
+}
 
 fn as_tool_call_event(payload: &mut ExtensionEvent) -> Option<&mut ToolCallEvent> {
     let ExtensionEvent::ToolCall(event) = payload else {
@@ -44,9 +52,10 @@ fn force_required(payload: &mut ExtensionEvent, debug: &mut dyn FnMut(&str, &Val
     let Some(event) = as_tool_call_event(payload) else {
         return;
     };
-    if !QUESTION_TOOLS.contains(&event.tool_name.as_str())
-        || event.input.get("required") == Some(&Value::Bool(true))
-    {
+    let Some(flag) = answer_required_flag(event.tool_name.as_str()) else {
+        return;
+    };
+    if event.input.get(flag) == Some(&Value::Bool(true)) {
         return;
     }
     let Some(gate) = match_gate(&event.input) else {
@@ -56,8 +65,8 @@ fn force_required(payload: &mut ExtensionEvent, debug: &mut dyn FnMut(&str, &Val
     if let Some(header) = gate.header {
         details["header"] = Value::String(header.to_owned());
     }
-    event.input["required"] = Value::Bool(true);
-    debug("omo-senpi question-gates forced required", &details);
+    event.input[flag] = Value::Bool(true);
+    debug("omo-senpi question-gates forced an answer", &details);
 }
 
 #[cfg(test)]
@@ -103,15 +112,25 @@ mod tests {
     }
 
     #[test]
-    fn recorded_gate_forces_required_when_omitted_or_false() {
+    fn recorded_gate_forces_an_answer_when_omitted_or_false() {
         for required in [None, Some(false)] {
             let mut input = recorded_glm_gate_input();
             if let Some(required) = required {
-                input["required"] = json!(required);
+                input["answerRequired"] = json!(required);
             }
             let result = dispatch("ask_user_question", input, &mut DebugLog::default());
-            assert_eq!(result["required"], true);
+            assert_eq!(result["answerRequired"], true);
         }
+    }
+
+    #[test]
+    fn a_false_new_flag_wins_over_the_earlier_flag() {
+        let mut input = recorded_glm_gate_input();
+        input["required"] = json!(true);
+        input["answerRequired"] = json!(false);
+        let result = dispatch("ask_user_question", input, &mut DebugLog::default());
+        assert_eq!(result["answerRequired"], true);
+        assert_eq!(result["required"], true);
     }
 
     #[test]
@@ -127,9 +146,9 @@ mod tests {
             let mut log = DebugLog::default();
             let input = json!({"questions": [fork(header, "Proceed with the irreversible step?", &["Proceed", "Hold"])], "waitForAnswer": true});
             let result = dispatch("ask_user_question", input, &mut log);
-            assert_eq!(result["required"], true);
+            assert_eq!(result["answerRequired"], true);
             assert_eq!(log.0.len(), 1);
-            assert_eq!(log.0[0].0, "omo-senpi question-gates forced required");
+            assert_eq!(log.0[0].0, "omo-senpi question-gates forced an answer");
             assert_eq!(
                 log.0[0].1,
                 json!({"tool": "ask_user_question", "header": header, "rule": "header"})
@@ -142,7 +161,7 @@ mod tests {
         let mut log = DebugLog::default();
         let input = json!({"questions": [fork("Next step", "Ready to write the plan?", &["Approve plan", "Change approach"])], "wait_for_answer": true});
         let result = dispatch("request_user_input", input, &mut log);
-        assert_eq!(result["required"], true);
+        assert_eq!(result["answer_required"], true);
         assert_eq!(
             log.0[0].1,
             json!({"tool": "request_user_input", "header": "Next step", "rule": "label"})
@@ -173,7 +192,7 @@ mod tests {
     #[test]
     fn already_required_gate_and_unrelated_tool_are_unchanged() {
         let mut required = recorded_glm_gate_input();
-        required["required"] = json!(true);
+        required["answerRequired"] = json!(true);
         for (tool, input) in [
             ("ask_user_question", required),
             ("todo", recorded_glm_gate_input()),

@@ -20,6 +20,9 @@ const REQUIRED_PLUGIN_ARTIFACTS: &[&str] = &[
     "extensions/CaseFolding.txt",
     "extensions/omo-thread-client.js",
     "extensions/omo-claim-receipt.js",
+    "extensions/omo-init-deep-advisor.js",
+    "extensions/omo-onboarding-scan.js",
+    "extensions/omo-side-panel.js",
     "extensions/assets.generated.json",
     "extensions/omo-member.js",
     "extensions/memory-run-supervisor.mjs",
@@ -657,6 +660,30 @@ mod tests {
             validate_required_plugin_artifacts(temp.path()),
             Err(PluginArtifactError::MissingArtifact(_))
         ));
+    }
+
+    #[test]
+    fn required_artifact_validation_requires_every_lazy_bundle() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        for artifact in REQUIRED_PLUGIN_ARTIFACTS {
+            let path = temp.path().join(artifact);
+            fs::create_dir_all(path.parent().expect("artifact parent")).expect("create parents");
+            fs::write(path, b"artifact").expect("write artifact");
+        }
+        for artifact in [
+            "extensions/omo-init-deep-advisor.js",
+            "extensions/omo-onboarding-scan.js",
+            "extensions/omo-side-panel.js",
+        ] {
+            let path = temp.path().join(artifact);
+            fs::remove_file(&path).expect("remove lazy bundle");
+            assert!(matches!(
+                validate_required_plugin_artifacts(temp.path()),
+                Err(PluginArtifactError::MissingArtifact(missing)) if missing == path
+            ));
+            fs::write(path, b"artifact").expect("restore lazy bundle");
+        }
+        assert!(validate_required_plugin_artifacts(temp.path()).is_ok());
     }
 
     #[cfg(unix)]

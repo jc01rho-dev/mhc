@@ -217,6 +217,85 @@ async fn window_filters_preserve_snapshot_bounds_and_focused_handle() {
 }
 
 #[tokio::test]
+async fn window_lookup_accepts_id_filter_and_rejects_unknown_filter_keys() {
+    let (service, _) = open_desktop(HashMap::new()).await;
+    let by_id = run_code(
+        service.clone(),
+        r#"const win = await desktop.window({ id: "101" }); return win.id;"#,
+        true,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("by id");
+    assert_eq!(by_id.return_value, Some(json!("101")));
+    let by_id_and_app = run_code(
+        service.clone(),
+        r#"const win = await desktop.window({ id: "101", app: "code" }); return win.id;"#,
+        true,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("by id and app");
+    assert_eq!(by_id_and_app.return_value, Some(json!("101")));
+    let windows_by_id = run_code(
+        service.clone(),
+        r#"const list = await desktop.windows({ id: "101" }); return list.map(w => w.id);"#,
+        true,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("windows by id");
+    assert_eq!(windows_by_id.return_value, Some(json!(["101"])));
+
+    for code in [
+        r#"await desktop.window({ unknownId: "101" });"#,
+        r#"await desktop.windows({ unknownId: "101" });"#,
+    ] {
+        let bad_key = run_code(service.clone(), code, true, None, None, None)
+            .await
+            .expect_err("unknown filter key");
+        assert!(
+            matches!(&bad_key, DesktopRunError::ComputerRun(error) if error.reason == ComputerRunErrorReason::Assertion),
+            "{code}: {bad_key:?}"
+        );
+        assert!(
+            bad_key
+                .to_string()
+                .contains("unknown filter key 'unknownId' - expected 'id', 'app', or 'title'"),
+            "{code}: {bad_key}"
+        );
+    }
+
+    let not_found = run_code(
+        service.clone(),
+        r#"await desktop.window({ id: "non-existent" });"#,
+        true,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect_err("non-matching id");
+    assert!(
+        matches!(&not_found, DesktopRunError::ComputerRun(error) if error.reason == ComputerRunErrorReason::Window),
+        "{not_found:?}"
+    );
+    assert!(
+        not_found
+            .to_string()
+            .contains(r#"no window matches {"id":"non-existent"}"#),
+        "{not_found}"
+    );
+    service.close().await.expect("close");
+}
+
+#[tokio::test]
 async fn ambiguous_window_filter_refuses_to_choose_a_window() {
     let (service, _) = open_desktop(HashMap::new()).await;
     let error = run_code(

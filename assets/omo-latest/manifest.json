@@ -3468,8 +3468,8 @@
       },
       {
         "path": "SKILL.md",
-        "bytes": 26040,
-        "sha256": "eccb4244cb9b2d91cd8d0e04dacd6e18341da4dc161ba4ed36a7e5c58e077b98",
+        "bytes": 26224,
+        "sha256": "2885990ada7a14505667679a5412d556aef119d1b0701ee75766beb5e153b6f2",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/init-deep/SKILL.md"
       },
       {

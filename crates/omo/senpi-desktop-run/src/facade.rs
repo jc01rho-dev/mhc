@@ -17,7 +17,11 @@ use crate::handles::{
 use crate::screenshot::{ScreenshotOptions, ScreenshotResult};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WindowFilter {
+    /// Exact match for the opaque window id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     /// Case-insensitive substring of the owning app name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app: Option<String>,
@@ -27,6 +31,12 @@ pub struct WindowFilter {
 }
 
 pub fn matches_filter(window: &DesktopWindow, filter: &WindowFilter) -> bool {
+    let id_match = filter
+        .id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .map(|id| window.id == id)
+        .unwrap_or(true);
     let app_match = filter
         .app
         .as_ref()
@@ -37,7 +47,7 @@ pub fn matches_filter(window: &DesktopWindow, filter: &WindowFilter) -> bool {
         .as_ref()
         .map(|t| window.title.to_lowercase().contains(&t.to_lowercase()))
         .unwrap_or(true);
-    app_match && title_match
+    id_match && app_match && title_match
 }
 
 #[derive(Debug, Clone)]
@@ -257,5 +267,57 @@ impl DesktopFacade {
             .await
             .map(|_| ())
             .map_err(DesktopRunError::Engine)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn window() -> DesktopWindow {
+        DesktopWindow {
+            id: "101".into(),
+            title: "main.ts".into(),
+            app: "Code".into(),
+            pid: Some(42),
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 100,
+            focused: false,
+            elevated: None,
+        }
+    }
+
+    #[test]
+    fn id_filter_matches_exactly_and_an_empty_id_matches_every_window() {
+        assert!(matches_filter(
+            &window(),
+            &WindowFilter {
+                id: Some("101".into()),
+                ..Default::default()
+            }
+        ));
+        assert!(!matches_filter(
+            &window(),
+            &WindowFilter {
+                id: Some("1011".into()),
+                ..Default::default()
+            }
+        ));
+        assert!(matches_filter(
+            &window(),
+            &WindowFilter {
+                id: Some(String::new()),
+                ..Default::default()
+            }
+        ));
+    }
+
+    #[test]
+    fn unknown_filter_keys_are_refused_at_deserialization() {
+        let parsed =
+            serde_json::from_value::<WindowFilter>(serde_json::json!({"unknownId": "101"}));
+        assert!(parsed.is_err());
     }
 }

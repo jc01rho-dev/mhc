@@ -1,15 +1,17 @@
 //! Port of omo-senpi `components/js-kernel-guard/index.ts` (oh-my-openagent #14023).
+pub mod no_eval_guidance;
 pub mod prelude;
 
 use maho_ext_api::{
-    AgentToolResult, Extension, ExtensionApi, ExtensionToolExecutor, ToolDefinition,
+    AgentToolResult, BeforeAgentStartEventResult, EventKind, EventResult, Extension, ExtensionApi,
+    ExtensionEvent, ExtensionHandlerOptions, ExtensionToolExecutor, ToolDefinition,
     ToolExecutionMode, ToolExposure,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
 
 pub const JS_KERNEL_GUARD_COMPONENT_NAME: &str = "js-kernel-guard";
-pub const JS_KERNEL_GUARD_TOOL_NAME: &str = "js_kernel_guard";
+pub use no_eval_guidance::JS_KERNEL_GUARD_TOOL_NAME;
 
 /// What the tool says about itself. Upstream reuses the bunshin fleet SDK hint here; mhc ships no
 /// bunshin SDK (#12258 is not ported), so the description names the guard instead.
@@ -45,5 +47,28 @@ impl Extension for JsKernelGuardComponent {
         if let Err(error) = api.register_tool_with_extension_context(tool, execute) {
             std::panic::panic_any(error);
         }
+        api.on_with_options(
+            EventKind::BeforeAgentStart,
+            Arc::new(|event, _ctx| {
+                Box::pin(async move {
+                    let ExtensionEvent::BeforeAgentStart(event) = event else {
+                        return Ok(EventResult::None);
+                    };
+                    Ok(match no_eval_guidance::append_no_eval_guidance(event) {
+                        Some(system_prompt) => {
+                            EventResult::BeforeAgentStart(BeforeAgentStartEventResult {
+                                system_prompt: Some(system_prompt),
+                                ..Default::default()
+                            })
+                        }
+                        None => EventResult::None,
+                    })
+                })
+            }),
+            ExtensionHandlerOptions {
+                preview_safe: true,
+                ..Default::default()
+            },
+        );
     }
 }

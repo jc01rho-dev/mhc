@@ -652,7 +652,7 @@ impl OtlpSender {
                 move || {
                     let sender = Arc::clone(&sender);
                     async move {
-                        sender.flush().await;
+                        sender.flush_from_timer().await;
                     }
                 },
                 flush_interval,
@@ -699,6 +699,14 @@ impl OtlpSender {
     // Boxed so the timer started by `ensure_started` can hold a `Send` future that
     // re-enters `flush` without forming an infinitely sized async state machine.
     fn flush(self: &Arc<Self>) -> BoxFuture<'_, ()> {
+        self.flush_with_cycle(true)
+    }
+
+    fn flush_from_timer(self: &Arc<Self>) -> BoxFuture<'_, ()> {
+        self.flush_with_cycle(false)
+    }
+
+    fn flush_with_cycle(self: &Arc<Self>, explicit: bool) -> BoxFuture<'_, ()> {
         async move {
             if self.stopped() {
                 return;
@@ -711,9 +719,13 @@ impl OtlpSender {
             if self.stopped() {
                 return;
             }
-            self.batches.new_cycle();
             self.report_drops();
             self.seal_providers();
+            if explicit {
+                self.batches.new_cycle();
+            } else {
+                self.batches.next_cycle();
+            }
             self.batches.pump().await;
         }
         .boxed()
@@ -742,5 +754,145 @@ impl OtlpSender {
             .stop(Duration::from_millis(cap.saturating_sub(flush_budget)))
             .await;
         self.providers.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::AtomicUsize;
+
+    use crate::otel_time::InstrumentationScope;
+    use crate::otlp_encode::ResourceAttributes;
+    use crate::otlp_http::OtlpFetch;
+    use crate::otlp_http::OtlpRequest;
+    use crate::otlp_http::OtlpResponse;
+    use crate::otlp_sleep::AbortSignal;
+    use crate::otlp_wal::SpanAllowlist;
+
+    fn spool_names(dir: &Path) -> Vec<String> {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = entries
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn input(
+        dir: &Path,
+        now: Arc<AtomicU64>,
+        fetch: OtlpFetch,
+    ) -> CreateOtlpTelemetryTransportInput {
+        CreateOtlpTelemetryTransportInput {
+            product_env_prefix: "OMO_TEST".to_string(),
+            ingest_key: "test-ingest-key".to_string(),
+            spool_dir: dir.to_path_buf(),
+            spool_root: dir
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| dir.to_path_buf()),
+            resource: ResourceAttributes::new(),
+            scope: InstrumentationScope {
+                name: "omo-senpi".to_string(),
+                version: "3.17.0".to_string(),
+            },
+            env: None,
+            endpoint: Some("https://collector.test".to_string()),
+            project: Arc::new(|_event, _properties| WireAttributes::new()),
+            spans: SpanAllowlist::new(),
+            consent: None,
+            diagnostics: None,
+            source: None,
+            fetch: Some(fetch),
+            request_timeout_ms: Some(1_000),
+            lease_renew_interval_ms: Some(60_000),
+            sleep: Some(Arc::new(|_ms: u64, _abort: AbortSignal| {
+                futures::future::ready(()).boxed()
+            })),
+            random: Some(Arc::new(|| 0.0)),
+            now_ms: Some(Arc::new(move || now.load(Ordering::SeqCst))),
+            clock: None,
+            is_pid_alive: Some(Arc::new(|_| true)),
+            pid: Some(4_242),
+            boot_id: Some("a".repeat(32)),
+            create_event_id: None,
+            auto_start: Some(false),
+            flush_at: None,
+            flush_interval_ms: Some(3_600_000),
+            sweep_interval_ms: Some(3_600_000),
+            shutdown_timeout_ms: None,
+            cap_bytes: None,
+            max_age_ms: None,
+        }
+    }
+
+    fn message(event: &str) -> TelemetryCaptureMessage {
+        TelemetryCaptureMessage {
+            distinct_id: "unused-on-otlp".to_string(),
+            event: event.to_string(),
+            uuid: None,
+            timestamp: None,
+            properties: Map::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_timer_flush_seals_new_batches_before_it_checks_whether_any_are_pending() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = temp.path().join("spool");
+        let now = Arc::new(AtomicU64::new(1_000_000));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let fetch_calls = Arc::clone(&calls);
+        let fetch_accepted = Arc::clone(&accepted);
+        // 500 is neither retried (429/502/503/504) nor rejected (400/401/413): one call settles the
+        // send with `PostOutcome::RetryLater`.
+        let fetch: OtlpFetch = Arc::new(move |_url: String, _request: OtlpRequest| {
+            let call = fetch_calls.fetch_add(1, Ordering::SeqCst);
+            let status = if call == 0 { 500 } else { 200 };
+            if status == 200 {
+                fetch_accepted.fetch_add(1, Ordering::SeqCst);
+            }
+            async move {
+                Ok(OtlpResponse {
+                    status,
+                    retry_after: None,
+                    body: Vec::new(),
+                })
+            }
+            .boxed()
+        });
+        let transport = create_otlp_sender(input(&dir, Arc::clone(&now), fetch));
+
+        // One explicit flush seals the first event into a batch and fails it, pausing the timer.
+        transport.sender.capture(&message("stuck"));
+        transport.flush().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let stuck = spool_names(&dir);
+        assert_eq!(stuck.len(), 1, "{stuck:?}");
+
+        // The next event stays in the provider buffer while the pause runs out.
+        transport.sender.capture(&message("healthy"));
+        now.store(1_060_000, Ordering::SeqCst);
+
+        transport.sender.flush_from_timer().await;
+
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            1,
+            "the newly sealed healthy batch must be sent"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "the stuck batch must not be retried ahead of the healthy one"
+        );
+        assert_eq!(spool_names(&dir), stuck);
     }
 }
