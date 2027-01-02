@@ -162,7 +162,7 @@ pub fn load_approved(agent_dir: &Path, project_dir: &Path) -> Ruleset {
         // settling the old file first is seen instead of overwritten (senpi#8870), and the legacy file
         // is opened after the lock is held.
         let mut release: Option<StoreLock> = None;
-        let mut imported: Ruleset = Vec::new();
+        let mut imported: Option<Ruleset> = None;
         let settled = (|| -> io::Result<Option<Ruleset>> {
             fs::create_dir_all(store.parent().expect("store parent"))?;
             release = Some(StoreLock::acquire(&store)?);
@@ -175,23 +175,24 @@ pub fn load_approved(agent_dir: &Path, project_dir: &Path) -> Ruleset {
                 .lines()
                 .filter(|line| !line.trim().is_empty())
                 .count();
-            imported = read_stored(&legacy, false);
+            let rules = read_stored(&legacy, false);
             let mut file = fs::File::create(&store)?;
-            for rule in &imported {
+            for rule in &rules {
                 let mut stored = StoredRule::from(rule);
                 stored.source = Some(USER_ANSWER_SOURCE.to_owned());
                 serde_json::to_writer(&mut file, &stored)?;
                 file.write_all(b"\n")?;
             }
             fs::write(&marker, b"")?;
-            if imported.len() == legacy_line_count {
+            if rules.len() == legacy_line_count {
                 let _ = fs::remove_file(&legacy);
             }
+            imported = Some(rules);
             Ok(None)
         })();
         match settled {
             Ok(Some(rules)) => return rules,
-            Ok(None) => return imported,
+            Ok(None) => return imported.unwrap_or_default(),
             Err(error) => {
                 // Undo a partial import, so "already migrated" stays false and the next load retries it.
                 // Without the lock nothing was written here, and the store may be another process's.
@@ -202,7 +203,8 @@ pub fn load_approved(agent_dir: &Path, project_dir: &Path) -> Ruleset {
                 eprintln!(
                     "permission: importing the legacy approvals file failed; retrying on the next load ({error})"
                 );
-                return imported;
+                // The rules a failed import still read from the legacy file are answered for this load.
+                return imported.unwrap_or_else(|| read_stored(&legacy, false));
             }
         }
     }
