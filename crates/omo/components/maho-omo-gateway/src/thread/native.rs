@@ -23,6 +23,7 @@ use super::component::{
     event_message,
 };
 use super::control::locate::{ThreadCall, book_of, send_address_book};
+use super::declared_tools::DeclaredToolsRead;
 use super::endpoint_registry::{RegistryEndpoint, list_registry_endpoints};
 use super::engine::{GatewayResolution, GatewayResolve, resolve_from_entries};
 use super::host_view::ThreadHost;
@@ -200,6 +201,8 @@ impl Extension for NativeThreadComponent {
         let host_socket = host_socket_of(&api.profile.session_context).map(str::to_owned);
         let start_active = active.clone();
         let start_questions = questions.clone();
+        let declared = DeclaredToolsRead::default();
+        let start_declared = declared.clone();
         api.on(
             EventKind::SessionStart,
             Arc::new(move |_, ctx| {
@@ -207,6 +210,7 @@ impl Extension for NativeThreadComponent {
                 let host = host.clone();
                 let active = start_active.clone();
                 let questions = start_questions.clone();
+                let declared = start_declared.clone();
                 let reachable = control_endpoint_reachable(ctx.mode, host_socket.as_deref());
                 // A standalone terminal (no host socket) is its own foreground holder once its endpoint registers.
                 let standalone =
@@ -347,7 +351,7 @@ impl Extension for NativeThreadComponent {
                             LoadedExtension::new("thread", ctx.cwd.clone(), Default::default()),
                             Default::default(),
                             Default::default(),
-                            runtime,
+                            runtime.clone(),
                         );
                         let tools = match remote_thread_port {
                             Some(port) => {
@@ -362,7 +366,31 @@ impl Extension for NativeThreadComponent {
                             }
                             None => component.tools.clone(),
                         };
-                        component.register_tools(&mut session_api, tools, caller)?;
+                        component.register_tools(&mut session_api, tools)?;
+                    }
+                    {
+                        let component = component.clone();
+                        let cwd = ctx.cwd.clone();
+                        declared.session_start(
+                            move || {
+                                let mut session_api = ExtensionApi::new(
+                                    LoadedExtension::new("thread", cwd, Default::default()),
+                                    Default::default(),
+                                    Default::default(),
+                                    runtime,
+                                );
+                                if let Err(error) =
+                                    component.register_declared_tools(&mut session_api, caller)
+                                {
+                                    maho_ext_api::diagnostic(&format!(
+                                        "thread gateway: extension session tools were not registered: {error}"
+                                    ));
+                                }
+                            },
+                            ctx.defer_macrotask
+                                .as_ref()
+                                .filter(|_| ctx.mode == maho_ext_api::ExtensionMode::Tui),
+                        );
                     }
                     let previous = std::mem::replace(
                         &mut *active.lock().unwrap_or_else(PoisonError::into_inner),
@@ -433,10 +461,21 @@ impl Extension for NativeThreadComponent {
                 })
             }),
         );
+        // `input` comes before the turn's system prompt is read; `before_agent_start` covers turns no input started.
+        let input_declared = declared.clone();
+        api.on(
+            EventKind::Input,
+            Arc::new(move |_, _| {
+                input_declared.finish();
+                Box::pin(async { Ok(EventResult::None) })
+            }),
+        );
+        let turn_declared = declared.clone();
         let before_agent_start = active.clone();
         api.on_with_options(
             EventKind::BeforeAgentStart,
             Arc::new(move |event, _| {
+                turn_declared.finish();
                 if let ExtensionEvent::BeforeAgentStart(event) = event
                     && let Some(turn) = current_turn(&before_agent_start)
                 {
@@ -568,6 +607,7 @@ impl Extension for NativeThreadComponent {
         api.on(
             EventKind::SessionShutdown,
             Arc::new(move |_, ctx| {
+                declared.session_end();
                 let ended = std::mem::take(
                     &mut *shutdown_active
                         .lock()

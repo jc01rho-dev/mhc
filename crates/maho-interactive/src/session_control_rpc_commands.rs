@@ -613,6 +613,27 @@ fn same_path(requested: &str, own: Option<&str>) -> bool {
     canonical(requested) == canonical(own)
 }
 
+/// senpi `terminalPosition` (senpi#7590): where `delivery_id` waits, `null` once it does not, and while it waits the
+/// bounded hold that keeps it, in the shape a session row carries.
+fn terminal_position(
+    session: &maho_core::agent_session::AgentSession,
+    delivery_id: &str,
+) -> serde_json::Map<String, Value> {
+    let waiting = session.external_delivery_position(delivery_id);
+    let mut fields = serde_json::Map::new();
+    fields.insert(
+        "queuePosition".to_owned(),
+        json!(waiting.map(|(position, _)| position)),
+    );
+    if let Some((_, queue_depth)) = waiting
+        && let Some(hold) =
+            maho_rpc::session_row_hold::session_row_hold(&session.holds(), queue_depth)
+    {
+        fields.insert("hold".to_owned(), hold);
+    }
+    fields
+}
+
 fn admit_input(
     context: &RpcCommandContext,
     command: &ControlCommand,
@@ -685,17 +706,17 @@ fn admit_input(
                 "send new input with a new clientMessageId",
             );
         }
-        return answered(
-            id,
-            kind,
-            json!({
-                "disposition": prior.disposition,
-                "clientMessageId": client_message_id,
-                "replayed": true,
-                "duplicate": true,
-                "admission": prior.admission,
-            }),
-        );
+        let mut data = json!({
+            "disposition": prior.disposition,
+            "clientMessageId": client_message_id,
+            "replayed": true,
+            "duplicate": true,
+            "admission": prior.admission,
+        });
+        if let (Some(data), Some(client_message_id)) = (data.as_object_mut(), client_message_id) {
+            data.extend(terminal_position(session, client_message_id));
+        }
+        return answered(id, kind, data);
     }
     // A session this process no longer owns refuses new input (senpi#6074); a receipt above
     // was admitted while the file was writable, so its replay stays. The ownership verdict
@@ -752,6 +773,15 @@ fn admit_input(
     };
     let admitted = |disposition: &'static str, holds: Option<Value>| {
         let mut payload = json!({"disposition": disposition});
+        // A delivery that starts a turn waits in no line, so its receipt names none.
+        if disposition != "started"
+            && let Some(payload) = payload.as_object_mut()
+        {
+            payload.extend(terminal_position(session, &delivery_id));
+            // As upstream, the first receipt names the place the admission gave it, since a turn may have consumed it
+            // by now; only a replay reads where it waits at that moment.
+            payload.insert("queuePosition".to_owned(), result["queue_position"].clone());
+        }
         if let Some(holds) = holds.as_ref().filter(|v| v.is_array()) {
             payload["holds"] = holds.clone();
         }

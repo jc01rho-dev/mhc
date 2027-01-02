@@ -92,7 +92,8 @@ impl PendingInputAppendUncertainError {
 /// The slice of the session the journal needs (upstream `JournalSession`).
 #[async_trait::async_trait]
 pub trait JournalSession: Send + Sync {
-    fn append_custom_entry(&self, custom_type: &str, data: Value);
+    /// Whether the session took the entry: one whose file was replaced takes none.
+    fn append_custom_entry(&self, custom_type: &str, data: Value) -> bool;
     /// Writes the header so later entries reach the file; resolves once it is on disk.
     async fn persist_header_now(&self) -> Result<(), String>;
     fn entries(&self) -> Vec<Value>;
@@ -177,10 +178,17 @@ impl PendingInputJournal for SessionPendingInputJournal {
     async fn append(&self, record: &PendingInputJournalRecord) -> Result<(), PendingInputError> {
         let data = serde_json::to_value(record)
             .map_err(|error| PendingInputError::Journal(error.to_string()))?;
+        let replaced = || {
+            PendingInputError::Journal(
+                "The session was replaced before this input could be saved; send it again.".into(),
+            )
+        };
         if !self.session.is_persisted() {
-            self.session
-                .append_custom_entry(PENDING_INPUT_TRANSITION, data);
-            return Ok(());
+            return self
+                .session
+                .append_custom_entry(PENDING_INPUT_TRANSITION, data)
+                .then_some(())
+                .ok_or_else(replaced);
         }
         self.session
             .persist_header_now()
@@ -190,8 +198,12 @@ impl PendingInputJournal for SessionPendingInputJournal {
         let Some(file) = file.filter(|_| self.session.is_transcript_flushed()) else {
             return Err(PendingInputError::NotDurable);
         };
-        self.session
-            .append_custom_entry(PENDING_INPUT_TRANSITION, data);
+        if !self
+            .session
+            .append_custom_entry(PENDING_INPUT_TRANSITION, data)
+        {
+            return Err(replaced());
+        }
         // From here the entry is in the file: a failure can no longer be undone, only reported as uncertain.
         let path = Path::new(&file);
         let synced = self.durability.sync_file(path).and_then(|()| {
@@ -462,7 +474,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl JournalSession for FileSession {
-        fn append_custom_entry(&self, custom_type: &str, data: Value) {
+        fn append_custom_entry(&self, custom_type: &str, data: Value) -> bool {
             let id = self.next_id.fetch_add(1, Ordering::SeqCst);
             let entry = serde_json::json!({"type": "custom", "customType": custom_type, "data": data, "id": format!("e{id}")});
             if self.persisted && self.flushed.load(Ordering::SeqCst) {
@@ -471,6 +483,7 @@ mod tests {
             if let Ok(mut entries) = self.entries.lock() {
                 entries.push(entry);
             }
+            true
         }
 
         async fn persist_header_now(&self) -> Result<(), String> {
@@ -676,7 +689,9 @@ mod tests {
         struct Unflushed;
         #[async_trait::async_trait]
         impl JournalSession for Unflushed {
-            fn append_custom_entry(&self, _: &str, _: Value) {}
+            fn append_custom_entry(&self, _: &str, _: Value) -> bool {
+                true
+            }
             async fn persist_header_now(&self) -> Result<(), String> {
                 Ok(())
             }

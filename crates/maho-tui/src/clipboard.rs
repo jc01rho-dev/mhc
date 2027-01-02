@@ -76,15 +76,20 @@ fn open_dev_tty() -> std::io::Result<Box<dyn ClipboardTty>> {
 
 /// Deliver one OSC 52 frame: tmux-wrapped when `TMUX` is set, written to `/dev/tty` on non-Windows
 /// (opened and closed per call, finally-close), otherwise through the caller's stdout route.
-pub fn write_clipboard_osc52(text: &str, mut options: ClipboardOsc52Options<'_>) {
+pub fn write_clipboard_osc52(text: &str, options: ClipboardOsc52Options<'_>) {
     let sequence = format!("\x1b]52;c;{}\x07", encode_base64(text.as_bytes()));
+    deliver_osc52(&sequence, options);
+}
+
+/// [`write_clipboard_osc52`] for a sequence that is already built.
+pub fn deliver_osc52(sequence: &str, mut options: ClipboardOsc52Options<'_>) {
     let in_tmux = options
         .tmux
         .unwrap_or_else(|| crate::process_env::var("TMUX").is_some_and(|v| !v.is_empty()));
     let output = if in_tmux {
-        wrap_tmux_passthrough(&sequence)
+        wrap_tmux_passthrough(sequence)
     } else {
-        sequence
+        sequence.to_owned()
     };
     let platform = options
         .platform

@@ -1935,8 +1935,10 @@ pub struct AgentSessionInner {
     lifecycle: Mutex<crate::lifecycle_ledger::LifecycleLedger>,
     external_admission: crate::external_admission::ExternalAdmission,
     held_inputs: Mutex<crate::held_inputs::HeldInputs>,
-    /// senpi `_pendingInputs`: identified queued input in durable custody (senpi#3549). Set once the session exists.
-    pending_inputs: std::sync::OnceLock<Arc<crate::pending_input_session::SessionPendingInputs>>,
+    /// senpi `_pendingInputs`: identified queued input in durable custody (senpi#3549).
+    pending_inputs: PendingInputsSlot,
+    /// senpi `_queueClearRecorded`: settles once the last `clear_queue` is in the pending-input journal.
+    queue_clear_recorded: Mutex<Option<QueueClearRecorded>>,
     delivered_held_inputs: Mutex<Vec<(String, u64)>>,
     /// senpi `_admissionIdleWaiters`: woken when a pending prompt start ends.
     prompt_start_settled: tokio::sync::Notify,
@@ -5976,23 +5978,72 @@ fn with_user_text(message: &AgentMessage, text: &str) -> AgentMessage {
     .into()
 }
 
-/// The session JSONL as the pending-input store's journal session (upstream passes `sessionManager`).
-struct SessionJournal(std::sync::Weak<AgentSessionInner>);
+type QueueClearRecorded = futures::future::Shared<futures::future::BoxFuture<'static, ()>>;
+
+/// The pending inputs of the session file this `AgentSession` is on. Upstream builds a new session object for `/new`,
+/// `/resume` and `/fork`; here the file changes under the same object, so its store is replaced with it.
+#[derive(Default)]
+struct PendingInputsSlot(Mutex<Option<Arc<crate::pending_input_session::SessionPendingInputs>>>);
+
+impl PendingInputsSlot {
+    fn get(&self) -> Option<Arc<crate::pending_input_session::SessionPendingInputs>> {
+        lock(&self.0).clone()
+    }
+
+    fn set(&self, pending: Arc<crate::pending_input_session::SessionPendingInputs>) {
+        *lock(&self.0) = Some(pending);
+    }
+}
+
+/// One input on its way into the queue, already expanded (upstream `_enqueuePreparedInput`'s argument).
+#[derive(Clone)]
+struct QueuedUserInput {
+    text: String,
+    images: Option<Vec<ImageContent>>,
+    media: Vec<maho_ai::types::ContentBlock>,
+    mode: StreamingBehavior,
+    enqueue_order: u64,
+    source: Option<InputSource>,
+    client_message_id: Option<String>,
+    client_turn_id: Option<String>,
+    details: Option<Value>,
+    ahead: bool,
+    announce: bool,
+    person_started: bool,
+    /// A client's admission ledger holds this input and restores it after a reopen, so the journal must not.
+    client_ledger: bool,
+}
+
+/// The JSONL of one session as its pending-input store's journal (upstream passes `sessionManager`). A store that
+/// outlives its session file reaches no session any more, so a late record never lands in the next one.
+struct SessionJournal {
+    inner: std::sync::Weak<AgentSessionInner>,
+    session_id: String,
+}
 
 impl SessionJournal {
     fn session(&self) -> Option<AgentSession> {
-        self.0.upgrade().map(|inner| AgentSession { inner })
+        self.inner
+            .upgrade()
+            .map(|inner| AgentSession { inner })
+            .filter(|session| session.session_id() == self.session_id)
     }
 }
 
 #[async_trait::async_trait]
 impl crate::pending_input_journal::JournalSession for SessionJournal {
-    fn append_custom_entry(&self, custom_type: &str, data: Value) {
-        if let Some(session) = self.session() {
-            session.with_session_manager_mut(|manager| {
+    fn append_custom_entry(&self, custom_type: &str, data: Value) -> bool {
+        let Some(inner) = self.inner.upgrade() else {
+            return false;
+        };
+        // Compared under the lock that appends, so a replacement cannot land in between.
+        AgentSession { inner }.with_session_manager_mut(|manager| {
+            let attached = manager.session_id() == self.session_id;
+            if attached {
                 manager.append_custom(custom_type, Some(data));
-            });
-        }
+            }
+            attached
+        })
     }
     async fn persist_header_now(&self) -> Result<(), String> {
         match self.session() {
@@ -6013,9 +6064,7 @@ impl crate::pending_input_journal::JournalSession for SessionJournal {
         })
     }
     fn session_id(&self) -> String {
-        self.session()
-            .map(|session| session.session_id())
-            .unwrap_or_default()
+        self.session_id.clone()
     }
     fn session_file(&self) -> Option<String> {
         self.session().and_then(|session| {
@@ -6687,7 +6736,8 @@ impl AgentSession {
                 agent,
                 lifecycle: Mutex::new(lifecycle),
                 held_inputs: Mutex::new(held_inputs),
-                pending_inputs: std::sync::OnceLock::new(),
+                pending_inputs: PendingInputsSlot::default(),
+                queue_clear_recorded: Mutex::new(None),
                 delivered_held_inputs: Mutex::new(Vec::new()),
                 prompt_start_settled: tokio::sync::Notify::new(),
                 held_preparation: tokio::sync::Mutex::new(()),
@@ -8223,6 +8273,13 @@ impl AgentSession {
                 }
             }
         }
+    }
+
+    /// Where `delivery_id` waits now and how many wait with it ([`crate::external_admission::ExternalAdmission::position`]).
+    pub fn external_delivery_position(&self, delivery_id: &str) -> Option<(usize, usize)> {
+        let hold = &self.engine_turn_hold;
+        self.external_admission
+            .position(delivery_id, &|| hold.lock().peer_delivery_ids())
     }
 
     pub fn admit_external_message(&self, input: &Value, editor: &Value) -> Result<Value, String> {
@@ -11766,21 +11823,32 @@ impl AgentSession {
                 });
             }
             let update = admitted.as_ref().map(|_| QueueUpdateOnDrop::armed(self));
-            let queued_id = self.queue_expanded_input_with_announce(
-                text,
-                images,
-                options.media,
-                mode,
-                Some(enqueue_order),
-                options.source,
-                options.client_message_id.clone(),
-                options.client_turn_id.clone(),
-                options.details.clone(),
-                options.ahead,
-                admitted.is_none(),
-            );
-            if person_started_input(options.source, options.person_started) {
-                self.state().person_queued_ids.insert(queued_id);
+            let queued = self
+                .admit_queued_input(QueuedUserInput {
+                    text,
+                    images,
+                    media: options.media,
+                    mode,
+                    enqueue_order,
+                    source: options.source,
+                    client_message_id: options.client_message_id.clone(),
+                    client_turn_id: options.client_turn_id.clone(),
+                    details: options.details.clone(),
+                    ahead: options.ahead,
+                    announce: admitted.is_none(),
+                    person_started: person_started_input(options.source, options.person_started),
+                    client_ledger: options.on_queued_input.is_some(),
+                })
+                .await;
+            if let Err(error) = queued {
+                heap_future(|| {
+                    self.dispatch_extension_event(maho_ext_api::ExtensionEvent::InputDisposition {
+                        input_id,
+                        disposition: maho_ext_api::InputDisposition::Rejected,
+                    })
+                })
+                .await;
+                return Err(error);
             }
             heap_future(|| {
                 self.dispatch_extension_event(maho_ext_api::ExtensionEvent::InputDisposition {
@@ -12757,27 +12825,36 @@ impl AgentSession {
             .on_queue_admitted
             .as_ref()
             .map(|_| QueueUpdateOnDrop::armed(self));
-        let queued_id = self.queue_expanded_input_with_announce(
-            text,
-            images,
-            options.media,
-            mode,
-            Some(enqueue_order),
-            options.source,
-            options.client_message_id.clone(),
-            options.client_turn_id.clone(),
-            options.details.clone(),
-            options.ahead,
-            update.is_none(),
-        );
+        let queued = self
+            .admit_queued_input(QueuedUserInput {
+                text,
+                images,
+                media: options.media,
+                mode,
+                enqueue_order,
+                source: options.source,
+                client_message_id: options.client_message_id.clone(),
+                client_turn_id: options.client_turn_id.clone(),
+                details: options.details.clone(),
+                ahead: options.ahead,
+                announce: update.is_none(),
+                person_started: person_started_input(options.source, options.person_started),
+                client_ledger: options.on_queued_input.is_some(),
+            })
+            .await;
+        if let Err(error) = queued {
+            self.dispatch_extension_event(maho_ext_api::ExtensionEvent::InputDisposition {
+                input_id,
+                disposition: maho_ext_api::InputDisposition::Rejected,
+            })
+            .await;
+            return Err(error);
+        }
         if let Some(admitted) = &options.on_queue_admitted {
             admitted();
         }
         if let Some(update) = update {
             update.flush();
-        }
-        if person_started_input(options.source, options.person_started) {
-            self.state().person_queued_ids.insert(queued_id);
         }
         self.dispatch_extension_event(maho_ext_api::ExtensionEvent::InputDisposition {
             input_id,
@@ -12813,7 +12890,82 @@ impl AgentSession {
             details,
             ahead,
             true,
+            None,
         )
+    }
+
+    /// senpi `_enqueueQueuedInput`: input typed into the TUI is admitted into durable custody and enqueued in one gated
+    /// step (senpi#3549), so a reopened session queues it again; other input is enqueued as it is.
+    ///
+    /// DIVERGENCE: upstream admits every identified input and lets an RPC client's admission ledger ask the store
+    /// (`restoreHandle`) before it restores one. Here that ledger alone keeps a client's input, so the store never holds
+    /// it and it is never queued twice.
+    fn admit_queued_input(
+        &self,
+        input: QueuedUserInput,
+    ) -> futures::future::BoxFuture<'static, Result<(), String>> {
+        let session = self.clone();
+        Box::pin(async move {
+            let typed_id = input
+                .client_message_id
+                .clone()
+                .filter(|id| id.starts_with(crate::pending_input_session::TUI_INPUT_ID_PREFIX))
+                .filter(|_| !input.client_ledger);
+            let Some(client_message_id) = typed_id else {
+                session.enqueue_user_input(input, None);
+                return Ok(());
+            };
+            let Some(pending) = session.pending_inputs.get() else {
+                return Err(
+                    "The session cannot save queued input yet, so this message was not queued; send it again."
+                        .to_owned(),
+                );
+            };
+            let identified = crate::pending_input_session::IdentifiedInput {
+                client_message_id,
+                text: input.text.clone(),
+                images: input.images.clone().unwrap_or_default(),
+                content: input.media.clone(),
+                mode: match input.mode {
+                    StreamingBehavior::Steer => crate::pending_input_types::PendingInputMode::Steer,
+                    StreamingBehavior::FollowUp => {
+                        crate::pending_input_types::PendingInputMode::FollowUp
+                    }
+                },
+            };
+            let weak = Arc::downgrade(&session.inner);
+            pending
+                .admit(identified, move |queued_id| {
+                    if let Some(inner) = weak.upgrade() {
+                        AgentSession { inner }
+                            .enqueue_user_input(input.clone(), Some(queued_id.to_owned()));
+                    }
+                })
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        })
+    }
+
+    /// Puts `input` in the queue, under the id the store admitted it with or a newly minted one.
+    fn enqueue_user_input(&self, input: QueuedUserInput, admitted_queued_id: Option<String>) {
+        let queued_id = self.queue_expanded_input_with_announce(
+            input.text,
+            input.images,
+            input.media,
+            input.mode,
+            Some(input.enqueue_order),
+            input.source,
+            input.client_message_id,
+            input.client_turn_id,
+            input.details,
+            input.ahead,
+            input.announce,
+            admitted_queued_id,
+        );
+        if input.person_started {
+            self.state().person_queued_ids.insert(queued_id);
+        }
     }
 
     /// `announce`: whether to emit the queue update now. A caller that answers a client first (senpi#7582) queues
@@ -12832,10 +12984,16 @@ impl AgentSession {
         details: Option<Value>,
         ahead: bool,
         announce: bool,
+        admitted_queued_id: Option<String>,
     ) -> String {
         let enqueue_order = enqueue_order.or_else(|| ahead.then(|| self.order_ahead_of_queued()));
-        let queued_id =
-            self.record_queued_input(&text, mode, enqueue_order, client_message_id.clone(), None);
+        let queued_id = self.record_queued_input(
+            &text,
+            mode,
+            enqueue_order,
+            client_message_id.clone(),
+            admitted_queued_id,
+        );
         let message = make_user_message_with_media(
             &text,
             images,
@@ -19347,7 +19505,6 @@ impl AgentSession {
         // The outgoing identity as it was before the switch: an in-memory fork already reads the new one here, and a
         // replacement announcement names both so a client can match it to the session it was bound to (senpi#6505).
         let previous_file = previous.clone();
-        self.clear_queue(false);
         *lock(&self.work_obligations) = Some(self.restored_work_obligations());
         *lock(&self.transcript_write_failures) = Default::default();
         // They were looked for in the replaced session's file.
@@ -25994,6 +26151,21 @@ impl AgentSession {
         if let Some(hook) = hook {
             hook();
         }
+        self.replace_pending_inputs();
+    }
+
+    /// Gives the incoming session its own queue and record of it, with nothing awaited since the files were swapped, so
+    /// a replacement that fails later still leaves a record typed input can be saved to.
+    ///
+    /// What still waited in the replaced session stays in its own journal and is queued when that one reopens, so
+    /// emptying the queue here records nothing. The retired store keeps its place until the next one takes it: typed
+    /// input it can no longer save is refused, never queued without a record.
+    fn replace_pending_inputs(&self) {
+        if let Some(replaced) = self.pending_inputs.get() {
+            replaced.retire();
+        }
+        self.clear_queue(false);
+        self.install_pending_inputs();
     }
 
     /// senpi `setBeforeSessionInvalidate`.
@@ -30926,21 +31098,22 @@ impl AgentSession {
     }
 
     /// senpi constructor: `this._pendingInputs = new SessionPendingInputs({ sessionManager, nextQueuedId })`,
-    /// sharing the session's queue-id counter. A session file that already journals pending inputs opens the
-    /// store now.
+    /// sharing the session's queue-id counter, with its port on the agent's queues. A session file that already
+    /// journals pending inputs opens the store now, and what only that journal holds - input a move put back
+    /// (senpi#6481) or typed into a TUI that closed (senpi#3549) - is queued again.
     ///
-    /// GAP: upstream also installs the store's queue port on the agent, publishes `pending_input_update`, and
-    /// admits identified steer/follow-up input into the store (`_enqueueQueuedInput`); core's queue entry points
-    /// carry no client id yet, so nothing here admits into the store and the port stays uninstalled. For the same
-    /// reason `restore_requeued` (senpi#6481, input a move put back is queued when the session opens) is not bound
-    /// here: no port marks a restored input delivered and `clear_queue` records no clear, so every reopen would queue
-    /// and send the same input again.
+    /// GAP: upstream also publishes `pending_input_update`; here the TUI reads the record each frame and a client reads
+    /// it with `get_pending_inputs`.
     fn install_pending_inputs(&self) {
         let weak = Arc::downgrade(&self.inner);
         let next_weak = weak.clone();
+        let restore_weak = weak.clone();
         let pending = crate::pending_input_session::SessionPendingInputs::new(
             crate::pending_input_session::SessionPendingInputsOptions {
-                session_manager: Arc::new(SessionJournal(weak)),
+                session_manager: Arc::new(SessionJournal {
+                    inner: weak,
+                    session_id: self.session_id(),
+                }),
                 next_queued_id: Arc::new(move || {
                     next_weak
                         .upgrade()
@@ -30949,11 +31122,94 @@ impl AgentSession {
                 }),
                 on_change: None,
                 journal: None,
-                restore_requeued: None,
-                client_message_id_of: Arc::new(|_| None),
+                restore_requeued: Some(Arc::new(move |inputs| {
+                    let Some(inner) = restore_weak.upgrade() else {
+                        return;
+                    };
+                    let session = AgentSession { inner };
+                    for input in inputs {
+                        session.queue_expanded_input_with_announce(
+                            input.text,
+                            None,
+                            Vec::new(),
+                            match input.mode {
+                                crate::pending_input_types::PendingInputMode::Steer => {
+                                    StreamingBehavior::Steer
+                                }
+                                crate::pending_input_types::PendingInputMode::FollowUp => {
+                                    StreamingBehavior::FollowUp
+                                }
+                            },
+                            None,
+                            None,
+                            Some(input.client_message_id),
+                            None,
+                            None,
+                            false,
+                            true,
+                            Some(input.queued_id),
+                        );
+                    }
+                })),
+                client_message_id_of: Arc::new(|message| match message.try_as_llm() {
+                    Some(maho_ai::types::Message::User(user)) => user.client_message_id.clone(),
+                    _ => None,
+                }),
             },
         );
-        let _ = self.pending_inputs.set(pending);
+        self.agent
+            .set_queued_input_port(Some(pending.queued_input_port()));
+        self.pending_inputs.set(pending);
+    }
+
+    /// Records a `clear_queue` of `cleared` in the pending-input journal, so a reopen never queues it again.
+    /// `clear_queue` stays synchronous; [`Self::when_queue_clear_recorded`] waits for the record. A replaced
+    /// session's store is retired: what it held is still queued there, so nothing is recorded.
+    fn record_queue_clear(&self, cleared: &[QueuedInput]) {
+        let Some(pending) = self
+            .pending_inputs
+            .get()
+            .filter(|pending| !pending.is_retired())
+        else {
+            return;
+        };
+        pending.note_cleared();
+        let ids: Vec<String> = cleared
+            .iter()
+            .filter_map(|input| input.client_message_id.clone())
+            .collect();
+        let weak = Arc::downgrade(&self.inner);
+        let recording: futures::future::BoxFuture<'static, ()> = Box::pin(async move {
+            if let Err(error) = pending.record_cleared(ids).await
+                && let Some(inner) = weak.upgrade()
+            {
+                inner.session_logger.warn(
+                    "pending_input_clear_unrecorded",
+                    Some(&serde_json::Map::from_iter([(
+                        "error".to_owned(),
+                        json!(error.to_string()),
+                    )])),
+                );
+            }
+        });
+        let recorded: QueueClearRecorded = futures::FutureExt::shared(recording);
+        *lock(&self.queue_clear_recorded) = Some(recorded.clone());
+        // Nothing else holds the store as a rule, so the record is in the file before the caller goes on to release or
+        // move the session; only a clear that meets a claim finishes later.
+        if futures::FutureExt::now_or_never(recorded.clone()).is_some() {
+            return;
+        }
+        if self.runtime_handle.is_some() || tokio::runtime::Handle::try_current().is_ok() {
+            self.spawn_session_task(recorded);
+        }
+    }
+
+    /// senpi `whenQueueClearRecorded`: settles once the last `clear_queue` is in the journal.
+    pub async fn when_queue_clear_recorded(&self) {
+        let recorded = lock(&self.queue_clear_recorded).clone();
+        if let Some(recorded) = recorded {
+            recorded.await;
+        }
     }
 
     /// Clear all queued messages and return them. `ordered` preserves the recovery order across
@@ -30998,6 +31254,7 @@ impl AgentSession {
         }
         let mut ordered = ordered;
         ordered.sort_by_key(|input| input.enqueue_order);
+        self.record_queue_clear(&ordered);
         let cleared_deliveries = self.queued_delivery_tickets();
         self.agent.clear_all_queues();
         self.release_queued_deliveries(&cleared_deliveries, "cleared");
@@ -32094,6 +32351,7 @@ impl AgentSession {
 
     /// Emit a `session_shutdown` event through the bound extension runner.
     pub async fn emit_session_shutdown(&self, reason: maho_ext_api::SessionReason) {
+        self.when_queue_clear_recorded().await;
         let (mut guard, epoch) = self.bound_session_shutdown_runner().await;
         self.mark_session_shutdown_epoch_started(epoch);
         if let Some(runner) = guard.as_mut() {
@@ -32147,6 +32405,7 @@ impl AgentSession {
     /// senpi `emitSessionShutdownEvent(runner, {reason: "quit"}, {processExit})`: with `process_exit` the
     /// handlers share the total quit budget counted from this request (senpi#3711).
     pub async fn emit_session_shutdown_for_quit(&self, process_exit: bool) {
+        self.when_queue_clear_recorded().await;
         let (mut guard, epoch) = self.bound_session_shutdown_runner().await;
         let closed_on_request = self.closed_on_request.load(Ordering::SeqCst);
         self.mark_session_shutdown_epoch_started(epoch);

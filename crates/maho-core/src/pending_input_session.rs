@@ -4,13 +4,13 @@
 //! and the agent queue port over it. Input without a client id never touches the store.
 
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use futures::future::{BoxFuture, FutureExt, Shared};
 use maho_agent::agent::{QueuedDrain, QueuedGiveBack, QueuedInputPort};
 use maho_agent::types::{AgentMessage, PendingQueue};
-use maho_ai::types::ImageContent;
+use maho_ai::types::{ContentBlock, ImageContent};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -57,6 +57,8 @@ pub struct IdentifiedInput {
     pub client_message_id: String,
     pub text: String,
     pub images: Vec<ImageContent>,
+    /// Attachments other than images (upstream `content`).
+    pub content: Vec<ContentBlock>,
     pub mode: PendingInputMode,
 }
 
@@ -76,9 +78,9 @@ pub struct SessionPendingInputsOptions {
     pub on_change: Option<Arc<dyn Fn(PendingInputUpdate) + Send + Sync>>,
     /// Defaults to the session JSONL; injectable so tests can fail an append.
     pub journal: Option<Arc<dyn PendingInputJournal>>,
-    /// Puts the still-queued inputs a move put back into the session's native queue. Called once, as the journal
-    /// opens and before anything awaiting the store runs, so no drain, edit or listing can see the journal without
-    /// them.
+    /// Puts the still-queued inputs no client's ledger holds into the session's native queue. Called once, as the
+    /// journal opens and before anything awaiting the store runs, so no drain, edit or listing can see the journal
+    /// without them.
     pub restore_requeued: Option<Arc<dyn Fn(Vec<RequeuedInput>) + Send + Sync>>,
     /// Reads the client id a queued agent message carries (upstream reads `message.clientMessageId`).
     pub client_message_id_of: ClientMessageIdOf,
@@ -228,8 +230,10 @@ pub struct SessionPendingInputs {
     /// The opening's restore decision is atomic with a clear: `note_cleared` and the check-and-restore
     /// inside the opening future both take this lock before moving, so a clear acknowledged while the store
     /// opens can never be followed by that restore queuing its input after all (senpi#6481). Held only for
-    /// the atomic bump and the restore call itself, never across an await.
+    /// the atomic bump, the restore call and the enqueue of an admitted input, never across an await.
     clears_gate: Arc<Mutex<()>>,
+    /// Set by [`Self::retire`] under `clears_gate`.
+    retired: AtomicBool,
 }
 
 type EnqueueSlot = Arc<Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>>;
@@ -250,6 +254,7 @@ impl SessionPendingInputs {
             clears: Arc::new(AtomicU64::new(0)),
             unrestored_requeued: Arc::new(Mutex::new(Vec::new())),
             clears_gate: Arc::new(Mutex::new(())),
+            retired: AtomicBool::new(false),
         });
         // PERF-DIVERGENCE(senpi pending-input-session.ts): upstream scans `getEntries()`; the session answers
         // from its unmaterialized entries instead of copying the history.
@@ -322,7 +327,7 @@ impl SessionPendingInputs {
                         client_message_id: input.client_message_id.clone(),
                         fingerprint: admission_fingerprint(&input),
                         text: input.text.clone(),
-                        attachments: input.images.iter().map(attachment_fingerprint).collect(),
+                        attachments: attachment_fingerprints(&input),
                         requested_mode: input.mode,
                     };
                     // Arm the native finish under the gate, before the submit append: only an uncertain
@@ -341,13 +346,7 @@ impl SessionPendingInputs {
                                 && inputs.clears.load(Ordering::SeqCst) == clears_at_start
                                 && let Some(admitted) = admitted
                             {
-                                let enqueue = enqueue_slot
-                                    .lock()
-                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                    .take();
-                                if let Some(enqueue) = enqueue {
-                                    enqueue(&admitted.handle.queued_id);
-                                }
+                                inputs.enqueue_admitted(&enqueue_slot, &admitted.handle.queued_id);
                             }
                         }));
                     }
@@ -364,13 +363,8 @@ impl SessionPendingInputs {
                     if outcome == Some(OperationOutcome::Admitted)
                         && let Some(admitted) = tx.current(&input.client_message_id)
                     {
-                        let enqueue = enqueue_slot
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .take();
-                        if let Some(enqueue) = enqueue {
-                            enqueue(&admitted.handle.queued_id);
-                        }
+                        self_for_recovery
+                            .enqueue_admitted(&enqueue_slot, &admitted.handle.queued_id);
                     }
                     Ok::<_, PendingInputError>(result)
                 }
@@ -544,6 +538,40 @@ impl SessionPendingInputs {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.clears.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Call it when another session takes the place of this one under the same session object, before the native queue
+    /// is emptied: what this record still holds, or is recording right now, never reaches that queue afterwards. It
+    /// waits in its own journal, and is queued when that session reopens.
+    pub fn retire(&self) {
+        let _gate = self
+            .clears_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.retired.store(true, Ordering::SeqCst);
+        self.clears.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::SeqCst)
+    }
+
+    /// Puts an admitted input in the native queue once, unless this record was retired while the input was being saved.
+    fn enqueue_admitted(&self, enqueue: &EnqueueSlot, queued_id: &str) {
+        let _gate = self
+            .clears_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.is_retired() {
+            return;
+        }
+        let enqueue = enqueue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(enqueue) = enqueue {
+            enqueue(queued_id);
+        }
     }
 
     /// senpi `rejectBeforeDispatch` (senpi#6868): record the refusal of `client_message_ids` in the journal first,
@@ -1034,9 +1062,19 @@ impl QueuedInputPort for SessionPort {
 }
 
 fn admission_fingerprint(input: &IdentifiedInput) -> String {
-    let images: Vec<String> = input.images.iter().map(attachment_fingerprint).collect();
+    let images = attachment_fingerprints(input);
     let mode = serde_json::to_value(input.mode).unwrap_or(Value::Null);
     sha256(&serde_json::json!([mode, input.text, images]).to_string())
+}
+
+fn attachment_fingerprints(input: &IdentifiedInput) -> Vec<String> {
+    let content = input.content.iter().map(|block| {
+        let encoded = serde_json::to_string(block).unwrap_or_default();
+        format!("content:{}", sha256(&encoded))
+    });
+    content
+        .chain(input.images.iter().map(attachment_fingerprint))
+        .collect()
 }
 
 fn attachment_fingerprint(image: &ImageContent) -> String {
@@ -1077,12 +1115,13 @@ mod tests {
 
     #[async_trait::async_trait]
     impl JournalSession for MemorySession {
-        fn append_custom_entry(&self, custom_type: &str, data: Value) {
+        fn append_custom_entry(&self, custom_type: &str, data: Value) -> bool {
             if let Ok(mut entries) = self.entries.lock() {
                 entries.push(
                     serde_json::json!({"type": "custom", "customType": custom_type, "data": data}),
                 );
             }
+            true
         }
         async fn persist_header_now(&self) -> Result<(), String> {
             Ok(())
@@ -1133,6 +1172,7 @@ mod tests {
             client_message_id: id.into(),
             text: text.into(),
             images: Vec::new(),
+            content: Vec::new(),
             mode: PendingInputMode::FollowUp,
         }
     }
@@ -1512,6 +1552,33 @@ mod tests {
             .last()
             .map(|record| (record.input.client_message_id.clone(), record.input.phase));
         assert_eq!(last, Some(("c-1".to_owned(), PendingInputPhase::Removed)));
+    }
+
+    /// `/new` and `/resume` keep the session object, so an input saved just as they land must not join the next
+    /// session's queue: it stays queued in the record of the session it was typed into.
+    #[tokio::test]
+    async fn an_input_saved_while_its_session_is_replaced_stays_in_the_record_only() {
+        let journal = Arc::new(MemoryJournal::default());
+        let inputs = inputs_over(Arc::default(), Some(journal.clone()));
+        let replaced = inputs.clone();
+        journal.fail_when(move |_| {
+            replaced.retire();
+            false
+        });
+        let enqueued = Arc::new(AtomicU64::new(0));
+        let count = enqueued.clone();
+        let admitted = inputs
+            .admit(identified("c-1", "typed"), move |_| {
+                count.fetch_add(1, Ordering::SeqCst);
+            })
+            .await;
+        assert!(admitted.is_ok(), "{admitted:?}");
+        assert_eq!(enqueued.load(Ordering::SeqCst), 0);
+        let last = journal
+            .records()
+            .last()
+            .map(|record| (record.input.client_message_id.clone(), record.input.phase));
+        assert_eq!(last, Some(("c-1".to_owned(), PendingInputPhase::Queued)));
     }
 
     #[tokio::test]

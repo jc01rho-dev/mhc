@@ -1455,18 +1455,27 @@ fn mount_screen(
         )));
         let paste = right_click_paste.clone();
         alt.set_on_right_click_paste(Some(Rc::new(move || paste.set(true))));
-        alt.set_copy_selection(Some(Rc::new(|text: String| {
+        let ui_requests = ui.sender.clone();
+        alt.set_copy_selection_with_error(Some(Rc::new(move |text: String| {
             let (sender, receiver) = std::sync::mpsc::channel();
+            let ui_requests = ui_requests.clone();
             std::thread::spawn(move || {
                 let copied = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
-                    .is_ok_and(|runtime| {
-                        runtime
-                            .block_on(crate::utils::clipboard::copy_to_clipboard(&text))
-                            .is_ok()
+                    .map_err(|error| error.to_string())
+                    .and_then(|runtime| runtime.block_on(crate::utils::clipboard::copy_text(&text)))
+                    .and_then(|copy| {
+                        maho_interactive::interactive_extension_ui::hand_copy_to_terminal(
+                            &copy,
+                            &ui_requests,
+                        )
                     });
-                let _ = sender.send(copied);
+                // The flash says "Copied!" for `Ok` only; a notice replaces that claim.
+                let _ = sender.send(match copied {
+                    Ok(None) => Ok(()),
+                    Ok(Some(message)) | Err(message) => Err(message),
+                });
             });
             receiver
         })));
