@@ -29,6 +29,25 @@ const MAX_VALUES: usize = 8;
 const SEPARATOR_PROGRAMS: [&str; 8] = [
     "awk", "column", "cut", "gawk", "join", "mawk", "paste", "sort",
 ];
+/// Commands that can change a variable without spelling its name as a word of its own.
+const VARIABLE_CHANGERS: [&str; 16] = [
+    "alias",
+    "coproc",
+    "declare",
+    "eval",
+    "export",
+    "getopts",
+    "local",
+    "mapfile",
+    "printf",
+    "read",
+    "readarray",
+    "readonly",
+    "source",
+    "typeset",
+    "unset",
+    "wait",
+];
 /// Stands for an expansion that may be empty: `$dir/src` is `/src` only if `$dir` is.
 const UNKNOWN: char = '\u{E000}';
 /// Stands for the blank an unset `IFS` holds.
@@ -64,10 +83,18 @@ struct PathReader<'a> {
     windows: bool,
     /// The names the command gives a value to, each with the plain values it gives.
     assigned: HashMap<String, Vec<String>>,
+    /// Those of `assigned` that hold one of their values wherever the command reads them.
+    settled: HashSet<String>,
 }
 
 impl<'a> PathReader<'a> {
-    fn new(words: &[BashReadWord], cwd: &'a Path, home: &'a Path, windows: bool) -> Self {
+    fn new(
+        command: &str,
+        words: &[BashReadWord],
+        cwd: &'a Path,
+        home: &'a Path,
+        windows: bool,
+    ) -> Self {
         let mut assigned: HashMap<String, Vec<String>> = HashMap::new();
         for word in words {
             let text = word.parts.first().map_or("", BashWordPart::as_written);
@@ -88,6 +115,7 @@ impl<'a> PathReader<'a> {
             home,
             windows,
             assigned,
+            settled: settled_names(command, words),
         }
     }
 
@@ -200,6 +228,9 @@ impl<'a> PathReader<'a> {
         let own = self.own_value(name);
         let mut values = match assigned {
             None => vec![own.unwrap_or_else(unknown)],
+            // DIVERGENCE(permission-system/shell-path-words.ts): upstream also reads `$out/lib` as `/lib` after
+            // `out=dist;`, and so asks for a folder the command does not name wherever `/lib` exists.
+            Some(assigned) if self.settled.contains(name) => assigned.clone(),
             Some(assigned) => {
                 let own = own.filter(|value| !value.is_empty());
                 let mut values = assigned.clone();
@@ -500,6 +531,109 @@ fn named_value(text: &str) -> Option<(&str, &str)> {
     Some((name, value))
 }
 
+/// The names `command` gives a plain value before it does anything else with them, and never empties, splits or hands
+/// to another shell. Any doubt leaves a name out: `$out/lib` is then read as `/lib` too.
+fn settled_names(command: &str, words: &[BashReadWord]) -> HashSet<String> {
+    let mut settled = leading_assignments(command);
+    // The body of a here-document can be a script for another shell, and is no word.
+    if settled.is_empty() || command.contains("<<") || words.iter().any(can_change_any_variable) {
+        return HashSet::new();
+    }
+    let mut given: HashMap<&str, usize> = HashMap::new();
+    for word in words {
+        for part in &word.parts {
+            let BashWordPart::Text(text) = part else {
+                continue;
+            };
+            // A `$` this shell does not expand is one another shell may, without the value given here.
+            for after in text.split('$').skip(1) {
+                if after.starts_with(['{', BRACE_OPEN]) {
+                    return HashSet::new();
+                }
+                let end = after
+                    .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+                    .unwrap_or(after.len());
+                settled.remove(&after[..end]);
+            }
+        }
+        let text = word.parts.first().map_or("", BashWordPart::as_written);
+        let Some((name, value)) = named_value(text) else {
+            continue;
+        };
+        // Another `IFS` can split any value.
+        if name == "IFS" {
+            return HashSet::new();
+        }
+        let count = given.entry(name).or_default();
+        *count += 1;
+        if word.parts.len() != 1
+            || value.is_empty()
+            || value.contains(char::is_whitespace)
+            || *count > MAX_VALUES
+        {
+            settled.remove(name);
+        }
+    }
+    settled
+}
+
+/// Whether `word` names a command that can change variables this cannot tell.
+fn can_change_any_variable(word: &BashReadWord) -> bool {
+    let names_command =
+        word.program.is_empty() || word.program == "time" || word.program.starts_with('-');
+    match word.parts.as_slice() {
+        [BashWordPart::Text(text)] => {
+            VARIABLE_CHANGERS.contains(&text.as_str()) || (names_command && text == ".")
+        }
+        // A command whose name only the shell will know; `NAME=$value` is none.
+        [BashWordPart::Text(first), ..] if first.contains('=') => false,
+        [] => false,
+        _ => names_command && !word.guess,
+    }
+}
+
+/// The names given a plain value by the statements `command` starts with, as in `date; out=dist; …`: the shell itself
+/// runs those whatever comes of the others, unlike `out=dist tool`, `tool && out=dist`, `(out=dist)` or `out=dist | tool`.
+fn leading_assignments(command: &str) -> HashSet<String> {
+    let is_plain = |text: &str| {
+        text.chars()
+            .all(|ch| ch.is_alphanumeric() || "_-./:=+,@%".contains(ch))
+    };
+    let assigned_name = |word: &str| {
+        let (name, value) = word.split_once('=')?;
+        let value = ['"', '\'']
+            .iter()
+            .find_map(|quote| value.strip_prefix(*quote)?.strip_suffix(*quote))
+            .unwrap_or(value);
+        let gives_value = is_name(name) && !value.is_empty() && is_plain(value);
+        let changes_itself =
+            matches!(name, "HOME" | "PWD" | "OLDPWD" | "_") || SHELL_SET.is_match(name);
+        (gives_value && !changes_itself).then(|| name.to_owned())
+    };
+    let mut names = HashSet::new();
+    let mut rest = command;
+    while let Some(end) = rest.find([';', '\n', '&']) {
+        let (statement, after) = rest.split_at(end);
+        let words = || statement.split([' ', '\t']).filter(|word| !word.is_empty());
+        let chained = after.strip_prefix("&&");
+        if chained.is_none() && after.starts_with('&') {
+            break;
+        }
+        if let Some(assigned) = words().map(assigned_name).collect::<Option<Vec<_>>>() {
+            names.extend(assigned);
+        } else if chained.is_some()
+            || !words().all(is_plain)
+            || words()
+                .next()
+                .is_some_and(|word| matches!(word, "do" | "then"))
+        {
+            break;
+        }
+        rest = chained.unwrap_or(&after[1..]);
+    }
+    names
+}
+
 fn is_open(values: &[String]) -> bool {
     values
         .iter()
@@ -588,7 +722,7 @@ pub fn shell_path_words_on(command: &str, cwd: &Path, home: &Path, windows: bool
         })
         .collect();
     let read = read_bash_words(&text);
-    let mut reader = PathReader::new(&read.words, cwd, home, windows);
+    let mut reader = PathReader::new(&text, &read.words, cwd, home, windows);
     for word in &read.words {
         if reader.read(word).is_err() {
             return vec!["/".to_owned()];

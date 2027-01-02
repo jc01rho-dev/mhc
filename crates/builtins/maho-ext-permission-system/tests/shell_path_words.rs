@@ -287,6 +287,50 @@ fn one_always_answer_for_a_folder_covers_every_way_to_write_it() {
     }
 }
 
+/// `$out/x` is `/x` only where `$out` can be empty when the shell reads it.
+#[cfg(unix)]
+#[test]
+fn a_variable_the_command_gives_a_value_first_is_not_read_as_empty() {
+    let f = fixture();
+    let outside = f.outside();
+    for command in [
+        "out=dist; tool $out@",
+        "out=dist; tool ${out}@",
+        "out=dist; tool \"$out@\"",
+        "out=\"dist\" && tool $out@",
+        "date; out=dist\ntool > $out@",
+        "a=1 out=dist; lib=$out@; awk '{print $1}' $lib",
+        "out=dist; if true; then out=build; fi; tool $out@",
+    ] {
+        let found = names(&command.replace('@', &outside));
+        assert!(!found.contains(&outside), "{command}: {found:?}");
+    }
+    for command in [
+        "tool $out@; out=dist",
+        "out=dist tool $out@",
+        "out=dist & tool $out@",
+        "out=dist | date; tool $out@",
+        "(out=dist); tool $out@",
+        "false && out=dist; tool $out@",
+        "if false; then out=dist; fi; tool $out@",
+        "out=dist; out=; tool $out@",
+        "out=dist; out=$(true); tool $out@",
+        "out=dist; out=' '; tool $out@",
+        "out=dist; unset out; tool $out@",
+        "out=dist; for out in ''; do tool $out@; done",
+        "out=dist; printf -vout ''; tool $out@",
+        "out=dist; . ./env; tool $out@",
+        "out=dist; $change; tool $out@",
+        "IFS=s; out=dis; tool $out@",
+        "out=dist; bash -c 'tool $out@'",
+        "out=dist; bash -c \"tool \\$out@\"",
+        "out=dist; bash <<'EOF'\ntool $out@\nEOF",
+    ] {
+        let found = names(&command.replace('@', &outside));
+        assert!(found.contains(&outside), "{command}: {found:?}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn the_root_is_remembered_only_as_itself() {
