@@ -87,6 +87,13 @@ impl ModelRegistry for TestModels {
 }
 
 #[derive(Default)]
+/// The hook `TestUi::select_hook` awaits in place of `answer`.
+type SelectHook = Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send>>
+        + Send
+        + Sync,
+>;
+
 struct TestUi {
     /// Every notification, in order.
     notices: Mutex<Vec<(String, NotificationType)>>,
@@ -95,16 +102,7 @@ struct TestUi {
     /// The choice a prompt gets when `on_select` is unset.
     answer: Mutex<Option<String>>,
     /// When set, answers each prompt by awaiting this hook instead of using `answer`.
-    select_hook: Mutex<
-        Option<
-            Arc<
-                dyn Fn() -> std::pin::Pin<
-                        Box<dyn std::future::Future<Output = Option<String>> + Send>,
-                    > + Send
-                    + Sync,
-            >,
-        >,
-    >,
+    select_hook: Mutex<Option<SelectHook>>,
     /// How many prompts reached `select`.
     prompts: AtomicUsize,
 }
