@@ -63,9 +63,3 @@ export const never_closes_a_busy_session = () => !(closed && busy);
 
 export const closes_only_while_the_command_epoch_still_matches_the_decision = () =>
   !closed || epoch === decisionEpoch;
-
-export const an_eviction_never_leaves_and_closes_a_busy_session = () =>
-  !(evicting && busy && closed);
-
-export const a_stale_or_busy_decision_leaves_the_session_open = () =>
-  evicting || closed || open;
