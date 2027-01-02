@@ -820,11 +820,29 @@ impl WorkerSessionRegistry {
     /// Ends a session regardless of attachments (eviction, handoff, the worker's own close request);
     /// answers the retained path a parked session reopens by, or \`None\` when nothing was open.
     pub fn force_close(&self, handle: &str) -> Option<Option<String>> {
+        self.force_close_matching(handle, |_| true)
+    }
+    /// `force_close` for a sweep decision: only closes the session when it is still the same open,
+    /// idle session the sweep saw — `last_command_at` unchanged and not busy.
+    pub fn force_close_if_idle(
+        &self,
+        handle: &str,
+        decided_last_command_at: f64,
+    ) -> Option<Option<String>> {
+        self.force_close_matching(handle, |entry| {
+            entry.last_command_at == decided_last_command_at && !entry.worker.busy()
+        })
+    }
+    fn force_close_matching(
+        &self,
+        handle: &str,
+        matches: impl FnOnce(&WorkerSessionEntry) -> bool,
+    ) -> Option<Option<String>> {
         let mut state = lock(&self.state);
         let entry = state
             .entries
             .get_mut(handle)
-            .filter(|entry| entry.close.state == RpcSessionState::Open)?;
+            .filter(|entry| entry.close.state == RpcSessionState::Open && matches(entry))?;
         let parked = if entry.close.retain_on_disconnect {
             entry.session_path.clone()
         } else {

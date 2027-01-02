@@ -7092,7 +7092,7 @@ impl HostCore {
     /// Idle eviction (senpi `evictIdleSession`): drains every attachment because eviction ends the
     /// shared session. A RETAINED session with a file is PARKED - `session_parked` names the path it
     /// reopens by - and anything else ends as `session_closed { reason: "idle_evicted" }`.
-    async fn evict_idle_session(&self, session_id: &str) {
+    async fn evict_idle_session(&self, session_id: &str, decided_last_command_at: f64) {
         if let Some(workers) = &self.workers {
             let (record, incomplete) = workers
                 .with_entry(session_id, |entry| {
@@ -7114,7 +7114,8 @@ impl HostCore {
             if incomplete {
                 return;
             }
-            let Some(parked) = workers.force_close(session_id) else {
+            let Some(parked) = workers.force_close_if_idle(session_id, decided_last_command_at)
+            else {
                 return;
             };
             self.write_park_record(record.filter(|_| parked.is_some()))
@@ -7131,6 +7132,16 @@ impl HostCore {
                 return;
             };
             if entry.close.state != crate::session_registry::RpcSessionState::Open {
+                return;
+            }
+            // The sweep's decision can be older than a command that already reached this session or a
+            // turn that is now running: never close over it (#989).
+            if entry.last_command_at != decided_last_command_at
+                || entry
+                    .runtime
+                    .as_ref()
+                    .is_some_and(|runtime| runtime.session().is_session_busy())
+            {
                 return;
             }
             let parked = if entry.close.retain_on_disconnect {
@@ -7235,10 +7246,11 @@ impl HostCore {
                     }else{let mut registry=self.registry.lock().await;
                         let sessions=registry.list_sessions(true).iter().filter_map(|row|{let id=row["sessionId"].as_str()?;let entry=registry.get(id)?;Some(crate::session_command_router::IdleSession{session_id:id.to_owned(),open:entry.close.state==crate::session_registry::RpcSessionState::Open,busy:entry.runtime.as_ref().is_some_and(|runtime|runtime.session().is_session_busy()),last_command_at:entry.last_command_at})}).collect::<Vec<_>>();
                         (sessions,registry.size())};
+                    let decided = sessions.iter().map(|session|(session.session_id.clone(),session.last_command_at)).collect::<std::collections::HashMap<_,_>>();
                     let sweep=idle.sweep(now,&mut sessions,size,can_exit());
                     if let Some(workers)=&self.workers{for session in sessions.iter().filter(|session|session.busy){workers.with_entry(&session.session_id,|entry|entry.last_command_at=session.last_command_at);}}
                     else{let mut registry=self.registry.lock().await;for session in sessions.iter().filter(|session|session.busy){if let Some(entry)=registry.get_mut(&session.session_id){entry.last_command_at=session.last_command_at;}}}
-                    for session_id in sweep.evict{let core=std::sync::Arc::clone(self);tokio::spawn(async move{core.evict_idle_session(&session_id).await;});}
+                    for session_id in sweep.evict{let Some(decided_last_command_at)=decided.get(&session_id).copied() else {continue;};let core=std::sync::Arc::clone(self);tokio::spawn(async move{core.evict_idle_session(&session_id, decided_last_command_at).await;});}
                     if sweep.exit{return true;}
                 }
             }
@@ -10275,6 +10287,58 @@ mod handoff_tests {
         let _ = t1.await.unwrap();
         let _ = t2.await.unwrap();
     }
+    #[tokio::test]
+    async fn a_stale_idle_decision_skips_a_session_that_moved_on_or_is_busy() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, gate, mut calls, _disposed) = gated_core(temp.path());
+        let mut client = peer(&core, "idle-peer");
+        let cwd = temp.path().to_string_lossy().into_owned();
+        core.handle(
+            Some("idle-peer"),
+            &serde_json::json!({"id":"open","type":"open_session","cwd":cwd}).to_string(),
+        )
+        .await
+        .unwrap();
+        let opened = reply_to(&mut client, "open").await;
+        let session_id = opened["data"]["sessionId"].as_str().unwrap().to_owned();
+        let decided_at = {
+            let registry = core.registry.lock().await;
+            registry.get(&session_id).unwrap().last_command_at
+        };
+        // A routed command moved the clock after the sweep snapshot.
+        {
+            let mut registry = core.registry.lock().await;
+            registry.get_mut(&session_id).unwrap().last_command_at = decided_at + 1000.0;
+        }
+        core.evict_idle_session(&session_id, decided_at).await;
+        assert!(
+            core.has_session(&session_id).await,
+            "a decision older than the session's latest command must not evict it"
+        );
+        // A running turn makes the session busy even with the latest timestamp.
+        let prompt = serde_json::json!({
+            "id":"p","type":"prompt","sessionId":session_id,"message":"hi"
+        })
+        .to_string();
+        let prompt_core = std::sync::Arc::clone(&core);
+        let turn =
+            tokio::spawn(async move { prompt_core.handle(Some("idle-peer"), &prompt).await });
+        tokio::time::timeout(std::time::Duration::from_secs(10), calls.recv())
+            .await
+            .expect("the turn reaches the provider")
+            .expect("the provider stays alive");
+        let latest = {
+            let registry = core.registry.lock().await;
+            registry.get(&session_id).unwrap().last_command_at
+        };
+        core.evict_idle_session(&session_id, latest).await;
+        assert!(
+            core.has_session(&session_id).await,
+            "a busy session must not be evicted by a concurrent sweep"
+        );
+        gate.send(true).unwrap();
+        let _ = turn.await.unwrap();
+    }
     /// senpi#7212 (merge-gate MEDIUM A): a SECOND connection's `attach_session` replays the session's
     /// current extension state to that connection alone — tagged with `"sessionId"` — and the first
     /// connection receives nothing. A stdio attach (no actor) takes the writer fallback branch.
@@ -12405,7 +12469,10 @@ done"#
                 entry.worker = std::sync::Arc::new(snapshotless);
             })
             .expect("the opened entry");
-        core.evict_idle_session(&handle).await;
+        let decided = workers
+            .with_entry(&handle, |entry| entry.last_command_at)
+            .expect("the opened entry");
+        core.evict_idle_session(&handle, decided).await;
         // The record's other inputs are all present, so only its missing model and thinking level keep it.
         assert_eq!(
             workers.with_entry(&handle, |entry| (
@@ -14267,7 +14334,11 @@ mod tests {
         }
         // Retained and Open, with a file and a model but no thinking level and no runtime to supply one: the only
         // thing that can keep it is the incomplete record, so it stays resident (not Closing) and nothing is written.
-        core.evict_idle_session(&handle).await;
+        let decided = {
+            let registry = core.registry.lock().await;
+            registry.get(&handle).expect("admitted").last_command_at
+        };
+        core.evict_idle_session(&handle, decided).await;
         assert!(core.has_session(&handle).await);
         {
             let registry = core.registry.lock().await;
@@ -14289,7 +14360,14 @@ mod tests {
             let entry = registry.get_mut(&handle).expect("still resident");
             entry.profile.runtime.initial_thinking_level = Some("low".into());
         }
-        core.evict_idle_session(&handle).await;
+        let decided = {
+            let registry = core.registry.lock().await;
+            registry
+                .get(&handle)
+                .expect("still resident")
+                .last_command_at
+        };
+        core.evict_idle_session(&handle, decided).await;
         assert!(!core.has_session(&handle).await);
         let parks = crate::host_handover_parked::read_handover_parked_sessions(&daemon_dir).await;
         assert_eq!(parks.len(), 1);
