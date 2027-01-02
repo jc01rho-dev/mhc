@@ -147,7 +147,7 @@ pub fn create_host_session_handle_with_inputs(
         recovering: std::sync::atomic::AtomicBool::new(false),
         stopped: std::sync::atomic::AtomicBool::new(false),
         settled: std::sync::atomic::AtomicBool::new(opened.attached),
-        turn_settled: std::sync::atomic::AtomicBool::new(false),
+        turn_settled: std::sync::atomic::AtomicBool::new(opened.attached),
         event_subscription: Mutex::new(None),
         outcome,
         input_effects,
@@ -247,7 +247,7 @@ impl HostSessionHandle {
     /// `delivery.steer`: a settled turn keeps its outcome until the new run's agent_start
     /// (omo fa3820adfe); an unsettled one publishes the running status again.
     fn open_steer_turn(&self) -> Result<(), HostError> {
-        if self.turn_settled.load(std::sync::atomic::Ordering::Acquire) {
+        if !self.turn_settled.load(std::sync::atomic::Ordering::Acquire) {
             self.settled
                 .store(false, std::sync::atomic::Ordering::Release);
             self.teardown.publish_running()?;
@@ -830,3 +830,6 @@ impl crate::pause::native_child_pause::NativeRunPause for CurrentPortPause {
 #[cfg(test)]
 #[path = "handle_liveness_tests.rs"]
 mod liveness_tests;
+#[cfg(test)]
+#[path = "handle_steer_tests.rs"]
+mod steer_tests;
