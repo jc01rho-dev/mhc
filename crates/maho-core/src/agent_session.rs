@@ -8225,6 +8225,13 @@ impl AgentSession {
         }
     }
 
+    /// Where `delivery_id` waits now and how many wait with it ([`crate::external_admission::ExternalAdmission::position`]).
+    pub fn external_delivery_position(&self, delivery_id: &str) -> Option<(usize, usize)> {
+        let hold = &self.engine_turn_hold;
+        self.external_admission
+            .position(delivery_id, &|| hold.lock().peer_delivery_ids())
+    }
+
     pub fn admit_external_message(&self, input: &Value, editor: &Value) -> Result<Value, String> {
         self.admit_external_message_inner(input, editor, None)
     }

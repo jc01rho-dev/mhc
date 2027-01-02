@@ -2354,6 +2354,35 @@ async fn live_prompt_and_steer_admission_under_turn_and_idle() {
     fixture.endpoint.dispose().await;
 }
 
+/// senpi#7590: a terminal's receipt names the delivery's own place in line and the bounded hold that keeps it, on a
+/// replay too; a second sender is never told it is first.
+#[tokio::test]
+async fn a_held_receipt_names_its_own_place_and_hold_on_replay_too() {
+    let fixture = start_endpoint(None).await;
+    fixture.session.stop().await;
+    let send = |id: &'static str| {
+        control_data(
+            &fixture.socket,
+            json!({"type": "prompt", "message": id, "clientMessageId": id}),
+        )
+    };
+    let first = send("peer-1").await;
+    let second = send("peer-2").await;
+    let replay = send("peer-1").await;
+    for (receipt, position, depth) in [(&first, 1, 1), (&second, 2, 2), (&replay, 1, 2)] {
+        assert_eq!(receipt["disposition"], "held", "{receipt}");
+        assert_eq!(receipt["queuePosition"], position, "{receipt}");
+        assert_eq!(receipt["hold"]["kind"], "session_hold", "{receipt}");
+        assert_eq!(receipt["hold"]["queueDepth"], depth, "{receipt}");
+    }
+    assert_eq!(replay["replayed"], true, "{replay}");
+    assert!(
+        replay["admission"].get("queuePosition").is_none(),
+        "the recorded admission keeps no place: {replay}"
+    );
+    fixture.endpoint.dispose().await;
+}
+
 fn seal_moved(fixture: &Fixture) {
     fixture.session.with_session_manager_mut(|manager| {
         manager.append_custom(

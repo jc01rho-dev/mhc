@@ -830,6 +830,23 @@ impl ExternalAdmission {
         }
     }
 
+    /// senpi `position(id)`: the 1-based place of `delivery_id` in the line a resume takes, with that line's length, or
+    /// `None` when it does not wait. Only the place and the count are reported, never another sender's identity.
+    pub fn position(
+        &self,
+        delivery_id: &str,
+        held_peer_deliveries: &dyn Fn() -> Vec<String>,
+    ) -> Option<(usize, usize)> {
+        self.release_restored();
+        let l = self
+            .ledger
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let line = held_line(&held_peer_deliveries(), &l);
+        let index = line.iter().position(|id| id == delivery_id)?;
+        Some((index + 1, line.len()))
+    }
+
     /// How many deliveries wait to be admitted: the length of `list()`'s `pending` (pending plus restored, after the
     /// same release of restored reservations no longer owned), without building the listing JSON.
     pub fn pending_count(&self) -> usize {
@@ -1761,6 +1778,41 @@ mod restored_tests {
         admission.begin_turn();
         admission.drop_queued();
         assert_eq!(admission.list()["pending"], json!([]));
+    }
+
+    /// senpi#7590: a pending id answers its own place, not the tail, and an id that does not wait has none.
+    #[test]
+    fn position_names_the_ids_own_place_and_the_length_of_its_line() {
+        let admission = ExternalAdmission::default();
+        let none = || Vec::<String>::new();
+        for id in ["a", "b"] {
+            let input = json!({"delivery_id":id,"text":"queued","deliverAs":"followUp"});
+            let queued = admission
+                .admit_holding(&input, true, &[], &none, None, |_, _| Ok(()))
+                .expect("queued");
+            assert_eq!(queued["kind"], "queued");
+        }
+        assert_eq!(admission.position("a", &none), Some((1, 2)));
+        assert_eq!(admission.position("b", &none), Some((2, 2)));
+        assert_eq!(admission.position("c", &none), None);
+    }
+
+    /// senpi#7590: after a restart the held notices still name the waiting deliveries while this ledger starts empty;
+    /// they keep their places, and a new held delivery waits behind them.
+    #[test]
+    fn held_deliveries_keep_their_places_across_a_restart() {
+        let admission = ExternalAdmission::default();
+        let held = || vec!["a".to_owned(), "b".to_owned()];
+        let holds = vec!["session_hold".to_owned()];
+        assert_eq!(admission.position("b", &held), Some((2, 2)));
+        let third = json!({"delivery_id":"c","text":"c","deliverAs":"followUp"});
+        let answer = admission
+            .admit_holding(&third, false, &holds, &held, None, |_, _| Ok(()))
+            .expect("held");
+        assert_eq!(answer["kind"], "held");
+        assert_eq!(answer["queue_position"], 3);
+        assert_eq!(admission.position("c", &held), Some((3, 3)));
+        assert_eq!(admission.position("a", &held), Some((1, 3)));
     }
 
     #[test]
