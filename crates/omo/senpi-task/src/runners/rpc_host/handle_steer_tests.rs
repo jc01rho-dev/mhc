@@ -113,8 +113,12 @@ fn a_settled_turn_keeps_its_status_until_the_new_run_starts() {
 #[test]
 fn an_unsettled_turn_publishes_running_again_when_steered() {
     let (handle, port, _resumed, _unsubscribe) = handle_with(true);
-    handle.begin_turn("first").expect("begin turn");
-    assert!(!handle.turn_settled.load(Ordering::Acquire));
+    handle
+        .teardown
+        .publish_task_status(TaskStatus::Completed)
+        .expect("completed status");
+    handle.turn_settled.store(false, Ordering::Release);
+    handle.settled.store(false, Ordering::Release);
     let before = running_publications(&port);
 
     handle.steer("keep going").expect("steer");
