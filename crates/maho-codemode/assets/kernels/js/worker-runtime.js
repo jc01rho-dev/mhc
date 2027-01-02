@@ -59,12 +59,15 @@ export class JsWorkerRuntime {
 	#preludeExports = new Set();
 	// senpi#8077: the helper Promises this cell started, so an un-awaited one is reported instead of printing {}.
 	#promiseTracker = null;
+	// A kernel tool a cell defined keeps the kernel alive between cells, so the host must hear of it at once.
+	#onKernelToolDefined;
 
 	constructor(options) {
 		this.#cwd = options.cwd;
 		this.#parallelPoolWidth = options.parallelPoolWidth;
 		this.#onChildEvent = typeof options.onChildEvent === "function" ? options.onChildEvent : null;
 		this.#onShellWaitChange = options.onShellWaitChange;
+		this.#onKernelToolDefined = typeof options.onKernelToolDefined === "function" ? options.onKernelToolDefined : null;
 		if (options.memory) {
 			this.#memory = createWorkerMemory(options.memory, report => this.#emitStatus({ op: "kernel-memory-collected", ...report }), { heap: createHeapProbe() });
 			this.#memory.captureBaseline();
@@ -242,7 +245,11 @@ export class JsWorkerRuntime {
 		globalThis.completion = (prompt, opts) =>
 			this.#trackAsyncHelper("completion", () => this.#callTool("completion", { prompt, opts }));
 		globalThis.tool = createToolNamespace(
-			(fn, metadata) => this.#tools.define(fn, metadata),
+			(fn, metadata) => {
+				const descriptor = this.#tools.define(fn, metadata);
+				this.#onKernelToolDefined?.();
+				return descriptor;
+			},
 			(name, args) => this.#trackAsyncHelper(`tool.${name}`, () => this.#callTool(name, args)),
 			{ defined: () => this.#tools.defined(), undefine: (name) => this.#tools.undefine(name) },
 		);

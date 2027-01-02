@@ -458,6 +458,18 @@ pub(crate) fn get_shell_config(
     })
 }
 
+/// Whether `extra_env` deletes `name`: a `null` removes the variable, and Windows ignores the case of an
+/// environment name, so a differently-cased deletion key removes this one too.
+fn removed_by_null(
+    extra_env: Option<&serde_json::Map<String, serde_json::Value>>,
+    name: &str,
+) -> bool {
+    extra_env.is_some_and(|env| {
+        env.iter()
+            .any(|(key, value)| value.is_null() && maho_support::env::same_name(key, name))
+    })
+}
+
 /// `getShellEnv(baseEnv, extraEnv, inheritEnv)`. A `null` in `extra_env` removes the variable.
 fn get_shell_env(
     base_env: Option<&std::collections::BTreeMap<String, String>>,
@@ -1392,9 +1404,20 @@ impl NodeExecutionEnv {
         }
         let mut process = Command::new(&shell_config.shell);
         process.args(&invocation.args);
+        process.current_dir(&cwd).env_clear();
+        if options
+            .as_ref()
+            .and_then(|options| options.inherit_env)
+            .unwrap_or(true)
+        {
+            process.envs(maho_support::non_utf8_env(|name| {
+                !removed_by_null(
+                    options.as_ref().and_then(|options| options.env.as_ref()),
+                    name,
+                )
+            }));
+        }
         process
-            .current_dir(&cwd)
-            .env_clear()
             .envs(&shell_env)
             .stdin(if command_from_stdin {
                 Stdio::piped()
@@ -1888,6 +1911,24 @@ mod parity_tests {
         assert_eq!(
             env,
             std::collections::BTreeMap::from([("EXTRA".into(), "visible".into())])
+        );
+    }
+
+    #[test]
+    fn a_null_override_key_matches_the_host_name_ignoring_case_only_on_windows() {
+        let extra = serde_json::Map::from_iter([
+            ("DATA".to_owned(), serde_json::json!(null)),
+            ("KEPT".to_owned(), serde_json::json!("v")),
+        ]);
+        assert!(removed_by_null(Some(&extra), "DATA"));
+        assert!(!removed_by_null(Some(&extra), "KEPT"));
+        assert!(!removed_by_null(Some(&extra), "OTHER"));
+        assert!(!removed_by_null(None, "DATA"));
+        let lower = serde_json::Map::from_iter([("data".to_owned(), serde_json::json!(null))]);
+        assert_eq!(
+            removed_by_null(Some(&lower), "DATA"),
+            cfg!(windows),
+            "a Windows environment name has no case; a POSIX host keeps the two spellings apart"
         );
     }
 

@@ -440,7 +440,18 @@ pub fn monitor_wake_state(
     } else {
         0
     };
-    json!({"source":"terminal-monitors","activeCount":snapshot.len(),"awaitedCount":awaited,"restorableCount":restorable,"monitors":snapshot.iter().map(|entry|json!({"id":entry.monitor_id.as_ref().unwrap_or(&entry.id),"description":entry.description,"startedAtMs":entry.started_at_ms})).collect::<Vec<_>>()})
+    let stalled = snapshot
+        .iter()
+        .filter(|entry| entry.paused)
+        .map(|entry| {
+            json!({"id":entry.monitor_id.as_ref().unwrap_or(&entry.id),"description":entry.description,"reason":"the monitor is paused and drops its output"})
+        })
+        .collect::<Vec<_>>();
+    let mut state = json!({"source":"terminal-monitors","activeCount":snapshot.len(),"awaitedCount":awaited,"restorableCount":restorable,"monitors":snapshot.iter().map(|entry|json!({"id":entry.monitor_id.as_ref().unwrap_or(&entry.id),"description":entry.description,"startedAtMs":entry.started_at_ms})).collect::<Vec<_>>()});
+    if !stalled.is_empty() {
+        state["stalled"] = Value::Array(stalled);
+    }
+    state
 }
 
 /// Persistent watches survive an unload only while a manifest writer is bound, holds the lease, and its writes
@@ -1227,6 +1238,46 @@ mod tests {
             maho_core::session_sidecar_store::SidecarError::Invalid("disk full".to_owned()),
         );
         assert!(!writer_is_durable(&slot));
+    }
+
+    /// A paused watch drops its lines, so the wake state names it as stalled and keeps it out of
+    /// the monitors that can still deliver.
+    #[test]
+    fn paused_monitors_are_reported_as_stalled_channels() {
+        let snapshot = [
+            MonitorSnapshotEntry {
+                id: "m1".to_owned(),
+                monitor_id: Some("mon_1".to_owned()),
+                description: "build".to_owned(),
+                paused: true,
+                ..Default::default()
+            },
+            MonitorSnapshotEntry {
+                id: "m2".to_owned(),
+                description: "tests".to_owned(),
+                paused: false,
+                ..Default::default()
+            },
+        ];
+        let state = monitor_wake_state(&snapshot, false, &Mutex::new(None));
+        assert_eq!(state["activeCount"], 2);
+        assert_eq!(
+            state["stalled"],
+            serde_json::json!([{
+                "id": "mon_1",
+                "description": "build",
+                "reason": "the monitor is paused and drops its output"
+            }])
+        );
+        let normal = [MonitorSnapshotEntry {
+            id: "m2".to_owned(),
+            ..Default::default()
+        }];
+        assert!(
+            monitor_wake_state(&normal, false, &Mutex::new(None))
+                .get("stalled")
+                .is_none()
+        );
     }
 
     /// `onMonitorState(snapshot, false)` publishes the state event (bus and RPC) but no wake-source

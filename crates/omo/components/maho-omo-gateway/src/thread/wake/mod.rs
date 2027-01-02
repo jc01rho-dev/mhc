@@ -10,6 +10,7 @@ pub mod memory_headroom;
 pub mod pending_sweep;
 pub mod registration;
 pub mod runtime;
+pub mod session_holder;
 pub mod session_target;
 pub mod session_waker;
 pub mod wake_runtime;

@@ -53,32 +53,40 @@ pub fn command_options(
     policy: &ShellPolicy,
 ) -> std::io::Result<ShellLaunch> {
     // spawn.ts: `env: { ...ctx.getEnv(), ...request.envOverrides }`; getEnv is `getShellEnv()`.
+    let non_utf8_env = policy.non_utf8_env();
     command_options_with_env(
         command,
         cwd,
         policy,
         maho_core::utils::shell::get_shell_env(),
+        non_utf8_env,
     )
 }
-/// [`command_options`] from an environment that was built elsewhere (the tool child's launch).
+/// [`command_options`] from an environment that was built elsewhere: its text variables, and the ones
+/// whose value is not UTF-8.
 pub fn command_options_with_env(
     command: &str,
     cwd: Option<&std::path::Path>,
     policy: &ShellPolicy,
     env: BTreeMap<String, String>,
+    mut non_utf8_env: Vec<(String, std::ffi::OsString)>,
 ) -> std::io::Result<ShellLaunch> {
     // Before shell resolution, whose own error would hide why nothing runs.
     refuse_unloaded(policy)?;
     let shell = maho_tools::shell::get_shell_config(policy.shell_path.as_deref())
         .map_err(std::io::Error::other)?;
-    launch_for(
-        command,
-        cwd,
-        policy,
-        env,
-        shell,
-        &maho_tools::env_scrub::engine_only_names(),
-    )
+    let engine_only = maho_tools::env_scrub::engine_only_names();
+    let mut launch = launch_for(command, cwd, policy, env, shell, &engine_only)?;
+    // SAFETY-DIVERGENCE(senpi tools/bash.ts): the inherited values the text map cannot hold get the same
+    // scrubbing the map did: secrets the passthrough does not keep, engine-only names (senpi#7901) and the
+    // host's hand-off names.
+    maho_tools::env_scrub::retain_child_names(
+        &mut non_utf8_env,
+        policy.env_passthrough.as_deref(),
+        &engine_only,
+    );
+    launch.options.non_utf8_env = non_utf8_env;
+    Ok(launch)
 }
 #[cfg(test)]
 fn command_options_for_shell(
@@ -211,6 +219,7 @@ fn confine(
         command: command.to_owned(),
         cwd,
         env: std::mem::take(env),
+        non_utf8_env: Vec::new(),
     };
     // `bwrap` forks the shell into a new PID namespace and stays; `sandbox-exec` execs into the shell.
     let bwrap = cfg!(target_os = "linux")
@@ -438,7 +447,8 @@ mod tests {
                 env_passthrough: passthrough,
                 ..Default::default()
             };
-            let options = command_options_with_env("true", None, &policy, env.clone())?.options;
+            let options =
+                command_options_with_env("true", None, &policy, env.clone(), Vec::new())?.options;
             assert_eq!(
                 options
                     .env
@@ -508,7 +518,9 @@ mod tests {
     #[test]
     fn a_launch_keeps_the_origin_of_a_map_that_holds_the_host_instance() -> std::io::Result<()> {
         let env = BTreeMap::from([("SENPI_RPC_HOST_INSTANCE_ID".to_owned(), "host-1".to_owned())]);
-        let options = command_options_with_env("true", None, &ShellPolicy::default(), env)?.options;
+        let options =
+            command_options_with_env("true", None, &ShellPolicy::default(), env, Vec::new())?
+                .options;
         assert_eq!(
             options.env,
             [(

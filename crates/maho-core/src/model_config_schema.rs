@@ -76,6 +76,7 @@ pub struct ModelsJsonModel {
     pub supports_assistant_prefill: Option<bool>,
     pub id: String,
     pub name: Option<String>,
+    pub release_date: Option<String>,
     pub upstream_model_id: Option<String>,
     pub service_tier: Option<ServiceTierPreference>,
     pub prompt_preset: Option<String>,
@@ -122,6 +123,7 @@ pub enum ThinkingLevelMapMode {
 #[serde(rename_all = "camelCase")]
 pub struct ModelsJsonModelOverride {
     pub name: Option<String>,
+    pub release_date: Option<String>,
     pub prompt_preset: Option<String>,
     pub recover_text_tool_calls: Option<bool>,
     pub reasoning: Option<bool>,
@@ -242,6 +244,7 @@ pub fn validate_models_config(value: Value) -> Result<ModelsJson, ModelsConfigVa
             for (name, value) in [
                 ("id", Some(model.id.as_str())),
                 ("name", model.name.as_deref()),
+                ("releaseDate", model.release_date.as_deref()),
                 ("upstreamModelId", model.upstream_model_id.as_deref()),
                 ("promptPreset", model.prompt_preset.as_deref()),
                 ("api", model.api.as_deref()),
@@ -266,6 +269,10 @@ pub fn validate_models_config(value: Value) -> Result<ModelsJson, ModelsConfigVa
             nonempty(
                 model.name.as_deref(),
                 format!("{path}.modelOverrides.{id}.name"),
+            )?;
+            nonempty(
+                model.release_date.as_deref(),
+                format!("{path}.modelOverrides.{id}.releaseDate"),
             )?;
             nonempty(
                 model.prompt_preset.as_deref(),
@@ -526,5 +533,33 @@ mod tests {
             Some(ModelThinkingLevel::Xhigh)
         );
         assert!(validate_models_config(json!({"providers":{"openai":{"models":[{"id":"m","defaultThinkingLevel":"extra-high"}]}}})).is_err());
+    }
+
+    #[test]
+    fn release_date_accepts_a_string_and_rejects_an_empty_one() {
+        assert!(
+            validate_models_config(json!({"providers":{"openai":{"models":[
+                {"id":"m1","releaseDate":"2026-10-07"}
+            ]}}}))
+            .is_ok()
+        );
+        assert!(
+            validate_models_config(json!({"providers":{"openai":{"models":[
+                {"id":"m1","releaseDate":""}
+            ]}}}))
+            .is_err()
+        );
+        assert!(
+            validate_models_config(json!({"providers":{"openai":{"modelOverrides":{
+                "m1":{"releaseDate":""}
+            }}}}))
+            .is_err()
+        );
+        assert!(
+            validate_models_config(json!({"providers":{"openai":{"models":[
+                {"id":"m1","releaseDate":20261007}
+            ]}}}))
+            .is_err()
+        );
     }
 }

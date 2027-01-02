@@ -133,6 +133,14 @@ pub async fn execute_bash_with_operations(
             Ok(())
         });
     let redact = options.redact_secrets_in_output;
+    // An environment the caller gives is complete: the process's non-UTF-8 variables are not beside it.
+    let (env, non_utf8_env) = match options.env {
+        Some(env) => (env, Vec::new()),
+        None => (
+            crate::bash::ambient_env(),
+            crate::env_scrub::non_utf8_env(None),
+        ),
+    };
     let redactors = Arc::new(Mutex::new(Vec::<(
         BashStream,
         crate::secret_output_redactor::RedactedStream,
@@ -204,7 +212,8 @@ pub async fn execute_bash_with_operations(
             redact_secrets_in_output: options.redact_secrets_in_output,
             signal: execution_signal.clone(),
             timeout: None,
-            env: options.env.unwrap_or_else(crate::bash::ambient_env),
+            env,
+            non_utf8_env,
             session_id: None,
         },
     );

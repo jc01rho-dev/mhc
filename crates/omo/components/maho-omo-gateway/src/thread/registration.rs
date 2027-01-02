@@ -353,9 +353,17 @@ pub struct ControlEndpoint {
     incarnation: String,
     dispose: DisposeControlEndpoint,
     turn: Option<ControlTurnHandle>,
+    /// Whether the endpoint bound a terminal's own control socket (senpi isTuiControlSocket).
+    tui_socket: bool,
 }
 
 impl ControlEndpoint {
+    /// Whether this endpoint registered as the terminal's own control endpoint (omo#17475): this
+    /// process is then the session's foreground holder, never a host's.
+    pub fn is_tui_control_endpoint(&self) -> bool {
+        self.tui_socket
+    }
+
     /// Disposes the endpoint first (senpi's clean exit asks whether the session is referenced then) and clears the
     /// published endpoint last.
     pub async fn release(self, component: &GatewayThreadComponent) -> Result<(), String> {
@@ -462,8 +470,9 @@ pub async fn register_control_endpoint_with_turn(
         return None;
     }
     recorded.store(true, Ordering::SeqCst);
+    let tui_socket = is_tui_control_socket(&socket);
     if let Some(handle) = &turn
-        && is_tui_control_socket(&socket)
+        && tui_socket
     {
         let publisher = TuiTurnPublisher::new(socket.clone(), handle.tui_session(), log.clone());
         handle.attach(Some(publisher));
@@ -480,6 +489,7 @@ pub async fn register_control_endpoint_with_turn(
         incarnation,
         dispose,
         turn,
+        tui_socket,
     })
 }
 

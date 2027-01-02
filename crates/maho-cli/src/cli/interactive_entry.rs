@@ -1131,6 +1131,10 @@ pub async fn run(
         signalled.end_tracked_children().await;
         *quit = Some(signalled);
     }
+    // senpi `shutdown` (senpi deb548609): the process exits right after this cleanup, so the exit ends
+    // every file watch at once instead of closing each one first. Set before `mode` is dropped, whose
+    // theme watcher is one of those watches.
+    maho_core::fs_watch_exit::leave_watches_to_process_exit();
     // senpi `shutdown`: `sessionControlHost.disposeActive()` before the runtime is disposed, so the
     // endpoint's header-only rule and unregistration run while the session is still live.
     // Clear the terminal resume command only on an explicit user exit, where the turn ended and the user chose to
@@ -1185,16 +1189,16 @@ pub async fn run(
         fullscreen,
         u64::try_from(clock.elapsed().as_millis()).unwrap_or(u64::MAX),
     );
+    // Everything below is for the terminal, which stdout and stderr have to reach again.
+    maho_interactive::interactive_stderr_guard::restore_interactive_stderr();
     if startup_benchmark {
         // senpi: `interactiveMode.stop(); stopThemeWatcher(); printTimings(); process.exit(0)`.
-        maho_interactive::interactive_stderr_guard::restore_interactive_stderr();
         maho_core::timings::print_timings();
         result.and(stopped)?;
         std::process::exit(0);
     }
     // senpi `handleFatalRuntimeError`: `stop("transcript")` then `process.exit(1)`.
     if mode.fatal_runtime_error {
-        maho_interactive::interactive_stderr_guard::restore_interactive_stderr();
         result.and(stopped)?;
         std::process::exit(1);
     }
@@ -1218,6 +1222,9 @@ pub async fn run(
         ));
         terminal.wait_for_last_write(LAST_WRITE_WAIT_MS);
     }
+    // senpi `shutdown` keeps stderr hidden while the runtime is disposed. Here the caller does that,
+    // and its guard gives stderr back before anything is reported.
+    maho_interactive::interactive_stderr_guard::take_over_interactive_stderr();
     result.and(stopped)?;
     // The caller exits with this code after its `session_shutdown` and dispose. SIGINT keeps the
     // shell convention 130; every other exit here is 0.

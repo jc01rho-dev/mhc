@@ -461,9 +461,8 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
                 command
             }
         };
+        crate::host_spawn_environment::set_host_environment(&mut command, child_env, &[]);
         command
-            .env_clear()
-            .envs(child_env)
             // stdin is /dev/null from the start: the key rides its own inherited descriptor and the child never
             // touches fd 0 (senpi#4839). The presenter `/bin/sh` wrapper execs the target in place, so the key
             // descriptor reaches it unchanged.
@@ -520,9 +519,8 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
             command.args(&spawnable.args);
             command
         };
+        crate::host_spawn_environment::set_host_environment(&mut command, child_env, &[]);
         command
-            .env_clear()
-            .envs(child_env)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(stderr)

@@ -58,6 +58,7 @@ fn model(base_url: &str) -> Model {
         compat: None,
         default_thinking_level: None,
         input_limits: None,
+        release_date: None,
     }
 }
 

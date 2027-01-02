@@ -69,6 +69,9 @@ struct ChildTree {
     /// `None` when Windows refused it.
     #[cfg(windows)]
     job: Option<Arc<ChildJob>>,
+    /// What refused a kill so far, for the next one: its parents may have ended since (mhc 184efaadc).
+    #[cfg(windows)]
+    refused: Arc<Mutex<Vec<(u32, u64)>>>,
 }
 
 /// Closing it ends nothing: what a command started on purpose outlives a normal end.
@@ -143,7 +146,11 @@ fn stop_child_tree(
             missing
         }
     };
-    let reason = match maho_pty::terminate_process_tree(tree.pid) {
+    let mut refused = tree
+        .refused
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let reason = match maho_pty::terminate_process_tree(tree.pid, &mut refused) {
         Some(reason) => format!("{missing}; {reason}"),
         None => missing.clone(),
     };
@@ -230,6 +237,7 @@ impl PipeFallbackSession {
         }
         command
             .args(&options.args)
+            .envs(options.non_utf8_env.iter().cloned())
             .envs(options.env.iter().cloned())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -278,6 +286,8 @@ impl PipeFallbackSession {
             pid,
             #[cfg(windows)]
             job: ChildJob::holding(pid),
+            #[cfg(windows)]
+            refused: Arc::default(),
         };
         #[cfg(windows)]
         if let Err(error) = resume_process(pid) {
@@ -582,7 +592,7 @@ mod windows_tests {
             output.recv_timeout(LIMIT).expect("ping prints on");
         }
         for pid in left {
-            maho_pty::terminate_process_tree(u32::try_from(pid).expect("a pid"));
+            maho_pty::terminate_process_tree(u32::try_from(pid).expect("a pid"), &mut Vec::new());
         }
         Ok(())
     }
@@ -711,6 +721,37 @@ mod tests {
             .map_err(|_| PtyError::from(std::io::Error::other("waiter panicked")))??;
         let output: Vec<u8> = receiver.try_iter().flatten().collect();
         assert_eq!(String::from_utf8_lossy(&output), "yes|unset");
+        Ok(())
+    }
+
+    #[test]
+    fn a_value_that_is_not_utf8_reaches_a_pipe_session_unless_its_name_is_scrubbed()
+    -> std::io::Result<()> {
+        use maho_support::test_env::{has_not_utf8_variables, report_command};
+        if !has_not_utf8_variables(concat!(
+            module_path!(),
+            "::a_value_that_is_not_utf8_reaches_a_pipe_session_unless_its_name_is_scrubbed"
+        )) {
+            return Ok(());
+        }
+        let launch = crate::tools::spawn::command_options(
+            &report_command("DATA", "DB_PASSWORD"),
+            None,
+            &crate::settings::ShellPolicy::default(),
+        )?;
+        let (sender, receiver) = std::sync::mpsc::channel::<Vec<u8>>();
+        let mut session = PipeFallbackSession::start(&launch.options, move |chunk| {
+            let _ = sender.send(chunk.to_vec());
+        })
+        .map_err(std::io::Error::other)?;
+        session
+            .wait_in_background()
+            .map_err(std::io::Error::other)?
+            .join()
+            .map_err(|_| std::io::Error::other("waiter panicked"))?
+            .map_err(std::io::Error::other)?;
+        let output: Vec<u8> = receiver.try_iter().flatten().collect();
+        assert_eq!(String::from_utf8_lossy(&output), "data|none");
         Ok(())
     }
 }

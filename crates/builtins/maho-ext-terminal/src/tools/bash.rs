@@ -1,9 +1,11 @@
 use super::context::{
     TerminalToolResult, empty_output_placeholder, error_result, noticed_result, text_result,
 };
+use super::kill_bash::{pid_text, programs_may_remain_text};
 use super::spawn::describe_exit;
-use crate::manager::TerminalManager;
+use crate::manager::{ProgramsMayRemain, TerminalManager};
 use crate::output_format::format_terminal_tool_output;
+use crate::runtime_session::TerminalRuntimeSession;
 use crate::settings::ShellPolicy;
 use crate::shared::FOREGROUND_ENV_OVERRIDES;
 use maho_pty::PtyExit;
@@ -218,6 +220,7 @@ pub async fn execute_configured_bash_with_launch(
             Some(&launch.cwd),
             policy,
             launch.env.clone(),
+            launch.non_utf8_env.clone(),
         ),
         None => super::spawn::command_options(
             command,
@@ -632,14 +635,20 @@ pub async fn execute_configured_bash_with_launch(
         format!("{}\n\n", formatted.text)
     };
     let timed_out_after = || {
-        let timed_out = format!(
+        let mut timed_out = format!(
             "{output_prefix}Command timed out after {} seconds",
             call.params.get("timeout").unwrap_or(&Value::Null)
         );
-        match &programs_warning {
-            Some(warning) => error_result(format!("{timed_out}\n\n{warning}")),
-            None => error_result(timed_out),
+        // senpi#9454: a stop doubt is reported on a timeout too; the Windows pipe fallback adds the
+        // shell it was still stopping (senpi#9691) instead of repeating that same doubt.
+        if let Some(programs) = timed_out_programs(runtime) {
+            timed_out.push_str("\n\n");
+            timed_out.push_str(&programs);
+        } else if let Some(warning) = &programs_warning {
+            timed_out.push_str("\n\n");
+            timed_out.push_str(warning);
         }
+        error_result(timed_out)
     };
     if timed_out_grace {
         return Ok(timed_out_after());
@@ -718,6 +727,41 @@ pub async fn execute_configured_bash_with_launch(
     }
     result.details = details.as_object().cloned();
     Ok(result)
+}
+/// What a timed-out command may have left running (senpi#9691): only a Windows pipe session looks
+/// its programs up at a stop; a PTY's console ends them with the terminal itself.
+fn timed_out_programs(runtime: &TerminalRuntimeSession) -> Option<String> {
+    if !cfg!(windows) || runtime.backend() != "pipe-fallback" {
+        return None;
+    }
+    timed_out_programs_text(
+        runtime.exited().unwrap_or(true),
+        runtime.pid(),
+        &runtime.command,
+        runtime.programs_may_remain(),
+    )
+}
+/// The answer a timeout adds beside `Command timed out after N seconds`: a shell still being stopped
+/// with the programs it started, or the reason the stop could not account for them.
+fn timed_out_programs_text(
+    exited: bool,
+    pid: Option<u32>,
+    command: &str,
+    may_remain: Option<String>,
+) -> Option<String> {
+    if !exited {
+        return Some(format!(
+            "Its shell (process id {}) and the programs it started may still be running: senpi was still stopping them when this answer was due. The command was: {command}",
+            pid_text(pid)
+        ));
+    }
+    let doubt = ProgramsMayRemain {
+        id: String::new(),
+        pid,
+        command: command.to_owned(),
+        reason: may_remain?,
+    };
+    Some(programs_may_remain_text(&doubt, "was ended"))
 }
 #[cfg(test)]
 mod tests {
@@ -890,6 +934,7 @@ mod tests {
         let launch = super::super::context::TerminalChildLaunch {
             barrier: Arc::new(RefusingBarrier(admitted.clone())),
             env: maho_support::env_vars().collect(),
+            non_utf8_env: Vec::new(),
             cwd: dir.path().to_path_buf(),
         };
         let outcome = execute_configured_bash_with_launch(
@@ -933,6 +978,7 @@ mod tests {
         super::super::context::TerminalChildLaunch {
             barrier: Arc::new(AdmittingBarrier),
             env,
+            non_utf8_env: Vec::new(),
             cwd: dir.to_path_buf(),
         }
     }
@@ -1680,5 +1726,33 @@ mod tests {
                 .unwrap()
         );
         manager.lock().unwrap().teardown().unwrap();
+    }
+    /// senpi#9691: a timed-out command on the Windows pipe fallback says what the stop may have left
+    /// running; a shell that already ended with every program accounted for adds nothing.
+    #[test]
+    fn a_timeout_names_the_programs_a_stop_could_not_account_for() {
+        assert_eq!(
+            timed_out_programs_text(true, Some(42), "npm run dev", None),
+            None
+        );
+        assert_eq!(
+            timed_out_programs_text(false, Some(42), "npm run dev", None),
+            Some(
+                "Its shell (process id 42) and the programs it started may still be running: senpi was still stopping them when this answer was due. The command was: npm run dev"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            timed_out_programs_text(
+                true,
+                Some(42),
+                "npm run dev",
+                Some("listing the running programs failed".to_owned())
+            ),
+            Some(
+                "Programs it started may still be running: its shell (process id 42) was ended, but senpi could not look for the programs that shell started, or could not end them (listing the running programs failed). The command was: npm run dev"
+                    .to_owned()
+            )
+        );
     }
 }

@@ -311,15 +311,21 @@ impl EffectSession for AgentEffectSession {
         provider: &str,
         model_id: &str,
     ) -> BoxFuture<'_, Result<Option<Value>, String>> {
-        let found = self
-            .session
-            .model_registry()
-            .get_available()
-            .into_iter()
-            .find(|model| model.provider == provider && model.id == model_id)
-            .map(|model| serde_json::to_value(model).map_err(|error| error.to_string()))
-            .transpose();
-        Box::pin(async move { found })
+        // senpi#6511: a model switch acts on the sign-ins as another process saved them.
+        let session = self.session.clone();
+        let provider = provider.to_owned();
+        let model_id = model_id.to_owned();
+        Box::pin(async move {
+            let mut runtime = session.model_runtime().clone();
+            runtime.refresh_if_credentials_changed().await;
+            session
+                .model_registry()
+                .get_available()
+                .into_iter()
+                .find(|model| model.provider == provider && model.id == model_id)
+                .map(|model| serde_json::to_value(model).map_err(|error| error.to_string()))
+                .transpose()
+        })
     }
 
     fn set_model(

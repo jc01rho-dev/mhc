@@ -4001,6 +4001,7 @@ async fn model_select_merges_partial_results_and_preserves_null_reset() {
         default_thinking_level: None,
         input_limits: None,
         deprecated: None,
+        release_date: None,
     };
     let first: ExtensionHandler = Arc::new(|_, _| {
         Box::pin(async {
@@ -5707,8 +5708,8 @@ impl ExtensionContextActions for ContextActions {
     fn get_prompt_cache_safe_wait_seconds(&self) -> Option<f64> {
         Some(30.0)
     }
-    fn get_prompt_cache_goal_backstop_max_seconds(&self) -> f64 {
-        60.0
+    fn get_prompt_cache_goal_backstop_max_seconds(&self) -> Option<f64> {
+        Some(60.0)
     }
     fn get_prompt_cache_keep_alive_settings(&self) -> PromptCacheKeepAliveSettings {
         PromptCacheKeepAliveSettings {

@@ -1149,7 +1149,8 @@ impl McpService {
                 && let Some(existing) = existing
                 && crate::project_skill_policy::reuse_project_skill_server(
                     name, decl, &cwd, &agent_dir, existing,
-                )?
+                )
+                .await?
             {
                 continue;
             }

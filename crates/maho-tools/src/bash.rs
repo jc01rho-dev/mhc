@@ -30,6 +30,9 @@ pub struct BashExecOptions {
     pub signal: AbortSignal,
     pub timeout: Option<f64>,
     pub env: BTreeMap<String, String>,
+    /// The inherited variables that `env` cannot hold (`env_scrub::non_utf8_env`). Only a command that
+    /// starts on this machine with exactly `env` gets them.
+    pub non_utf8_env: Vec<(String, std::ffi::OsString)>,
     /// The session the command runs for; a local host attests the spawned shell to it (senpi#6972).
     pub session_id: Option<String>,
 }
@@ -119,6 +122,7 @@ impl BashOperations for LocalShellOperations {
             process
                 .current_dir(cwd)
                 .env_clear()
+                .envs(options.non_utf8_env)
                 .envs(&env)
                 .stdin(if command_from_stdin {
                     std::process::Stdio::piped()
@@ -311,17 +315,19 @@ pub struct BashSpawnContext {
     pub command: String,
     pub cwd: PathBuf,
     pub env: BTreeMap<String, String>,
+    /// The inherited variables whose value is not UTF-8. While a spawn hook runs, `env` shows them as
+    /// text; one that the hook removes or changes there is dropped here.
+    pub non_utf8_env: Vec<(String, std::ffi::OsString)>,
 }
 pub type BashSpawnHook =
     Arc<dyn Fn(BashSpawnContext) -> Result<BashSpawnContext, ToolError> + Send + Sync>;
 /// `getShellEnv()` supplier; maho-core injects the agent-bin-on-PATH env (it owns `getBinDir`).
 pub type ShellEnvProvider = Arc<dyn Fn() -> BTreeMap<String, String> + Send + Sync>;
-/// The inherited environment with non-Unicode entries converted lossily.
-///
-/// `std::env::vars` panics on a key or value that is not valid Unicode, which a Unix environment may
-/// legally contain (any byte but NUL), so a single such variable would break every `bash` call.
+/// The inherited environment as text. A variable that is not UTF-8 is left out, as
+/// [`maho_support::env_vars`] leaves it: the child gets the value itself beside this map
+/// (`env_scrub::non_utf8_env`).
 pub(crate) fn ambient_env() -> BTreeMap<String, String> {
-    lossy_env(std::env::vars_os())
+    maho_support::env_vars().collect()
 }
 
 /// Applies optional secret-scrubbing passthrough and always withholds the given engine-only names.
@@ -339,20 +345,6 @@ fn scrub_bash_env(
     crate::env_scrub::withhold_names(env, engine_only);
 }
 
-/// Converts an environment iterator into a map, replacing non-Unicode bytes instead of panicking.
-pub(crate) fn lossy_env<I>(env: I) -> BTreeMap<String, String>
-where
-    I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
-{
-    env.into_iter()
-        .map(|(key, value)| {
-            (
-                key.to_string_lossy().into_owned(),
-                value.to_string_lossy().into_owned(),
-            )
-        })
-        .collect()
-}
 #[derive(Default, Clone)]
 pub struct BashToolOptions {
     /// Redact credential-shaped output before streaming or spilling. Default: false.
@@ -395,16 +387,7 @@ pub fn resolve_spawn_context(
         || crate::bash_executor::with_kill_guard_env(ambient_env()),
         |shell_env| shell_env(),
     );
-    for key in [
-        "PI_SESSION_ID",
-        "PI_SESSION_FILE",
-        "PI_SESSION_CWD",
-        "PI_GOAL_STORE_FILE",
-        "PI_PROVIDER",
-        "PI_MODEL",
-        "PI_REASONING_LEVEL",
-        "OMO_BROWSER_ENGINE",
-    ] {
+    for key in crate::env_scrub::SESSION_ENV {
         env.remove(key);
     }
     if expose && let Some(context) = context {
@@ -448,12 +431,37 @@ pub fn resolve_spawn_context(
             env.extend(session_env);
         }
     }
-    let context = BashSpawnContext { command, cwd, env };
-    if let Some(hook) = hook {
-        hook(context)
-    } else {
-        Ok(context)
+    let mut context = BashSpawnContext {
+        command,
+        cwd,
+        env,
+        non_utf8_env: crate::env_scrub::non_utf8_env(None),
+    };
+    let Some(hook) = hook else {
+        return Ok(context);
+    };
+    let mut shown = Vec::new();
+    // `env` is the whole environment the command starts from, so a hook sees every variable by name.
+    for (name, value) in &context.non_utf8_env {
+        if !context.env.contains_key(name) {
+            let text = value.to_string_lossy().into_owned();
+            context.env.insert(name.clone(), text.clone());
+            shown.push((name.clone(), text));
+        }
     }
+    let mut context = hook(context)?;
+    let env = &mut context.env;
+    context
+        .non_utf8_env
+        .retain(|(name, _)| env.contains_key(name));
+    for (name, text) in shown {
+        if env.get(&name) == Some(&text) {
+            env.remove(&name);
+        } else {
+            context.non_utf8_env.retain(|(kept, _)| *kept != name);
+        }
+    }
+    Ok(context)
 }
 fn format_output(
     snapshot: &OutputSnapshot,
@@ -561,10 +569,16 @@ pub fn create_shell_tool_definition(
             // SAFETY-DIVERGENCE(senpi tools/bash.ts): scrub the FINAL environment, after the spawn hook.
             // senpi#7901: a name the launch declared engine-only never reaches a command the model runs,
             // over any value the engine inherited and whatever the caller's passthrough setting.
+            let engine_only = crate::env_scrub::engine_only_names();
             scrub_bash_env(
                 &mut context.env,
                 options.env_passthrough.as_deref(),
-                &crate::env_scrub::engine_only_names(),
+                &engine_only,
+            );
+            crate::env_scrub::retain_child_names(
+                &mut context.non_utf8_env,
+                options.env_passthrough.as_deref(),
+                &engine_only,
             );
             // SAFETY-DIVERGENCE(senpi tools/bash.ts): bash runs unconfined; opt-in bwrap/sandbox-exec
             // write confinement via `bashSandbox` (default off), applied after the hook and scrub.
@@ -686,6 +700,7 @@ pub fn create_shell_tool_definition(
                     signal: call.signal,
                     timeout: input.timeout,
                     env: context.env,
+                    non_utf8_env: context.non_utf8_env,
                     session_id,
                 },
             );
@@ -1208,6 +1223,7 @@ mod shell_lifecycle_tests {
             signal: AbortSignal::default(),
             timeout: None,
             env: BTreeMap::new(),
+            non_utf8_env: Vec::new(),
             session_id: None,
         }
     }
@@ -1312,6 +1328,7 @@ mod shell_lifecycle_tests {
                     signal: AbortSignal::default(),
                     timeout: None,
                     env: maho_support::env_vars().collect(),
+                    non_utf8_env: Vec::new(),
                     session_id: None,
                 },
             ),
@@ -1424,13 +1441,18 @@ mod redaction_tests {
 
     #[cfg(unix)]
     #[test]
-    fn non_unicode_environment_entries_are_converted_instead_of_panicking() {
+    fn non_unicode_environment_entries_are_left_out_instead_of_panicking() {
         use std::ffi::OsString;
         use std::os::unix::ffi::OsStringExt;
         // Any byte but NUL is legal in a Unix environment value, and `std::env::vars` panics on it.
         let invalid = OsString::from_vec(vec![b'x', 0xff]);
-        let env = super::lossy_env([(invalid.clone(), invalid)]);
-        assert_eq!(env.len(), 1);
-        assert_eq!(env.get("x\u{fffd}"), Some(&"x\u{fffd}".to_string()));
+        let env: std::collections::BTreeMap<String, String> =
+            maho_support::utf8_vars([(invalid.clone(), invalid)]).collect();
+        assert!(env.is_empty(), "{env:?}");
+        assert!(
+            !super::ambient_env()
+                .keys()
+                .any(|key| key.contains('\u{fffd}'))
+        );
     }
 }

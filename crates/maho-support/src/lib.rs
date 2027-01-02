@@ -15,8 +15,11 @@ pub mod http;
 pub mod jsonc;
 pub mod misc;
 pub mod paths;
+pub mod process_env;
 pub mod process_probe;
 pub mod program;
+#[cfg(all(feature = "test-env", unix))]
+pub mod test_env;
 pub mod text;
 
 pub use atomic::{
@@ -25,7 +28,7 @@ pub use atomic::{
     write_atomically, write_atomically_with, write_exclusive,
 };
 pub use dir_link::{create_dir_link, is_missing_symlink_right, remove_dir_link};
-pub use env::{args_lossy, env_vars, utf8_args, utf8_args_from, utf8_vars};
+pub use env::{args_lossy, env_vars, non_utf8_env, utf8_args, utf8_args_from, utf8_vars};
 pub use git_env::{clear_repository_env, is_repository_env};
 pub use home::{account_home, home_dir, home_dir_from};
 pub use jsonc::{JsoncError, JsoncParse, parse_jsonc, parse_jsonc_lenient, read_jsonc_file};

@@ -177,6 +177,12 @@ impl EvalKernel for FakeKernel {
 fn restarts(
     kernels: Vec<Result<Arc<FakeKernel>, String>>,
 ) -> (RestartParkedKernel, Arc<AtomicUsize>) {
+    restarts_with(kernels)
+}
+
+fn restarts_with<K: EvalKernel + 'static>(
+    kernels: Vec<Result<Arc<K>, String>>,
+) -> (RestartParkedKernel, Arc<AtomicUsize>) {
     let calls = Arc::new(AtomicUsize::new(0));
     let queue = Arc::new(Mutex::new(kernels.into_iter()));
     let counter = calls.clone();
@@ -204,7 +210,7 @@ fn cell(id: &str) -> EvalKernelRunInput {
 #[tokio::test(start_paused = true)]
 async fn idle_kernel_is_parked_and_the_next_cell_runs_on_a_fresh_kernel_with_a_restart_notice() {
     let (first, second) = (FakeKernel::new(1), FakeKernel::new(2));
-    let (restart, calls) = restarts(vec![Ok(second.clone())]);
+    let (restart, calls) = restarts_with(vec![Ok(second.clone())]);
     let parked = IdleParkingKernel::new(EvalLanguage::Js, 1.0, first.clone(), restart, None);
 
     first.wait_closed().await;
@@ -220,6 +226,8 @@ async fn idle_kernel_is_parked_and_the_next_cell_runs_on_a_fresh_kernel_with_a_r
         notice.contains("every global is lost") && notice.contains("memory.idleParkMinutes"),
         "{notice}"
     );
+    // A kernel that cannot be offered retirement is closed outright, so the notice names no idle liveness check.
+    assert!(!notice.contains("with nothing running in it"), "{notice}");
 
     let next = parked.run(cell("later")).await.unwrap();
     assert!(next.get("notice").is_none() && next.get("kernelState").is_none());
@@ -325,7 +333,7 @@ async fn a_kernel_without_kernel_tools_is_not_given_them() {
 async fn zero_minutes_returns_the_same_kernel() {
     let (restart, _) = restarts(vec![]);
     let kernel: Arc<dyn EvalKernel> = FakeKernel::new(2);
-    let wrapped = park_when_idle(EvalLanguage::Js, 0.0, kernel.clone(), restart, None);
+    let wrapped = park_when_idle(EvalLanguage::Js, Some(0.0), kernel.clone(), restart, None);
     assert!(Arc::ptr_eq(&wrapped, &kernel));
 }
 
@@ -367,7 +375,7 @@ async fn a_cell_submitted_while_the_parked_kernel_closes_runs_on_the_fresh_kerne
     let (first, second) = (FakeKernel::new(1), FakeKernel::new(2));
     let (release, gate) = watch::channel(false);
     *first.close_gate.lock().unwrap() = Some(gate);
-    let (restart, _) = restarts(vec![Ok(second.clone())]);
+    let (restart, _) = restarts_with(vec![Ok(second.clone())]);
     let parked = Arc::new(IdleParkingKernel::new(
         EvalLanguage::Js,
         1.0,
@@ -471,4 +479,327 @@ async fn a_dropped_run_waiting_for_the_fresh_kernel_leaves_no_queued_cell() {
     first.wait_closed().await;
     parked.close().await.unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+struct OfferingKernel {
+    id: usize,
+    ran: Mutex<Vec<String>>,
+    closed: watch::Sender<bool>,
+    offers: tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<bool>>,
+    close_calls: AtomicUsize,
+}
+
+impl OfferingKernel {
+    #[allow(clippy::type_complexity)]
+    fn new(
+        id: usize,
+    ) -> (
+        Arc<Self>,
+        tokio::sync::mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<bool>>,
+    ) {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        (
+            Arc::new(Self {
+                id,
+                ran: Mutex::new(vec![]),
+                closed: watch::channel(false).0,
+                offers: sender,
+                close_calls: AtomicUsize::new(0),
+            }),
+            receiver,
+        )
+    }
+    fn is_closed(&self) -> bool {
+        *self.closed.borrow()
+    }
+    fn ran(&self) -> Vec<String> {
+        self.ran.lock().expect("ran lock poisoned").clone()
+    }
+}
+
+impl EvalKernel for OfferingKernel {
+    fn run(&self, input: EvalKernelRunInput) -> EvalKernelFuture<'_, Value> {
+        Box::pin(async move {
+            if self.is_closed() {
+                return Err(format!("kernel {} is closed", self.id));
+            }
+            self.ran
+                .lock()
+                .expect("ran lock poisoned")
+                .push(input.cell_id.clone());
+            Ok(
+                json!({"type":"result","cellId":input.cell_id,"ok":true,"valueRepr":format!("kernel {}", self.id),"durationMs":1}),
+            )
+        })
+    }
+    fn cancel_queued<'a>(&'a self, _: &'a str, _: &'a str) -> EvalKernelFuture<'a, bool> {
+        Box::pin(async { Ok(false) })
+    }
+    fn interrupt<'a>(
+        &'a self,
+        _: &'a str,
+        _: Option<&'a str>,
+    ) -> EvalKernelFuture<'a, KernelInterruptHandle> {
+        Box::pin(async {
+            Ok(KernelInterruptHandle {
+                state_retained: Box::pin(async { Ok(true) }),
+                note: None,
+            })
+        })
+    }
+    fn queue_snapshot(&self) -> (Option<String>, Vec<String>) {
+        (None, Vec::new())
+    }
+    fn deliver_tool_reply(&self, _: Value) -> Result<(), String> {
+        Ok(())
+    }
+    fn reset(&self) -> EvalKernelFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn close(&self) -> EvalKernelFuture<'_, ()> {
+        Box::pin(async {
+            self.close_calls.fetch_add(1, Ordering::SeqCst);
+            self.closed.send_replace(true);
+            Ok(())
+        })
+    }
+    fn retire_if_idle(&self) -> Option<EvalKernelFuture<'_, bool>> {
+        Some(Box::pin(async move {
+            let (answer, receiver) = tokio::sync::oneshot::channel();
+            if self.offers.send(answer).is_err() {
+                return Ok(false);
+            }
+            let retired = receiver.await.unwrap_or(false);
+            if retired {
+                self.closed.send_replace(true);
+            }
+            Ok(retired)
+        }))
+    }
+    fn supports_retire_if_idle(&self) -> bool {
+        true
+    }
+}
+
+type Offer = tokio::sync::oneshot::Sender<bool>;
+
+async fn next_offer(offers: &mut tokio::sync::mpsc::UnboundedReceiver<Offer>) -> Offer {
+    tokio::time::timeout(MINUTE, offers.recv())
+        .await
+        .expect("offer within the idle window")
+        .expect("offer channel open")
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_declined_offer_keeps_the_kernel_with_no_notice_and_the_window_starts_over() {
+    let (first, mut offers) = OfferingKernel::new(1);
+    let (restart, calls) = restarts(vec![]);
+    let parked = IdleParkingKernel::new(EvalLanguage::Js, 1.0, first.clone(), restart, None);
+
+    tokio::time::sleep(MINUTE).await;
+    let _ = next_offer(&mut offers).await.send(false);
+    tokio::task::yield_now().await;
+    assert!(first.ran().is_empty());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(!first.is_closed());
+
+    // A decline re-arms the window with no cell in between: the next offer comes after another minute.
+    tokio::time::sleep(MINUTE).await;
+    let _ = next_offer(&mut offers).await.send(false);
+    tokio::task::yield_now().await;
+    assert!(!first.is_closed());
+
+    let result = parked.run(cell("after-offer")).await.unwrap();
+    assert_eq!(first.ran(), ["after-offer"]);
+    assert!(result.get("kernelState").is_none() && result.get("notice").is_none());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(!first.is_closed());
+    parked.close().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_accepted_offer_parks_the_kernel_and_the_next_cell_runs_on_a_fresh_one() {
+    let (first, mut offers) = OfferingKernel::new(1);
+    let (second, _second_offers) = OfferingKernel::new(2);
+    let (restart, calls) = restarts_with(vec![Ok(second.clone())]);
+    let (parked_tx, mut parked_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let parked = IdleParkingKernel::new(
+        EvalLanguage::Js,
+        1.0,
+        first.clone(),
+        restart,
+        Some(Arc::new(move || {
+            let _ = parked_tx.send(());
+        })),
+    );
+
+    tokio::time::sleep(MINUTE).await;
+    let _ = next_offer(&mut offers).await.send(true);
+    tokio::time::timeout(MINUTE, parked_rx.recv())
+        .await
+        .expect("parked notice")
+        .expect("parked channel open");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    let result = parked.run(cell("after-retire")).await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(second.ran(), ["after-retire"]);
+    assert_eq!(result["kernelState"], "restarted");
+    let notice = result["notice"].as_str().unwrap();
+    assert!(
+        notice.contains("with nothing running in it") && notice.contains("memory.idleParkMinutes"),
+        "{notice}"
+    );
+    let next = parked.run(cell("later")).await.unwrap();
+    assert!(next.get("kernelState").is_none());
+    parked.close().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cell_submitted_during_an_offer_waits_for_the_decline_and_runs_on_that_kernel() {
+    let (first, mut offers) = OfferingKernel::new(1);
+    let (restart, calls) = restarts(vec![]);
+    let parked = Arc::new(IdleParkingKernel::new(
+        EvalLanguage::Js,
+        1.0,
+        first.clone(),
+        restart,
+        None,
+    ));
+
+    tokio::time::sleep(MINUTE).await;
+    let offer = next_offer(&mut offers).await;
+    let submitted = tokio::spawn({
+        let parked = parked.clone();
+        async move { parked.run(cell("during-offer")).await }
+    });
+    tokio::task::yield_now().await;
+    assert!(first.ran().is_empty());
+    assert_eq!(parked.queue_snapshot().1, ["during-offer"]);
+
+    let _ = offer.send(false);
+    let result = submitted.await.unwrap().unwrap();
+    assert_eq!(first.ran(), ["during-offer"]);
+    assert!(result.get("kernelState").is_none());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    parked.close().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cell_submitted_during_an_offer_runs_on_the_fresh_kernel_when_it_accepts() {
+    let (first, mut offers) = OfferingKernel::new(1);
+    let (second, _second_offers) = OfferingKernel::new(2);
+    let (restart, _) = restarts_with(vec![Ok(second.clone())]);
+    let parked = Arc::new(IdleParkingKernel::new(
+        EvalLanguage::Js,
+        1.0,
+        first.clone(),
+        restart,
+        None,
+    ));
+
+    tokio::time::sleep(MINUTE).await;
+    let offer = next_offer(&mut offers).await;
+    let submitted = tokio::spawn({
+        let parked = parked.clone();
+        async move { parked.run(cell("during-offer")).await }
+    });
+    tokio::task::yield_now().await;
+    let _ = offer.send(true);
+    let result = submitted.await.unwrap().unwrap();
+
+    assert!(first.ran().is_empty());
+    assert_eq!(second.ran(), ["during-offer"]);
+    assert_eq!(result["kernelState"], "restarted");
+    parked.close().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn unset_idle_park_minutes_offers_a_retirable_kernel_retirement_after_thirty_minutes() {
+    let (kernel, mut offers) = OfferingKernel::new(1);
+    let (restart, _) = restarts(vec![]);
+    let wrapped = park_when_idle(EvalLanguage::Js, None, kernel.clone(), restart, None);
+
+    tokio::time::sleep(30 * MINUTE - Duration::from_secs(1)).await;
+    assert!(offers.try_recv().is_err());
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let _ = next_offer(&mut offers).await.send(false);
+    tokio::task::yield_now().await;
+    assert!(!kernel.is_closed());
+    wrapped.close().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn unset_idle_park_minutes_leaves_a_kernel_that_cannot_tell_alone() {
+    let kernel = FakeKernel::new(1);
+    let (restart, calls) = restarts(vec![]);
+    let kernel_dyn: Arc<dyn EvalKernel> = kernel.clone();
+    let wrapped = park_when_idle(EvalLanguage::Js, None, kernel_dyn.clone(), restart, None);
+    assert!(Arc::ptr_eq(&wrapped, &kernel_dyn));
+    tokio::time::sleep(120 * MINUTE).await;
+    assert!(!kernel.is_closed());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_explicit_zero_never_wraps_a_retirable_kernel() {
+    let (kernel, _offers) = OfferingKernel::new(1);
+    let (restart, _) = restarts(vec![]);
+    let kernel_dyn: Arc<dyn EvalKernel> = kernel.clone();
+    let wrapped = park_when_idle(
+        EvalLanguage::Js,
+        Some(0.0),
+        kernel_dyn.clone(),
+        restart,
+        None,
+    );
+    assert!(Arc::ptr_eq(&wrapped, &kernel_dyn));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_explicit_window_closes_a_kernel_that_cannot_tell_and_the_next_cell_restarts_it() {
+    let (first, second) = (FakeKernel::new(1), FakeKernel::new(2));
+    let (restart, _) = restarts_with(vec![Ok(second.clone())]);
+    let first_dyn: Arc<dyn EvalKernel> = first.clone();
+    let wrapped = park_when_idle(EvalLanguage::Js, Some(2.0), first_dyn, restart, None);
+    tokio::time::sleep(2 * MINUTE).await;
+    first.wait_closed().await;
+    let result = wrapped.run(cell("after-park")).await.unwrap();
+    assert_eq!(second.ran(), ["after-park"]);
+    assert_eq!(result["kernelState"], "restarted");
+    wrapped.close().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_close_during_an_offer_skips_the_park_notice_and_still_closes_the_kernel() {
+    let (first, mut offers) = OfferingKernel::new(1);
+    let (restart, calls) = restarts(vec![]);
+    let (parked_tx, mut parked_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let parked = Arc::new(IdleParkingKernel::new(
+        EvalLanguage::Js,
+        1.0,
+        first.clone(),
+        restart,
+        Some(Arc::new(move || {
+            let _ = parked_tx.send(());
+        })),
+    ));
+
+    tokio::time::sleep(MINUTE).await;
+    let offer = next_offer(&mut offers).await;
+    let closing = tokio::spawn({
+        let parked = parked.clone();
+        async move { parked.close().await }
+    });
+    tokio::task::yield_now().await;
+    let _ = offer.send(true);
+    closing.await.unwrap().unwrap();
+
+    assert!(first.is_closed(), "close still closes the kernel it parked");
+    assert_eq!(first.close_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(
+        parked_rx.try_recv().is_err(),
+        "a closed wrapper announces no park"
+    );
 }

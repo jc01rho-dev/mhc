@@ -44,6 +44,9 @@ pub struct Model {
     pub cache_retention: Option<CacheRetention>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_model_id: Option<String>,
+    /// Release date from models.dev, verbatim (for example "2026-10-07"). Absent when the source has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_date: Option<String>,
     /// True when the upstream catalog marks this model deprecated; it stays usable until it is
     /// removed upstream.
     #[serde(default, skip_serializing_if = "Option::is_none")]

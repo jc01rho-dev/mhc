@@ -33,8 +33,9 @@ pub struct CandidateFilters<'a> {
     /// Why a model's every rung is out for this walk, or `None` when it is not: a network blip on it
     /// (senpi#3344), or a configuration error its route answered (senpi#8557).
     pub skipped_model: Option<&'a SkippedModelFn<'a>>,
-    /// Providers whose account-wide usage limit or billing failure this session saw: their entries are skipped.
-    pub is_provider_spent: Option<&'a dyn Fn(&str) -> bool>,
+    /// Entries whose account or upstream this session saw hit a usage limit or billing failure: they are
+    /// skipped (senpi#4577).
+    pub is_spent: Option<&'a dyn Fn(&FallbackSelector) -> bool>,
     pub skip: &'a mut dyn FnMut(&str, &str),
 }
 
@@ -56,9 +57,9 @@ pub fn first_usable_candidate(
     current: &CurrentRung<'_>,
     filters: &mut CandidateFilters<'_>,
 ) -> Option<UsableCandidate> {
-    let spent = filters.is_provider_spent;
-    scan_candidates(entries, current, filters, &|provider| {
-        spent.is_some_and(|spent| spent(provider))
+    let spent = filters.is_spent;
+    scan_candidates(entries, current, filters, &|selector| {
+        spent.is_some_and(|spent| spent(selector))
     })
 }
 
@@ -76,7 +77,7 @@ fn scan_candidates(
     entries: &[String],
     current: &CurrentRung<'_>,
     filters: &mut CandidateFilters<'_>,
-    avoid_provider: &dyn Fn(&str) -> bool,
+    avoid: &dyn Fn(&FallbackSelector) -> bool,
 ) -> Option<UsableCandidate> {
     let mut probe: Option<UsableCandidate> = None;
     let running = format_selector(current.model, current.thinking_level);
@@ -95,7 +96,7 @@ fn scan_candidates(
             (filters.skip)(raw, "execution-gate");
             continue;
         }
-        if avoid_provider(&selector.provider) {
+        if avoid(&selector) {
             (filters.skip)(raw, "account-limit");
             continue;
         }
@@ -216,7 +217,7 @@ mod tests {
         let spent: Vec<String> = spent.iter().map(|e| (*e).to_owned()).collect();
         let mut is_suppressed = |base: &str| suppressed.iter().any(|s| s == base);
         let is_circuit_open = |base: &str| circuit_open.iter().any(|s| s == base);
-        let is_provider_spent = |provider: &str| spent.iter().any(|s| s == provider);
+        let is_spent = |selector: &FallbackSelector| spent.iter().any(|s| s == &selector.provider);
         let mut skip =
             |raw: &str, reason: &str| probe.skipped.push((raw.to_owned(), reason.to_owned()));
         let mut filters = CandidateFilters {
@@ -226,7 +227,7 @@ mod tests {
             is_auth_available: &|_| true,
             is_circuit_open: &is_circuit_open,
             skipped_model: None,
-            is_provider_spent: Some(&is_provider_spent),
+            is_spent: Some(&is_spent),
             skip: &mut skip,
         };
         let current = CurrentRung {
@@ -344,7 +345,7 @@ mod tests {
             is_auth_available: &|_| true,
             is_circuit_open: &|_| false,
             skipped_model: None,
-            is_provider_spent: None,
+            is_spent: None,
             skip: &mut skip,
         };
         let current = CurrentRung {
@@ -385,7 +386,7 @@ mod tests {
             is_auth_available: &|_| true,
             is_circuit_open: &|_| false,
             skipped_model: Some(&skipped_model),
-            is_provider_spent: None,
+            is_spent: None,
             skip: &mut skip,
         };
         let current = CurrentRung {
@@ -402,6 +403,61 @@ mod tests {
                 ("p/a:high".to_owned(), "model-config".to_owned()),
                 ("q/d".to_owned(), "suppressed".to_owned()),
             ]
+        );
+    }
+
+    /// senpi#4577: the walk skips the gateway upstream that is held, not every rung of the gateway
+    /// provider: another upstream of the same provider stays a candidate.
+    #[test]
+    fn skips_only_the_held_upstream_of_a_gateway_provider() {
+        let template = maho_ai::providers::all::get_builtin_models("openai").remove(0);
+        let model = |id: &str| {
+            let mut model = template.clone();
+            model.provider = "gw".into();
+            model.id = id.into();
+            model
+        };
+        let models = vec![
+            model("anthropic/claude-opus-5-5"),
+            model("anthropic/claude-sonnet-5"),
+            model("gpt-6.1-sol"),
+        ];
+        let entries: Vec<String> = ["gw/anthropic/claude-sonnet-5", "gw/gpt-6.1-sol"]
+            .iter()
+            .map(|entry| (*entry).to_owned())
+            .collect();
+        let tried = HashSet::new();
+        let mut is_suppressed = |_: &str| false;
+        let is_spent = |selector: &FallbackSelector| {
+            crate::retry_fallback::upstream::model_upstream(&selector.id) == Some("anthropic")
+        };
+        let mut skipped: Vec<(String, String)> = Vec::new();
+        let mut skip = |raw: &str, reason: &str| skipped.push((raw.to_owned(), reason.to_owned()));
+        let mut filters = CandidateFilters {
+            models: &models,
+            tried: &tried,
+            is_suppressed: &mut is_suppressed,
+            is_auth_available: &|_| true,
+            is_circuit_open: &|_| false,
+            skipped_model: None,
+            is_spent: Some(&is_spent),
+            skip: &mut skip,
+        };
+        let current = CurrentRung {
+            model: &models[0],
+            thinking_level: None,
+        };
+        let found = first_usable_candidate(&entries, &current, &mut filters);
+        assert_eq!(
+            found.map(|candidate| candidate.model.id),
+            Some("gpt-6.1-sol".to_owned())
+        );
+        assert_eq!(
+            skipped,
+            vec![(
+                "gw/anthropic/claude-sonnet-5".to_owned(),
+                "account-limit".to_owned()
+            )]
         );
     }
 

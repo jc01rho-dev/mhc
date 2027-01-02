@@ -95,6 +95,7 @@ fn model(id: &str, provider: &str) -> maho_ai::model::Model {
         compat: None,
         default_thinking_level: None,
         input_limits: None,
+        release_date: None,
     }
 }
 fn pick(

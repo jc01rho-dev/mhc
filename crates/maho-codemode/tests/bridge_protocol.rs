@@ -186,6 +186,20 @@ fn host_denial_detail_round_trip() {
 }
 
 #[test]
+fn accepts_retire_offer_cancel_and_declined_frames() {
+    for message in [
+        json!({"type":"retire-offer"}),
+        json!({"type":"retire-cancel"}),
+        json!({"type":"retire-declined"}),
+    ] {
+        assert_eq!(
+            decode_bridge_frame(&encode_bridge_frame(&message).unwrap(), None).unwrap(),
+            message
+        );
+    }
+}
+
+#[test]
 fn accepts_environment_prelude_webview_and_memory_messages() {
     for message in [
         json!({"type":"init","sessionId":"s","connection":{"port":1,"token":"t"},"memory":{"gcWatermarkBytes":1,"noticeBytes":2,"ceilingBytes":3}}),

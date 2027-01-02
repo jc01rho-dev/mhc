@@ -232,6 +232,7 @@ fn to_ollama_model(host: &str, name: &str, show: &OllamaShowResponse) -> Option<
         compat: Some(ollama_compat()),
         input_limits: None,
         deprecated: None,
+        release_date: None,
     })
 }
 

@@ -158,33 +158,61 @@ pub fn load_approved(agent_dir: &Path, project_dir: &Path) -> Ruleset {
     let marker = PathBuf::from(format!("{}.migrated", store.display()));
     let legacy = project_dir.join(LEGACY_FILE);
     if !marker.exists() && !store.exists() && legacy.exists() {
-        let legacy_raw = fs::read_to_string(&legacy).unwrap_or_default();
-        let legacy_line_count = legacy_raw
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .count();
-        let imported = read_stored(&legacy, false);
-        let write_result = (|| -> io::Result<()> {
+        // The legacy file is read inside the lock every writer of the store takes, so another process
+        // settling the old file first is seen instead of overwritten (senpi#8870), and the legacy file
+        // is opened after the lock is held.
+        let mut release: Option<StoreLock> = None;
+        let mut imported: Option<Ruleset> = None;
+        let settled = (|| -> io::Result<Option<Ruleset>> {
             fs::create_dir_all(store.parent().expect("store parent"))?;
+            release = Some(StoreLock::acquire(&store)?);
+            // Another process settled the old file first, perhaps without a rule a person just removed.
+            if marker.exists() || store.exists() {
+                return Ok(Some(read_stored(&store, true)));
+            }
+            // One read of the legacy file: the rules and the line count come from the same snapshot,
+            // so the file is opened once and its content cannot change between the two.
+            let legacy_raw = if is_symlink(&legacy) {
+                String::new()
+            } else {
+                fs::read_to_string(&legacy).unwrap_or_default()
+            };
+            let legacy_line_count = legacy_raw
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .count();
+            let rules = parse_stored(&legacy_raw, false);
             let mut file = fs::File::create(&store)?;
-            for rule in &imported {
+            for rule in &rules {
                 let mut stored = StoredRule::from(rule);
                 stored.source = Some(USER_ANSWER_SOURCE.to_owned());
                 serde_json::to_writer(&mut file, &stored)?;
                 file.write_all(b"\n")?;
             }
             fs::write(&marker, b"")?;
-            Ok(())
+            if rules.len() == legacy_line_count {
+                let _ = fs::remove_file(&legacy);
+            }
+            imported = Some(rules);
+            Ok(None)
         })();
-        if write_result.is_err() {
-            let _ = fs::remove_file(&store);
-            let _ = fs::remove_file(&marker);
-            return imported;
+        match settled {
+            Ok(Some(rules)) => return rules,
+            Ok(None) => return imported.unwrap_or_default(),
+            Err(error) => {
+                // Undo a partial import, so "already migrated" stays false and the next load retries it.
+                // Without the lock nothing was written here, and the store may be another process's.
+                if release.is_some() {
+                    let _ = fs::remove_file(&store);
+                    let _ = fs::remove_file(&marker);
+                }
+                eprintln!(
+                    "permission: importing the legacy approvals file failed; retrying on the next load ({error})"
+                );
+                // The rules a failed import still read from the legacy file are answered for this load.
+                return imported.unwrap_or_else(|| read_stored(&legacy, false));
+            }
         }
-        if imported.len() == legacy_line_count {
-            let _ = fs::remove_file(&legacy);
-        }
-        return imported;
     }
     read_stored(&store, true)
 }
@@ -276,9 +304,21 @@ fn rewrite_unique(agent_dir: &Path, project_dir: &Path, path: &Path) -> io::Resu
     })
 }
 
-pub fn append_approved(agent_dir: &Path, project_dir: &Path, rules: &[Rule]) -> io::Result<()> {
-    if rules.is_empty() {
-        return Ok(());
+/// Appends user-answer rules to the store, each stamped with the source marker, and returns the ones
+/// it now holds. A rule that would not load again is not written: the session that got the answer is
+/// its only place (senpi#8870).
+pub fn append_approved(
+    agent_dir: &Path,
+    project_dir: &Path,
+    rules: &[Rule],
+) -> io::Result<Ruleset> {
+    let loadable: Ruleset = rules
+        .iter()
+        .filter(|rule| is_approved(&rule.permission, &rule.pattern, rule.action))
+        .cloned()
+        .collect();
+    if loadable.is_empty() {
+        return Ok(loadable);
     }
     let path = approved_store_path(agent_dir, project_dir);
     if is_symlink(&path) {
@@ -289,11 +329,11 @@ pub fn append_approved(agent_dir: &Path, project_dir: &Path, rules: &[Rule]) -> 
     }
     fs::create_dir_all(path.parent().expect("store parent"))?;
     let _lock = StoreLock::acquire(&path)?;
-    append_new_rules(&path, rules)?;
+    append_new_rules(&path, &loadable)?;
     if fs::metadata(&path)?.len() > MAX_STORE_BYTES {
         rewrite_unique(agent_dir, project_dir, &path)?;
     }
-    Ok(())
+    Ok(loadable)
 }
 
 /// A project's remembered "Always allow" rule (senpi `RememberedPermission`, senpi#8870).
@@ -598,5 +638,134 @@ mod remembered_permission_tests {
         let error = list_remembered_permissions(agent.path(), project.path())
             .expect_err("a non-file store is refused");
         assert!(error.to_string().contains("not a file"));
+    }
+
+    #[test]
+    fn a_legacy_import_does_not_overwrite_a_store_another_process_settled_first() {
+        use std::thread;
+
+        let agent = tempfile::tempdir().expect("agent dir");
+        let project = tempfile::tempdir().expect("project dir");
+        let store = approved_store_path(agent.path(), project.path());
+        let marker = PathBuf::from(format!("{}.migrated", store.display()));
+        let legacy = project.path().join(LEGACY_FILE);
+        fs::create_dir_all(legacy.parent().expect("legacy parent")).expect("legacy dir");
+        fs::write(
+            &legacy,
+            format!(
+                "{}\n",
+                serde_json::to_string(&StoredRule {
+                    permission: "bash".into(),
+                    pattern: "legacy-rule".into(),
+                    action: Action::Allow,
+                    source: None,
+                })
+                .expect("legacy rule")
+            ),
+        )
+        .expect("legacy file");
+        fs::create_dir_all(store.parent().expect("store parent")).expect("store dir");
+        // Another process holds the store lock while it settles the store, so the loader either sees
+        // the store before it looks or waits for the lock and re-reads the store once it gets it.
+        let lock_path = PathBuf::from(format!("{}.lock", store.display()));
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)
+            .expect("store lock");
+        lock.lock().expect("hold the store lock");
+        let settled = rule("bash", "settled-rule");
+        let loader = {
+            let agent = agent.path().to_path_buf();
+            let project = project.path().to_path_buf();
+            thread::spawn(move || load_approved(&agent, &project))
+        };
+        let mut file = fs::File::create(&store).expect("settled store");
+        let mut stored = StoredRule::from(&settled);
+        stored.source = Some(USER_ANSWER_SOURCE.to_owned());
+        serde_json::to_writer(&mut file, &stored).expect("write settled");
+        file.write_all(b"\n").expect("newline");
+        drop(file);
+        fs::write(&marker, b"").expect("marker");
+        lock.unlock().expect("release the store lock");
+        drop(lock);
+        let loaded = loader.join().expect("loader");
+        assert_eq!(loaded, vec![settled]);
+        assert_eq!(
+            list_remembered_permissions(agent.path(), project.path()).expect("settled store"),
+            vec![RememberedPermission {
+                permission: "bash".into(),
+                pattern: "settled-rule".into(),
+            }]
+        );
+        assert!(marker.exists());
+        assert!(legacy.exists(), "the legacy file is left to its owner");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_legacy_import_rolls_back_and_retries_on_the_next_load() {
+        use std::os::unix::fs::symlink;
+
+        let agent = tempfile::tempdir().expect("agent dir");
+        let project = tempfile::tempdir().expect("project dir");
+        let store = approved_store_path(agent.path(), project.path());
+        let marker = PathBuf::from(format!("{}.migrated", store.display()));
+        let legacy = project.path().join(LEGACY_FILE);
+        fs::create_dir_all(legacy.parent().expect("legacy parent")).expect("legacy dir");
+        let legacy_rule = rule("bash", "git *");
+        let mut stored = StoredRule::from(&legacy_rule);
+        stored.source = Some(USER_ANSWER_SOURCE.to_owned());
+        fs::write(
+            &legacy,
+            format!("{}\n", serde_json::to_string(&stored).expect("legacy")),
+        )
+        .expect("legacy file");
+        fs::create_dir_all(store.parent().expect("store parent")).expect("store parent");
+        // A dangling link into a missing folder makes writing the marker fail after the store is written.
+        symlink(project.path().join("missing/marker"), &marker).expect("dangling marker link");
+        assert!(!marker.exists());
+        let first = load_approved(agent.path(), project.path());
+        assert_eq!(first, vec![legacy_rule.clone()]);
+        assert!(!store.exists(), "the partial store is removed");
+        assert!(!marker.exists(), "the failed marker is removed");
+        assert!(legacy.exists(), "the legacy file stays for the retry");
+        let second = load_approved(agent.path(), project.path());
+        assert_eq!(second, vec![legacy_rule]);
+        assert!(store.exists());
+        assert!(marker.exists());
+        assert!(
+            !legacy.exists(),
+            "a complete import removes the legacy file"
+        );
+    }
+
+    #[test]
+    fn append_approved_returns_only_the_rules_the_store_can_load() {
+        let agent = tempfile::tempdir().expect("agent dir");
+        let project = tempfile::tempdir().expect("project dir");
+        let loadable = Rule {
+            preset: false,
+            narrow_only: false,
+            permission: "bash".into(),
+            pattern: "git status".into(),
+            action: Action::Allow,
+        };
+        let unloadable = Rule {
+            preset: false,
+            narrow_only: false,
+            permission: "bash".into(),
+            pattern: "two\nlines".into(),
+            action: Action::Allow,
+        };
+        let stored = append_approved(
+            agent.path(),
+            project.path(),
+            &[loadable.clone(), unloadable],
+        )
+        .expect("append");
+        assert_eq!(stored, vec![loadable.clone()]);
+        assert_eq!(load_approved(agent.path(), project.path()), vec![loadable]);
     }
 }

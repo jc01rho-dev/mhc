@@ -237,6 +237,7 @@ mod tests {
             account: "work".to_owned(),
             windows,
             reported_at: iso(NOW),
+            window_reported_at: None,
             plan: None,
             codex_plan_allowed: false,
             error: None,

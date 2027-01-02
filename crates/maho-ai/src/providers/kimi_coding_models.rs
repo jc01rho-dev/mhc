@@ -83,6 +83,7 @@ fn model(
         compat: Some(compat(id, allow_empty_signature)),
         input_limits: None,
         deprecated: None,
+        release_date: None,
     }
 }
 

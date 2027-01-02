@@ -144,6 +144,7 @@ mod tests {
             compat: compat.as_object().cloned().map(ModelCompat),
             input_limits: None,
             deprecated: None,
+            release_date: None,
         }
     }
 

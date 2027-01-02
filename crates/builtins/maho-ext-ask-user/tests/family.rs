@@ -29,6 +29,7 @@ fn model(api: &str, id: &str) -> Model {
         default_thinking_level: None,
         input_limits: None,
         deprecated: None,
+        release_date: None,
     }
 }
 

@@ -6941,6 +6941,7 @@ mod tests {
             compat: compat.map(|value| serde_json::from_value(value).expect("compat")),
             default_thinking_level: None,
             input_limits: None,
+            release_date: None,
         }
     }
 

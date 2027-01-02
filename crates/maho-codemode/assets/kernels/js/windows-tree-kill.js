@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { spawnAsEngine } from "./engine-spawn.js";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 
@@ -44,10 +45,10 @@ function failureReason(name, error, stderr) {
 function runTool(run, name, args) {
 	return new Promise((resolve, reject) => {
 		const options = { timeout: TOOL_TIMEOUT_MS, maxBuffer: TOOL_MAX_BUFFER, windowsHide: true };
-		run(systemTool(name), args, options, (error, stdout, stderr) => {
+		spawnAsEngine(() => run(systemTool(name), args, options, (error, stdout, stderr) => {
 			if (error) reject(Object.assign(new Error(failureReason(name, error, stderr)), { code: error.code }));
 			else resolve(String(stdout ?? ""));
-		});
+		}));
 	});
 }
 

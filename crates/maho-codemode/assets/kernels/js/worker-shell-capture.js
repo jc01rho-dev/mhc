@@ -1,3 +1,4 @@
+import { isEngineSpawn } from "./engine-spawn.js";
 import { annotateShellError } from "./shell-error-detail.js";
 
 const SHELL_CONFIG_METHODS = ["env", "cwd", "nothrow", "throws"];
@@ -162,7 +163,10 @@ function capturedSpawnSync(originalSpawnSync, pinEnv) {
 function capturedSpawn(originalSpawn, options, pinEnv) {
 	return (...args) => {
 		const [first, second] = args;
-		if (!options.isActive()) {
+		// The engine's own process-table reads (senpi#2881) are not the cell's: a released cell does not refuse them and
+		// they are never tracked as its children.
+		const engine = isEngineSpawn();
+		if (engine || !options.isActive()) {
 			if (!pinEnv) return originalSpawn(...args);
 			if (Array.isArray(first)) {
 				const spawnOptions = second ?? {};

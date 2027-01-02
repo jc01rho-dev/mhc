@@ -7,6 +7,7 @@
 //! accepted risk. Host-side credential use (providers, MCP servers) is unaffected.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 
 /// The variables one session owns: the eval kernels and the host daemon both drop an inherited
 /// value of another session, so a name added to one list only would leak the value of another
@@ -79,6 +80,53 @@ pub fn is_secret_key(key: &str, passthrough: &[String]) -> bool {
 pub fn scrub_secrets(env: &mut BTreeMap<String, String>, passthrough: &[String]) {
     env.retain(|key, _| !is_secret_key(key, passthrough));
     withhold_registered(env);
+}
+
+/// The inherited variables whose value is not UTF-8, by the rule of [`scrub_secrets`]; `None` scrubs
+/// nothing. A text map cannot hold them, so the command gets them beside its map. A session name, a
+/// host hand-off name and a launch's engine-only name (senpi#7901) are always withheld, whether or not
+/// the caller asked for scrubbing.
+pub fn non_utf8_env(passthrough: Option<&[String]>) -> Vec<(String, OsString)> {
+    let engine_only = engine_only_names();
+    let windows = cfg!(windows);
+    maho_support::non_utf8_env(|name| keep_non_utf8_name(name, passthrough, &engine_only, windows))
+}
+
+/// Whether a non-UTF-8 variable of this process reaches a child: the rule [`non_utf8_env`] filters with.
+fn keep_non_utf8_name(
+    name: &str,
+    passthrough: Option<&[String]>,
+    engine_only: &[String],
+    windows: bool,
+) -> bool {
+    let same = |left: &str, right: &str| maho_support::env::same_name_on(left, right, windows);
+    !SESSION_ENV.iter().any(|session| same(session, name))
+        && !crate::host_identity_env::is_host_handoff_env_name(name, windows)
+        && !engine_only
+            .iter()
+            .any(|withheld| same(withheld.as_str(), name))
+        && passthrough.is_none_or(|passthrough| !is_secret_key(name, passthrough))
+}
+
+/// Drop from a non-UTF-8 environment the names the text scrub removes: a secret key, an engine-only name
+/// (senpi#7901) or a host hand-off name (see [`crate::host_identity_env::child_environment_of`]).
+pub fn retain_child_names(
+    non_utf8_env: &mut Vec<(String, OsString)>,
+    passthrough: Option<&[String]>,
+    engine_only: &[String],
+) {
+    let windows = cfg!(windows);
+    non_utf8_env.retain(|(name, _)| {
+        passthrough.is_none_or(|passthrough| !is_secret_key(name, passthrough))
+            && !crate::host_identity_env::is_host_handoff_env_name(name, windows)
+            && !engine_only.iter().any(|withheld| {
+                if windows {
+                    withheld.eq_ignore_ascii_case(name)
+                } else {
+                    withheld == name
+                }
+            })
+    });
 }
 
 /// The engine-only names a launch declared, and whether it declared at least one valid name.
@@ -328,5 +376,88 @@ mod tests {
         let mut env = original.clone();
         withhold_names(&mut env, &[]);
         assert_eq!(env, original);
+    }
+
+    /// senpi#7901 / senpi#5635: a non-UTF-8 variable follows the same withholding rules as the text map,
+    /// and Windows matches their names without case.
+    #[test]
+    fn non_utf8_names_follow_the_withholding_rules_and_windows_matches_without_case() {
+        let engine_only = ["X_SECRET_SOCKET".to_owned()];
+        for windows in [false, true] {
+            assert!(keep_non_utf8_name("DATA", None, &engine_only, windows));
+            assert!(!keep_non_utf8_name(
+                "SENPI_RPC_HOST_INSTANCE_ID",
+                None,
+                &engine_only,
+                windows
+            ));
+            assert!(!keep_non_utf8_name(
+                "PI_SESSION_ID",
+                None,
+                &engine_only,
+                windows
+            ));
+            assert!(!keep_non_utf8_name(
+                "X_SECRET_SOCKET",
+                None,
+                &engine_only,
+                windows
+            ));
+            // `None` scrubs no secret; an empty passthrough scrubs every secret-shaped name.
+            assert!(keep_non_utf8_name(
+                "DB_PASSWORD",
+                None,
+                &engine_only,
+                windows
+            ));
+            assert!(!keep_non_utf8_name(
+                "DB_PASSWORD",
+                Some(&[]),
+                &engine_only,
+                windows
+            ));
+            assert!(keep_non_utf8_name(
+                "DB_PASSWORD",
+                Some(&["DB_PASSWORD".to_owned()]),
+                &engine_only,
+                windows
+            ));
+        }
+        assert!(!keep_non_utf8_name(
+            "x_secret_socket",
+            None,
+            &engine_only,
+            true
+        ));
+        assert!(keep_non_utf8_name(
+            "x_secret_socket",
+            None,
+            &engine_only,
+            false
+        ));
+        assert!(!keep_non_utf8_name(
+            "senpi_rpc_host_instance_id",
+            None,
+            &engine_only,
+            true
+        ));
+        assert!(keep_non_utf8_name(
+            "senpi_rpc_host_instance_id",
+            None,
+            &engine_only,
+            false
+        ));
+        assert!(!keep_non_utf8_name(
+            "pi_session_id",
+            None,
+            &engine_only,
+            true
+        ));
+        assert!(keep_non_utf8_name(
+            "pi_session_id",
+            None,
+            &engine_only,
+            false
+        ));
     }
 }
