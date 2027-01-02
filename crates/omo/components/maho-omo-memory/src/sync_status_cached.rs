@@ -323,8 +323,10 @@ mod tests {
                 let _ = second_done_tx.send(());
             })
         };
+        // The map, the first transition, and this test hold the queue; the second transition's
+        // clone is the fourth holder, after which it can only wait on the held lock.
         let mut spins = 0usize;
-        while Arc::strong_count(&queue) < 5 {
+        while Arc::strong_count(&queue) < 4 {
             spins += 1;
             assert!(
                 spins < 1_000_000,
