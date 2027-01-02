@@ -86,6 +86,9 @@ pub fn dispatch_host_command(
                 command["type"] = serde_json::json!("prompt");
                 command["streamingBehavior"] = serde_json::json!("steer");
                 apply_text_options(&mut command, &options);
+            } else {
+                // A steer to a child that runs no turn starts one (omo fa3820adfe).
+                command["whenIdle"] = serde_json::json!("start");
             }
             client.command(command)
         }
@@ -218,6 +221,7 @@ mod tests {
         .unwrap();
         let sent = client.0.lock().unwrap().clone().expect("command");
         assert_eq!(sent["type"], "steer");
+        assert_eq!(sent["whenIdle"], "start");
         assert!(sent.get("expandPromptTemplates").is_none());
     }
 

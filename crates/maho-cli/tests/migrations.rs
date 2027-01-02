@@ -336,11 +336,134 @@ fn keys_leave_the_settings_only_under_their_lock() {
     assert!(migrated.is_empty());
     assert_eq!(fs::read_to_string(agent.join("auth.json")).unwrap(), auth);
     let cleaned: serde_json::Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+    assert_eq!(cleaned, serde_json::json!({"theme": "dark"}));
+    // The changed key does not sign the user back in: it is kept aside, not used.
+    let backup: serde_json::Value =
+        serde_json::from_slice(&fs::read(agent.join("legacy-credentials.json")).unwrap()).unwrap();
     assert_eq!(
-        cleaned,
-        serde_json::json!({"apiKeys": {"openai": "new"}, "theme": "dark"})
+        backup,
+        serde_json::json!([
+            {"provider": "openai", "credential": {"type": "api_key", "key": "new"}}
+        ])
     );
     assert!(!agent.join(".auth-migration-settings-cleanup").exists());
+}
+
+/// Any command creates an empty auth.json, also the start that could not read the settings.
+#[test]
+fn a_repaired_source_is_moved_into_an_existing_auth_json() {
+    let (_root, home, cwd, agent) = fixture();
+    const KEYS: &str = r#"{"apiKeys":{"groq":"gsk","openai":"sk"},"theme":"dark"}"#;
+    fs::write(agent.join("auth.json"), "{}").expect("auth.json");
+    for _ in 0..2 {
+        fs::write(agent.join("settings.json"), &KEYS[..20]).expect("truncated settings");
+        let result =
+            maho_cli::migrations::run_migrations(&cwd, &home, &agent).expect("startup goes on");
+        assert!(result.migrated_auth_providers.is_empty());
+    }
+    fs::write(agent.join("settings.json"), KEYS).expect("repaired settings");
+
+    let migrated = maho_cli::migrations::migrate_auth_to_auth_json(&agent).expect("migrated");
+    assert_eq!(migrated, ["groq", "openai"]);
+    let auth: serde_json::Value =
+        serde_json::from_slice(&fs::read(agent.join("auth.json")).unwrap()).unwrap();
+    assert_eq!(
+        auth,
+        serde_json::json!({
+            "groq": {"type": "api_key", "key": "gsk"},
+            "openai": {"type": "api_key", "key": "sk"},
+        })
+    );
+    let settings: serde_json::Value =
+        serde_json::from_slice(&fs::read(agent.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(settings, serde_json::json!({"theme": "dark"}));
+    let migrated = maho_cli::migrations::migrate_auth_to_auth_json(&agent).expect("nothing left");
+    assert!(migrated.is_empty());
+}
+
+/// A legacy credential that lost must not come back when the user signs out of the one that won.
+#[test]
+fn a_displaced_credential_is_kept_aside_and_stays_unused_after_a_sign_out() {
+    let (_root, _home, _cwd, agent) = fixture();
+    fs::write(
+        agent.join("auth.json"),
+        r#"{"openai":{"type":"api_key","key":"new"},"groq":{"type":"api_key","key":"same"}}"#,
+    )
+    .expect("auth.json");
+    fs::write(
+        agent.join("oauth.json"),
+        r#"{"anthropic":{"access":"a","refresh":"r","expires":1}}"#,
+    )
+    .expect("oauth.json");
+    fs::write(
+        agent.join("settings.json"),
+        r#"{"apiKeys":{"openai":"old","groq":"same","anthropic":"key"},"theme":"dark"}"#,
+    )
+    .expect("settings.json");
+
+    let migrated = maho_cli::migrations::migrate_auth_to_auth_json(&agent).expect("migrated");
+    assert_eq!(migrated, ["anthropic"]);
+    let backup = agent.join("legacy-credentials.json");
+    let auth: serde_json::Value =
+        serde_json::from_slice(&fs::read(agent.join("auth.json")).unwrap()).unwrap();
+    assert_eq!(auth["openai"]["key"], "new");
+    assert_eq!(auth["anthropic"]["access"], "a");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&fs::read(&backup).unwrap()).unwrap(),
+        serde_json::json!([
+            {"provider": "openai", "credential": {"type": "api_key", "key": "old"}},
+            {"provider": "anthropic", "credential": {"type": "api_key", "key": "key"}},
+        ])
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&backup).expect("backup").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    let settings: serde_json::Value =
+        serde_json::from_slice(&fs::read(agent.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(settings, serde_json::json!({"theme": "dark"}));
+
+    // What /logout leaves.
+    fs::write(agent.join("auth.json"), "{}").expect("signed out");
+    let migrated = maho_cli::migrations::migrate_auth_to_auth_json(&agent).expect("nothing left");
+    assert!(migrated.is_empty());
+    assert_eq!(fs::read_to_string(agent.join("auth.json")).unwrap(), "{}");
+}
+
+/// The start ended after the credential was noted down, before or after it left the settings.
+#[test]
+fn an_interrupted_move_into_an_existing_auth_json_is_finished_once() {
+    for in_settings in [true, false] {
+        let (_root, _home, _cwd, agent) = fixture();
+        fs::write(agent.join("auth.json"), "{}").expect("auth.json");
+        fs::write(
+            agent.join(".legacy-credentials-moving.json"),
+            r#"[{"provider":"groq","credential":{"type":"api_key","key":"gsk"}}]"#,
+        )
+        .expect("note");
+        let settings = if in_settings {
+            r#"{"apiKeys":{"groq":"gsk"}}"#
+        } else {
+            "{}"
+        };
+        fs::write(agent.join("settings.json"), settings).expect("settings.json");
+
+        let migrated = maho_cli::migrations::migrate_auth_to_auth_json(&agent).expect("finished");
+        assert_eq!(migrated, ["groq"]);
+        let auth: serde_json::Value =
+            serde_json::from_slice(&fs::read(agent.join("auth.json")).unwrap()).unwrap();
+        assert_eq!(auth["groq"]["key"], "gsk");
+        let settings: serde_json::Value =
+            serde_json::from_slice(&fs::read(agent.join("settings.json")).unwrap()).unwrap();
+        assert_eq!(settings, serde_json::json!({}));
+        assert!(!agent.join(".legacy-credentials-moving.json").exists());
+        fs::write(agent.join("auth.json"), "{}").expect("signed out");
+        let migrated =
+            maho_cli::migrations::migrate_auth_to_auth_json(&agent).expect("nothing left");
+        assert!(migrated.is_empty());
+    }
 }
 
 #[test]

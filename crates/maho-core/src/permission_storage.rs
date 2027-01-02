@@ -681,12 +681,14 @@ mod remembered_permission_tests {
             let project = project.path().to_path_buf();
             thread::spawn(move || load_approved(&agent, &project))
         };
-        let mut file = fs::File::create(&store).expect("settled store");
+        let temp = PathBuf::from(format!("{}.settling.tmp", store.display()));
+        let mut file = fs::File::create(&temp).expect("settled store");
         let mut stored = StoredRule::from(&settled);
         stored.source = Some(USER_ANSWER_SOURCE.to_owned());
         serde_json::to_writer(&mut file, &stored).expect("write settled");
         file.write_all(b"\n").expect("newline");
         drop(file);
+        fs::rename(&temp, &store).expect("settled store rename");
         fs::write(&marker, b"").expect("marker");
         lock.unlock().expect("release the store lock");
         drop(lock);
