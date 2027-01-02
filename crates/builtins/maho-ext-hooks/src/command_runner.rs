@@ -71,17 +71,24 @@ pub async fn run_command_hook(
     // Hooks run agent-triggered commands: declared credentials are withheld as for the bash tool (senpi#6820).
     let inherited: BTreeMap<String, String> =
         maho_tools::credential_proxy_holds::with_credential_proxy(maho_support::env_vars());
-    let env = build_hook_environment(
+    let mut env = build_hook_environment(
         handler,
         event,
         options.source_env.unwrap_or(&inherited),
         options.env_passthrough,
     );
+    // An environment the caller gives is complete.
+    let non_utf8_env = if options.source_env.is_none() {
+        crate::safety::non_utf8_hook_environment(options.env_passthrough)
+    } else {
+        Vec::new()
+    };
     let (mut process, without_bash) =
-        shell_process(command, handler.config.command_windows.is_some());
+        shell_process(command, handler.config.command_windows.is_some(), &mut env);
     process
         .current_dir(options.cwd)
         .env_clear()
+        .envs(non_utf8_env)
         .envs(env)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -116,15 +123,26 @@ pub async fn run_command_hook(
 /// `commandWindows` does; a plain `command` is POSIX text for most hooks, so it runs in bash when
 /// there is one and in cmd.exe otherwise.
 #[cfg(windows)]
-fn shell_process(command: &str, is_windows_command: bool) -> (tokio::process::Command, bool) {
+fn shell_process(
+    command: &str,
+    is_windows_command: bool,
+    env: &mut std::collections::BTreeMap<String, String>,
+) -> (tokio::process::Command, bool) {
     use maho_tools::shell::{find_system_windows_bash, get_shell_config};
     if !is_windows_command
         && let Some(bash) = bash_for_hook(get_shell_config(None), || {
             find_system_windows_bash().found.map(|(bash, _)| bash)
         })
     {
+        let invocation =
+            maho_tools::shell::shell_invocation(&bash.args, bash.command_transport, command);
+        // `bash_for_hook` refuses stdin-transport shells (WSL), so the command is in argv or the environment.
         let mut process = tokio::process::Command::new(bash.shell);
-        process.args(bash.args).arg(command);
+        process.args(invocation.args);
+        if let Some((name, value)) = invocation.env {
+            // The caller clears the process environment and lays `env` over it, so the command variable goes there.
+            maho_tools::shell::put_shell_command_env(env, name, &value);
+        }
         return (process, false);
     }
     let cmd = std::env::var_os("ComSpec").unwrap_or_else(|| "cmd.exe".into());
@@ -135,7 +153,11 @@ fn shell_process(command: &str, is_windows_command: bool) -> (tokio::process::Co
 }
 
 #[cfg(not(windows))]
-fn shell_process(command: &str, _is_windows_command: bool) -> (tokio::process::Command, bool) {
+fn shell_process(
+    command: &str,
+    _is_windows_command: bool,
+    _env: &mut std::collections::BTreeMap<String, String>,
+) -> (tokio::process::Command, bool) {
     let mut process = tokio::process::Command::new("/bin/sh");
     process.args(["-c", command]);
     (process, false)
@@ -155,6 +177,7 @@ fn bash_for_hook(
     let is_usable = |config: &ShellConfig| {
         matches!(config.kind, Some(ShellKind::Bash | ShellKind::Sh))
             && !is_wsl_launcher(&config.shell)
+            && config.command_transport != Some("stdin")
     };
     default_shell.ok().filter(is_usable).or_else(|| {
         installed_bash()
@@ -614,7 +637,17 @@ mod tests {
             let label = format!("{shell:?}");
             let bash = bash_for_hook(shell, || Some(GIT_BASH.to_owned())).expect("Git Bash");
             assert_eq!(bash.shell, GIT_BASH, "{label}");
-            assert_eq!(bash.args, ["-c"], "{label}");
+            if cfg!(windows) {
+                assert_eq!(
+                    bash.args,
+                    ["-c", maho_tools::shell::RUN_COMMAND_FROM_ENV],
+                    "{label}"
+                );
+                assert_eq!(bash.command_transport, Some("env"), "{label}");
+            } else {
+                assert_eq!(bash.args, ["-c"], "{label}");
+                assert_eq!(bash.command_transport, None, "{label}");
+            }
         }
     }
     #[test]
@@ -634,6 +667,37 @@ mod tests {
         let msys = maho_tools::shell::shell_config_for_path(r"D:\msys64\usr\bin\bash.exe");
         let chosen = bash_for_hook(Ok(msys.clone()), || panic!("looked for another bash"));
         assert_eq!(chosen, Some(msys));
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_value_that_is_not_utf8_reaches_a_hook_only_by_an_allowed_name() -> std::io::Result<()>
+    {
+        use maho_support::test_env::{has_not_utf8_variables, report_command};
+        if !has_not_utf8_variables(concat!(
+            module_path!(),
+            "::a_value_that_is_not_utf8_reaches_a_hook_only_by_an_allowed_name"
+        )) {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let hook = handler(&report_command("DATA", "DB_PASSWORD"));
+        let event = json!({"event":"PreToolUse"});
+        let allowed = ["DATA".to_owned()];
+        let given = BTreeMap::new();
+        for (env_passthrough, source_env, expected) in [
+            (&[][..], None, "none|none"),
+            (&allowed[..], None, "data|none"),
+            (&allowed[..], Some(&given), "none|none"),
+        ] {
+            let options = CommandHookRunOptions {
+                env_passthrough,
+                source_env,
+                ..options(dir.path())
+            };
+            let result = run_command_hook(&hook, &event, options).await?;
+            assert_eq!(result.stdout, expected);
+        }
+        Ok(())
     }
     #[tokio::test]
     async fn invalid_timeout_prevents_spawn() {
@@ -725,14 +789,22 @@ mod tests {
         async fn shell_with_descendant()
         -> std::io::Result<(tokio::process::Child, u32, tokio::process::ChildStdout)> {
             let shell = maho_tools::shell::get_shell_config(None).map_err(std::io::Error::other)?;
-            let mut child = tokio::process::Command::new(shell.shell)
-                .args(shell.args)
-                .arg("sleep 120 & echo ready; wait")
+            let invocation = maho_tools::shell::shell_invocation(
+                &shell.args,
+                shell.command_transport,
+                "sleep 120 & echo ready; wait",
+            );
+            let mut child = tokio::process::Command::new(shell.shell);
+            child
+                .args(invocation.args)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())
-                .kill_on_drop(true)
-                .spawn()?;
+                .kill_on_drop(true);
+            if let Some((name, value)) = invocation.env {
+                child.env(name, value);
+            }
+            let mut child = child.spawn()?;
             let pid = child
                 .id()
                 .ok_or_else(|| std::io::Error::other("shell pid unavailable"))?;

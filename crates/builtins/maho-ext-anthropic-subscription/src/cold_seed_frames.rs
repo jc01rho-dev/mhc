@@ -235,6 +235,57 @@ fn append_sdk_content_blocks(blocks: &mut Vec<Value>, content: &Value) -> bool {
     crate::content_blocks::append_sdk_content_blocks(blocks, content)
 }
 
+/// The API refused a turn's request before any output: a frames seed it refused (`frames`, senpi#1977), or the
+/// request's cache breakpoints (`cache_breakpoint`, senpi#8628).
+#[derive(Clone, Debug)]
+pub struct SeedRejection {
+    pub kind: SeedRejectionKind,
+    pub error: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeedRejectionKind {
+    Frames,
+    CacheBreakpoint,
+}
+
+impl SeedRejectionKind {
+    /// The continuity close reason, and the diagnostic suffix behind `claude_sdk_oauth_`.
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::Frames => "frames_seed_rejected",
+            Self::CacheBreakpoint => "cache_breakpoint_rejected",
+        }
+    }
+}
+
+/// The API refused the request's cache breakpoints: more than its four (`maximum of N blocks with
+/// cache_control`), or a 1-hour one after a 5-minute one (`cache_control block must not come after`). Claude
+/// Code fills the limit itself and sends a `cache_control` it finds in a transcript as is (senpi#8628), so a
+/// marker senpi left in a stored transcript, or one Claude Code placed differently than senpi expected, ends here.
+pub fn is_cache_breakpoint_rejection(error_text: &str) -> bool {
+    (contains_ignore_case(error_text, "maximum of ")
+        && contains_ignore_case(error_text, " blocks with cache_control"))
+        || contains_ignore_case(error_text, "cache_control block must not come after")
+}
+
+/// senpi `seedRejection`: a refused cache breakpoint on any attempt, else a refused frames seed when one was sent.
+pub fn seed_rejection(error_text: &str, frames_dispatched: bool) -> Option<SeedRejection> {
+    if is_cache_breakpoint_rejection(error_text) {
+        return Some(SeedRejection {
+            kind: SeedRejectionKind::CacheBreakpoint,
+            error: error_text.to_owned(),
+        });
+    }
+    if frames_dispatched && is_frames_seed_rejection(error_text) {
+        return Some(SeedRejection {
+            kind: SeedRejectionKind::Frames,
+            error: error_text.to_owned(),
+        });
+    }
+    None
+}
+
 /// The API refused the seeded turns (their tool or thinking structure), or Claude Code could not find the seed.
 pub fn is_frames_seed_rejection(error_text: &str) -> bool {
     if contains_ignore_case(error_text, "no conversation found") {
@@ -337,5 +388,20 @@ mod tests {
                 json!({"type": "text", "text": "reminder"}),
             ]
         );
+    }
+
+    /// senpi#8628: both cache-breakpoint refusals the API can answer (a fifth marker, or a 1-hour marker
+    /// after a 5-minute one) are recognised, and an ordinary request error is not.
+    #[test]
+    fn recognises_the_cache_breakpoint_refusal_wordings() {
+        assert!(is_cache_breakpoint_rejection(
+            "API Error: 400 invalid_request_error: A maximum of 4 blocks with cache_control may be provided. Found 5"
+        ));
+        assert!(is_cache_breakpoint_rejection(
+            "API Error: 400 invalid_request_error: cache_control block must not come after a 5-minute block"
+        ));
+        assert!(!is_cache_breakpoint_rejection(
+            "API Error: 400 invalid_request_error: unexpected tool_use_id"
+        ));
     }
 }

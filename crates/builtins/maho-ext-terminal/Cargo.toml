@@ -29,6 +29,7 @@ thiserror = "=2.0.20"
 tokio = { version = "=1.52.3", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 
 [dev-dependencies]
+maho-support = { path = "../../maho-support", features = ["test-env"] }
 maho-test-support = { path = "../../maho-test-support", features = ["sdk"] }
 tempfile = "=3.27.0"
 tokio = { version = "=1.52.3", features = ["test-util"] }
@@ -49,3 +50,7 @@ unwrap_used = "deny"
 [[test]]
 name = "integration"
 path = "tests/main.rs"
+
+[[test]]
+name = "non_utf8_env"
+path = "tests/non_utf8_env.rs"

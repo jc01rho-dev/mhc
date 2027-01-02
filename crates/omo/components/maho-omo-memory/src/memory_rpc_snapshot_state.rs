@@ -107,8 +107,9 @@ pub fn read_memory_rpc_journal_state(
 }
 /// Pin `readMemoryRpcRepoState`: one sized-tree walk per commit feeds both the token estimate and the size
 /// fields; a repeat read on the same HEAD reuses the cached stats, and a failed walk omits every size field
-/// rather than reporting a bogus zero. The timeline fields (`entriesToday`, `previousEntryAtISO`) are read
-/// alongside (pin `readMemoryRpcTimeline`).
+/// rather than reporting a bogus zero. The empty-string cache key holds the last known estimate, used when a
+/// tree walk fails on a HEAD that was never sized. The timeline fields (`entriesToday`, `previousEntryAtISO`)
+/// are read alongside (pin `readMemoryRpcTimeline`).
 pub fn read_memory_rpc_repo_state(
     repo: &GitMemoryRepo,
     cache: &mut BTreeMap<String, usize>,
@@ -171,6 +172,7 @@ pub fn read_memory_rpc_repo_state_with(
             state.system_tokens_estimate =
                 usize::try_from(stats.system_markdown_bytes / 4).unwrap_or(usize::MAX);
             cache.insert(head.clone(), state.system_tokens_estimate);
+            cache.insert(String::new(), state.system_tokens_estimate);
             (state.total_bytes, state.system_bytes, state.file_count) = (
                 Some(stats.total_bytes),
                 Some(stats.system_bytes),
@@ -178,7 +180,15 @@ pub fn read_memory_rpc_repo_state_with(
             );
             tree_stats.insert(head, stats);
         }
-        None => state.system_tokens_estimate = cache.get(&head).copied().unwrap_or(0),
+        None => {
+            let known = cache.get(&head).copied();
+            if let Some(tokens) = known {
+                cache.insert(String::new(), tokens);
+                state.system_tokens_estimate = tokens;
+            } else {
+                state.system_tokens_estimate = cache.get("").copied().unwrap_or(0);
+            }
+        }
     }
     state.entries_today = count_entries_today(repo);
     state.previous_entry_at_iso = read_previous_entry_at(repo);
@@ -284,7 +294,7 @@ mod tests {
         assert!(next.dirty);
         assert_eq!(next.dirty_paths, 1);
         assert_eq!(state.system_tokens_estimate, next.system_tokens_estimate);
-        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.len(), 2);
     }
     #[test]
     fn journal_counts_floor_and_pending_is_or() {
@@ -453,5 +463,46 @@ mod tests {
             None,
             "only non-merged completions"
         );
+    }
+    #[test]
+    fn a_failed_tree_read_keeps_the_last_known_token_estimate() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let root = tempfile::tempdir().unwrap();
+        let context = context(root.path());
+        let engine = crate::engine_session::prepare_memory_engine_session(
+            "agent",
+            &context.identity_paths,
+            Default::default(),
+        )
+        .unwrap();
+        let mut cache = BTreeMap::new();
+        let known = read_memory_rpc_repo_state(&engine.repo, &mut cache).unwrap();
+        assert!(known.system_tokens_estimate > 0);
+        let head = engine.repo.head().unwrap().unwrap();
+        let mut child = Command::new("git")
+            .args(["hash-object", "-t", "commit", "-w", "--stdin"])
+            .current_dir(&context.identity_paths.repo)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        write!(
+            child.stdin.take().unwrap(),
+            "tree {}\nparent {head}\nauthor A <a@b> 0 +0000\ncommitter A <a@b> 0 +0000\n\nbroken tree\n",
+            "0".repeat(40)
+        )
+        .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let broken = String::from_utf8(output.stdout).unwrap();
+        let updated = Command::new("git")
+            .args(["update-ref", "HEAD", broken.trim()])
+            .current_dir(&context.identity_paths.repo)
+            .status()
+            .unwrap();
+        assert!(updated.success());
+        let next = read_memory_rpc_repo_state(&engine.repo, &mut cache).unwrap();
+        assert_eq!(next.system_tokens_estimate, known.system_tokens_estimate);
     }
 }

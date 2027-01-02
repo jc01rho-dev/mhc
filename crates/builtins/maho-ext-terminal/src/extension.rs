@@ -142,6 +142,20 @@ fn spill_monitor_overflow(
         }
     }
 }
+/// senpi#9454 `sessionStopResult`: of what a full stop ended, the shells whose programs may still be
+/// running are reported as not cleanly stopped, each with the whole warning sentence.
+fn stopped_programs_failures(doubts: Vec<crate::manager::ProgramsMayRemain>) -> Vec<String> {
+    doubts
+        .into_iter()
+        .map(|doubt| {
+            format!(
+                "{}: {}",
+                doubt.id,
+                crate::tools::kill_bash::programs_may_remain_text(&doubt, "was ended")
+            )
+        })
+        .collect()
+}
 /// Upstream `terminalStateDir`: no durable terminal state for a context without an absolute session
 /// dir, or for a one-shot `print`/`json` turn, which has no later generation to restore into.
 fn terminal_state_dir(
@@ -1340,6 +1354,14 @@ impl TerminalExtension {
                         } else if shell_count > 0 {
                             stopped.push(format!("{shell_count} background shell(s)"));
                         }
+                        // senpi#9454: a stopped shell whose programs may still be running is reported, never
+                        // counted as a clean stop (upstream `sessionStopResult`: `programs_may_remain` is
+                        // both stopped and failed, with the warning as its reason).
+                        let doubts = stop_manager
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .take_torn_down_doubts();
+                        failed.extend(stopped_programs_failures(doubts));
                         Ok(EventResult::SessionStop(
                             maho_ext_api::SessionStopOwnerAnswer { stopped, failed },
                         ))
@@ -1693,6 +1715,16 @@ impl TerminalExtension {
                     )
                     .await
                     .map_err(ToolError::Message)?;
+                    // senpi#9454: an aborted foreground command whose programs may still be running
+                    // tells the next turn, because the turn that was stopped has already answered.
+                    crate::extension_state::notice_aborted_programs(
+                        result.details.as_ref(),
+                        delivery
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .is_some(),
+                        &sender,
+                    );
                     if let Some(details) = &result.details
                         && details.get("background").and_then(Value::as_bool) == Some(true)
                         && let Some(id) = details.get("bash_id").and_then(Value::as_str)
@@ -2304,6 +2336,74 @@ mod tests {
             EventResult::SessionStop(answer) => {
                 assert!(answer.stopped.is_empty());
                 assert!(answer.failed.is_empty());
+            }
+            _ => panic!("expected SessionStop answer"),
+        }
+        Ok(())
+    }
+
+    /// senpi#9454 `sessionStopResult`: a doubt of a stopped shell is reported as a failure with the whole
+    /// warning sentence, never left out of the session stop report.
+    #[test]
+    fn a_stopped_shells_programs_doubt_is_reported_with_its_sentence() {
+        assert!(stopped_programs_failures(Vec::new()).is_empty());
+        let failures = stopped_programs_failures(vec![crate::manager::ProgramsMayRemain {
+            id: "bash_2".to_owned(),
+            pid: Some(4242),
+            command: "sleep 300".to_owned(),
+            reason: "listing the running programs failed".to_owned(),
+        }]);
+        assert_eq!(
+            failures,
+            [
+                "bash_2: Programs it started may still be running: its shell (process id 4242) was ended, but senpi could not look for the programs that shell started, or could not end them (listing the running programs failed). The command was: sleep 300"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn session_stop_reports_a_stopped_background_shell_without_a_doubt_as_clean()
+    -> Result<(), ToolError> {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut api = ExtensionApi::new(
+            LoadedExtension::new("terminal", tmp.path().to_path_buf(), SourceInfo::default()),
+            ExtensionSessionProfile::default(),
+            EventBus::default(),
+            ExtensionRuntime::default(),
+        );
+        TerminalExtension.register(&mut api);
+        (api.registered.tools[0].definition.execute)(maho_tools::definition::ToolCall {
+            id: "bg",
+            params: json!({"command":"read value","run_in_background":true}),
+            signal: Default::default(),
+            on_update: None,
+            context: None,
+        })
+        .await?;
+        let context = super::persistence_tests::context(
+            tmp.path(),
+            Arc::new(super::persistence_tests::RecordingUi::default()),
+            None,
+        );
+        let result = api.registered.handlers[&EventKind::SessionStop][0](
+            &mut ExtensionEvent::SessionStop(SessionStopEvent {
+                source: "user".into(),
+                signal: None,
+            }),
+            &context,
+        )
+        .await
+        .map_err(|error| ToolError::Message(error.to_string()))?;
+        match result {
+            EventResult::SessionStop(answer) => {
+                assert!(
+                    answer
+                        .stopped
+                        .iter()
+                        .any(|item| item.contains("background shell")),
+                    "the stopped shell is reported: {answer:?}"
+                );
+                assert!(answer.failed.is_empty(), "no doubt is reported: {answer:?}");
             }
             _ => panic!("expected SessionStop answer"),
         }

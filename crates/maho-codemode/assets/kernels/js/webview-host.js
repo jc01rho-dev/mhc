@@ -1,7 +1,8 @@
 // The main-thread Bun.WebView service for one eval kernel, run by the bun relay process that hosts the kernel's
 // worker thread (see src/kernels/js/worker_host.rs). Port of senpi packages/senpi-codemode/src/kernels/js/webview-host.ts
 // (KernelWebViewClients) and packages/coding-agent/src/core/webview/{webview-wire,webview-readiness,webview-client,
-// webview-service,native-webview,bun-chrome}.ts. The kernel worker's end is worker-webview.js / worker-webview-client.js;
+// webview-service,native-webview,bun-chrome,windows-chrome-tree}.ts and core/session-log.ts. The kernel worker's end is
+// worker-webview.js / worker-webview-client.js;
 // keep the message shapes in sync with them.
 //
 // mhc runs every kernel in its own bun process, so that process's main thread plays the part of the senpi host main
@@ -10,7 +11,8 @@
 
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { appendFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { isMainThread, MessageChannel } from "node:worker_threads";
 
 // ---- webview-wire.ts ----
@@ -144,6 +146,260 @@ const BUN_CHROME_FLAGS = "--remote-debugging-pipe --headless --no-first-run --no
 const BROWSER_IMAGE = /chrom|msedge|brave/iu;
 const EXIT_DEADLINE_MS = 5_000;
 const EXIT_POLL_MS = 25;
+const TOOL_MAX_BUFFER = 16 * 1024 * 1024;
+// The first PowerShell start on a machine took over 8 s (senpi#9474).
+const WINDOWS_LISTING_MS = 15_000;
+const WINDOWS_TOOL_MS = 5_000;
+// Images whose loss takes the machine (or the CI runner) down with it; Chrome never runs as one of them.
+const PROTECTED_IMAGES = new Set([
+	"system",
+	"smss.exe",
+	"csrss.exe",
+	"wininit.exe",
+	"winlogon.exe",
+	"services.exe",
+	"lsass.exe",
+	"lsaiso.exe",
+	"svchost.exe",
+]);
+// The variables that move the agent folder, in the order maho-core reads them, then the unbranded one.
+const AGENT_DIR_VARIABLES = [
+	"MAHO_CODING_AGENT_DIR",
+	"SENPI_CODING_AGENT_DIR",
+	"PI_CODING_AGENT_DIR",
+	"OMO_CODING_AGENT_DIR",
+	"CODING_AGENT_DIR",
+];
+
+/**
+ * `getAgentDir` for the layout the relay runs in: the first configured agent folder, else `~/.omo/agent`
+ * (or the relocated home's `agent` folder), matching maho-core's resolve_agent_dir for the standalone build.
+ */
+function agentDirFromEnvironment(env = process.env) {
+	let configured;
+	for (const name of AGENT_DIR_VARIABLES) {
+		if (Object.hasOwn(env, name) && typeof env[name] === "string" && env[name].length > 0) {
+			configured = env[name];
+			break;
+		}
+	}
+	const home = env.HOME || env.USERPROFILE;
+	if (typeof configured === "string" && configured.length > 0) {
+		if (configured === "~" || configured.startsWith("~/") || configured.startsWith("~\\")) {
+			return home ? join(home, configured.slice(2)) : undefined;
+		}
+		return configured;
+	}
+	const relocated = env.MAHO_HOME || env.OMO_HOME;
+	if (relocated) return join(relocated, "agent");
+	return home ? join(home, ".omo", "agent") : undefined;
+}
+
+/** Appends a `warn` line to `<agentDir>/logs/session.log` (senpi core/session-log.ts, the one line this host writes). */
+function logSessionWarning(event, data) {
+	const agentDir = agentDirFromEnvironment();
+	if (!agentDir) return;
+	const line = JSON.stringify({ ts: new Date().toISOString(), level: "warn", event, ...data });
+	try {
+		const file = join(agentDir, "logs", "session.log");
+		mkdirSync(dirname(file), { recursive: true });
+		appendFileSync(file, `${line}\n`);
+	} catch {
+		// A session log that cannot be written must not hide the error the caller is reporting.
+	}
+}
+
+// ---- windows-chrome-tree.ts ----
+
+/** A Windows program by its full path, because PATH may lack its directory (senpi#9446); its bare name when that file does not exist. */
+function windowsSystemTool(name) {
+	const directory = name === "powershell.exe" ? join("System32", "WindowsPowerShell", "v1.0") : "System32";
+	for (const root of [process.env.SystemRoot, process.env.SYSTEMROOT, process.env.windir]) {
+		if (root && existsSync(join(root, directory, name))) return join(root, directory, name);
+	}
+	return name;
+}
+
+/** What a Windows program printed; rejects with its time limit, exit code or start error, never with an empty answer. */
+function runWindowsTool(name, args, timeoutMs) {
+	return new Promise((resolve, reject) => {
+		const options = { timeout: timeoutMs, maxBuffer: TOOL_MAX_BUFFER, windowsHide: true };
+		execFile(windowsSystemTool(name), [...args], options, (error, stdout, stderr) => {
+			if (!error) resolve(String(stdout ?? ""));
+			else if (error.killed) reject(new Error(`${name} was stopped at its ${timeoutMs} ms limit`));
+			// execFile's own message for an exit code repeats the whole command.
+			else if (typeof error.code !== "number") reject(new Error(`${name} could not run: ${error.code ?? error.message}`));
+			else {
+				const detail = String(stderr ?? "").trim().split(/\r?\n/u)[0].slice(0, 200);
+				reject(new Error(`${name} exited with code ${error.code}${detail && `: ${detail}`}`));
+			}
+		});
+	});
+}
+
+// [wmisearcher], not Get-CimInstance: that cmdlet's module took 22 to 37 s to load on Windows arm64 (senpi#9446).
+// CreationDate is local time plus its UTC offset in minutes; ManagementDateTimeConverter was off by the time zone.
+const CHROME_PROCESS_COLUMNS = "ProcessId, ParentProcessId, CreationDate, Name, CommandLine";
+const CHROME_PRINT_ROW = `$flag = if ($_['CommandLine'] -like '*--remote-debugging-pipe*') { 1 } else { 0 }
+"{0} {1} {2} {3} {4}" -f $_['ProcessId'], $_['ParentProcessId'], $created, $flag, $_['Name']`;
+
+function windowsProcessQueryArgs(columns, printRow) {
+	const script = `([wmisearcher]'SELECT ${columns} FROM Win32_Process').Get() |
+Where-Object { $_['ProcessId'] -ne $PID } | ForEach-Object {
+$created = if ($d = $_['CreationDate']) { [DateTime]::SpecifyKind([DateTime]::ParseExact($d.Substring(0, 21), 'yyyyMMddHHmmss.ffffff', [Globalization.CultureInfo]::InvariantCulture).AddMinutes(-[int]$d.Substring(21)), 'Utc').ToFileTimeUtc() } else { 0 }
+${printRow} }`;
+	return ["-NoProfile", "-NonInteractive", "-Command", script];
+}
+
+/** Every process on this Windows host; rejects with the reason when there is no list, so it is never taken for "none". */
+async function listWindowsProcesses(timeoutMs) {
+	const rows = parseWindowsProcessRows(
+		await runWindowsTool("powershell.exe", windowsProcessQueryArgs(CHROME_PROCESS_COLUMNS, CHROME_PRINT_ROW), timeoutMs),
+	);
+	if (rows.length === 0) throw new Error("powershell.exe listed no process");
+	return rows;
+}
+
+/**
+ * One `pid parentPid createdFileTime flag name<TAB>commandLine` line per process. The image name comes after the
+ * numbers because it can contain spaces, and the command line (printed only for a flagged process) after a tab. A
+ * process without a readable creation time prints 0, so it never counts as the child of a process that has one.
+ */
+export function parseWindowsProcessRows(stdout) {
+	const rows = [];
+	for (const line of stdout.split(/\r?\n/u)) {
+		const tab = line.indexOf("\t");
+		const fields = tab < 0 ? line : line.slice(0, tab);
+		const [pidText, parentText, createdText, flagText, ...nameParts] = fields.trim().split(/\s+/u);
+		const pid = Number(pidText);
+		const parentPid = Number(parentText);
+		if (!Number.isInteger(pid) || pid <= 0 || !Number.isInteger(parentPid) || !/^\d+$/u.test(createdText ?? "")) continue;
+		rows.push({
+			pid,
+			parentPid,
+			createdAt: BigInt(createdText ?? "0"),
+			bunChromeFlag: flagText === "1",
+			name: nameParts.join(" "),
+		});
+	}
+	return rows;
+}
+
+/**
+ * Bun's Chrome browsers (direct children of `ownerPid` with a browser image and the flag, started after it) and
+ * every process that genuinely descends from them. A process only counts as a child when it started after the parent
+ * it names, because Windows never rewrites ParentProcessId and reuses pids quickly (senpi#2353).
+ */
+export function bunChromeTree(rows, ownerPid) {
+	const byPid = new Map(rows.map((row) => [row.pid, row]));
+	const startedAfter = (child, parentPid) => {
+		const parent = byPid.get(parentPid);
+		return parent !== undefined && parent.createdAt > 0n && child.createdAt >= parent.createdAt;
+	};
+	const tree = new Set();
+	for (const row of rows) {
+		if (row.parentPid === ownerPid && row.bunChromeFlag && BROWSER_IMAGE.test(row.name) && startedAfter(row, ownerPid)) tree.add(row.pid);
+	}
+	let grew = true;
+	while (grew) {
+		grew = false;
+		for (const row of rows) {
+			if (tree.has(row.pid) || !tree.has(row.parentPid) || !startedAfter(row, row.parentPid)) continue;
+			tree.add(row.pid);
+			grew = true;
+		}
+	}
+	return [...tree];
+}
+
+/**
+ * The tree to end. If the walk adopted anything that must never be killed - a protected OS image, or an ancestor
+ * of this very process (killing one would end the caller) - the walk is not trusted: nothing is killed and every
+ * such process is reported.
+ */
+export function bunChromeKillPlan(rows, ownerPid) {
+	const byPid = new Map(rows.map((row) => [row.pid, row]));
+	const ancestors = new Set();
+	for (let current = byPid.get(ownerPid); current !== undefined && !ancestors.has(current.parentPid); ) {
+		const parent = byPid.get(current.parentPid);
+		if (parent === undefined || parent.createdAt > current.createdAt) break;
+		ancestors.add(parent.pid);
+		current = parent;
+	}
+	const kill = [];
+	const skipped = [];
+	for (const pid of bunChromeTree(rows, ownerPid)) {
+		const name = byPid.get(pid)?.name ?? "";
+		if (PROTECTED_IMAGES.has(name.toLowerCase())) skipped.push({ pid, name, reason: "protected_image" });
+		else if (ancestors.has(pid) || pid === ownerPid) skipped.push({ pid, name, reason: "ancestor_of_this_process" });
+		else kill.push(pid);
+	}
+	return skipped.length > 0 ? { kill: [], skipped } : { kill, skipped };
+}
+
+async function windowsBunChromeKillPlan() {
+	return bunChromeKillPlan(await listWindowsProcesses(WINDOWS_LISTING_MS), process.pid);
+}
+
+// A refused kill is written to the CI readiness log, so a wrong adoption shows up as a line instead of a dead runner.
+function logSkippedKills(plan) {
+	if (plan.skipped.length === 0) return;
+	const log = process.env.SENPI_WEBVIEW_READINESS_LOG;
+	if (log === undefined || log.length === 0) return;
+	try {
+		mkdirSync(dirname(log), { recursive: true });
+		for (const skip of plan.skipped) {
+			appendFileSync(log, `${new Date().toISOString()} pid=${process.pid} chrome-retire skipped ${skip.name} (${skip.pid}): ${skip.reason}\n`);
+		}
+	} catch {
+		// A readiness log that cannot be written must not break the retirement.
+	}
+}
+
+async function windowsListedPids() {
+	const stdout = await runWindowsTool("tasklist.exe", ["/FO", "CSV", "/NH"], WINDOWS_TOOL_MS);
+	const pids = new Set(positivePids(stdout.split(/\r?\n/u).map((line) => line.split('","')[1] ?? "")));
+	if (pids.size === 0) throw new Error("tasklist.exe listed no process");
+	return pids;
+}
+
+/**
+ * Windows reports a terminated process as gone to `process.kill(pid, 0)` while the process object still exists
+ * (Bun holds its child's handle until it reaps it), so the wait is on the process list. Resolves whether every pid
+ * left the list before the bound; rejects when the list cannot be read (senpi#9446).
+ */
+async function waitForWindowsRemoval(pids) {
+	const deadline = Date.now() + EXIT_DEADLINE_MS;
+	for (;;) {
+		const listed = await windowsListedPids();
+		const gone = !pids.some((pid) => listed.has(pid));
+		if (gone || Date.now() >= deadline) return gone;
+		await new Promise((resolve) => setTimeout(resolve, EXIT_POLL_MS));
+	}
+}
+
+// Windows has no WebKit backend, so `closeAll()` can only end Chrome, but it returns while the browser and its
+// helpers still run, and a Chrome launched meanwhile finds the profile locked ("Chrome process closed the pipe").
+// So the tree is listed first, ended as a whole, and awaited. Resolves true once it is gone; a plan that refused to
+// kill (it adopted a protected process) never counts as gone. Rejects when Windows could not be asked.
+async function killWindowsBunChromeTree(closeAll) {
+	const plan = await windowsBunChromeKillPlan();
+	closeAll();
+	logSkippedKills(plan);
+	if (plan.kill.length === 0) return plan.skipped.length === 0;
+	const running = plan.kill.filter(alive);
+	let refusal;
+	if (running.length > 0) {
+		const args = ["/F", ...running.flatMap((pid) => ["/PID", String(pid)])];
+		// It also fails when one of them ended meanwhile, so the list below decides.
+		await runWindowsTool("taskkill.exe", args, WINDOWS_TOOL_MS).catch((error) => {
+			refusal = error;
+		});
+	}
+	const gone = await waitForWindowsRemoval(plan.kill);
+	if (!gone && refusal !== undefined) throw refusal;
+	return gone && plan.skipped.length === 0;
+}
 
 function run(file, args) {
 	return new Promise((resolve) => {
@@ -206,14 +462,32 @@ export async function settleDeadBunChrome() {
  * Ends the Chrome Bun spawned once no proxied view needs it; the next Chrome-backed view respawns it.
  * `WebView.closeAll()` would do this, but on macOS it also kills the shared WebKit host that native
  * worker views (the macOS default backend) run on, so there only Bun's own Chrome child is killed.
- * Resolves once those processes are gone (bounded), so a released kernel leaves no Chrome behind.
+ * On Windows the whole tree is listed, killed and its removal awaited. Resolves once those processes
+ * are gone (bounded), so a released kernel leaves no Chrome behind. When Windows cannot be asked which
+ * processes those are, Chrome is closed without a check and the reason goes to the session log
+ * (senpi#9446). It is not thrown: a view that failed to launch is retired before its own error is
+ * thrown on, and a rejection here would take that error's place.
  */
 export async function retireBunChrome(webViewClass) {
-	// Port gap: upstream lists the Windows process table (windows-chrome-tree.ts), kills Bun's whole Chrome tree with
-	// taskkill and waits for its removal; this port only calls closeAll() there. The relay process that owns this
-	// Chrome is itself retired by the Rust host's process-tree termination.
 	if (process.platform === "win32") {
-		webViewClass.closeAll();
+		let closed = false;
+		const closeAll = () => {
+			if (closed) return;
+			closed = true;
+			try {
+				webViewClass.closeAll();
+			} catch {
+				// A close that failed must not take the error the caller is reporting.
+			}
+		};
+		try {
+			await killWindowsBunChromeTree(closeAll);
+		} catch (error) {
+			closeAll();
+			logSessionWarning("webview_chrome_retire_failed", {
+				reason: error instanceof Error ? error.message : String(error),
+			});
+		}
 		return;
 	}
 	const pids = await bunChromePids();

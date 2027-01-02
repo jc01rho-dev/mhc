@@ -795,6 +795,57 @@ mod tests {
             }]
         ));
     }
+    /// senpi 4577-gateway-upstream-hold.test.ts: the walk skips a rung on the held upstream, picks the gateway's
+    /// other upstream, and a response from the held upstream releases its hold while another upstream's does not.
+    #[tokio::test]
+    async fn a_held_upstream_is_skipped_by_the_walk_and_a_served_response_releases_it() {
+        let mut opus = maho_ai::providers::all::get_builtin_models("openai").remove(0);
+        opus.provider = "gw".into();
+        opus.id = "anthropic/claude-opus-5-5".into();
+        let mut sonnet = opus.clone();
+        sonnet.id = "anthropic/claude-sonnet-5".into();
+        let mut sol = opus.clone();
+        sol.id = "gpt-6.1-sol".into();
+        let deps = Deps {
+            models: vec![opus.clone(), sonnet.clone(), sol.clone()],
+            current: (opus.clone(), Some(ModelThinkingLevel::Off)),
+            chains: FallbackChains::from([(
+                "gw/anthropic/claude-opus-5-5".into(),
+                vec![
+                    "gw/anthropic/claude-sonnet-5".into(),
+                    "gw/gpt-6.1-sol".into(),
+                ],
+            )]),
+            events: Vec::new(),
+            revert_policy: FallbackRevertPolicy::Turn,
+            model_config_fallback: false,
+            retry_reasons: None,
+            logs: Vec::new(),
+            pause_switch: None,
+            unauthenticated: Vec::new(),
+        };
+        let mut controller = RetryFallbackController::new(
+            deps,
+            SelectorCooldowns::new(|| 0.0, || 0.0).expect("cooldowns"),
+        );
+        let billing = "400 Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits.";
+        let failure = SelectorFailure {
+            retry_after_ms: None,
+            error_message: Some(billing),
+        };
+        controller.note_unusable(&opus, failure);
+        assert!(
+            controller
+                .try_fallback(FallbackReason::Billing, failure)
+                .await
+                .expect("switch")
+        );
+        assert_eq!(controller.deps.current.0.id, "gpt-6.1-sol");
+        controller.note_served(&sol);
+        assert!(controller.is_spent(&opus));
+        controller.note_served(&opus);
+        assert!(!controller.is_spent(&opus));
+    }
 }
 #[derive(Debug, Clone)]
 pub enum FallbackEvent {
@@ -1031,6 +1082,14 @@ impl<D: RetryFallbackDeps> RetryFallbackController<D> {
                 .is_some()
             {
                 self.skip(raw, "execution-gate");
+                continue;
+            }
+            // The gateway upstream serving the entry is held (senpi#4577).
+            if self
+                .unusable()
+                .is_upstream_held(&selector.provider, &selector.id)
+            {
+                self.skip(raw, "account-limit");
                 continue;
             }
             if refused_provider == Some(selector.provider.as_str())
@@ -1452,6 +1511,10 @@ impl<D: RetryFallbackDeps> RetryFallbackController<D> {
     /// senpi `isSpent`: whether `model`'s account, or the upstream serving it, is held (senpi#4577).
     pub fn is_spent(&mut self, model: &Model) -> bool {
         self.unusable().is_spent(model)
+    }
+    /// senpi `spentError`: the failure text of the account or upstream hold that rules `model` out.
+    pub fn spent_error(&mut self, model: &Model) -> Option<String> {
+        self.unusable().spent_error(model)
     }
     /// The spent accounts as of now, for readers that cannot await this controller.
     pub fn spent_accounts(&mut self) -> super::unusable::SpentAccounts {

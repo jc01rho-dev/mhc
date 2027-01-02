@@ -122,6 +122,18 @@ pub fn liveness_content(details: &Value) -> String {
         details["lastKnownState"].as_str().unwrap_or_default()
     )
 }
+/// Wake entries carry the notices either as a list or wrapped under the producer's details (omo 21fd42d88).
+fn wake_detail_entries(details: Option<&Value>) -> Vec<&Value> {
+    match details {
+        Some(Value::Array(entries)) => entries.iter().collect(),
+        Some(Value::Object(record)) => record
+            .get("producerDetails")
+            .and_then(Value::as_array)
+            .map(|entries| entries.iter().collect())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
 fn message_keys(message: &Value) -> Vec<String> {
     let read = |details: &Value| {
         details
@@ -137,11 +149,12 @@ fn message_keys(message: &Value) -> Vec<String> {
     if message.get("customType").and_then(Value::as_str) != Some("omo-senpi:wake") {
         return Vec::new();
     }
-    message
-        .get("details")
-        .and_then(Value::as_array)
+    let entries = wake_detail_entries(message.get("details"));
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    entries
         .into_iter()
-        .flatten()
         .filter(|entry| {
             entry.get("customType").and_then(Value::as_str)
                 == Some(TEAM_MEMBER_LIVENESS_MESSAGE_TYPE)
@@ -199,10 +212,14 @@ impl TeamMemberLivenessNotifier {
         let failed_key = key.clone();
         let failed_record = record.clone();
         let callbacks = senpi_task::completion::DeliveryCallbacks::new(move |result| {
-            if let Err(error) = result
-                && let Some(notifier) = weak.upgrade()
-            {
-                notifier.fail_delivery(&failed_key, &failed_record, error.message);
+            let Some(notifier) = weak.upgrade() else {
+                return;
+            };
+            match result {
+                Ok(()) => notifier.acknowledge(&failed_key),
+                Err(error) => {
+                    notifier.fail_delivery(&failed_key, &failed_record, error.message);
+                }
             }
         });
         if let Err(error) = (self.deps.deliver)(
@@ -217,6 +234,30 @@ impl TeamMemberLivenessNotifier {
         ) {
             callbacks.failed(senpi_task::host::HostError { message: error });
         }
+    }
+    /// A flushed delivery confirms the notice persisted (omo 21fd42d88): record its epoch now
+    /// instead of waiting for the next session-file marker check. A delivery that came back after a
+    /// rejected one is not marked: that rejection left persistence unconfirmed, and the key stays
+    /// accounted so the notice is not queued again.
+    pub fn acknowledge(self: &Arc<Self>, key: &str) {
+        let (record, retried) = {
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(record) = state.pending.get(key).cloned() else {
+                return;
+            };
+            (record, state.retries.contains_key(key))
+        };
+        if retried {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.pending.remove(key);
+            state.retries.remove(key);
+            return;
+        }
+        (self.deps.mark_delivered)(&record);
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.pending.remove(key);
+        state.delivered.remove(key);
+        state.retries.remove(key);
     }
     pub fn fail_delivery(self: &Arc<Self>, key: &str, record: &TaskRecord, error: String) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);

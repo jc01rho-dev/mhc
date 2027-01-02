@@ -95,6 +95,7 @@ impl Rig {
             command,
             cwd: self.cwd.clone(),
             env: HashMap::new(),
+            non_utf8_env: Vec::new(),
             shell_path: Some("/bin/bash".into()),
             timeout_seconds: self.timeout_seconds,
             redact_secrets_in_output: false,

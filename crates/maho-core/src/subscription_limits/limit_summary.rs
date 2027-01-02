@@ -109,6 +109,7 @@ mod tests {
             account: "work".to_owned(),
             windows,
             reported_at: iso(reported_at),
+            window_reported_at: None,
             plan: None,
             codex_plan_allowed: false,
             error: error.map(str::to_owned),

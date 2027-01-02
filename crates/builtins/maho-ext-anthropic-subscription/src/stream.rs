@@ -383,6 +383,12 @@ pub fn stream_anthropic_subscription(
         let mut cold_seed_attempt = false;
         let mut cold_seed_estimate = None;
         let mut native_compaction_stopped = false;
+        // sensi#8628: a one-shot request the API refuses for its cache breakpoints is sent once more without
+        // senpi's breakpoint.
+        let mut one_shot_breakpoint_enabled = true;
+        // Whether the last attempt really sent senpi's one-shot cache breakpoint: only such a request can be
+        // retried for refusing it.
+        let mut one_shot_breakpoint_sent = false;
         let senpi_owns_compaction =
             crate::settings::resolve_compaction_owner(&deps.settings) == "senpi";
         let context_window =
@@ -515,7 +521,7 @@ pub fn stream_anthropic_subscription(
                 // senpi checks `compact_boundary` in the loop both lanes share; the resident turn delivers through a
                 // callback, so the boundary is recorded here and the turn is stopped once the registry returns it.
                 let mut native_compaction = false;
-                let result = registry.turn(crate::session_stream::ResidentInput { session, account: &account, model: &model.id, context: &context_json, options: &configuration, executable: &deps.executable, environment: &environment, auth_lane: lane_name, custom: &resolved.to_sdk, tool_note: tool_note.as_deref(), now: (deps.now)() as u64, transcript_available: true, signal: signal.as_ref(), credential_digest: credential_digest.as_deref(), context_window, seed_model: Some(&model), cold_seed_replay: if ephemeral_session { Some("flat") } else { Some(crate::settings::resolve_cold_seed_replay(&deps.settings)) }, verify_initialization }, |message| {
+                let result = registry.turn(crate::session_stream::ResidentInput { session, account: &account, model: &model.id, context: &context_json, options: &configuration, executable: &deps.executable, environment: &environment, auth_lane: lane_name, custom: &resolved.to_sdk, tool_note: tool_note.as_deref(), now: (deps.now)() as u64, transcript_available: true, signal: signal.as_ref(), credential_digest: credential_digest.as_deref(), context_window, seed_model: Some(&model), cold_seed_replay: if ephemeral_session { Some("flat") } else { Some(crate::settings::resolve_cold_seed_replay(&deps.settings)) }, reseed: None, verify_initialization }, |message| {
                     crate::auth_attempt::record_limit_windows(&message, &account);
                     if native_compaction { return; }
                     if senpi_owns_compaction && message["type"] == "system" && message["subtype"] == "compact_boundary" { native_compaction = true; return; }
@@ -613,7 +619,9 @@ pub fn stream_anthropic_subscription(
             }
             query = Some(handle);
             let messages = context_json["messages"].as_array().ok_or_else(|| anyhow::anyhow!("Context messages are not an array"))?;
-            let blocks = crate::prompt_bridge::build_prompt_blocks_with(messages, &resolved.to_sdk, tool_note.as_deref(), one_shot_cache_ttl, Some(&model));
+            let breakpoint_ttl = if one_shot_breakpoint_enabled { one_shot_cache_ttl } else { None };
+            one_shot_breakpoint_sent = breakpoint_ttl.is_some();
+            let blocks = crate::prompt_bridge::build_prompt_blocks_with(messages, &resolved.to_sdk, tool_note.as_deref(), breakpoint_ttl, Some(&model));
             let blocks = crate::prompt_directive_dedupe::dedupe_registered_directive_blocks(&blocks).blocks;
             let handle = query.as_mut().expect("query started");
             handle.send(crate::prompt_bridge::prompt_message(blocks)).await?;
@@ -674,6 +682,22 @@ pub fn stream_anthropic_subscription(
                 break Err(error);
             }
             let original = json!({"message":error.to_string()});
+            // senpi#8628: a request refused for its cache breakpoints before any visible output is sent once
+            // more without senpi's breakpoint.
+            if !visible
+                && one_shot_breakpoint_sent
+                && crate::cold_seed_frames::is_cache_breakpoint_rejection(&error.to_string())
+            {
+                one_shot_breakpoint_enabled = false;
+                mapper.output.diagnostics.get_or_insert_with(Vec::new).push(
+                    maho_ai::utils::diagnostics::create_assistant_message_diagnostic(
+                        "claude_sdk_oauth_cache_breakpoint_rejected",
+                        &maho_ai::utils::diagnostics::Thrown::Value(json!(error.to_string())),
+                        None,
+                    ),
+                );
+                continue;
+            }
             let classification = crate::long_context_retry::classify_for_request(
                 &original,
                 asked_legacy_long_context,

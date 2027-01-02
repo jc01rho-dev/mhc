@@ -968,6 +968,38 @@ async fn linked_config_file_chain_survives_target_deletion_and_recreation() {
     engine.close_async().await.unwrap();
 }
 
+/// senpi 01eec8c064: a root file link whose target is deleted keeps its target folder watched, so
+/// the target being recreated is reported again.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn root_file_link_survives_target_deletion_and_recreation() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let real = outside.path().join("settings.json");
+    fs::write(&real, "one").unwrap();
+    let link = root.path().join("settings.json");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let target = WatchTarget {
+        id: "json".into(),
+        kind: WatchKind::Dir,
+        path: link.clone(),
+        allow_list: None,
+        filter: None,
+        directory_filter: None,
+    };
+    let mut engine = NativeWatchEngine::with_debounce(
+        vec![target],
+        Arc::new(|error| panic!("{error}")),
+        Duration::ZERO,
+    )
+    .unwrap();
+    fs::remove_file(&real).unwrap();
+    wait_for(&mut engine, &link).await;
+    fs::write(&real, "two").unwrap();
+    wait_for(&mut engine, &link).await;
+    engine.close_async().await.unwrap();
+}
+
 /// senpi 01eec8c064: a root that is itself a file link is followed and watched.
 #[cfg(target_os = "linux")]
 #[tokio::test]
@@ -995,6 +1027,74 @@ async fn root_file_link_is_followed_and_watched() {
     fs::write(&real, "two").unwrap();
     wait_for(&mut engine, &link).await;
     engine.close_async().await.unwrap();
+}
+
+/// On macOS and Windows a target missing at start is waited for by the stat poller; once the
+/// directory appears, the subscription must move to a native OS watch instead of polling forever.
+#[test]
+fn missing_target_created_later_is_promoted_to_a_native_watch_on_macos_and_windows() {
+    use maho_ext_config_reload::watch_event_source::FsWatchEventSource;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+    for platform in ["darwin", "win32"] {
+        let root = tempfile::tempdir().unwrap();
+        let target_path = root.path().join("skills");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&errors);
+        let source = FsWatchEventSource::with_platform_factory(
+            platform,
+            Arc::new(move |path, _, _| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                if !path.exists() {
+                    return Err(notify::Error::new(notify::ErrorKind::PathNotFound));
+                }
+                Ok(Box::new(()))
+            }),
+        );
+        let target = WatchTarget {
+            id: "skills".into(),
+            kind: WatchKind::DirRecursive,
+            path: target_path.clone(),
+            allow_list: None,
+            filter: None,
+            directory_filter: None,
+        };
+        let mut engine = NativeWatchEngine::with_source(
+            vec![target],
+            Arc::new(move |error| {
+                recorded.lock().expect("errors").push(error);
+            }),
+            Duration::ZERO,
+            source,
+        )
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "{platform}");
+        let staging = root.path().join("skills-staging");
+        fs::create_dir_all(&staging).unwrap();
+        let file = target_path.join("one.md");
+        fs::write(staging.join("one.md"), "first").unwrap();
+        fs::rename(&staging, &target_path).unwrap();
+        let change = engine.next_change(Duration::from_secs(15)).unwrap();
+        assert_eq!(change.created, [file], "{platform}");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "{platform}: a directory created after start must move to a native watch"
+        );
+        assert!(
+            errors
+                .lock()
+                .expect("errors")
+                .iter()
+                .all(|error| error.code.as_deref() == Some("ENOENT")),
+            "{platform}: only the initial missing path may be reported"
+        );
+        engine.close().unwrap();
+    }
 }
 
 /// senpi 01eec8c064: a subscriber that did not ask for the stat check does not get it.

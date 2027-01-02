@@ -297,6 +297,7 @@ fn run(mut argv: Vec<String>) -> Result<i32, String> {
         &startup_env,
         &maho_cli::cli::setup::startup_process_env(&argv, &startup_env),
     );
+    maho_process_env::remove([maho_core::brand::BRAND_ENV_VAR]);
     // The Python bytecode prefix this process chose (when the user set neither variable) is the
     // process's own cache: it is pruned once, after the first paint (#11389).
     maho_cli::cli::pycache_prune::record_owned_prefix(&startup_env);
@@ -335,11 +336,9 @@ fn run(mut argv: Vec<String>) -> Result<i32, String> {
         std::env::var_os(maho_cli::internal_process::INTERNAL_PROCESS_ENV).is_some();
     let version_only =
         !internal_role && argv.len() == 1 && matches!(argv[0].as_str(), "--version" | "-v");
-    let _installation_lease = if version_only {
-        None
-    } else {
-        maho_cli::native_update::install::session_lease()?
-    };
+    if !version_only {
+        maho_cli::native_update::install::hold_session_lease()?;
+    }
     // senpi bun/runtime-modules.ts `registerBunRuntimeModules`: the standalone binary registers its
     // statically embedded OAuth flows once per process before any login/auth resolution.
     maho_ai::bun_oauth::register_bun_oauth_flows();

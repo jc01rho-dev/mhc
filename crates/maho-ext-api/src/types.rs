@@ -2253,7 +2253,9 @@ pub trait ExtensionContextActions: Send + Sync {
         None
     }
     fn get_prompt_cache_safe_wait_seconds(&self) -> Option<f64>;
-    fn get_prompt_cache_goal_backstop_max_seconds(&self) -> f64;
+    /// Goal monitor continuation backstop the user configured for prompt-cache waits; `None` when
+    /// unset, so the goal picks its own period and may let a quiet wait grow (senpi dbe3480ea).
+    fn get_prompt_cache_goal_backstop_max_seconds(&self) -> Option<f64>;
     fn get_prompt_cache_keep_alive_settings(&self) -> PromptCacheKeepAliveSettings;
     /// senpi `onUserActivity`: subscribe to host-authenticated activity; extensions cannot publish
     /// it. `None` when the host cannot report activity.
@@ -3335,7 +3337,9 @@ impl ExtensionContext {
     pub fn get_prompt_cache_safe_wait_seconds(&self) -> Result<Option<f64>, ExtensionFailure> {
         Ok(self.actions()?.get_prompt_cache_safe_wait_seconds())
     }
-    pub fn get_prompt_cache_goal_backstop_max_seconds(&self) -> Result<f64, ExtensionFailure> {
+    pub fn get_prompt_cache_goal_backstop_max_seconds(
+        &self,
+    ) -> Result<Option<f64>, ExtensionFailure> {
         Ok(self.actions()?.get_prompt_cache_goal_backstop_max_seconds())
     }
     pub fn get_prompt_cache_keep_alive_settings(

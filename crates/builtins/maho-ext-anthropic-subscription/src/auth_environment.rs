@@ -80,26 +80,38 @@ pub fn strip_ambient_auth_environment(
         .collect()
 }
 
+/// The names the managed lanes strip from the host: every host login, API key, gateway and cloud switch,
+/// bare mode and the `SENPI_*` namespace. Matched case-insensitively because Windows environment names are.
+pub(crate) fn is_managed_auth_name(name: &str) -> bool {
+    is_claude_oauth_token_name(name)
+        || name
+            .get(..6)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("SENPI_"))
+        || [
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_CUSTOM_HEADERS",
+            "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_FOUNDRY",
+            "CLAUDE_CODE_USE_GATEWAY",
+            "CLAUDE_CODE_USE_VERTEX",
+            "CLAUDE_CODE_SIMPLE",
+        ]
+        .iter()
+        .any(|stripped| name.eq_ignore_ascii_case(stripped))
+}
+
 /// The managed lanes' child environment: the ambient strip, minus every host login and cloud switch as well.
 pub fn strip_managed_auth_environment(
     parent: &BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
-    let ambient = strip_ambient_auth_environment(parent);
-    without_bare_mode(
-        &ambient
-            .into_iter()
-            .filter(|(name, _)| {
-                !is_claude_oauth_token_name(name)
-                    && ![
-                        "CLAUDE_CODE_USE_BEDROCK",
-                        "CLAUDE_CODE_USE_FOUNDRY",
-                        "CLAUDE_CODE_USE_VERTEX",
-                    ]
-                    .iter()
-                    .any(|stripped| name.eq_ignore_ascii_case(stripped))
-            })
-            .collect(),
-    )
+    parent
+        .iter()
+        .filter(|(name, _)| !is_managed_auth_name(name))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect()
 }
 
 #[cfg(test)]

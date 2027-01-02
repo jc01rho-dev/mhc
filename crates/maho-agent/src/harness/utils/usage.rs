@@ -12,6 +12,7 @@ pub fn empty_usage() -> Usage {
         cache_write: 0,
         cache_write_1h: None,
         reasoning: None,
+        reasoning_summarized: None,
         total_tokens: 0,
         cost: UsageCost {
             input: 0.0,
@@ -40,6 +41,9 @@ pub fn add_usage(left: &Usage, right: &Usage) -> Usage {
             (None, None) => None,
             (left, right) => Some(left.unwrap_or(0) + right.unwrap_or(0)),
         },
+        reasoning_summarized: (left.reasoning_summarized == Some(true)
+            || right.reasoning_summarized == Some(true))
+        .then_some(true),
         total_tokens: left.total_tokens + right.total_tokens,
         cost: UsageCost {
             input: left.cost.input + right.cost.input,

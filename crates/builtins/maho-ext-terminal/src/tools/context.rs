@@ -15,6 +15,8 @@ pub struct TerminalExitView {
     /// Set when `interrupt { background: "stop" }` on this turn id stopped the session: its notice reaches the next
     /// turn and starts none (senpi `stoppedByInterrupt`).
     pub stopped_by_interrupt: Option<String>,
+    /// Set when a stop could not account for every program the session started (senpi#9454).
+    pub programs_warning: Option<String>,
 }
 impl TerminalExitView {
     pub fn new(exit_result: Option<PtyExit>, full_output: String) -> Self {
@@ -22,6 +24,7 @@ impl TerminalExitView {
             exit_result,
             full_output,
             stopped_by_interrupt: None,
+            programs_warning: None,
         }
     }
     pub fn full_output(&self) -> &str {
@@ -29,10 +32,22 @@ impl TerminalExitView {
     }
     /// Snapshot of a live runtime session (upstream passes the session itself, which satisfies the view).
     pub fn of_runtime(runtime: &crate::runtime_session::TerminalRuntimeSession) -> Self {
-        Self::new(
+        let mut view = Self::new(
             runtime.exit_result().ok().flatten(),
             runtime.full_output().unwrap_or_default(),
-        )
+        );
+        view.programs_warning = runtime.programs_may_remain().map(|reason| {
+            crate::tools::kill_bash::programs_may_remain_text(
+                &crate::manager::ProgramsMayRemain {
+                    id: String::new(),
+                    pid: runtime.pid(),
+                    command: runtime.command.clone(),
+                    reason,
+                },
+                "was ended",
+            )
+        });
+        view
     }
 }
 /// A PTY session's exit as the launch barrier watches it: unset while running.
@@ -72,6 +87,8 @@ pub trait TerminalLaunchBarrier: Send + Sync {
 pub struct TerminalChildLaunch {
     pub barrier: Arc<dyn TerminalLaunchBarrier>,
     pub env: BTreeMap<String, String>,
+    /// The variables whose value is not UTF-8.
+    pub non_utf8_env: Vec<(String, std::ffi::OsString)>,
     pub cwd: PathBuf,
 }
 /// Shared terminal configuration the tool context reads live: resolved settings and the shell launch policy.

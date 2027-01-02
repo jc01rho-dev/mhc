@@ -13,6 +13,14 @@ pub async fn run(mode: &str, env: &BTreeMap<String, String>) -> Result<i32, Stri
     {
         return Err("reflection sentinel is required".into());
     }
+    if let Some(commit_message) = env.get("COMMIT_MESSAGE_PATH") {
+        let dir = Path::new(commit_message).parent().unwrap_or(Path::new("."));
+        std::fs::write(
+            dir.join(crate::child_write_confinement::CHILD_CONFINEMENT_LOADED_FILENAME),
+            "",
+        )
+        .map_err(|error| error.to_string())?;
+    }
     match mode {
         "commit" => {
             std::fs::create_dir_all(Path::new(worktree).join("system"))

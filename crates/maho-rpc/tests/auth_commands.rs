@@ -155,7 +155,11 @@ async fn api_key_login_logout_and_unmatched_cancel_follow_rpc_contract() {
     )
     .await;
     assert_eq!(response["success"], true);
-    assert!(event_rx.try_recv().is_err());
+    let event = event_rx
+        .try_recv()
+        .expect("logout emits auth_accounts_changed");
+    assert_eq!(event["type"], "auth_accounts_changed");
+    assert_eq!(event["provider"], "faux");
     handler.dispose().await;
 }
 
@@ -1534,4 +1538,205 @@ async fn an_interrupt_stop_with_keep_queued_on_an_idle_session_keeps_nothing() {
         json!([]),
         "{response}"
     );
+}
+
+/// senpi#6511: a session whose runtime reads auth.json from `root` and whose catalog carries
+/// configured `p/sol` and `q/luna` providers that only become available with a stored credential.
+async fn make_session_with_auth_file(
+    root: &std::path::Path,
+) -> maho_core::agent_session::AgentSession {
+    let cwd = root.to_string_lossy().into_owned();
+    let manager = SessionManager::create(
+        &cwd,
+        Some(root.join("sessions").to_str().expect("directory")),
+        None,
+    );
+    let models_path = root.join("models.json");
+    std::fs::write(
+        &models_path,
+        r#"{"providers":{"p":{"api":"openai-completions","baseUrl":"http://localhost/v1","models":[{"id":"sol"}]},"q":{"api":"openai-completions","baseUrl":"http://localhost/v1","models":[{"id":"luna"}]}}}"#,
+    )
+    .expect("models.json");
+    let auth_path = root.join("auth.json");
+    std::fs::write(&auth_path, "{}").expect("auth.json");
+    let provider =
+        maho_ai::providers::faux::faux_provider(Default::default()).expect("valid faux provider");
+    let model = provider.get_model(Some("faux-1")).expect("model");
+    let runtime = ModelRuntime::create_sync(CreateModelRuntimeOptions {
+        models_path: Some(models_path),
+        auth_path: Some(auth_path),
+        providers: Some(vec![provider.provider]),
+        refresh_on_create: Some(false),
+        ..Default::default()
+    })
+    .expect("valid model runtime");
+    create_agent_session(CreateAgentSessionOptions {
+        cwd: Some(cwd.clone()),
+        agent_dir: Some(cwd),
+        model_runtime: Some(runtime),
+        model: Some(model),
+        session_manager: Some(manager),
+        settings_manager: Some(SettingsManager::from_storage(
+            Box::new(InMemorySettingsStorage::default()),
+            false,
+        )),
+        no_tools: Some(NoToolsMode::All),
+        auto_title_sessions: Some(false),
+        ..Default::default()
+    })
+    .await
+    .expect("session")
+    .session
+}
+
+/// senpi#6511: `set_model` acts on a sign-in another process saved, on both the direct route and
+/// the effect route.
+#[tokio::test]
+async fn rpc_set_model_takes_a_sign_in_another_process_saved() {
+    let temp = tempfile::tempdir().expect("root");
+    let session = make_session_with_auth_file(temp.path()).await;
+    let auth_path = temp.path().join("auth.json");
+    session
+        .model_runtime()
+        .get_available(None)
+        .await
+        .expect("first availability pass");
+    let handler =
+        RpcConnectionHandler::create(session.clone(), Arc::new(|_event: Value| {}), Vec::new())
+            .await;
+
+    // Before the other process saves the sign-in, p is not an available model.
+    let missing = send(
+        &handler,
+        json!({"id":"m1","type":"set_model","provider":"p","modelId":"sol"}),
+    )
+    .await;
+    assert_eq!(missing["success"], false, "{missing}");
+
+    std::fs::write(
+        &auth_path,
+        json!({"p":{"type":"api_key","key":"late-key"}}).to_string(),
+    )
+    .expect("save p");
+    let direct = send(
+        &handler,
+        json!({"id":"m2","type":"set_model","provider":"p","modelId":"sol"}),
+    )
+    .await;
+    assert_eq!(direct["success"], true, "{direct}");
+    assert_eq!(session.model().provider, "p");
+    assert_eq!(session.model().id, "sol");
+
+    // The effect route refreshes the same way.
+    std::fs::write(
+        &auth_path,
+        json!({"p":{"type":"api_key","key":"late-key"},"q":{"type":"api_key","key":"late-q"}})
+            .to_string(),
+    )
+    .expect("save q");
+    let effect = send(
+        &handler,
+        json!({"id":"m3","type":"set_model","provider":"q","modelId":"luna","effectId":"eff-1"}),
+    )
+    .await;
+    assert_eq!(effect["success"], true, "{effect}");
+    assert_eq!(session.model().provider, "q");
+    assert_eq!(session.model().id, "luna");
+    handler.dispose().await;
+}
+
+/// senpi#6511: `cycle_model` acts on a sign-in another process saved.
+#[tokio::test]
+async fn rpc_cycle_model_takes_a_sign_in_another_process_saved() {
+    let temp = tempfile::tempdir().expect("root");
+    let session = make_session_with_auth_file(temp.path()).await;
+    let auth_path = temp.path().join("auth.json");
+    let faux_model = session.model();
+    let signed_in = session
+        .model_runtime()
+        .get_model("p", "sol")
+        .expect("p/sol model");
+    session.set_favorite_models(vec![
+        maho_core::agent_session::SessionModelEntry {
+            model: faux_model,
+            thinking_level: None,
+            thinking_selection: None,
+            service_tier: None,
+        },
+        maho_core::agent_session::SessionModelEntry {
+            model: signed_in,
+            thinking_level: None,
+            thinking_selection: None,
+            service_tier: None,
+        },
+    ]);
+    session
+        .model_runtime()
+        .get_available(None)
+        .await
+        .expect("first availability pass");
+    assert!(
+        !session
+            .model_runtime()
+            .get_available_snapshot()
+            .iter()
+            .any(|model| model.provider == "p")
+    );
+
+    std::fs::write(
+        &auth_path,
+        json!({"p":{"type":"api_key","key":"late-key"}}).to_string(),
+    )
+    .expect("save");
+    let handler =
+        RpcConnectionHandler::create(session.clone(), Arc::new(|_event: Value| {}), Vec::new())
+            .await;
+    let response = send(
+        &handler,
+        json!({"id":"c","type":"cycle_model","direction":"forward"}),
+    )
+    .await;
+    assert_eq!(response["success"], true, "{response}");
+    assert_eq!(response["data"]["model"]["provider"], "p", "{response}");
+    assert_eq!(response["data"]["model"]["id"], "sol", "{response}");
+    assert!(
+        session
+            .model_runtime()
+            .get_available_snapshot()
+            .iter()
+            .any(|model| model.provider == "p" && model.id == "sol")
+    );
+    handler.dispose().await;
+}
+
+/// senpi#6511: `get_auth_providers` acts on a sign-in another process saved, even before the
+/// runtime has run its first availability pass.
+#[tokio::test]
+async fn rpc_get_auth_providers_takes_a_sign_in_another_process_saved() {
+    let temp = tempfile::tempdir().expect("root");
+    let session = make_session_with_auth_file(temp.path()).await;
+    let auth_path = temp.path().join("auth.json");
+    let handler =
+        RpcConnectionHandler::create(session.clone(), Arc::new(|_event: Value| {}), Vec::new())
+            .await;
+    let configured = |response: &Value| {
+        response["data"]["providers"]
+            .as_array()
+            .expect("providers")
+            .iter()
+            .any(|provider| provider["id"] == "p" && provider["status"]["configured"] == true)
+    };
+    let before = send(&handler, json!({"id":"p1","type":"get_auth_providers"})).await;
+    assert_eq!(before["success"], true, "{before}");
+    assert!(!configured(&before), "{before}");
+
+    std::fs::write(
+        &auth_path,
+        json!({"p":{"type":"api_key","key":"late-key"}}).to_string(),
+    )
+    .expect("save");
+    let after = send(&handler, json!({"id":"p2","type":"get_auth_providers"})).await;
+    assert_eq!(after["success"], true, "{after}");
+    assert!(configured(&after), "{after}");
+    handler.dispose().await;
 }

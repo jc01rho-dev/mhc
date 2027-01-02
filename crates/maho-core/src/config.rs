@@ -332,14 +332,25 @@ fn is_in_real_config_dir(path: &str, active_config_dir_name: &str) -> bool {
     real_home_dir().is_some_and(|home| is_in_config_dir_of(&home, path, active_config_dir_name))
 }
 
+/// Case folding for the guard's path comparison where the file system is case-insensitive: Windows, and macOS by
+/// default. Applied after canonicalization, so a path whose tail does not exist yet is still compared
+/// case-insensitively (senpi#8526). A false match on a case-sensitive macOS volume only blocks a test.
+fn fold_agent_dir_guard_case(path: &Path) -> PathBuf {
+    if cfg!(any(target_os = "windows", target_os = "macos")) {
+        PathBuf::from(path.to_string_lossy().to_lowercase())
+    } else {
+        path.to_path_buf()
+    }
+}
+
 fn is_in_config_dir_of(home: &Path, path: &str, active_config_dir_name: &str) -> bool {
-    let target = canonical_form(Path::new(path));
+    let target = fold_agent_dir_guard_case(&canonical_form(Path::new(path)));
     let mut brand_dirs = KNOWN_BRAND_CONFIG_DIRS.to_vec();
     if !brand_dirs.contains(&active_config_dir_name) {
         brand_dirs.push(active_config_dir_name);
     }
     brand_dirs.into_iter().any(|config_dir| {
-        let root = canonical_form(&home.join(config_dir));
+        let root = fold_agent_dir_guard_case(&canonical_form(&home.join(config_dir)));
         target == root || target.starts_with(&root)
     })
 }
@@ -1178,6 +1189,57 @@ mod tests {
             Some("   "),
         );
         assert!(ok.is_ok());
+    }
+
+    // senpi#8526: a case variant of the real config directory is the same directory where the file system folds
+    // case, so the guard refuses it even when the variant's tail does not exist and canonicalization keeps it as
+    // written.
+    #[test]
+    fn a_case_variant_of_the_config_dir_is_refused_where_the_file_system_folds_case() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).expect("home");
+        // Only the missing tail changes case: upper-casing the existing home too would miss the real prefix on
+        // a case-sensitive macOS volume, where canonicalization cannot resolve a wrong-case ancestor.
+        let variant = home.join(".SENPI").join("settings.json");
+        let folded = cfg!(any(target_os = "windows", target_os = "macos"));
+        assert_eq!(
+            is_in_config_dir_of(&home, &variant.to_string_lossy(), ".senpi"),
+            folded,
+            "a case variant is the same directory only where the file system folds case"
+        );
+        let exact = home.join(".senpi").join("settings.json");
+        assert!(is_in_config_dir_of(
+            &home,
+            &exact.to_string_lossy(),
+            ".senpi"
+        ));
+        let project = home.join("project").join("settings.json");
+        assert!(!is_in_config_dir_of(
+            &home,
+            &project.to_string_lossy(),
+            ".senpi"
+        ));
+    }
+
+    #[test]
+    fn the_agent_dir_guard_folds_case_where_the_file_system_does() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).expect("home");
+        let mut env = HashMap::new();
+        env.insert("SENPI_TEST_AGENT_DIR_GUARD".to_owned(), "1".to_owned());
+        let variant = home.join(".SENPI").join("agent");
+        let result = assert_agent_dir_allowed_in_tests_with_home(
+            &variant.to_string_lossy(),
+            ".senpi",
+            &env,
+            Some(&home.to_string_lossy()),
+        );
+        assert_eq!(
+            result.is_err(),
+            cfg!(any(target_os = "windows", target_os = "macos"))
+        );
     }
 
     #[test]

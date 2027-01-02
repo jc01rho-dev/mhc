@@ -451,6 +451,10 @@ struct AutocompleteRequest {
 struct InFlightAutocomplete {
     request: AutocompleteRequest,
     receiver: std::sync::mpsc::Receiver<Option<crate::autocomplete::AutocompleteSuggestions>>,
+    /// Partial lists the worker offered while the search goes on (senpi `onPartial`).
+    partials: std::sync::Arc<std::sync::Mutex<Vec<crate::autocomplete::AutocompleteSuggestions>>>,
+    /// senpi `partialDefault`: the row selected when a partial list was shown.
+    partial_default: Option<AutocompleteItem>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2984,19 +2988,39 @@ impl Editor {
             options,
         };
 
-        let answer = provider.borrow_mut().request_suggestions(
+        let partials = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        // An explicit Tab or accept can insert a match unseen, so it waits for every one.
+        let on_partial: Option<crate::autocomplete::PartialSuggestionSink> =
+            (!options.explicit_tab).then(|| {
+                let partials = std::sync::Arc::clone(&partials);
+                Box::new(
+                    move |suggestions: crate::autocomplete::AutocompleteSuggestions| {
+                        partials
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(suggestions);
+                    },
+                ) as crate::autocomplete::PartialSuggestionSink
+            });
+        let answer = provider.borrow_mut().request_suggestions_with_partial(
             &self.state.lines,
             self.state.cursor_line,
             self.state.cursor_col,
             options.force,
             &request.signal,
+            on_partial,
         );
         match answer {
             SuggestionRequest::Ready(suggestions) => {
-                self.run_autocomplete_request(&request, suggestions)
+                self.run_autocomplete_request(&request, suggestions, None)
             }
             SuggestionRequest::Pending(receiver) => {
-                self.autocomplete_in_flight = Some(InFlightAutocomplete { request, receiver });
+                self.autocomplete_in_flight = Some(InFlightAutocomplete {
+                    request,
+                    receiver,
+                    partials,
+                    partial_default: None,
+                });
             }
         }
     }
@@ -3017,6 +3041,21 @@ impl Editor {
             self.start_autocomplete_request(options);
         }
 
+        let partials: Vec<crate::autocomplete::AutocompleteSuggestions> =
+            match &self.autocomplete_in_flight {
+                Some(in_flight) => {
+                    let mut queue = in_flight
+                        .partials
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    std::mem::take(&mut *queue)
+                }
+                None => Vec::new(),
+            };
+        for partial in partials {
+            self.apply_autocomplete_partial(partial);
+        }
+
         let resolved = match &self.autocomplete_in_flight {
             Some(in_flight) => match in_flight.receiver.try_recv() {
                 Ok(suggestions) => Some(suggestions),
@@ -3029,10 +3068,60 @@ impl Editor {
         if let Some(suggestions) = resolved
             && let Some(in_flight) = self.autocomplete_in_flight.take()
         {
-            self.run_autocomplete_request(&in_flight.request, suggestions);
+            self.run_autocomplete_request(
+                &in_flight.request,
+                suggestions,
+                in_flight.partial_default,
+            );
         }
 
         self.has_pending_autocomplete()
+    }
+
+    /// senpi `onPartial`: show a slow search's partial list at once, keeping the row it selected.
+    fn apply_autocomplete_partial(
+        &mut self,
+        partial: crate::autocomplete::AutocompleteSuggestions,
+    ) {
+        let Some(in_flight) = &self.autocomplete_in_flight else {
+            return;
+        };
+        if !self.is_autocomplete_request_current(&in_flight.request) || partial.items.is_empty() {
+            return;
+        }
+        let state = if in_flight.request.options.force {
+            AutocompleteState::Force
+        } else {
+            AutocompleteState::Regular
+        };
+        // A row the user moved to in an earlier partial list stays selected when a later partial
+        // replaces the list; the default only follows the list while the user has not moved.
+        let chosen = in_flight
+            .partial_default
+            .as_ref()
+            .and_then(|partial_default| {
+                self.selected_autocomplete_item()
+                    .filter(|selected| selected.value != partial_default.value)
+            });
+        let user_moved = chosen.is_some();
+        self.apply_autocomplete_suggestions(&partial, state, chosen.as_ref());
+        let default = self.selected_autocomplete_item();
+        if let Some(in_flight) = &mut self.autocomplete_in_flight
+            && !user_moved
+        {
+            in_flight.partial_default = default;
+        }
+        self.tui.request_render();
+    }
+
+    /// The row selected in the shown autocomplete list (senpi `autocompleteList.getSelectedItem()`).
+    fn selected_autocomplete_item(&self) -> Option<AutocompleteItem> {
+        let selected = self.autocomplete_list.as_ref()?.get_selected_item()?;
+        Some(AutocompleteItem {
+            value: selected.value.clone(),
+            label: selected.label.clone(),
+            description: selected.description.clone(),
+        })
     }
 
     /// Whether a debounced or in-flight autocomplete request is outstanding, without polling it.
@@ -3089,6 +3178,7 @@ impl Editor {
         &mut self,
         request: &AutocompleteRequest,
         suggestions: Option<crate::autocomplete::AutocompleteSuggestions>,
+        partial_default: Option<AutocompleteItem>,
     ) {
         let Some(provider) = self.autocomplete_provider.clone() else {
             return;
@@ -3167,7 +3257,12 @@ impl Editor {
         } else {
             AutocompleteState::Regular
         };
-        self.apply_autocomplete_suggestions(&suggestions, state);
+        // A row the user moved to in a partial list stays selected when the final list replaces it.
+        let chosen = partial_default.and_then(|partial_default| {
+            self.selected_autocomplete_item()
+                .filter(|selected| selected.value != partial_default.value)
+        });
+        self.apply_autocomplete_suggestions(&suggestions, state, chosen.as_ref());
         self.tui.request_render();
     }
 
@@ -3183,21 +3278,39 @@ impl Editor {
         &mut self,
         suggestions: &crate::autocomplete::AutocompleteSuggestions,
         state: AutocompleteState,
+        chosen: Option<&AutocompleteItem>,
     ) {
+        let listed = chosen.is_none_or(|chosen| {
+            suggestions
+                .items
+                .iter()
+                .any(|item| item.value == chosen.value)
+        });
+        let items: Vec<AutocompleteItem> = match (listed, chosen) {
+            (false, Some(chosen)) => suggestions
+                .items
+                .iter()
+                .cloned()
+                .chain(std::iter::once(chosen.clone()))
+                .collect(),
+            _ => suggestions.items.clone(),
+        };
         self.autocomplete_prefix = suggestions.prefix.clone();
         self.autocomplete_list_snapshot = Some((
             self.get_text(),
             self.state.cursor_line,
             self.state.cursor_col,
         ));
-        self.autocomplete_list =
-            Some(self.create_autocomplete_list(&suggestions.prefix, &suggestions.items));
+        self.autocomplete_list = Some(self.create_autocomplete_list(&suggestions.prefix, &items));
 
-        if let Some(best_match_index) =
-            Self::get_best_autocomplete_match_index(&suggestions.items, &suggestions.prefix)
+        let selected_index = match chosen {
+            Some(chosen) => items.iter().position(|item| item.value == chosen.value),
+            None => Self::get_best_autocomplete_match_index(&items, &suggestions.prefix),
+        };
+        if let Some(selected_index) = selected_index
             && let Some(list) = self.autocomplete_list.as_mut()
         {
-            list.set_selected_index(best_match_index);
+            list.set_selected_index(selected_index);
         }
 
         self.autocomplete_state = Some(state);

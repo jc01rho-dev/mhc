@@ -90,6 +90,12 @@ impl ExplorationGroup {
         self.now_ms = now_ms;
     }
 
+    /// Whether the group draws the spinner: some call in it is still pending. The mode asks this
+    /// every loop so a pending group keeps the frame cadence without a working row or tool output.
+    pub fn is_pending(&self) -> bool {
+        self.calls.iter().any(|(_, call)| call.pending)
+    }
+
     pub fn set_members(
         &mut self,
         members: Vec<Rc<RefCell<dyn Component>>>,

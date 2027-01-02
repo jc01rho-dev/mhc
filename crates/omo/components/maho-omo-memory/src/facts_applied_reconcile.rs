@@ -71,6 +71,10 @@ pub fn reconcile_applied_facts_batches(
             Ok(Some(Applied::Committed { .. })) => "committed".to_owned(),
             Ok(Some(Applied::ParentDirty { .. })) => "parent_dirty".to_owned(),
             Ok(Some(Applied::Unchanged)) => "unchanged".to_owned(),
+            Err(error) if crate::facts_batch_apply::is_stranded_waiting(&error) => {
+                active = true;
+                continue;
+            }
             Err(error) => format!("failed: {error}"),
         };
         if outcome != "committed" {
@@ -147,6 +151,85 @@ mod tests {
         crate::facts_apply_rpc::ApplyAttempt<'_>,
     ) -> Result<Applied, memory_core::locks::WithLockError<String>> {
         |_, _| panic!("an envelope without a planned recovery must not take the lock")
+    }
+
+    #[test]
+    fn a_waiting_stranded_apply_keeps_the_envelope_for_the_next_pass() {
+        let (_dir, identity) = identity();
+        let engine = crate::engine_session::prepare_memory_engine_session(
+            "agent",
+            &identity.paths,
+            Default::default(),
+        )
+        .unwrap();
+        let people = memory_core::facts::person_routing::FactsPeopleRouting {
+            enabled: false,
+            max_entries: 40,
+            max_entry_chars: 200,
+        };
+        let records = vec![
+            memory_core::facts::extraction::FactsExtractionRecord::Project {
+                receipt: None,
+                text: "Project uses a durable journal".into(),
+                date: "2026-08-12".into(),
+            },
+        ];
+        let batch = memory_core::facts::extraction::FactsBatch {
+            batch_id: "c04edbea-90ea-4c67-9c22-1a9beb207535".into(),
+            records: records.clone(),
+            agreements: None,
+        };
+        let recovery = memory_core::facts::mutation_plan::plan_facts_mutation(
+            &engine.repo,
+            &batch,
+            Some(&people),
+            None,
+            &Default::default(),
+            None,
+        )
+        .unwrap();
+        let dir = envelope(
+            &identity,
+            "c04edbea-90ea-4c67-9c22-1a9beb207535",
+            "c04edbea-90ea-4c67-9c22-1a9beb207535",
+            None,
+        );
+        let ledger = serde_json::json!({
+            "version": 1,
+            "runId": "run",
+            "kind": "facts",
+            "startedAt": "now",
+            "hardDeadlineAt": 1,
+            "terminationGraceMs": 0,
+            "deadlineAt": 1,
+            "batchId": "c04edbea-90ea-4c67-9c22-1a9beb207535",
+            "queued": [],
+            "applyRecovery": recovery,
+        });
+        std::fs::write(
+            dir.join("ledger.json"),
+            serde_json::to_vec(&ledger).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("request.json"),
+            serde_json::to_vec(&AppliedFactsRequest { records, people }).unwrap(),
+        )
+        .unwrap();
+        let debris = engine.repo.dir.join(format!(
+            ".note.md.omo-moved-{}-0f8fad5b-d9cb-469f-a165-70867728950e",
+            std::process::id()
+        ));
+        std::fs::write(&debris, "a write in progress\n").unwrap();
+        let lock = |_: usize, operation: crate::facts_apply_rpc::ApplyAttempt<'_>| {
+            operation().map_err(memory_core::locks::WithLockError::User)
+        };
+        let active = reconcile_applied_facts_batches(&identity, &lock, &mut |_, _, _| {
+            panic!("a waiting apply must not warn")
+        });
+        assert!(active);
+        assert!(dir.exists());
+        assert!(debris.exists());
     }
 
     #[test]

@@ -10,7 +10,7 @@ use std::rc::Rc;
 use common::{TestHost, create_editor, create_editor_with_theme, large_paste, paste};
 use maho_tui::autocomplete::{
     ApplyCompletionResult, AutocompleteItem, AutocompleteProvider, AutocompleteSignal,
-    AutocompleteSuggestions, MentionRange, SuggestionRequest,
+    AutocompleteSuggestions, MentionRange, PartialSuggestionSink, SuggestionRequest,
 };
 use maho_tui::components::editor::{Editor, EditorOptions, EditorTheme};
 use maho_tui::components::select_list::SelectListTheme;
@@ -1849,6 +1849,213 @@ fn keeps_a_waiting_at_request_when_typing_goes_on_inside_the_same_token() {
     );
     assert!(editor.poll_autocomplete_at(after_debounce()));
     assert_eq!(state.borrow().requests.len(), 1);
+}
+
+// senpi#9571: a slow @ search shows what it found, then every match.
+/// A slow `@` search whose partial list and final answer the test delivers.
+struct PartialProvider {
+    partial: Rc<RefCell<Option<PartialSuggestionSink>>>,
+    finish: Rc<RefCell<Option<std::sync::mpsc::Sender<Option<AutocompleteSuggestions>>>>>,
+    asked_partial: Rc<RefCell<Vec<bool>>>,
+}
+
+impl AutocompleteProvider for PartialProvider {
+    fn get_suggestions(
+        &mut self,
+        _: &[String],
+        _: usize,
+        _: usize,
+        _: bool,
+    ) -> Option<AutocompleteSuggestions> {
+        None
+    }
+
+    fn request_suggestions(
+        &mut self,
+        lines: &[String],
+        cursor_line: usize,
+        cursor_col: usize,
+        force: bool,
+        signal: &AutocompleteSignal,
+    ) -> SuggestionRequest {
+        self.request_suggestions_with_partial(lines, cursor_line, cursor_col, force, signal, None)
+    }
+
+    fn request_suggestions_with_partial(
+        &mut self,
+        _lines: &[String],
+        _cursor_line: usize,
+        _cursor_col: usize,
+        _force: bool,
+        _signal: &AutocompleteSignal,
+        on_partial: Option<PartialSuggestionSink>,
+    ) -> SuggestionRequest {
+        self.asked_partial.borrow_mut().push(on_partial.is_some());
+        *self.partial.borrow_mut() = on_partial;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        *self.finish.borrow_mut() = Some(sender);
+        SuggestionRequest::Pending(receiver)
+    }
+
+    fn apply_completion(
+        &self,
+        lines: &[String],
+        cursor_line: usize,
+        cursor_col: usize,
+        item: &AutocompleteItem,
+        prefix: &str,
+    ) -> ApplyCompletionResult {
+        let line = lines.get(cursor_line).cloned().unwrap_or_default();
+        let mut new_lines = lines.to_vec();
+        let before = line
+            .get(..cursor_col.saturating_sub(prefix.len()))
+            .unwrap_or("")
+            .to_string();
+        let after = line.get(cursor_col..).unwrap_or("").to_string();
+        new_lines[cursor_line] = format!("{before}{}{after}", item.value);
+        ApplyCompletionResult {
+            lines: new_lines,
+            cursor_line,
+            cursor_col: cursor_col - prefix.len() + item.value.len(),
+        }
+    }
+}
+
+fn partial_suggest(values: &[&str]) -> AutocompleteSuggestions {
+    AutocompleteSuggestions {
+        items: values
+            .iter()
+            .map(|value| AutocompleteItem {
+                value: (*value).to_string(),
+                label: (*value).to_string(),
+                description: None,
+            })
+            .collect(),
+        prefix: "@m".to_string(),
+    }
+}
+
+#[test]
+fn shows_a_partial_at_list_at_once_and_selects_the_best_match_when_the_search_ends() {
+    let (mut editor, _host) = create_editor(30);
+    let partial = Rc::new(RefCell::new(None));
+    let finish = Rc::new(RefCell::new(None));
+    let asked_partial = Rc::new(RefCell::new(Vec::new()));
+    editor.set_autocomplete_provider(Rc::new(RefCell::new(PartialProvider {
+        partial: Rc::clone(&partial),
+        finish: Rc::clone(&finish),
+        asked_partial,
+    })));
+
+    editor.handle_editor_input("@");
+    editor.handle_editor_input("m");
+    editor.poll_autocomplete_at(after_debounce());
+    let sink = partial
+        .borrow_mut()
+        .take()
+        .expect("the request asks for partial lists");
+    sink(partial_suggest(&["@m-one.ts", "@m-two.ts"]));
+    editor.poll_autocomplete_at(after_debounce());
+    assert!(editor.is_showing_autocomplete());
+
+    finish
+        .borrow_mut()
+        .take()
+        .expect("the request is in flight")
+        .send(Some(partial_suggest(&["@m-top.ts", "@m-one.ts"])))
+        .expect("resolve request");
+    editor.poll_autocomplete_at(after_debounce());
+    editor.handle_editor_input("\r");
+
+    assert_eq!(editor.get_text().trim(), "@m-top.ts");
+}
+
+#[test]
+fn keeps_the_row_the_user_moved_to_when_the_final_at_list_replaces_the_partial() {
+    let (mut editor, _host) = create_editor(30);
+    let partial = Rc::new(RefCell::new(None));
+    let finish = Rc::new(RefCell::new(None));
+    let asked_partial = Rc::new(RefCell::new(Vec::new()));
+    editor.set_autocomplete_provider(Rc::new(RefCell::new(PartialProvider {
+        partial: Rc::clone(&partial),
+        finish: Rc::clone(&finish),
+        asked_partial,
+    })));
+
+    editor.handle_editor_input("@");
+    editor.handle_editor_input("m");
+    editor.poll_autocomplete_at(after_debounce());
+    let sink = partial
+        .borrow_mut()
+        .take()
+        .expect("the request asks for partial lists");
+    sink(partial_suggest(&["@m-one.ts", "@m-two.ts"]));
+    editor.poll_autocomplete_at(after_debounce());
+    assert!(editor.is_showing_autocomplete());
+
+    // Move to a row the final list ranks out.
+    editor.handle_editor_input("\x1b[B");
+    finish
+        .borrow_mut()
+        .take()
+        .expect("the request is in flight")
+        .send(Some(partial_suggest(&["@m-top.ts", "@m-one.ts"])))
+        .expect("resolve request");
+    editor.poll_autocomplete_at(after_debounce());
+    editor.handle_editor_input("\r");
+
+    assert_eq!(editor.get_text().trim(), "@m-two.ts");
+}
+
+#[test]
+fn keeps_the_row_the_user_moved_to_when_another_partial_list_replaces_the_first() {
+    let (mut editor, _host) = create_editor(30);
+    let partial = Rc::new(RefCell::new(None));
+    let finish = Rc::new(RefCell::new(None));
+    let asked_partial = Rc::new(RefCell::new(Vec::new()));
+    editor.set_autocomplete_provider(Rc::new(RefCell::new(PartialProvider {
+        partial: Rc::clone(&partial),
+        finish: Rc::clone(&finish),
+        asked_partial,
+    })));
+
+    editor.handle_editor_input("@");
+    editor.handle_editor_input("m");
+    editor.poll_autocomplete_at(after_debounce());
+    let sink = partial
+        .borrow_mut()
+        .take()
+        .expect("the request asks for partial lists");
+    sink(partial_suggest(&["@m-one.ts", "@m-two.ts"]));
+    editor.poll_autocomplete_at(after_debounce());
+    assert!(editor.is_showing_autocomplete());
+
+    // Move to the second row; another partial list then replaces the first.
+    editor.handle_editor_input("\x1b[B");
+    sink(partial_suggest(&["@m-top.ts", "@m-one.ts", "@m-two.ts"]));
+    editor.poll_autocomplete_at(after_debounce());
+    editor.handle_editor_input("\r");
+
+    assert_eq!(editor.get_text().trim(), "@m-two.ts");
+}
+
+#[test]
+fn asks_for_no_partial_list_when_tab_may_accept_the_only_match() {
+    let (mut editor, _host) = create_editor(30);
+    let partial = Rc::new(RefCell::new(None));
+    let finish = Rc::new(RefCell::new(None));
+    let asked_partial = Rc::new(RefCell::new(Vec::new()));
+    editor.set_autocomplete_provider(Rc::new(RefCell::new(PartialProvider {
+        partial,
+        finish,
+        asked_partial: Rc::clone(&asked_partial),
+    })));
+
+    editor.set_text("@m");
+    editor.handle_editor_input("\t");
+    editor.poll_autocomplete_at(after_debounce());
+
+    assert_eq!(*asked_partial.borrow(), vec![false]);
 }
 
 // ---------- editor-history-keybindings.test.ts ----------

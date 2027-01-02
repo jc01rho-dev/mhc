@@ -160,6 +160,7 @@ impl WorkerHost {
             &args,
             cwd,
             &env,
+            &maho_process_env::env_scrub::non_utf8_env(env_passthrough),
         )
         .map_err(|error| crate::interpreters::resolve_command::bun_start_error(error, &env, cwd))?;
         Ok(Self {

@@ -1207,14 +1207,79 @@ fn fake_fd(
     call_log: &std::path::Path,
     walk_script: &str,
     shallow_script: &str,
+    top_script: &str,
 ) -> String {
     let path = root.join("fd");
     let script = format!(
-        "#!/bin/sh\ncase \" $* \" in *\" --max-depth 1 \"*) exit 0;; *\" --max-depth 4 \"*) {shallow_script}\nexit 0;; esac\necho walk >> '{log}'\n{walk_script}\n",
+        "#!/bin/sh\ncase \" $* \" in *\" --max-depth 1 \"*) {top_script}\nexit 0;; *\" --max-depth 4 \"*) {shallow_script}\nexit 0;; esac\necho walk >> '{log}'\n{walk_script}\n",
         log = call_log.display()
     );
     write_executable(&path, &script);
     path.to_string_lossy().into_owned()
+}
+
+/// A deep walk that lists one more of `paths` after each [`SteppedFd::step`]. `await_started`
+/// settles once it waits for the first one.
+#[cfg(unix)]
+struct SteppedFd {
+    path: String,
+    started: std::path::PathBuf,
+    steps: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl SteppedFd {
+    fn await_started(&self) {
+        let ready = std::fs::read_to_string(&self.started).expect("started fifo");
+        assert!(ready.contains("ready"), "{ready}");
+    }
+
+    fn step(&self) {
+        use std::io::Write;
+        let mut fifo = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.steps)
+            .expect("steps fifo");
+        fifo.write_all(b"\n").expect("step");
+    }
+}
+
+#[cfg(unix)]
+fn stepped_fd(
+    root: &std::path::Path,
+    call_log: &std::path::Path,
+    paths: &[&str],
+    shallow_script: &str,
+    top_script: &str,
+) -> SteppedFd {
+    let started = root.join("started");
+    let steps = root.join("steps");
+    for fifo in [&started, &steps] {
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(fifo)
+                .status()
+                .expect("mkfifo")
+                .success()
+        );
+    }
+    let list = paths
+        .iter()
+        .map(|path| format!("read _ <&3\necho '{path}'"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let walk_script = format!(
+        "exec 3<> '{}'\necho ready > '{}'\n{list}",
+        steps.display(),
+        started.display()
+    );
+    let path = fake_fd(root, call_log, &walk_script, shallow_script, top_script);
+    SteppedFd {
+        path,
+        started,
+        steps,
+    }
 }
 
 #[cfg(unix)]
@@ -1238,100 +1303,233 @@ fn pid_is_gone(pid: u32) -> bool {
 
 #[cfg(unix)]
 #[test]
-fn recursive_at_walk_skips_full_walk_when_shallow_walk_uses_the_time_limit() {
-    let root = temp_dir();
-    let base = root.path().join("cwd");
-    std::fs::create_dir_all(&base).expect("mkdir");
-    let call_log = root.path().join("calls");
-    let pid_file = root.path().join("pid");
-    std::fs::write(&call_log, "").expect("log");
-    let shallow = format!(
-        "printf 'near/alpha.ts\\nnear/alp'\necho $$ > '{pid}'\nexec sleep 30",
-        pid = pid_file.display()
-    );
-    let fd = fake_fd(root.path(), &call_log, "", &shallow);
-    let (sender, receiver) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        // The provider holds `Rc` callbacks, so it is built on the thread that uses it.
-        let mut provider =
-            CombinedAutocompleteProvider::new(vec![], &base.to_string_lossy(), Some(fd));
-        let result = provider.get_suggestions(&["@alp".to_string()], 0, 4, false);
-        let _ = sender.send(
-            result
-                .map(|suggestions| {
+fn recursive_at_walk_offers_what_a_long_walk_found_then_every_match() {
+    for (path, shallow_script, top_script) in [
+        ("near/alpha.ts", "echo near/alpha.ts", ""),
+        ("root-alpha.ts", "", "echo root-alpha.ts"),
+    ] {
+        let root = temp_dir();
+        let base = root.path().join("cwd");
+        std::fs::create_dir_all(&base).expect("mkdir");
+        let call_log = root.path().join("calls");
+        std::fs::write(&call_log, "").expect("log");
+        let fd = stepped_fd(
+            root.path(),
+            &call_log,
+            &["deep/alpha.ts"],
+            shallow_script,
+            top_script,
+        );
+        let mut provider = CombinedAutocompleteProvider::new(
+            vec![],
+            &base.to_string_lossy(),
+            Some(fd.path.clone()),
+        );
+        let signal = AutocompleteSignal::new();
+        let (partial_sender, partial_receiver) = std::sync::mpsc::channel::<Vec<String>>();
+        let SuggestionRequest::Pending(receiver) = provider.request_suggestions_with_partial(
+            &["@alp".to_string()],
+            0,
+            4,
+            false,
+            &signal,
+            Some(Box::new(move |suggestions| {
+                let _ = partial_sender.send(
                     suggestions
                         .items
                         .into_iter()
                         .map(|item| item.value)
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default(),
-        );
-    });
-    let values = receiver
-        .recv_timeout(std::time::Duration::from_secs(5))
-        .expect("shallow walk ends at its time limit");
+                        .collect(),
+                );
+            })),
+        ) else {
+            panic!("the @ file search must run on a worker thread");
+        };
+        fd.await_started();
+        let partial = partial_receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the partial list arrives after the partial-results delay");
+        assert_eq!(partial, vec![format!("@{path}")]);
 
-    assert_eq!(values, vec!["@near/alpha.ts"]);
-    assert_eq!(
-        walk_count(&call_log),
-        0,
-        "no full-depth walk after the time limit"
-    );
-    let pid: u32 = std::fs::read_to_string(&pid_file)
-        .expect("pid")
-        .trim()
-        .parse()
-        .expect("pid number");
-    assert!(pid > 0);
-    assert!(pid_is_gone(pid), "the shallow walk child was killed");
+        fd.step();
+        let suggestions = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the walk ends")
+            .expect("suggestions");
+        let values: Vec<String> = suggestions
+            .items
+            .into_iter()
+            .map(|item| item.value)
+            .collect();
+        assert_eq!(
+            values,
+            vec!["@deep/alpha.ts".to_string(), format!("@{path}")]
+        );
+        assert!(
+            partial_receiver.try_recv().is_err(),
+            "one partial list is offered, then the final list"
+        );
+    }
 }
 
+// fd reads the query as a regex, so for `a.ts` it also lists `near/parts.js`, which the ranking drops.
 #[cfg(unix)]
 #[test]
-fn recursive_at_walk_stops_a_deep_walk_at_its_time_limit_and_offers_what_it_found() {
+fn recursive_at_walk_offers_the_first_match_of_a_long_walk() {
+    for shallow_script in ["", "echo near/parts.js"] {
+        let root = temp_dir();
+        let base = root.path().join("cwd");
+        std::fs::create_dir_all(&base).expect("mkdir");
+        let call_log = root.path().join("calls");
+        std::fs::write(&call_log, "").expect("log");
+        let fd = stepped_fd(
+            root.path(),
+            &call_log,
+            &["deep/a.ts", "deep/data.ts"],
+            shallow_script,
+            "",
+        );
+        let mut provider = CombinedAutocompleteProvider::new(
+            vec![],
+            &base.to_string_lossy(),
+            Some(fd.path.clone()),
+        );
+        let signal = AutocompleteSignal::new();
+        let (partial_sender, partial_receiver) = std::sync::mpsc::channel::<Vec<String>>();
+        let requested_at = std::time::Instant::now();
+        let SuggestionRequest::Pending(receiver) = provider.request_suggestions_with_partial(
+            &["@a.ts".to_string()],
+            0,
+            5,
+            false,
+            &signal,
+            Some(Box::new(move |suggestions| {
+                let _ = partial_sender.send(
+                    suggestions
+                        .items
+                        .into_iter()
+                        .map(|item| item.value)
+                        .collect(),
+                );
+            })),
+        ) else {
+            panic!("the @ file search must run on a worker thread");
+        };
+        fd.await_started();
+        // No partial list before the partial-results delay passes, even with a shallow match.
+        let before_due =
+            std::time::Duration::from_millis(500).saturating_sub(requested_at.elapsed());
+        assert!(
+            matches!(
+                partial_receiver.recv_timeout(before_due),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ),
+            "no partial list arrives before the partial-results delay"
+        );
+        // Once the delay has passed, an entry the ranking drops does not count as something to show:
+        // the offer stays empty and waits for the next find.
+        let after_due =
+            std::time::Duration::from_millis(1300).saturating_sub(requested_at.elapsed());
+        assert!(
+            matches!(
+                partial_receiver.recv_timeout(after_due),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ),
+            "an unranked entry offers no empty partial list"
+        );
+
+        fd.step();
+        let partial = partial_receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the first match is offered as soon as it arrives after the delay");
+        assert_eq!(partial, vec!["@deep/a.ts".to_string()]);
+
+        fd.step();
+        let suggestions = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the walk ends")
+            .expect("suggestions");
+        let values: Vec<String> = suggestions
+            .items
+            .into_iter()
+            .map(|item| item.value)
+            .collect();
+        assert_eq!(values, vec!["@deep/a.ts", "@deep/data.ts"]);
+        assert!(partial_receiver.try_recv().is_err());
+    }
+}
+
+// A deep walk that fails lists nothing, so the entries it already offered must stay in the list.
+#[cfg(unix)]
+#[test]
+fn recursive_at_walk_keeps_offered_entries_when_the_deep_walk_fails() {
     let root = temp_dir();
     let base = root.path().join("cwd");
     std::fs::create_dir_all(&base).expect("mkdir");
     let call_log = root.path().join("calls");
-    let pid_file = root.path().join("pid");
+    let started = root.path().join("started");
+    let steps = root.path().join("steps");
     std::fs::write(&call_log, "").expect("log");
-    let walk = format!(
-        "printf 'deep/alpha.ts\\ndeep/alp'\necho $$ > '{pid}'\nexec sleep 30",
-        pid = pid_file.display()
+    for fifo in [&started, &steps] {
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(fifo)
+                .status()
+                .expect("mkfifo")
+                .success()
+        );
+    }
+    let walk_script = format!(
+        "exec 3<> '{}'\necho ready > '{}'\necho 'deep/a.ts'\nread _ <&3\nexit 1",
+        steps.display(),
+        started.display()
     );
-    let fd = fake_fd(root.path(), &call_log, &walk, "printf 'near/alpha.ts\\n'");
-    let (sender, receiver) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        // The provider holds `Rc` callbacks, so it is built on the thread that uses it.
-        let mut provider =
-            CombinedAutocompleteProvider::new(vec![], &base.to_string_lossy(), Some(fd));
-        let mut values = provider
-            .get_suggestions(&["@alp".to_string()], 0, 4, false)
-            .map(|suggestions| {
+    let path = fake_fd(root.path(), &call_log, &walk_script, "", "");
+    let fd = SteppedFd {
+        path,
+        started,
+        steps,
+    };
+    let mut provider =
+        CombinedAutocompleteProvider::new(vec![], &base.to_string_lossy(), Some(fd.path.clone()));
+    let signal = AutocompleteSignal::new();
+    let (partial_sender, partial_receiver) = std::sync::mpsc::channel::<Vec<String>>();
+    let SuggestionRequest::Pending(receiver) = provider.request_suggestions_with_partial(
+        &["@a.ts".to_string()],
+        0,
+        5,
+        false,
+        &signal,
+        Some(Box::new(move |suggestions| {
+            let _ = partial_sender.send(
                 suggestions
                     .items
                     .into_iter()
                     .map(|item| item.value)
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        values.sort();
-        let _ = sender.send(values);
-    });
-    let values = receiver
-        .recv_timeout(std::time::Duration::from_secs(5))
-        .expect("deep walk ends at its time limit");
+                    .collect(),
+            );
+        })),
+    ) else {
+        panic!("the @ file search must run on a worker thread");
+    };
+    fd.await_started();
+    let partial = partial_receiver
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the find is offered after the partial-results delay");
+    assert_eq!(partial, vec!["@deep/a.ts".to_string()]);
 
-    assert_eq!(values, vec!["@deep/alpha.ts", "@near/alpha.ts"]);
-    assert_eq!(walk_count(&call_log), 1);
-    let pid: u32 = std::fs::read_to_string(&pid_file)
-        .expect("pid")
-        .trim()
-        .parse()
-        .expect("pid number");
-    assert!(pid > 0);
-    assert!(pid_is_gone(pid), "the deep walk child was killed");
+    fd.step();
+    let suggestions = receiver
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the failed walk still ends")
+        .expect("the offered entry stays in the final list");
+    let values: Vec<String> = suggestions
+        .items
+        .into_iter()
+        .map(|item| item.value)
+        .collect();
+    assert_eq!(values, vec!["@deep/a.ts".to_string()]);
+    assert!(partial_receiver.try_recv().is_err());
 }
 
 #[cfg(unix)]
@@ -1354,7 +1552,13 @@ fn recursive_at_walk_leaves_no_fd_behind_when_the_request_is_aborted() {
         "printf 'deep/alpha.ts\\ndeep/alp'\necho $$ > '{fifo}'\nexec sleep 30",
         fifo = started.display()
     );
-    let fd = fake_fd(root.path(), &call_log, &walk, "printf 'near/alpha.ts\\n'");
+    let fd = fake_fd(
+        root.path(),
+        &call_log,
+        &walk,
+        "printf 'near/alpha.ts\\n'",
+        "",
+    );
     let mut provider = CombinedAutocompleteProvider::new(vec![], &base.to_string_lossy(), Some(fd));
 
     let fifo_path = started.clone();
@@ -1383,77 +1587,65 @@ fn recursive_at_walk_leaves_no_fd_behind_when_the_request_is_aborted() {
 }
 
 /// A process that inherited fd's stdout keeps the walk's output open after fd itself is killed. An
-/// aborted request lists nothing, so its worker answers without waiting for that output to end,
-/// also when the abort arrives after the walk's own time limit has stopped fd.
+/// aborted request lists nothing, so its worker answers without waiting for that output to end.
 #[cfg(unix)]
 #[test]
 fn recursive_at_walk_answers_an_abort_while_another_process_holds_its_output_open() {
-    for abort_after_time_limit in [false, true] {
-        let root = temp_dir();
-        let base = root.path().join("cwd");
-        std::fs::create_dir_all(&base).expect("mkdir");
-        let call_log = root.path().join("calls");
-        let events = root.path().join("events");
-        assert!(
-            std::process::Command::new("mkfifo")
-                .arg(&events)
-                .status()
-                .expect("mkfifo")
-                .success()
-        );
-        // The FIFO carries the pid of the process that holds the output, and ends when fd is killed.
-        let walk = format!(
-            "exec 3> '{fifo}'\nsleep 30 3>&- &\necho $! >&3\nexec sleep 30",
-            fifo = events.display()
-        );
-        let fd = fake_fd(root.path(), &call_log, &walk, "");
-        let mut provider =
-            CombinedAutocompleteProvider::new(vec![], &base.to_string_lossy(), Some(fd));
+    let root = temp_dir();
+    let base = root.path().join("cwd");
+    std::fs::create_dir_all(&base).expect("mkdir");
+    let call_log = root.path().join("calls");
+    let events = root.path().join("events");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&events)
+            .status()
+            .expect("mkfifo")
+            .success()
+    );
+    // The FIFO carries the pid of the process that holds the output, and ends when fd is killed.
+    let walk = format!(
+        "exec 3> '{fifo}'\nsleep 30 3>&- &\necho $! >&3\nexec sleep 30",
+        fifo = events.display()
+    );
+    let fd = fake_fd(root.path(), &call_log, &walk, "", "");
+    let mut provider = CombinedAutocompleteProvider::new(vec![], &base.to_string_lossy(), Some(fd));
 
-        let (holder_sender, holder_receiver) = std::sync::mpsc::channel();
-        let (killed_sender, killed_receiver) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            use std::io::{BufRead, Read};
-            let fifo = std::fs::File::open(&events).expect("open the event fifo");
-            let mut fifo = std::io::BufReader::new(fifo);
-            let mut holder = String::new();
-            fifo.read_line(&mut holder).expect("read the holder pid");
-            let _ = holder_sender.send(holder.trim().parse::<u32>().expect("pid number"));
-            let mut rest = Vec::new();
-            fifo.read_to_end(&mut rest)
-                .expect("read the event fifo to its end");
-            let _ = killed_sender.send(());
-        });
+    let (holder_sender, holder_receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::{BufRead, Read};
+        let fifo = std::fs::File::open(&events).expect("open the event fifo");
+        let mut fifo = std::io::BufReader::new(fifo);
+        let mut holder = String::new();
+        fifo.read_line(&mut holder).expect("read the holder pid");
+        let _ = holder_sender.send(holder.trim().parse::<u32>().expect("pid number"));
+        let mut rest = Vec::new();
+        fifo.read_to_end(&mut rest)
+            .expect("read the event fifo to its end");
+    });
 
-        let signal = AutocompleteSignal::new();
-        let SuggestionRequest::Pending(receiver) =
-            provider.request_suggestions(&["@alp".to_string()], 0, 4, false, &signal)
-        else {
-            panic!("the @ file search must run on a worker thread");
-        };
-        let holder = holder_receiver
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("the walk started");
-        if abort_after_time_limit {
-            killed_receiver
-                .recv_timeout(std::time::Duration::from_secs(10))
-                .expect("the time limit stopped fd");
-        }
-        signal.abort();
-        // Shorter than the five seconds a walk cut by its time limit may wait for that output.
-        let answer = receiver.recv_timeout(std::time::Duration::from_secs(4));
-        let held_open = !pid_is_gone(holder);
-        let _ = std::process::Command::new("kill")
-            .arg(holder.to_string())
-            .status();
+    let signal = AutocompleteSignal::new();
+    let SuggestionRequest::Pending(receiver) =
+        provider.request_suggestions(&["@alp".to_string()], 0, 4, false, &signal)
+    else {
+        panic!("the @ file search must run on a worker thread");
+    };
+    let holder = holder_receiver
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the walk started");
+    signal.abort();
+    let answer = receiver.recv_timeout(std::time::Duration::from_secs(4));
+    let held_open = !pid_is_gone(holder);
+    let _ = std::process::Command::new("kill")
+        .arg(holder.to_string())
+        .status();
 
-        let answer = answer.expect("the aborted walk answers at once");
-        assert!(answer.is_none(), "an aborted walk yields no suggestions");
-        assert!(
-            held_open,
-            "the output was still open when the walk answered"
-        );
-    }
+    let answer = answer.expect("the aborted walk answers at once");
+    assert!(answer.is_none(), "an aborted walk yields no suggestions");
+    assert!(
+        held_open,
+        "the output was still open when the walk answered"
+    );
 }
 
 #[cfg(unix)]
@@ -1468,6 +1660,7 @@ fn recursive_at_walk_narrows_a_complete_walk_in_memory_while_the_query_grows() {
         root.path(),
         &call_log,
         "printf 'deep/alpha-one.ts\\ndeep/Alpha-two.ts\\n'",
+        "",
         "",
     );
     let mut provider = CombinedAutocompleteProvider::new(vec![], &base.to_string_lossy(), Some(fd));
@@ -1507,6 +1700,7 @@ fn recursive_at_walk_walks_again_when_the_last_walk_stopped_at_its_result_limit(
         root.path(),
         &call_log,
         "i=0; while [ $i -lt 100 ]; do echo \"deep/alpha-$i.ts\"; i=$((i+1)); done",
+        "",
         "",
     );
     let mut provider = CombinedAutocompleteProvider::new(vec![], &base.to_string_lossy(), Some(fd));

@@ -6,10 +6,16 @@ publish.workspace = true
 license = "MIT"
 
 [dependencies]
+maho-core = { path = "../../maho-core" }
 maho-ext-api = { path = "../../maho-ext-api" }
 maho-ext-anthropic-bash = { path = "../maho-ext-anthropic-bash" }
+maho-ext-prompt-preset = { path = "../maho-ext-prompt-preset" }
 maho-tools = { path = "../../maho-tools" }
 serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
 
 [lints]
 workspace = true

@@ -1201,6 +1201,9 @@ struct AgentSessionState {
     /// The retry controller's spent accounts, copied wherever it notes or clears one, so the synchronous
     /// compaction-model resolver reads them without contending for the controller's async lock.
     spent_accounts: crate::retry_fallback::unusable::SpentAccounts,
+    /// senpi `_modelPoolRetried` (senpi#8865): models that already spent their one same-model retry on a
+    /// proxy's empty credential pool this turn.
+    model_pool_retried: HashSet<String>,
     /// senpi `_runLimitResets` / `_runLimitFailure` / `_runFallbackExhausted`.
     run_limit: crate::retry_fallback::run_limit::RunLimit,
     compaction_abort_controller: Option<crate::compaction::lifecycle::CompactionAbortController>,
@@ -3811,18 +3814,15 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
         )
         .map(|value| value as f64)
     }
-    fn get_prompt_cache_goal_backstop_max_seconds(&self) -> f64 {
-        self.session()
-            .ok()
-            .and_then(|session| {
-                session.with_settings_manager(|manager| {
-                    manager
-                        .get_value("promptCache")
-                        .and_then(|value| value.get("goalBackstopMaxSeconds"))
-                        .and_then(Value::as_f64)
-                })
+    fn get_prompt_cache_goal_backstop_max_seconds(&self) -> Option<f64> {
+        self.session().ok().and_then(|session| {
+            session.with_settings_manager(|manager| {
+                manager
+                    .get_value("promptCache")
+                    .and_then(|value| value.get("goalBackstopMaxSeconds"))
+                    .and_then(Value::as_f64)
             })
-            .unwrap_or(270.0)
+        })
     }
     fn on_user_activity(
         &self,
@@ -6588,6 +6588,7 @@ impl AgentSession {
             fallback_unavailable_emitted: false,
             run_fallback_exhausted: false,
             spent_accounts: Default::default(),
+            model_pool_retried: Default::default(),
             run_limit: Default::default(),
             compaction_abort_controller: None,
             auto_compaction_owned: false,
@@ -7391,6 +7392,7 @@ impl AgentSession {
             // A new turn starts a new episode: the previous refusal's code and instant no longer describe it.
             self.clear_usage_limit_refusal();
             self.state().fallback_unavailable_emitted = false;
+            self.state().model_pool_retried.clear();
             if let Some(controller) = self.retry_fallback.lock().await.as_mut() {
                 controller.reset_turn();
             }
@@ -7774,6 +7776,14 @@ impl AgentSession {
                     .get_model(&assistant.provider, &assistant.model)
                     .unwrap_or_else(|| self.model());
                 lock(&self.forced_tool_choice_recovery).record_success(Some(&answered_model));
+                // A response the provider served releases the holds it disproves (senpi#4577).
+                {
+                    let mut guard = self.retry_fallback.lock().await;
+                    if let Some(controller) = guard.as_mut() {
+                        controller.note_served(&answered_model);
+                        self.state().spent_accounts = controller.spent_accounts();
+                    }
+                }
                 if assistant.stop_reason != StopReason::Length {
                     self.state().overflow_recovery_rungs = 0;
                 }
@@ -11380,6 +11390,18 @@ impl AgentSession {
             };
         let waits_for_manual_compaction =
             pending_compaction.is_some() || compaction_generation.is_some();
+        // senpi#6511: a person's prompt acts on the sign-ins as they are saved now. It happens
+        // before the queue/start decision below, so no await can open a window between that
+        // decision and the turn entry. The engine's own turns keep their admission order; their
+        // request reads the credential itself.
+        if options
+            .input_origin
+            .unwrap_or_else(|| input_origin_of(options.source))
+            == InputOrigin::Person
+        {
+            let mut runtime = self.model_runtime().clone();
+            runtime.refresh_if_credentials_changed().await;
+        }
         let streaming = self.is_streaming();
         let compacting = self.is_compacting();
         // senpi#9274: a plain prompt arriving while an engine wake is starting or streaming joins that wake's
@@ -13848,7 +13870,7 @@ impl AgentSession {
             .lock()
             .await
             .as_mut()
-            .is_some_and(|controller| controller.is_provider_spent(&model.provider));
+            .is_some_and(|controller| controller.is_spent(&model));
         if provider_spent {
             lock(&self.forced_tool_choice_recovery).reset();
         }
@@ -13857,11 +13879,13 @@ impl AgentSession {
             let Some(controller) = guard.as_mut() else {
                 return Ok(());
             };
-            if !controller.is_provider_spent(&model.provider) {
+            if !controller.is_spent(&model) {
                 return Ok(());
             }
             controller.reset_turn();
-            let error_message = controller.account_error(&model.provider);
+            self.state().model_pool_retried.clear();
+            // The account hold, or a gateway upstream hold on this model's vendor (senpi#4577).
+            let error_message = controller.spent_error(&model);
             let failure = crate::retry_fallback::cooldown::SelectorFailure {
                 retry_after_ms: None,
                 error_message: error_message.as_deref(),
@@ -17397,16 +17421,31 @@ impl AgentSession {
             let mut switched = false;
             let mut same_model_native_recovery = false;
             let mut probe_selector = None;
+            // A proxy that lists the model but momentarily has no credential for it ("unknown provider for
+            // model") refills on its own: the same model gets one retry after the profile's backoff before
+            // the chain hops (senpi#8865).
+            let pool_model = format!("{}/{}", message.provider, message.model);
+            let pool_empty_retry = matches!(
+                &message.error_cause,
+                Some(maho_ai::types::AssistantErrorCause::ModelConfig {
+                    pool_empty: Some(true),
+                    ..
+                })
+            ) && !self.state().model_pool_retried.contains(&pool_model);
+            let mut pool_empty_recovery = false;
             // A rejected native tool-search request is recoverable in place: the adapter is disabled for
             // the session on the 400, so the SAME model retries once instead of demoting down the chain.
-            if needs_fallback
+            if needs_fallback && !refusal && !transient && pool_empty_retry {
+                self.state().model_pool_retried.insert(pool_model);
+                pool_empty_recovery = true;
+            } else if needs_fallback
                 && !refusal
                 && !transient
                 && self.take_native_tool_search_injection_failure().is_some()
             {
                 same_model_native_recovery = true;
             }
-            if needs_fallback && !same_model_native_recovery {
+            if needs_fallback && !same_model_native_recovery && !pool_empty_recovery {
                 // senpi#7989: a policy refusal never reaches here - `refusal` returned above.
                 let reason = if transient {
                     FallbackReason::Transient
@@ -17530,7 +17569,7 @@ impl AgentSession {
             if let Some(selector) = probe_selector {
                 self.arm_probe_back(&selector, hint.unwrap_or(0) as f64);
             }
-            let attempt = if switched || same_model_native_recovery {
+            let attempt = if switched || same_model_native_recovery || pool_empty_recovery {
                 1
             } else {
                 attempt
@@ -29411,7 +29450,7 @@ impl AgentSession {
                 let mut guard = self.retry_fallback.lock().await;
                 guard.as_mut().is_some_and(|controller| {
                     controller.state.is_some()
-                        || (!pending_switch && controller.is_provider_spent(&wake_model.provider))
+                        || (!pending_switch && controller.is_spent(&wake_model))
                 })
             };
             if needs_fallback {
@@ -29428,6 +29467,7 @@ impl AgentSession {
                 && controller.state.is_none()
             {
                 controller.reset_turn();
+                self.state().model_pool_retried.clear();
             }
             delivery_gate(
                 delivery,

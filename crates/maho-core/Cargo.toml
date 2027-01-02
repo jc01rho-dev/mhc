@@ -61,6 +61,7 @@ windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Secu
 winsafe = { version = "=0.0.29", default-features = false, features = ["kernel", "psapi"] }
 
 [dev-dependencies]
+maho-support = { path = "../maho-support", features = ["test-env"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util", "rt-multi-thread", "macros"] }
 flate2 = { workspace = true }
