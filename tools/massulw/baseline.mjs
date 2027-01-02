@@ -439,13 +439,18 @@ function scriptedSse(delta, finishReason = null) {
 
 async function measureScriptedToolTurn({ binary, runs, root, agentDir, statsDir }) {
   let requests = 0;
+  let sawToolResult = false;
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     async fetch(request) {
-      await request.json().catch(() => ({}));
+      const body = await request.json().catch(() => ({}));
       requests++;
-      if (requests % 2 === 1) {
+      const messages = Array.isArray(body.messages) ? body.messages : [];
+      const hasToolResult = messages.some((message) => message?.role === "tool");
+      if (hasToolResult) sawToolResult = true;
+      const hasTools = Array.isArray(body.tools) && body.tools.length > 0;
+      if (!hasToolResult && hasTools) {
         return new Response(
           scriptedSse({ role: "assistant" }) +
             scriptedSse({
@@ -477,6 +482,7 @@ async function measureScriptedToolTurn({ binary, runs, root, agentDir, statsDir 
     const rows = [];
     for (let i = -1; i < runs; i++) {
       requests = 0;
+      sawToolResult = false;
       const statsPath = join(statsDir, `turn-${i + 1}.time`);
       const rpc = new RpcChild(
         binary,
@@ -506,8 +512,8 @@ async function measureScriptedToolTurn({ binary, runs, root, agentDir, statsDir 
         if (promptResponse.success !== true) throw new Error(`prompt failed: ${JSON.stringify(promptResponse).slice(0, 200)}`);
         await ended;
         const turnMs = performance.now() - promptAt;
-        if (!assistantText.includes("SCRIPTED_DONE") || requests !== 2) {
-          throw new Error(`scripted turn mismatch: requests=${requests} text=${assistantText.slice(0, 80)}`);
+        if (!assistantText.includes("SCRIPTED_DONE") || !sawToolResult || requests < 2) {
+          throw new Error(`scripted turn mismatch: requests=${requests} tool=${sawToolResult} text=${assistantText.slice(0, 80)}`);
         }
         const shutdownMs = await rpc.close();
         if (i === -1) continue;
@@ -525,7 +531,7 @@ async function measureScriptedToolTurn({ binary, runs, root, agentDir, statsDir 
         maxRssKb: summarize(rows.map((row) => row.maxRssKb)),
       },
       turns: rows.length,
-      modelRequestsPerTurn: 2,
+      modelRequestsPerTurn: summarize(rows.map((row) => row.requests)),
     });
   } finally {
     server.stop(true);
