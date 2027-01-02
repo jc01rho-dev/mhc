@@ -37433,6 +37433,216 @@ async fn a_usage_hold_keeps_tui_queued_input_visible() {
     session.dispose().await;
 }
 
+/// Queues `text` as a follow-up typed into `session`'s TUI.
+async fn type_follow_up(
+    session: &AgentSession,
+    text: &str,
+    images: Option<Vec<ImageContent>>,
+) -> String {
+    let id = crate::pending_input_session::tui_input_id(&session.session_id());
+    session
+        .follow_up(
+            text,
+            images,
+            QueuedInputOptions {
+                client_message_id: Some(id.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("typed follow-up");
+    id
+}
+
+/// The session another TUI opens over what `session` recorded.
+fn reopened_over(session: &AgentSession) -> AgentSession {
+    let entries = session.with_session_manager(|manager| {
+        let mut entries = vec![manager.header().expect("header")];
+        entries.extend(manager.entries());
+        entries
+    });
+    let reopened =
+        test_session_with_manager(SessionManager::in_memory("/tmp", None, Some(entries)));
+    assert_eq!(reopened.session_id(), session.session_id());
+    reopened
+}
+
+/// The pending inputs of `session` once its journal is open.
+async fn recorded_inputs(
+    session: &AgentSession,
+) -> Vec<(String, crate::pending_input_projection::PendingInputState)> {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.get_pending_inputs(&[]),
+    )
+    .await
+    .expect("the journal opens before the bounded timeout")
+    .expect("the journal opens")
+    .inputs
+    .into_iter()
+    .map(|input| (input.text, input.state))
+    .collect()
+}
+
+/// senpi#3549: text typed into a TUI that closed waits in the queue again when its session opens; input with an
+/// attachment fails instead, because the record keeps only its fingerprint.
+#[tokio::test]
+async fn typed_input_still_queued_when_its_session_closed_is_queued_again() {
+    use crate::pending_input_projection::PendingInputState::{Failed, Queued};
+    let session = test_session_with_manager(SessionManager::in_memory("/tmp", None, None));
+    type_follow_up(&session, "typed text", None).await;
+    type_follow_up(
+        &session,
+        "typed with image",
+        Some(vec![ImageContent {
+            data: "aW1hZ2U=".to_owned(),
+            mime_type: "image/png".to_owned(),
+        }]),
+    )
+    .await;
+    assert_eq!(
+        recorded_inputs(&session).await,
+        [
+            ("typed text".to_owned(), Queued),
+            ("typed with image".to_owned(), Queued),
+        ]
+    );
+
+    let reopened = reopened_over(&session);
+    assert_eq!(
+        recorded_inputs(&reopened).await,
+        [
+            ("typed text".to_owned(), Queued),
+            ("typed with image".to_owned(), Failed),
+        ]
+    );
+    assert_eq!(reopened.get_follow_up_messages(), ["typed text"]);
+    assert!(reopened.agent.has_queued_messages());
+    session.dispose().await;
+    reopened.dispose().await;
+}
+
+/// senpi#3549: a cleared input is retired in the record too, so a reopen does not queue it again.
+#[tokio::test]
+async fn typed_input_cleared_from_the_queue_is_not_queued_again() {
+    let session = test_session_with_manager(SessionManager::in_memory("/tmp", None, None));
+    type_follow_up(&session, "taken back", None).await;
+    assert_eq!(session.clear_queue(false).follow_up, ["taken back"]);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.when_queue_clear_recorded(),
+    )
+    .await
+    .expect("the clear is recorded");
+
+    let reopened = reopened_over(&session);
+    assert!(recorded_inputs(&reopened).await.is_empty());
+    assert!(reopened.get_queued_inputs().is_empty());
+    session.dispose().await;
+    reopened.dispose().await;
+}
+
+/// senpi#3549: the turn that takes a typed input records its delivery, so a reopen does not send it twice.
+#[tokio::test]
+async fn typed_input_a_turn_delivered_is_not_queued_again() {
+    use crate::pending_input_session::PendingInputOutcome;
+    let session = retry_session(
+        (0..3)
+            .map(|_| {
+                maho_ai::providers::faux::faux_assistant_message("answered", Default::default())
+            })
+            .collect(),
+        0,
+    );
+    let id = type_follow_up(&session, "typed earlier", None).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        session
+            .prompt("go", Default::default())
+            .await
+            .expect("prompt");
+        session.wait_for_idle().await;
+    })
+    .await
+    .expect("bounded turn");
+    assert!(session.get_queued_inputs().is_empty());
+    let snapshot = session
+        .get_pending_inputs(std::slice::from_ref(&id))
+        .await
+        .expect("snapshot");
+    assert!(snapshot.inputs.is_empty(), "{:?}", snapshot.inputs);
+    assert!(
+        matches!(
+            &snapshot.outcomes[..],
+            [PendingInputOutcome::Admitted { projection, .. }]
+                if projection.state == crate::pending_input_projection::PendingInputState::Delivered
+        ),
+        "{:?}",
+        snapshot.outcomes
+    );
+
+    let reopened = reopened_over(&session);
+    assert!(recorded_inputs(&reopened).await.is_empty());
+    assert!(!reopened.agent.has_queued_messages());
+    session.dispose().await;
+    reopened.dispose().await;
+}
+
+/// An input a client's admission ledger keeps is restored from that ledger, so the session's record never holds it.
+#[tokio::test]
+async fn input_a_client_ledger_keeps_is_not_recorded_a_second_time() {
+    let session = test_session_with_manager(SessionManager::in_memory("/tmp", None, None));
+    session
+        .follow_up(
+            "typed into an attached terminal",
+            None,
+            QueuedInputOptions {
+                client_message_id: Some(crate::pending_input_session::tui_input_id(
+                    &session.session_id(),
+                )),
+                on_queued_input: Some(Arc::new(|_| {})),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("follow-up");
+    assert_eq!(session.get_queued_inputs().len(), 1);
+    assert!(recorded_inputs(&session).await.is_empty());
+    session.dispose().await;
+}
+
+/// `/new` keeps the session object and changes its file: what waited in the old one is not recorded in the new one,
+/// whose own record starts with the next typed input.
+#[tokio::test]
+async fn a_replaced_session_starts_its_own_record_of_typed_input() {
+    use crate::pending_input_projection::PendingInputState::Queued;
+    let session = test_session_with_manager(SessionManager::in_memory("/tmp", None, None));
+    type_follow_up(&session, "typed into the first", None).await;
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), session.new_session(None))
+            .await
+            .expect("bounded replacement")
+            .expect("new session")
+    );
+    assert!(session.get_queued_inputs().is_empty());
+    assert!(recorded_inputs(&session).await.is_empty());
+    type_follow_up(&session, "typed into the second", None).await;
+    assert_eq!(
+        recorded_inputs(&session).await,
+        [("typed into the second".to_owned(), Queued)]
+    );
+    let recorded = session.with_session_manager(|manager| {
+        manager
+            .entries_of_types(&["custom"])
+            .iter()
+            .filter(|entry| {
+                entry["customType"] == crate::pending_input_store::PENDING_INPUT_TRANSITION
+            })
+            .count()
+    });
+    assert_eq!(recorded, 1);
+    session.dispose().await;
+}
+
 #[tokio::test]
 async fn a_usage_hold_refuses_queued_input_with_its_code_and_empties_the_queue() {
     let (session, _provider) = spent_account_session(&[], serde_json::json!({})).await;

@@ -8000,21 +8000,8 @@ async fn a_reopened_session_lists_its_failed_inputs_with_their_status() {
 /// senpi#3549: an input the engine records that also waits in the queue is one row, with the recorded text and status.
 #[tokio::test]
 async fn a_recorded_input_that_is_queued_is_listed_once() {
-    use maho_core::pending_input_types::PendingInputMode::FollowUp;
     use maho_tui::tui::Component;
-    let mut gated = gated_native_mode_with(|cwd| {
-        reopened_session(
-            cwd,
-            vec![typed_input_transition(
-                1,
-                "tui:reopened:a",
-                "recorded",
-                FollowUp,
-                true,
-            )],
-        )
-    });
-    let recorded = recorded_inputs(&gated.session).await;
+    let mut gated = gated_native_mode();
     gated.mode.handle_input("hi");
     gated.mode.handle_input("\r");
     pump_until(&mut gated, |gated| {
@@ -8027,7 +8014,9 @@ async fn a_recorded_input_that_is_queued_is_listed_once() {
             "queued",
             maho_core::agent_session::PromptOptions {
                 streaming_behavior: Some(maho_ext_api::StreamingBehavior::FollowUp),
-                client_message_id: Some("tui:reopened:a".into()),
+                client_message_id: Some(maho_core::pending_input_session::tui_input_id(
+                    &gated.session.session_id(),
+                )),
                 ..Default::default()
             },
         ),
@@ -8036,10 +8025,12 @@ async fn a_recorded_input_that_is_queued_is_listed_once() {
     .expect("queueing does not wait for the running turn")
     .expect("queued");
     assert_eq!(gated.session.get_queued_inputs().len(), 1);
+    let recorded = recorded_inputs(&gated.session).await;
+    assert_eq!(recorded.len(), 1);
     assert_eq!(
         pending_lines(&gated.mode.render(80)),
         [
-            "Follow-up: recorded".to_owned(),
+            "Follow-up: queued".to_owned(),
             recorded[0].status_text.clone(),
         ]
     );

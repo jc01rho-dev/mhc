@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use futures::future::{BoxFuture, FutureExt, Shared};
 use maho_agent::agent::{QueuedDrain, QueuedGiveBack, QueuedInputPort};
 use maho_agent::types::{AgentMessage, PendingQueue};
-use maho_ai::types::ImageContent;
+use maho_ai::types::{ContentBlock, ImageContent};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -57,6 +57,8 @@ pub struct IdentifiedInput {
     pub client_message_id: String,
     pub text: String,
     pub images: Vec<ImageContent>,
+    /// Attachments other than images (upstream `content`).
+    pub content: Vec<ContentBlock>,
     pub mode: PendingInputMode,
 }
 
@@ -76,9 +78,9 @@ pub struct SessionPendingInputsOptions {
     pub on_change: Option<Arc<dyn Fn(PendingInputUpdate) + Send + Sync>>,
     /// Defaults to the session JSONL; injectable so tests can fail an append.
     pub journal: Option<Arc<dyn PendingInputJournal>>,
-    /// Puts the still-queued inputs a move put back into the session's native queue. Called once, as the journal
-    /// opens and before anything awaiting the store runs, so no drain, edit or listing can see the journal without
-    /// them.
+    /// Puts the still-queued inputs no client's ledger holds into the session's native queue. Called once, as the
+    /// journal opens and before anything awaiting the store runs, so no drain, edit or listing can see the journal
+    /// without them.
     pub restore_requeued: Option<Arc<dyn Fn(Vec<RequeuedInput>) + Send + Sync>>,
     /// Reads the client id a queued agent message carries (upstream reads `message.clientMessageId`).
     pub client_message_id_of: ClientMessageIdOf,
@@ -322,7 +324,7 @@ impl SessionPendingInputs {
                         client_message_id: input.client_message_id.clone(),
                         fingerprint: admission_fingerprint(&input),
                         text: input.text.clone(),
-                        attachments: input.images.iter().map(attachment_fingerprint).collect(),
+                        attachments: attachment_fingerprints(&input),
                         requested_mode: input.mode,
                     };
                     // Arm the native finish under the gate, before the submit append: only an uncertain
@@ -1034,9 +1036,19 @@ impl QueuedInputPort for SessionPort {
 }
 
 fn admission_fingerprint(input: &IdentifiedInput) -> String {
-    let images: Vec<String> = input.images.iter().map(attachment_fingerprint).collect();
+    let images = attachment_fingerprints(input);
     let mode = serde_json::to_value(input.mode).unwrap_or(Value::Null);
     sha256(&serde_json::json!([mode, input.text, images]).to_string())
+}
+
+fn attachment_fingerprints(input: &IdentifiedInput) -> Vec<String> {
+    let content = input.content.iter().map(|block| {
+        let encoded = serde_json::to_string(block).unwrap_or_default();
+        format!("content:{}", sha256(&encoded))
+    });
+    content
+        .chain(input.images.iter().map(attachment_fingerprint))
+        .collect()
 }
 
 fn attachment_fingerprint(image: &ImageContent) -> String {
@@ -1133,6 +1145,7 @@ mod tests {
             client_message_id: id.into(),
             text: text.into(),
             images: Vec::new(),
+            content: Vec::new(),
             mode: PendingInputMode::FollowUp,
         }
     }
