@@ -178,6 +178,12 @@ pub fn combine_usage(first: &Usage, second: &Usage) -> Usage {
     } else {
         None
     };
+    let reasoning_summarized =
+        if first.reasoning_summarized == Some(true) || second.reasoning_summarized == Some(true) {
+            Some(true)
+        } else {
+            None
+        };
     Usage {
         context_usage: None,
         cost_unknown,
@@ -187,6 +193,7 @@ pub fn combine_usage(first: &Usage, second: &Usage) -> Usage {
         cache_write: first.cache_write + second.cache_write,
         cache_write_1h,
         reasoning,
+        reasoning_summarized,
         total_tokens: first.total_tokens + second.total_tokens,
         cost: UsageCost {
             input: first.cost.input + second.cost.input,

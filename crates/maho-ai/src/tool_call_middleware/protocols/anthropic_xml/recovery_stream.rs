@@ -863,6 +863,7 @@ mod tests {
                     cache_write: 19,
                     cache_write_1h: Some(17),
                     reasoning: Some(11),
+                    reasoning_summarized: None,
                     total_tokens: 180,
                     cost: crate::types::UsageCost {
                         input: 0.101,

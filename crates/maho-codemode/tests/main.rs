@@ -188,6 +188,8 @@ mod terminal_snapshot_store;
 mod timeouts;
 #[path = "tool_result_marshal.rs"]
 mod tool_result_marshal;
+#[path = "webview_chrome_retire.rs"]
+mod webview_chrome_retire;
 #[path = "windows_tree_kill.rs"]
 mod windows_tree_kill;
 #[path = "worker_host.rs"]

@@ -92,6 +92,7 @@ mod tests {
             account: account.into(),
             windows,
             reported_at: "2026-12-20T04:00:00.000Z".into(),
+            window_reported_at: None,
             plan: None,
             codex_plan_allowed: false,
             error: None,

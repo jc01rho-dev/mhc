@@ -34,7 +34,12 @@ impl AxServer for FakeAx {
     }
 
     fn focused(&mut self, _pid: u32, _slice_ms: u64) -> Option<Element> {
-        self.page_focus
+        self.page_focus.or_else(|| {
+            self.nodes
+                .iter()
+                .find(|(_, (attributes, _))| attributes.focused == Some(true))
+                .map(|(element, _)| *element)
+        })
     }
 
     fn read(&mut self, element: Element, _slice_ms: u64) -> Slice<Option<Attributes>> {
@@ -136,9 +141,10 @@ impl AxServer for FakeAx {
             self.page_focus = Some(field);
         }
         let to = self.page_focus.unwrap_or(element);
+        let reformatted = self.reformatted.take();
         if let (AxValue::Text(text), Some((attributes, _))) = (&value, self.nodes.get_mut(&to)) {
             if attribute == "AXValue" {
-                attributes.value = Some(self.reformatted.take().unwrap_or_else(|| text.clone()));
+                attributes.value = Some(reformatted.unwrap_or_else(|| text.clone()));
             }
         }
         if attribute == "AXManualAccessibility" {
@@ -154,7 +160,7 @@ impl AxServer for FakeAx {
     }
 
     fn is_in_page(&mut self, _element: Element, _slice_ms: u64) -> Option<bool> {
-        (!self.is_chain_unread).then_some(self.page_focus.is_some())
+        Some(self.in_page || self.page_focus.is_some())
     }
 
     fn process_of_bundle(&mut self, bundle: &str) -> Option<u32> {

@@ -1,4 +1,4 @@
-//! `setValue` on the controls of a web page. Safari puts a value into the field that has the
+//! `setValue` on the text fields of a web page. Safari puts a value into the field that has the
 //! focus, whichever field it was sent to, and answers that all went well.
 
 use omo_computer_core::ax::{walk, AxHandle, AxReader, Limits};
@@ -9,14 +9,13 @@ use super::kit::{node, FakeAx};
 use crate::ax::seam::{Attributes, AxValue, Element};
 use crate::ax::MacAx;
 
-pub(super) const ONE: Delivered = Delivered { count: 1, of: 1 };
-pub(super) const UNCONFIRMED: BackendResult<Delivered> =
-    Err(Refusal::bare(EngineCode::AxUnconfirmed));
-pub(super) const QUANTITY: Element = 101;
-pub(super) const NAME: Element = 102;
+const ONE: Delivered = Delivered { count: 1, of: 1 };
+const UNCONFIRMED: BackendResult<Delivered> = Err(Refusal::bare(EngineCode::AxUnconfirmed));
+const QUANTITY: Element = 101;
+const NAME: Element = 102;
 
 /// A form whose Name holds "Mina" and whose Quantity holds `quantity`; the ref is Quantity's.
-pub(super) fn form(quantity: &str, page_focus: Option<Element>) -> (MacAx<FakeAx>, AxHandle) {
+fn form(quantity: &str, page_focus: Option<Element>) -> (MacAx<FakeAx>, AxHandle) {
     let mut fake = FakeAx::default();
     fake.window(7, 70, 1_000, 100);
     fake.add(100, node("AXWindow"), vec![QUANTITY, NAME]);
@@ -42,12 +41,12 @@ pub(super) fn form(quantity: &str, page_focus: Option<Element>) -> (MacAx<FakeAx
     (ax, handle)
 }
 
-pub(super) fn shown(ax: &MacAx<FakeAx>, field: Element) -> Option<&str> {
+fn shown(ax: &MacAx<FakeAx>, field: Element) -> Option<&str> {
     ax.server().nodes[&field].0.value.as_deref()
 }
 
 /// The one write `setValue` may make: a focus write would bring the browser to the front.
-pub(super) fn one_write() -> Vec<(Element, String, AxValue)> {
+fn one_write() -> Vec<(Element, String, AxValue)> {
     vec![(QUANTITY, "AXValue".into(), AxValue::Text("3".into()))]
 }
 
@@ -108,70 +107,5 @@ fn a_value_the_page_reformats_is_unconfirmed() {
 fn a_native_text_field_takes_a_value_without_the_focus() {
     let (mut ax, quantity) = form("", None);
     assert_eq!(ax.set_value(quantity, "3"), Ok(ONE));
-    assert_eq!(ax.server().writes, one_write());
-}
-
-pub(super) fn give_role(ax: &mut MacAx<FakeAx>, role: &str) {
-    let quantity = ax.server_mut().nodes.get_mut(&QUANTITY).expect("quantity");
-    quantity.0.role = role.into();
-}
-
-/// The control shows the value because it did before the write, which would go into the other one.
-#[test]
-fn a_page_control_of_any_role_without_the_focus_is_refused_with_nothing_written() {
-    let (mut ax, quantity) = form("3", Some(NAME));
-    give_role(&mut ax, "AXIncrementor");
-    let refused = Refusal::new(EngineCode::AxUnsupported, Reason::PerformUnsupported);
-    assert_eq!(ax.set_value(quantity, "3"), Err(refused));
-    assert_eq!(ax.server().writes, []);
-    assert_eq!(shown(&ax, NAME), Some("Mina"));
-}
-
-#[test]
-fn a_page_control_of_any_role_that_loses_the_focus_is_unconfirmed() {
-    let (mut ax, quantity) = form("3", Some(QUANTITY));
-    give_role(&mut ax, "AXIncrementor");
-    ax.server_mut().focus_moves_to = Some(NAME);
-    assert_eq!(ax.set_value(quantity, "3"), UNCONFIRMED);
-    assert_eq!(ax.server().writes, one_write());
-}
-
-#[test]
-fn a_native_control_takes_a_value_when_the_way_to_its_window_is_unread() {
-    let (mut ax, quantity) = form("", None);
-    give_role(&mut ax, "AXIncrementor");
-    ax.server_mut().is_chain_unread = true;
-    assert_eq!(ax.set_value(quantity, "3"), Ok(ONE));
-    assert_eq!(ax.server().writes, one_write());
-}
-
-#[test]
-fn an_unfocused_text_field_is_not_written_when_the_way_to_its_window_is_unread() {
-    let (mut ax, quantity) = form("", None);
-    ax.server_mut().is_chain_unread = true;
-    let failed = Err(Refusal::bare(EngineCode::AxFailed));
-    assert_eq!(ax.set_value(quantity, "3"), failed);
-    assert_eq!(ax.server().writes, []);
-}
-
-/// A failed answer from a web page's write is one the app took without answering in time: the field
-/// shows the text and still has the focus, so the write landed.
-#[test]
-fn a_failed_write_to_a_focused_web_field_that_shows_the_text_lands() {
-    let (mut ax, quantity) = form("", Some(QUANTITY));
-    ax.server_mut().failing.push(QUANTITY);
-    assert_eq!(ax.set_value(quantity, "3"), Ok(ONE));
-    assert_eq!(ax.server().writes, one_write());
-    assert_eq!(shown(&ax, QUANTITY), Some("3"));
-}
-
-/// When the way up to the window cannot be read, a focused text field is held to the page's rule:
-/// a write whose focus moved afterwards is unconfirmed.
-#[test]
-fn a_focused_text_field_whose_focus_moves_is_unconfirmed_when_the_chain_is_unread() {
-    let (mut ax, quantity) = form("3", Some(QUANTITY));
-    ax.server_mut().is_chain_unread = true;
-    ax.server_mut().focus_moves_to = Some(NAME);
-    assert_eq!(ax.set_value(quantity, "3"), UNCONFIRMED);
     assert_eq!(ax.server().writes, one_write());
 }

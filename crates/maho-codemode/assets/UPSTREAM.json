@@ -392,8 +392,8 @@
       "path": "kernels/js/webview-host.js",
       "status": "local",
       "upstreamCommit": null,
-      "change": "JavaScript port of senpi kernels/js/webview-host.ts (KernelWebViewClients) and coding-agent core/webview/{webview-wire,webview-readiness,native-webview,bun-chrome,webview-client,webview-service}.ts plus the main-thread connectWebViewService route; served by the relay process main thread; Windows Chrome retirement only calls closeAll()",
-      "sha256": "a3c6c46b4473beb0b3bbc1a91180b9363ee99f146f928eed00b9dee96d8323f1"
+      "change": "JavaScript port of senpi kernels/js/webview-host.ts (KernelWebViewClients) and coding-agent core/webview/{webview-wire,webview-readiness,native-webview,bun-chrome,windows-chrome-tree,webview-client,webview-service}.ts plus the main-thread connectWebViewService route; served by the relay process main thread; Windows Chrome retirement lists the tree through PowerShell below SystemRoot, kills it with taskkill.exe by full path, checks removal through tasklist.exe, and logs a failed check to the session log (senpi 0c4492ccc8)",
+      "sha256": "e36598c5d44fd8610270dfbc32a484445aa1c76de3e4895e8828551eb4ef8809"
     },
     {
       "path": "kernels/js/worker-relay.js",
