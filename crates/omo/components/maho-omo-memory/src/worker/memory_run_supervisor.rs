@@ -631,10 +631,17 @@ pub async fn run_supervisor(
     };
     let status_text = status_text?;
     // Await the group's EOF before releasing the slot (b0d3c14f7d): the bootstrap can be reaped
-    // while its POSIX group survives.
+    // while its POSIX group survives. A descendant that left the group (a daemon started with
+    // process_group(0)) can keep fd 5 open after the group is gone; the child's exit is already
+    // durable and the guard contained the group, so report the stuck witness and publish the
+    // outcome instead of stalling the supervisor until the launcher's deadline.
     #[cfg(unix)]
-    if let Some(witness) = witness.as_mut() {
-        witness.wait_for_eof().await?;
+    if let Some(witness) = witness.as_mut()
+        && let Err(error) = witness.wait_for_eof().await
+    {
+        maho_ext_api::diagnostic(&format!(
+            "memory supervisor containment witness: {error}; publishing outcome anyway"
+        ));
     }
     let parsed = parse_supervisor_child_exit(&status_text);
     // Win32 lost-status path: await the hard kill BEFORE cancelling the grace timer, or the
@@ -692,7 +699,11 @@ pub async fn run_supervisor(
 struct ContainmentWitness {
     /// Write end handed to the bootstrap group as fd 5; closed in the supervisor after spawn.
     write: Option<std::os::fd::OwnedFd>,
-    reader: tokio::task::JoinHandle<std::io::Result<()>>,
+    /// EOF signal from the reader thread. A plain OS thread, not a tokio blocking task: the
+    /// reader stays blocked while any group writer (or a leaked descendant) holds fd 5, and a
+    /// tokio Runtime waits for its blocking tasks on drop, which kept the supervisor process
+    /// alive past the launcher's deadline when a daemon outlived the run's process group.
+    eof: tokio::sync::oneshot::Receiver<std::io::Result<()>>,
 }
 
 #[cfg(unix)]
@@ -701,25 +712,29 @@ fn start_containment_witness() -> Result<ContainmentWitness, String> {
     // FD_CLOEXEC on macOS), so the descriptors stay out of unrelated children.
     let (read, write) = std::io::pipe().map_err(|error| error.to_string())?;
     let write = std::os::fd::OwnedFd::from(write);
-    let reader = tokio::task::spawn_blocking(move || {
-        // Await EOF directly on the read end: upstream spawns /bin/cat as the reader and
-        // waits for its exit, which is exactly this kernel EOF event (all writers closed).
-        let mut file = read;
-        let mut buf = [0_u8; 4096];
-        use std::io::Read as _;
-        loop {
-            match file.read(&mut buf) {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(())
-    });
+    let (sender, eof) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("memory-witness".into())
+        .spawn(move || {
+            // Await EOF directly on the read end: upstream spawns /bin/cat as the reader and
+            // waits for its exit, which is exactly this kernel EOF event (all writers closed).
+            let mut file = read;
+            let mut buf = [0_u8; 4096];
+            use std::io::Read as _;
+            let result = loop {
+                match file.read(&mut buf) {
+                    Ok(0) => break Ok(()),
+                    Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => break Err(error),
+                }
+            };
+            let _ = sender.send(result);
+        })
+        .map_err(|error| error.to_string())?;
     Ok(ContainmentWitness {
         write: Some(write),
-        reader,
+        eof,
     })
 }
 
@@ -735,14 +750,15 @@ impl ContainmentWitness {
         self.write.take();
     }
     async fn wait_for_eof(&mut self) -> Result<(), String> {
-        // The reader task finishes only at writer EOF (every group holder closed fd 5).
-        // Await the handle itself, not a Notify: bootstrap.wait() above may have returned
-        // long after EOF, and a notify fired with no waiter registered is lost — the
-        // handle's completion cannot be missed.
-        match tokio::time::timeout(std::time::Duration::from_secs(30), &mut self.reader).await {
+        // The reader thread finishes only at writer EOF (every holder of fd 5 closed). Await
+        // the oneshot, not the thread handle: a signal sent before or after the wait cannot
+        // be missed, and dropping the handle never joins the blocked reader.
+        match tokio::time::timeout(std::time::Duration::from_secs(30), &mut self.eof).await {
             Ok(Ok(Ok(()))) => Ok(()),
             Ok(Ok(Err(error))) => Err(error.to_string()),
-            Ok(Err(join_error)) => Err(format!("containment witness task failed: {join_error}")),
+            Ok(Err(_closed)) => {
+                Err("containment witness task failed: eof sender closed".to_string())
+            }
             Err(_) => Err("containment witness EOF timed out".to_string()),
         }
     }
@@ -1102,6 +1118,29 @@ mod tests {
             .wait_for_eof()
             .await
             .expect("EOF after last writer closes");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn witness_timeout_does_not_hold_the_supervisor_runtime_open() {
+        // A group-escaping daemon can hold fd 5 open forever. The reader must not be a tokio
+        // blocking task: Runtime::drop waits for those, so the supervisor process would never
+        // exit and the launcher would mark supervisor_failed at its 30-minute deadline.
+        let mut witness = start_containment_witness().expect("witness");
+        let write_fd = witness.write_fd();
+        assert!(write_fd >= 0);
+        // Duplicate the write end as a leaked descendant would keep it open.
+        #[allow(unsafe_code)]
+        // SAFETY: dup of a live owned fd.
+        let held = unsafe { std::fs::File::from_raw_fd(libc::dup(write_fd)) };
+        assert!(std::os::fd::AsRawFd::as_raw_fd(&held) >= 0);
+        witness.close_write();
+        assert_eq!(
+            witness.wait_for_eof().await,
+            Err("containment witness EOF timed out".to_string())
+        );
+        // Keep the writer alive across the runtime drop: a blocking-pool reader would hang
+        // this test at teardown; the detached OS thread does not.
+        std::mem::forget(held);
     }
 
     /// Leader pid handed to the guard child entry below.

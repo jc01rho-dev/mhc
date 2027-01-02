@@ -216,23 +216,40 @@ pub async fn ping(socket: &Path) -> bool {
     matches!(request_once(stream, PING_METHOD, json!({})).await, Some((Value::String(answer), _)) if answer == PING_RESULT)
 }
 
+/// Starts the daemon command as its own process group with no inherited descriptors above
+/// stdio. `inherited_fds` names descriptors the caller's supervisor passed on without
+/// CLOEXEC (a memory reflection run receives the supervisor's containment-witness writer as
+/// fd 5); a daemon that outlives the run must not keep those writers open, or the witness
+/// never reaches EOF.
+fn detach_daemon_command(command: &mut std::process::Command, inherited_fds: &[i32]) {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    use std::os::unix::process::CommandExt;
+    command.process_group(0);
+    let inherited_fds = inherited_fds.to_vec();
+    #[allow(unsafe_code)]
+    // SAFETY: close(2) is async-signal-safe and the closure only closes inherited descriptors
+    // in the forked child before exec; the vector was allocated in the parent.
+    unsafe {
+        command.pre_exec(move || {
+            for fd in &inherited_fds {
+                nix::libc::close(*fd);
+            }
+            Ok(())
+        });
+    }
+}
+
 /// Starts `binary serve --socket <socket>` detached and waits until it answers `ping`.
 pub async fn ensure_daemon(binary: &Path, socket: &Path) -> bool {
     if ping(socket).await {
         return true;
     }
     let mut command = std::process::Command::new(binary);
-    command
-        .arg("serve")
-        .arg("--socket")
-        .arg(socket)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
+    command.arg("serve").arg("--socket").arg(socket);
+    detach_daemon_command(&mut command, &[5]);
     let Ok(mut child) = command.spawn() else {
         return false;
     };
@@ -772,6 +789,43 @@ mod tests {
         assert_eq!(d.key(), e.key());
         assert!(a.key().starts_with("sha256:"));
         assert_eq!(ConnectParams::from_json(&a.to_json()), Some(a));
+    }
+
+    #[tokio::test]
+    async fn detached_daemon_does_not_keep_an_inherited_writer_open() {
+        use std::io::Read;
+        use std::os::fd::IntoRawFd;
+        // Stand-in for the supervisor's witness writer: an inherited descriptor without
+        // CLOEXEC. The spawned daemon must close it before exec so the witness sees EOF.
+        let (read, write) = std::io::pipe().expect("pipe");
+        let owned: std::os::fd::OwnedFd = write.into();
+        let raw = owned.into_raw_fd();
+        #[allow(unsafe_code)]
+        // SAFETY: clears CLOEXEC on this test's own descriptor so a child would inherit it.
+        unsafe {
+            nix::libc::fcntl(raw, nix::libc::F_SETFD, 0)
+        };
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args(["-c", "sleep 5"]);
+        detach_daemon_command(&mut command, &[raw]);
+        let mut child = command.spawn().expect("detached child");
+        #[allow(unsafe_code)]
+        // SAFETY: closes this test's copy; only an inherited copy in the child could remain.
+        unsafe {
+            nix::libc::close(raw)
+        };
+        let mut file = read;
+        let read = tokio::task::spawn_blocking(move || {
+            let mut buf = [0_u8; 1];
+            file.read(&mut buf)
+        });
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), read).await;
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            matches!(result, Ok(Ok(Ok(0)))),
+            "spawned daemon must close inherited writers: {result:?}"
+        );
     }
 
     #[test]
